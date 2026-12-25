@@ -1,0 +1,44 @@
+name = "vandv"
+defaultTargets = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]
+lintDriver = "regula/lint"
+lintDriverArgs = ["standard-logical"]
+
+[[require]]
+name = "regula"
+git = "https://github.com/rbeauchamp/regula"
+rev = "v0.20.1"
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+linter.redundantVisibility = true
+linter.omit = true
+linter.extra.dupNamespace = true
+linter.extra.unnecessarySeqFocus = true
+linter.extra.unreachableTactic = true
+linter.unusedVariables.analyzeTactics = true
+
+[[lean_lib]]
+name = "VandVCore"
+roots = ["VandVCore"]
+globs = ["VandVCore.*"]
+
+[[lean_lib]]
+name = "VandVShell"
+roots = ["VandVShell"]
+globs = ["VandVShell.*"]
+
+[[lean_lib]]
+name = "VandVCLI"
+roots = ["VandVCLI"]
+globs = ["VandVCLI.*"]
+
+[[lean_exe]]
+name = "vandv"
+root = "VandVCLI.Main"
+
+[[lean_exe]]
+name = "vandv-audit"
+root = "VandVAudit.Main"
+needs = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]

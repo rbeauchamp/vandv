@@ -1,0 +1,39 @@
+# `vandv` Repository Instructions (`AGENTS.md`)
+
+`rbeauchamp/vandv` is a standalone, multi-harness CLI repository (no root `plugin.json`; a portable agent skill will live in planned `skills/vandv/SKILL.md`). Read [INTENT.md](INTENT.md), [docs/concepts/domain-model.md](docs/concepts/domain-model.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), and [SECURITY.md](SECURITY.md) before making architectural or contract changes.
+
+## Pure-Core / Dumb-Shell Architecture (Lean `v4.37.1`)
+
+- **Pinned toolchain:** `leanprover/lean4:v4.37.1` (`lean-toolchain`), compiled with `autoImplicit = false`, `relaxedAutoImplicit = false`, and `warningAsError = true`.
+- **Production `Init`/`Std`-only boundary:** `VandVCore`, `VandVShell`, `VandVCLI`, and the shipped `vandv` executable depend strictly on `Init` and `Std` and must **never** import `Lean` or `Lake` (`<= 10 MiB` binary footprint, `< 20 ms` warm start, `< 50 ms` read-only `status --json`).
+- **Proved pure core (`VandVCore/`):** All gate decisions, state machines, custody rules, decoders, and authority boundaries live here as pure, total, immutable functions proved by Lean 4 theorems. **Zero unit, scenario, or property tests may be substituted inside `VandVCore/`.**
+- **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, planned `csrc/`):** Performs fail-closed decoding, POSIX/SQLite WAL I/O, Git/forge/harness adapters, and process-group execution with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, Git, and end-to-end integration tests outside `VandVCore/`.
+- **Dev-only audit & specifications:** `VandVAudit` (`vandv-audit`) is the sole target permitted to `import Lean`; it verifies `VandVCore` root imports strictly within `{VandVCore, Init, Std}`, `VandVShell`/`VandVCLI` root imports strictly within `{VandVCore, VandVShell, VandVCLI, Init, Std}`, and rejects custom axioms, `sorryAx`, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`/`BaseIO`/`EIO`/`EST`, `panic`/`*!`, and `dbgTrace`. Isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`) and `spec/` (TLA+/TLC `bash spec/check.sh`) are planned for M2 and must add zero dependency weight to shipped `vandv`.
+
+## Mandatory Static Hygiene & Verification Tools
+
+- **`rbeauchamp/regula` (`v0.20.1`):** Run `env -u REGULA_FULL lake lint` (`standard-logical`); keep `.regula-allow.json` empty or strictly justified.
+- **`rbeauchamp/lean-no-comments` (`v0.7.1`):** Maintain `0` comments and `0` comment lines across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in every tracked `.lean` file against `comment-ratchet.json` (`[]`). Write explanations in Markdown docs, never in `.lean` files.
+- **`vandv-audit`:** Run both `vandv-audit --self-test` (positive and negative soundness probes) and `vandv-audit` against `VandVCore` and production targets.
+- **Zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty; the repository ships Lean 4, minimal POSIX C (`csrc/`, planned M3), POSIX `sh`, and Markdown/YAML/JSON only.
+
+## Local Verification Commands
+
+Run the deterministic `Makefile` checks before committing or opening a pull request (stage newly added `.lean` files with `git add` before `make check-comments`, because `no-comments` scans git-tracked files):
+
+```sh
+make build           # lake build --wfail
+make lint            # env -u REGULA_FULL lake lint (regula v0.20.1 standard-logical)
+make audit           # build all targets + vandv-audit, then run --self-test & full audit
+make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB size check
+make check-comments  # SHA-256-verified no-comments check + 0-comment inventory
+make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
+make check           # runs all checks above plus conditional check-spec
+```
+
+## Peer Review, Gating & Public-OSS Hygiene
+
+- **Bootstrap gating:** During M1–M4 prior to M5 self-hosting (`vandv` gating `vandv`), collaborators gate feature branches via `.no-mistakes.yaml` (`no-mistakes axi run`). Never push directly to `main` or bypass branch protections.
+- **Peer convergence:** Request `@rbeauchamp` <-> `@richardzip` peer review and arm `gh pr merge --auto --squash` under the `1`-approval `main` ruleset; escalate to human owners strictly on the boundaries in [GOVERNANCE.md](GOVERNANCE.md#human-owner-escalation-boundaries).
+- **Public hygiene from commit 1:** Even while `PRIVATE` prior to Owner-approved public launch, every commit, file, issue, PR, and review must stay public-clean: GPG/SSH-signed Conventional Commits, zero AI co-author trailers, zero hardcoded local home directory paths, zero private/org identifiers or internal run IDs, single-line GitHub prose paragraphs and list items, and all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md).
+- **Documentation SSOT ownership:** Follow the authoritative scope table in [CONTRIBUTING.md](CONTRIBUTING.md#documentation-ssot-ownership-map) — link to owning docs rather than duplicating prose.

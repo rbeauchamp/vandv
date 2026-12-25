@@ -1,0 +1,232 @@
+#!/bin/sh
+# Shared hostile TMPDIR fixture lifecycle for CI jobs (.github/workflows/ci.yml):
+# creates a >= 92-byte padded subdirectory inside a fresh temporary Git
+# checkout under RUNNER_TEMP (outside github.workspace) and removes it cleanly
+# on exit so any test or build step that assumes a short or non-git ambient
+# TMPDIR fails unless it isolates its temporary paths cleanly.
+set -eu
+
+normalize_runner_temp() {
+  mode="$1"
+  if [ -z "${RUNNER_TEMP:-}" ]; then
+    echo "$0 $mode: RUNNER_TEMP must be set" >&2
+    exit 2
+  fi
+  tmp_base="$RUNNER_TEMP"
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$tmp_base" in
+    *"$nl"*|*"$cr"*)
+      echo "$0 $mode: RUNNER_TEMP must not contain control line breaks" >&2
+      exit 2
+      ;;
+  esac
+  case "$tmp_base" in
+    /*) ;;
+    *)
+      echo "$0 $mode: RUNNER_TEMP must be an absolute path: $tmp_base" >&2
+      exit 2
+      ;;
+  esac
+  case "$tmp_base/" in
+    */../*|*/./*)
+      echo "$0 $mode: RUNNER_TEMP must not contain '.' or '..' segments: $tmp_base" >&2
+      exit 2
+      ;;
+  esac
+  while [ "$tmp_base" != "/" ] && [ "${tmp_base%/}" != "$tmp_base" ]; do
+    tmp_base="${tmp_base%/}"
+  done
+  if [ "$tmp_base" = "/" ]; then
+    echo "$0 $mode: RUNNER_TEMP must not be '/': $RUNNER_TEMP" >&2
+    exit 2
+  fi
+}
+
+case "${1:-}" in
+  prepare)
+    if [ "$#" -ne 1 ]; then
+      echo "usage: $0 prepare" >&2
+      exit 2
+    fi
+    if [ -z "${GITHUB_OUTPUT:-}" ]; then
+      echo "$0 prepare: GITHUB_OUTPUT must be set" >&2
+      exit 2
+    fi
+    normalize_runner_temp prepare
+    tmp_repo="$(mktemp -d "${tmp_base}/vandv-ci-tmpdir-XXXXXX")"
+    ok=0
+    cleanup_on_fail() {
+      if [ "$ok" -eq 0 ]; then
+        rm -rf -- "$tmp_repo"
+      fi
+    }
+    trap cleanup_on_fail EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    git init -q "$tmp_repo"
+    tmpdir="${tmp_repo}/inherited-tmpdir"
+    while [ "${#tmpdir}" -lt 92 ]; do
+      tmpdir="${tmpdir}/pad-segment"
+    done
+    mkdir -p "$tmpdir"
+    printf 'repo=%s\ntmpdir=%s\n' "$tmp_repo" "$tmpdir" >> "$GITHUB_OUTPUT"
+    ok=1
+    ;;
+  cleanup)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: $0 cleanup <tmp-repo-dir>" >&2
+      exit 2
+    fi
+    normalize_runner_temp cleanup
+    tmp_repo="$2"
+    base_name="$(basename -- "$tmp_repo")"
+    if [ "$tmp_repo" != "${tmp_base}/${base_name}" ]; then
+      echo "$0 cleanup: refusing path outside RUNNER_TEMP ($tmp_base): $tmp_repo" >&2
+      exit 2
+    fi
+    case "$base_name" in
+      vandv-ci-tmpdir-?*) ;;
+      *)
+        echo "$0 cleanup: refusing non-fixture path under RUNNER_TEMP: $tmp_repo" >&2
+        exit 2
+        ;;
+    esac
+    if [ -L "$tmp_repo" ]; then
+      echo "$0 cleanup: refusing symlink: $tmp_repo" >&2
+      exit 2
+    fi
+    if [ ! -e "$tmp_repo" ]; then
+      exit 0
+    fi
+    if [ ! -d "$tmp_repo" ]; then
+      echo "$0 cleanup: refusing non-directory path: $tmp_repo" >&2
+      exit 2
+    fi
+    chmod -R u+w -- "$tmp_repo" 2>/dev/null || true
+    rm -rf -- "$tmp_repo"
+    ;;
+  --self-test)
+    if [ "$#" -ne 1 ]; then
+      echo "usage: $0 --self-test" >&2
+      exit 2
+    fi
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+    self_script="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)/$(basename -- "$0")"
+    st_root="$(mktemp -d)"
+    st_cleanup() {
+      rm -rf -- "$st_root"
+    }
+    trap st_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    st_runner="${st_root}/runner"
+    mkdir -p "$st_runner"
+    st_out="${st_root}/gh.out"
+
+    expect_fail() {
+      ef_label="$1"
+      ef_expect="$2"
+      shift 2
+      ef_log="${st_root}/probe.log"
+      ef_rc=0
+      "$@" >"$ef_log" 2>&1 || ef_rc=$?
+      if [ "$ef_rc" -eq 0 ]; then
+        echo "ci-hostile-tmpdir --self-test FAILED (${ef_label}): expected non-zero exit" >&2
+        exit 1
+      fi
+      if ! grep -Fq -- "$ef_expect" "$ef_log"; then
+        echo "ci-hostile-tmpdir --self-test FAILED (${ef_label}): expected '${ef_expect}', got:" >&2
+        cat "$ef_log" >&2
+        exit 1
+      fi
+    }
+
+    expect_fail "unknown-mode" "usage:" "$self_script" bogus
+    expect_fail "prepare-extra-arg" "usage:" "$self_script" prepare extra
+    expect_fail "prepare-missing-gh-output" "GITHUB_OUTPUT must be set" \
+      env -u GITHUB_OUTPUT RUNNER_TEMP="$st_runner" "$self_script" prepare
+    expect_fail "prepare-missing-runner-temp" "RUNNER_TEMP must be set" \
+      env -u RUNNER_TEMP GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    st_nl='
+'
+    expect_fail "prepare-nl-runner-temp" "control line breaks" \
+      env RUNNER_TEMP="${st_runner}${st_nl}x" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    st_cr="$(printf '\r')"
+    expect_fail "prepare-cr-runner-temp" "control line breaks" \
+      env RUNNER_TEMP="${st_runner}${st_cr}x" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    expect_fail "prepare-relative-runner-temp" "must be an absolute path" \
+      env RUNNER_TEMP="relative/tmp" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    expect_fail "prepare-dotdot-runner-temp" "must not contain '.' or '..' segments" \
+      env RUNNER_TEMP="${st_runner}/../escape" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    expect_fail "prepare-dot-runner-temp" "must not contain '.' or '..' segments" \
+      env RUNNER_TEMP="${st_runner}/./dot" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    expect_fail "prepare-root-runner-temp" "must not be '/'" \
+      env RUNNER_TEMP="/" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+
+    : > "$st_out"
+    env RUNNER_TEMP="${st_runner}///" GITHUB_OUTPUT="$st_out" "$self_script" prepare
+    st_repo=""
+    st_tmpdir=""
+    while IFS= read -r st_line; do
+      case "$st_line" in
+        repo=*) st_repo="${st_line#repo=}" ;;
+        tmpdir=*) st_tmpdir="${st_line#tmpdir=}" ;;
+      esac
+    done < "$st_out"
+    if [ -z "$st_repo" ] || [ ! -d "$st_repo" ] || [ -z "$st_tmpdir" ] || [ ! -d "$st_tmpdir" ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: prepare did not create repo and tmpdir" >&2
+      exit 1
+    fi
+    if [ "${#st_tmpdir}" -lt 92 ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: tmpdir shorter than 92 bytes (${#st_tmpdir})" >&2
+      exit 1
+    fi
+    if [ "$(git -C "$st_repo" rev-parse --is-inside-work-tree)" != "true" ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: prepared repo is not a git worktree" >&2
+      exit 1
+    fi
+
+    expect_fail "cleanup-missing-arg" "usage:" \
+      env RUNNER_TEMP="$st_runner" "$self_script" cleanup
+    expect_fail "cleanup-outside-runner" "refusing path outside RUNNER_TEMP" \
+      env RUNNER_TEMP="$st_runner" "$self_script" cleanup "${st_root}/vandv-ci-tmpdir-outside"
+    expect_fail "cleanup-non-fixture" "refusing non-fixture path" \
+      env RUNNER_TEMP="$st_runner" "$self_script" cleanup "${st_runner}/not-a-fixture"
+
+    st_keep_dir="${st_root}/keep-dir"
+    mkdir -p "$st_keep_dir"
+    ln -s "$st_keep_dir" "${st_runner}/vandv-ci-tmpdir-link"
+    expect_fail "cleanup-symlink" "refusing symlink" \
+      env RUNNER_TEMP="$st_runner" "$self_script" cleanup "${st_runner}/vandv-ci-tmpdir-link"
+    if [ ! -d "$st_keep_dir" ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: symlink target was removed" >&2
+      exit 1
+    fi
+
+    st_reg_file="${st_runner}/vandv-ci-tmpdir-file"
+    printf 'keep\n' > "$st_reg_file"
+    expect_fail "cleanup-non-dir" "refusing non-directory path" \
+      env RUNNER_TEMP="$st_runner" "$self_script" cleanup "$st_reg_file"
+    if [ ! -f "$st_reg_file" ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: regular file was removed" >&2
+      exit 1
+    fi
+
+    printf 'ro\n' > "${st_tmpdir}/readonly.txt"
+    chmod 0444 "${st_tmpdir}/readonly.txt"
+    env RUNNER_TEMP="${st_runner}///" "$self_script" cleanup "$st_repo"
+    if [ -e "$st_repo" ]; then
+      echo "ci-hostile-tmpdir --self-test FAILED: cleanup did not remove fixture repo" >&2
+      exit 1
+    fi
+    env RUNNER_TEMP="$st_runner" "$self_script" cleanup "$st_repo"
+    echo "ci-hostile-tmpdir --self-test: OK"
+    ;;
+  *)
+    echo "usage: $0 {prepare|cleanup <tmp-repo-dir>|--self-test}" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,18 @@
+name: Feature request
+description: Propose a new capability, harness or forge adapter, or formal verification improvement
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem and motivation
+      description: What Verification or Validation workflow or guarantee does this improve, and how does it align with INTENT.md and Radical Simplicity?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design
+      description: Outline the proposed Owner Contract, Lean pure-core/proof, shell/TCB, or CLI/configuration impact.
+    validations:
+      required: true
