@@ -978,7 +978,18 @@ def collectMissingDirs (cur : String) (acc : List String) : Nat → IO (Except A
     match ← Posix.lstatPath cur with
     | .ok st =>
       if st.kind == .symlink then
-        return .error (.posixError s!"lstat {cur}" .symlinkRefused)
+        if acc.isEmpty then
+          return .error (.posixError s!"lstat {cur}" .symlinkRefused)
+        else
+          let targetIsDir ←
+            try
+              (System.FilePath.mk cur).isDir
+            catch _ =>
+              pure false
+          if targetIsDir then
+            return .ok acc
+          else
+            return .error (.posixError s!"lstat {cur}" .symlinkRefused)
       else if st.kind != .dir then
         return .error (.posixError s!"lstat {cur}" .modeMismatch)
       else
@@ -1044,46 +1055,84 @@ def flockBoundedLoop
         flockBoundedLoop fd mode deadlineMs maxWaitMs phase fuel
     | .error e => return .error (.posixError s!"flock {phase}" e)
 
+def verifyRegularFileBeforeOpen (path : String) (allowMissing : Bool) :
+    IO (Except AdmitError Bool) := do
+  match ← Posix.lstatPath path with
+  | .error .notFound =>
+    if allowMissing then
+      return .ok false
+    else
+      return .error (.posixError s!"lstat {path}" .notFound)
+  | .error e =>
+    return .error (.posixError s!"lstat {path}" e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.posixError s!"lstat {path}" .symlinkRefused)
+    else if st.kind != .file then
+      return .error (.posixError s!"lstat {path}" .modeMismatch)
+    else
+      return .ok true
+
 def acquireCoordinatorLock
     (admDir : String)
     (lockPath : String)
     (mode : Posix.FlockMode)
     (create : Bool)
     (maxWaitMs : Nat) : IO (Except AdmitError (Option Posix.Fd)) := do
-  let openRes ←
-    if create then
-      Posix.openFile0600 lockPath false false
-    else
-      Posix.openReadOnlyNoFollow lockPath
-  match openRes with
-  | .error .notFound =>
-    if create then
-      return .error (.posixError s!"open {lockPath}" .notFound)
-    else
+  match ← verifyRegularFileBeforeOpen lockPath true with
+  | .error e => return .error e
+  | .ok existsAsFile =>
+    if !create && !existsAsFile then
       return .ok none
-  | .error e =>
-    return .error (.posixError s!"open {lockPath}" e)
-  | .ok fd =>
-    match ← Posix.resolveConfined admDir lockPath with
+    let openRes ←
+      if create then
+        Posix.openFile0600 lockPath false false
+      else
+        Posix.openReadOnlyNoFollow lockPath
+    match openRes with
+    | .error .notFound =>
+      if create then
+        return .error (.posixError s!"open {lockPath}" .notFound)
+      else
+        return .ok none
     | .error e =>
-      let _ ← Posix.closeFd fd
-      return .error (.posixError s!"resolveConfined {lockPath}" e)
-    | .ok resolvedLock =>
-      let nowMs ← IO.monoMsNow
-      let waitMs := if maxWaitMs == 0 then 1 else maxWaitMs
-      let deadlineMs := nowMs + waitMs
-      let fuel := waitMs + 32
-      match ← flockBoundedLoop fd mode deadlineMs waitMs "coordinator lock" fuel with
+      return .error (.posixError s!"open {lockPath}" e)
+    | .ok fd =>
+      match ← Posix.resolveConfined admDir lockPath with
       | .error e =>
         let _ ← Posix.closeFd fd
-        return .error e
-      | .ok () =>
-        match ← Posix.verifyFdInode fd resolvedLock with
+        return .error (.posixError s!"resolveConfined {lockPath}" e)
+      | .ok resolvedLock =>
+        match ← verifyRegularFileBeforeOpen resolvedLock false with
         | .error e =>
           let _ ← Posix.closeFd fd
-          return .error (.posixError s!"verifyFdInode {resolvedLock}" e)
-        | .ok () =>
-          return .ok (some fd)
+          return .error e
+        | .ok _ =>
+          match ← Posix.verifyFdInode fd resolvedLock with
+          | .error e =>
+            let _ ← Posix.closeFd fd
+            return .error (.posixError s!"verifyFdInode {resolvedLock}" e)
+          | .ok () =>
+            let nowMs ← IO.monoMsNow
+            let waitMs := if maxWaitMs == 0 then 1 else maxWaitMs
+            let deadlineMs := nowMs + waitMs
+            let fuel := waitMs + 32
+            match ← flockBoundedLoop fd mode deadlineMs waitMs "coordinator lock" fuel with
+            | .error e =>
+              let _ ← Posix.closeFd fd
+              return .error e
+            | .ok () =>
+              match ← verifyRegularFileBeforeOpen resolvedLock false with
+              | .error e =>
+                let _ ← Posix.closeFd fd
+                return .error e
+              | .ok _ =>
+                match ← Posix.verifyFdInode fd resolvedLock with
+                | .error e =>
+                  let _ ← Posix.closeFd fd
+                  return .error (.posixError s!"verifyFdInode {resolvedLock}" e)
+                | .ok () =>
+                  return .ok (some fd)
 
 def safeRemoveFile (path : String) : IO Unit := do
   try
@@ -1105,58 +1154,72 @@ def probeOneEntry
     (num : Nat)
     (sweepStale : Bool) : IO (Except AdmitError (Option (Sum ClaimRecord WaiterRecord))) := do
   let rawPath := admDir ++ "/" ++ fileName
-  match ← Posix.resolveConfined admDir rawPath with
-  | .error .notFound => return .ok none
-  | .error e => return .error (.posixError s!"resolveConfined {rawPath}" e)
-  | .ok resolved =>
-    match ← Posix.openReadOnlyNoFollow resolved with
+  match ← verifyRegularFileBeforeOpen rawPath true with
+  | .error e => return .error e
+  | .ok false => return .ok none
+  | .ok true =>
+    match ← Posix.resolveConfined admDir rawPath with
     | .error .notFound => return .ok none
-    | .error e => return .error (.posixError s!"openReadOnlyNoFollow {resolved}" e)
-    | .ok fd =>
-      try
-        match ← Posix.verifyFdInode fd resolved with
+    | .error e => return .error (.posixError s!"resolveConfined {rawPath}" e)
+    | .ok resolved =>
+      match ← verifyRegularFileBeforeOpen resolved true with
+      | .error e => return .error e
+      | .ok false => return .ok none
+      | .ok true =>
+        match ← Posix.openReadOnlyNoFollow resolved with
         | .error .notFound => return .ok none
-        | .error e => return .error (.posixError s!"verifyFdInode {resolved}" e)
-        | .ok () =>
-          let probeMode := if sweepStale then Posix.FlockMode.exclusive else Posix.FlockMode.shared
-          match ← Posix.flockFd fd probeMode true with
-          | .ok () =>
-            if sweepStale then
-              match ← Posix.verifyFdInode fd resolved with
-              | .ok () => safeRemoveFile resolved
-              | .error _ => pure ()
-            return .ok none
-          | .error .wouldBlock =>
-            let recOpt : Option String ←
-              match ← Posix.lstatPath resolved with
-              | .ok st =>
-                if st.kind == .file && st.size <= maxRecordBytes then
-                  match ← safeReadFile? resolved with
-                  | some raw =>
-                    match ← Posix.verifyFdInode fd resolved with
-                    | .ok () => pure (some raw)
-                    | .error _ => pure none
-                  | none => pure none
-                else
-                  pure none
-              | .error _ => pure none
-            match kind with
-            | .claim =>
-              let recItem :=
-                match recOpt with
-                | some raw => decodeClaimRecord fileName raw
-                | none => unreadableClaimRecord fileName
-              return .ok (some (.inl recItem))
-            | .waiter =>
-              let recItem :=
-                match recOpt with
-                | some raw => decodeWaiterRecord fileName num raw
-                | none => unreadableWaiterRecord fileName num
-              return .ok (some (.inr recItem))
-          | .error e =>
-            return .error (.posixError s!"flock probe {resolved}" e)
-      finally
-        let _ ← Posix.closeFd fd
+        | .error e => return .error (.posixError s!"openReadOnlyNoFollow {resolved}" e)
+        | .ok fd =>
+          try
+            match ← Posix.lstatPath resolved with
+            | .error .notFound => return .ok none
+            | .error e => return .error (.posixError s!"lstat {resolved}" e)
+            | .ok st =>
+              if st.kind == .symlink then
+                return .error (.posixError s!"lstat {resolved}" .symlinkRefused)
+              else if st.kind != .file then
+                return .error (.posixError s!"lstat {resolved}" .modeMismatch)
+              else
+                match ← Posix.verifyFdInode fd resolved with
+                | .error .notFound => return .ok none
+                | .error e => return .error (.posixError s!"verifyFdInode {resolved}" e)
+                | .ok () =>
+                  let probeMode := if sweepStale then Posix.FlockMode.exclusive else Posix.FlockMode.shared
+                  match ← Posix.flockFd fd probeMode true with
+                  | .ok () =>
+                    if sweepStale then
+                      match ← Posix.verifyFdInode fd resolved with
+                      | .ok () => safeRemoveFile resolved
+                      | .error _ => pure ()
+                    return .ok none
+                  | .error .wouldBlock =>
+                    let recOpt : Option String ←
+                      if st.size <= maxRecordBytes then
+                        match ← safeReadFile? resolved with
+                        | some raw =>
+                          match ← Posix.verifyFdInode fd resolved with
+                          | .ok () => pure (some raw)
+                          | .error _ => pure none
+                        | none => pure none
+                      else
+                        pure none
+                    match kind with
+                    | .claim =>
+                      let recItem :=
+                        match recOpt with
+                        | some raw => decodeClaimRecord fileName raw
+                        | none => unreadableClaimRecord fileName
+                      return .ok (some (.inl recItem))
+                    | .waiter =>
+                      let recItem :=
+                        match recOpt with
+                        | some raw => decodeWaiterRecord fileName num raw
+                        | none => unreadableWaiterRecord fileName num
+                      return .ok (some (.inr recItem))
+                  | .error e =>
+                    return .error (.posixError s!"flock probe {resolved}" e)
+          finally
+            let _ ← Posix.closeFd fd
 
 def scanEntriesLoop
     (admDir : String)
@@ -1350,7 +1413,7 @@ inductive AcquireStepOutcome where
   | failed (err : AdmitError) (waiter : Option ActiveWaiter)
 
 def runOneDecisionStep
-    (cfg : AdmitConfig)
+    (settings : MachineSettings)
     (admDir : String)
     (req : AdmitRequest)
     (cleanLimit : String)
@@ -1359,76 +1422,74 @@ def runOneDecisionStep
     (waitDeadlineMs : Nat)
     (effectiveWaitTimeoutMs : Nat)
     (curWaiter : Option ActiveWaiter) : IO AcquireStepOutcome := do
-  match ← resolveMachineSettings cfg with
-  | .error e => return .failed e curWaiter
-  | .ok settings =>
-    let nowMs ← IO.monoMsNow
-    let remMs := if nowMs >= waitDeadlineMs then 50 else waitDeadlineMs - nowMs
-    let lockWaitMs := if remMs < maxCoordinatorLockWaitMs then remMs else maxCoordinatorLockWaitMs
-    let lockPath := admDir ++ "/" ++ coordinatorLockName
-    match ← acquireCoordinatorLock admDir lockPath .exclusive true lockWaitMs with
-    | .error (.timedOut _ _) =>
-      return .failed (.timedOut effectiveWaitTimeoutMs "admission wait") curWaiter
-    | .error e =>
-      return .failed e curWaiter
-    | .ok none =>
-      return .failed (.ioError "acquireCoordinatorLock" "unexpected missing lock descriptor") curWaiter
-    | .ok (some lockFd) =>
-      try
-        match ← scanAdmissionEntries admDir true with
-        | .error e => return .failed e curWaiter
-        | .ok (claims, waiters) =>
-          let decision :=
-            decideAdmission settings req.memoryBytes req.timeoutMs claims waiters
-              (curWaiter.map (·.fileName)) (curWaiter.map (·.queuePos))
-          match decision with
-          | .refuse err =>
+  let nowMs ← IO.monoMsNow
+  let remMs := if nowMs >= waitDeadlineMs then 50 else waitDeadlineMs - nowMs
+  let lockWaitMs := if remMs < maxCoordinatorLockWaitMs then remMs else maxCoordinatorLockWaitMs
+  let lockPath := admDir ++ "/" ++ coordinatorLockName
+  match ← acquireCoordinatorLock admDir lockPath .exclusive true lockWaitMs with
+  | .error (.timedOut _ _) =>
+    return .failed (.timedOut effectiveWaitTimeoutMs "admission wait") curWaiter
+  | .error e =>
+    return .failed e curWaiter
+  | .ok none =>
+    return .failed (.ioError "acquireCoordinatorLock" "unexpected missing lock descriptor") curWaiter
+  | .ok (some lockFd) =>
+    try
+      match ← scanAdmissionEntries admDir true with
+      | .error e => return .failed e curWaiter
+      | .ok (claims, waiters) =>
+        let decision :=
+          decideAdmission settings req.memoryBytes req.timeoutMs claims waiters
+            (curWaiter.map (·.fileName)) (curWaiter.map (·.queuePos))
+        match decision with
+        | .refuse err =>
+          match curWaiter with
+          | some w =>
+            cleanupLockedEntryNoCoord w.path w.fd
+            let _ ← Posix.fsyncDir admDir
+            return .failed err none
+          | none =>
+            return .failed err none
+        | .admit effTimeout =>
+          let grantNowMs ← IO.monoMsNow
+          let payload :=
+            encodeRecordJson req.memoryBytes cleanLimit effTimeout ownerStr req.worktree pid grantNowMs
+          match ← createEntryFileLoop admDir .claim grantNowMs pid payload 0 256 with
+          | .error e => return .failed e curWaiter
+          | .ok (fileName, path, fd) =>
             match curWaiter with
             | some w =>
               cleanupLockedEntryNoCoord w.path w.fd
               let _ ← Posix.fsyncDir admDir
-              return .failed err none
-            | none =>
-              return .failed err none
-          | .admit effTimeout =>
-            let grantNowMs ← IO.monoMsNow
+            | none => pure ()
+            return .granted
+              { fileName
+                path
+                fd
+                memoryBytes := req.memoryBytes
+                limit := cleanLimit
+                effectiveTimeoutMs := effTimeout
+                createdAtMs := grantNowMs }
+        | .wait _ =>
+          match curWaiter with
+          | some w => return .keepWaiting (some w)
+          | none =>
+            let lastPos := waiters.foldl (fun acc w => max acc w.queuePos) 0
+            let myPos := lastPos + 1
+            let effTimeout := req.timeoutMs.getD settings.defaultTimeoutMs
+            let joinNowMs ← IO.monoMsNow
             let payload :=
-              encodeRecordJson req.memoryBytes cleanLimit effTimeout ownerStr req.worktree pid grantNowMs
-            match ← createEntryFileLoop admDir .claim grantNowMs pid payload 0 256 with
-            | .error e => return .failed e curWaiter
+              encodeRecordJson req.memoryBytes cleanLimit effTimeout ownerStr req.worktree pid joinNowMs
+            match ← createEntryFileLoop admDir .waiter myPos pid payload 0 256 with
+            | .error e => return .failed e none
             | .ok (fileName, path, fd) =>
-              match curWaiter with
-              | some w =>
-                cleanupLockedEntryNoCoord w.path w.fd
-                let _ ← Posix.fsyncDir admDir
-              | none => pure ()
-              return .granted
-                { fileName
-                  path
-                  fd
-                  memoryBytes := req.memoryBytes
-                  limit := cleanLimit
-                  effectiveTimeoutMs := effTimeout
-                  createdAtMs := grantNowMs }
-          | .wait _ =>
-            match curWaiter with
-            | some w => return .keepWaiting (some w)
-            | none =>
-              let lastPos := waiters.foldl (fun acc w => max acc w.queuePos) 0
-              let myPos := lastPos + 1
-              let effTimeout := req.timeoutMs.getD settings.defaultTimeoutMs
-              let joinNowMs ← IO.monoMsNow
-              let payload :=
-                encodeRecordJson req.memoryBytes cleanLimit effTimeout ownerStr req.worktree pid joinNowMs
-              match ← createEntryFileLoop admDir .waiter myPos pid payload 0 256 with
-              | .error e => return .failed e none
-              | .ok (fileName, path, fd) =>
-                return .keepWaiting (some { fileName, path, fd, queuePos := myPos })
-      finally
-        let _ ← Posix.closeFd lockFd
+              return .keepWaiting (some { fileName, path, fd, queuePos := myPos })
+    finally
+      let _ ← Posix.closeFd lockFd
 
 def acquireClaimLoop
     (cfg : AdmitConfig)
+    (settings : MachineSettings)
     (admDir : String)
     (req : AdmitRequest)
     (cleanLimit : String)
@@ -1445,7 +1506,7 @@ def acquireClaimLoop
   | fuel + 1 => do
     let stepOutcome ←
       try
-        runOneDecisionStep cfg admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs curWaiter
+        runOneDecisionStep settings admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs curWaiter
       catch e =>
         match curWaiter with
         | some w => cleanupLockedEntryWithCoord admDir w.path w.fd
@@ -1482,7 +1543,7 @@ def acquireClaimLoop
           | some w => cleanupLockedEntryWithCoord admDir w.path w.fd
           | none => pure ()
           throw e
-        acquireClaimLoop cfg admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs nextWaiter fuel
+        acquireClaimLoop cfg settings admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs nextWaiter fuel
 
 def acquireClaim (cfg : AdmitConfig) (req : AdmitRequest) : IO (Except AdmitError AdmitGrant) := do
   if cfg.pollIntervalMs == 0 then
@@ -1518,7 +1579,7 @@ def acquireClaim (cfg : AdmitConfig) (req : AdmitRequest) : IO (Except AdmitErro
   let startMs ← IO.monoMsNow
   let waitDeadlineMs := startMs + effectiveWaitTimeoutMs
   let fuel := ((effectiveWaitTimeoutMs / cfg.pollIntervalMs) * 2) + 64
-  acquireClaimLoop cfg admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs none fuel
+  acquireClaimLoop cfg initSettings admDir req cleanLimit ownerStr pid waitDeadlineMs effectiveWaitTimeoutMs none fuel
 
 def validateCommandSpec (cmd : CommandSpec) : Except AdmitError Unit :=
   if cmd.exe.isEmpty || cmd.exe.toList.contains (Char.ofNat 0) then

@@ -323,6 +323,89 @@ s9_rc=0
 "$bin" run "$s9_home_link_claim" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "sym" -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
 [ "$s9_rc" -eq 125 ]
 
+s9_home_fifo_lock="${s9_dir}/home-fifo-lock"
+mkdir -p "${s9_home_fifo_lock}/admission"
+chmod 0700 "$s9_home_fifo_lock" "${s9_home_fifo_lock}/admission"
+mkfifo "${s9_home_fifo_lock}/admission/admit.lock"
+s9_rc=0
+"$bin" status "$s9_home_fifo_lock" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_fifo_lock" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "fifo" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_home_fifo_claim="${s9_dir}/home-fifo-claim"
+mkdir -p "${s9_home_fifo_claim}/admission"
+chmod 0700 "$s9_home_fifo_claim" "${s9_home_fifo_claim}/admission"
+mkfifo "${s9_home_fifo_claim}/admission/c-00000000000000000001-123-0.json"
+s9_rc=0
+"$bin" status "$s9_home_fifo_claim" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_fifo_claim" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "fifo" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_home_fifo_waiter="${s9_dir}/home-fifo-waiter"
+mkdir -p "${s9_home_fifo_waiter}/admission"
+chmod 0700 "$s9_home_fifo_waiter" "${s9_home_fifo_waiter}/admission"
+mkfifo "${s9_home_fifo_waiter}/admission/w-00000000000000000001-123-0.json"
+s9_rc=0
+"$bin" status "$s9_home_fifo_waiter" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_fifo_waiter" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "fifo" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_home_dir_lock="${s9_dir}/home-dir-lock"
+mkdir -p "${s9_home_dir_lock}/admission/admit.lock"
+chmod 0700 "$s9_home_dir_lock" "${s9_home_dir_lock}/admission"
+s9_rc=0
+"$bin" status "$s9_home_dir_lock" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_dir_lock" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "dir" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_home_dir_claim="${s9_dir}/home-dir-claim"
+mkdir -p "${s9_home_dir_claim}/admission/c-00000000000000000001-123-0.json"
+chmod 0700 "$s9_home_dir_claim" "${s9_home_dir_claim}/admission"
+s9_rc=0
+"$bin" status "$s9_home_dir_claim" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_dir_claim" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "dir" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_home_dir_waiter="${s9_dir}/home-dir-waiter"
+mkdir -p "${s9_home_dir_waiter}/admission/w-00000000000000000001-123-0.json"
+chmod 0700 "$s9_home_dir_waiter" "${s9_home_dir_waiter}/admission"
+s9_rc=0
+"$bin" status "$s9_home_dir_waiter" --json >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+s9_rc=0
+"$bin" run "$s9_home_dir_waiter" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "dir" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
+s9_real_parent="${s9_dir}/real-parent"
+s9_link_parent="${s9_dir}/link-parent"
+mkdir -p "$s9_real_parent"
+ln -s "$s9_real_parent" "$s9_link_parent"
+s9_under_link_home="${s9_link_parent}/new-vandv-home"
+"$bin" status "$s9_under_link_home" --json | jq -e '.admitted_count == 0 and .waiting_count == 0' >/dev/null
+[ ! -e "$s9_under_link_home" ]
+"$bin" run "$s9_under_link_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "symlink-parent" --timeout 5s -- \
+  /bin/sh -c 'touch "$1"' sh "${s9_dir}/symlink-parent.ok"
+test -e "${s9_dir}/symlink-parent.ok"
+[ "$(file_mode "$s9_under_link_home")" = "700" ]
+[ "$(file_mode "${s9_under_link_home}/admission")" = "700" ]
+"$bin" status "$s9_under_link_home" --json | jq -e '.admitted_count == 0 and .waiting_count == 0' >/dev/null
+
+s9_broken_parent="${s9_dir}/broken-parent"
+ln -s "${s9_dir}/nonexistent-target" "$s9_broken_parent"
+s9_rc=0
+"$bin" run "${s9_broken_parent}/new-home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "broken-parent" --timeout 3s -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || s9_rc=$?
+[ "$s9_rc" -eq 125 ]
+
 s9_home_unreadable="${s9_dir}/home-unreadable"
 "$bin" hold-unreadable "$s9_home_unreadable" "${s9_dir}/unreadable.ready" "${s9_dir}/unreadable.release" &
 p_u9=$!
