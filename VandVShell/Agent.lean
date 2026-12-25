@@ -974,10 +974,8 @@ structure StreamParseState where
     return { st with providerError := st.providerError.orElse (fun _ => some errMsg) }
   | "result" =>
     match v.getField? "result" with
-    | none =>
-      let errMsg := topErr?.getD "malformed result event in stream-json output"
-      return { st with providerError := st.providerError.orElse (fun _ => some errMsg) }
-    | some res =>
+    | some (.obj entries) =>
+      let res : VandVCore.JsonValue := .obj entries
       let model? :=
         match (res.getField? "model").bind VandVCore.JsonValue.asString? with
         | some m =>
@@ -1029,6 +1027,9 @@ structure StreamParseState where
           providerError := errMsg?
           numTurns := turns
           sawResult := true }
+    | none | some _ =>
+      let errMsg := topErr?.getD "malformed result event in stream-json output"
+      return { st with providerError := st.providerError.orElse (fun _ => some errMsg) }
   | _ =>
     return { st with providerError := st.providerError.orElse (fun _ => topErr?) }
 

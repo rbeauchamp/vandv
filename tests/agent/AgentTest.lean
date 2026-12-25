@@ -682,6 +682,38 @@ def testSuite2StrictDecodingAndConfig
   | .error (.providerError msg) => requireTrue "result.error preserved" (msg == "quota exceeded")
   | other => failTest s!"non-empty result.error with SUCCESS status not rejected: {reprStr other}"
 
+  for malformedResultWire in
+    [ "{\"event\":\"result\",\"result\":null}\n",
+      "{\"event\":\"result\",\"result\":\"failed\"}\n",
+      "{\"event\":\"result\",\"result\":[]}\n",
+      "{\"event\":\"result\"}\n" ] do
+    match parseAgyWireOutput malformedResultWire 10 (some "gemini-4-neon-xhigh") with
+    | .error (.providerError _) => pure ()
+    | other => failTest s!"malformed non-object result payload '{malformedResultWire}' not rejected: {reprStr other}"
+
+  resetRecDir recDir
+  let nullResultScript := cleanDir ++ "/fake-agy-null-result.sh"
+  IO.FS.writeFile (System.FilePath.mk nullResultScript)
+    "#!/bin/sh\nrec_dir=\"${VANDV_FAKE_AGY_RECORD_DIR:-}\"\nif [ -n \"$rec_dir\" ]; then\n  count_file=\"${rec_dir}/invocations.count\"\n  prev=0\n  [ -f \"$count_file\" ] && prev=\"$(cat \"$count_file\")\"\n  printf '%s' \"$((prev + 1))\" > \"$count_file\"\nfi\nprintf '{\"event\":\"result\",\"result\":null}\\n'\n"
+  let _ ← runCmdChecked "chmod" #["0755", nullResultScript]
+  let nullResultHarness := mkAgyHarness
+    { binPath := some nullResultScript
+      model := some "gemini-4-neon-xhigh" }
+  match ← invokeReview nullResultHarness revReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.providerError _) => pure ()
+  | other => failTest s!"null result payload in invokeReview did not fail closed: {reprStr other}"
+  requireTrue "null result payload fails immediately without correction turn" ((← readCountOrZero recDir) == 1)
+  let fixerActorNullRes ← expectDecodeOk "fixerActorNullRes" (ActorId.parse "fixer-nullres")
+  match ← nullResultHarness.invokeFixer
+    { step := .review
+      fixerActor := fixerActorNullRes
+      disableProjectSettings := false
+      targetWorktreePath := repoDir
+      prompt := "Fix with null result payload."
+      tempRootOverride := some isoRoot } with
+  | .error (.providerError _) => pure ()
+  | other => failTest s!"null result payload in invokeFixer did not fail closed: {reprStr other}"
+
   let nonUtf8Script := cleanDir ++ "/fake-agy-nonutf8.sh"
   IO.FS.writeFile (System.FilePath.mk nonUtf8Script)
     "#!/bin/sh\nprintf '\\377\\376non-utf8-stdout\\n'\n"
@@ -1054,6 +1086,19 @@ def testSuite6OwnerAuth
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -euo pipefail -c inline command falsely rejected: {reprStr err}"
 
+  let linuxOcInlineEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
+          { pid := 400, ppid := 1, command := "/bin/sh -oc pipefail echo /tmp/vandv" },
+          { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  match evaluateOwnerAuth {} linuxOcInlineEv ownership alice .humanOwner [author] with
+  | .ok _ => pure ()
+  | .error err => failTest s!"Linux sh -oc pipefail inline command falsely rejected: {reprStr err}"
+
+  requireTrue "shellScriptTargetAndRest fails closed when -oo lacks enough option-name args"
+    (shellScriptTargetAndRest "sh" ["-oo", "pipefail"] == none)
+
   let linuxBlockedCmdCases : List (String × String) :=
     [ ("/bin/sh /tmp/test/agy --print hi", "agy"),
       ("/usr/bin/env -u VANDV_AGENT_TURN /tmp/test/vandv respond", "vandv"),
@@ -1061,7 +1106,18 @@ def testSuite6OwnerAuth
       ("/usr/bin/env -S FOO=1 node --no-deprecation /usr/local/bin/claude", "claude"),
       ("/usr/bin/env /bin/sh /tmp/agy", "agy"),
       ("/usr/bin/env node /usr/local/bin/claude", "claude"),
+      ("/usr/bin/env -- FOO=1 /tmp/agy", "agy"),
+      ("/usr/bin/env -- FOO=1 BAR=2 /bin/sh -eou pipefail /tmp/agy", "agy"),
+      ("/usr/bin/env -a fake /tmp/agy", "agy"),
+      ("/usr/bin/env --argv0 fake /tmp/agy", "agy"),
+      ("/usr/bin/env --argv0=fake /tmp/agy", "agy"),
+      ("/usr/bin/env -ia fake /tmp/agy", "agy"),
       ("/bin/sh -euo pipefail /tmp/agy", "agy"),
+      ("/bin/sh -eou pipefail /tmp/agy", "agy"),
+      ("/bin/bash -oeu pipefail /tmp/agy", "agy"),
+      ("/bin/sh -oo pipefail errexit /tmp/agy", "agy"),
+      ("/bin/sh +eou pipefail /tmp/agy", "agy"),
+      ("/bin/sh +oo pipefail errexit /tmp/agy", "agy"),
       ("/bin/sh -o pipefail /tmp/agy", "agy"),
       ("/bin/bash --norc /tmp/agy", "agy"),
       ("node --no-deprecation /usr/local/bin/claude", "claude"),

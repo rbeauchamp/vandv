@@ -279,18 +279,26 @@ inductive EnvShortFlagEffect where
   | 'u' :: _ => .standalone
   | 'C' :: [] => .takesNextArg
   | 'C' :: _ => .standalone
+  | 'a' :: [] => .takesNextArg
+  | 'a' :: _ => .standalone
   | 'S' :: rest => .splitString (String.ofList rest)
   | _ :: rest => classifyEnvShortFlags rest
+
+@[expose] def skipEnvAssignments : List String → Option (String × List String)
+  | [] => none
+  | tok :: rest =>
+    if tok.toList.contains '=' then
+      skipEnvAssignments rest
+    else
+      some (tok, rest)
 
 @[expose] def envTargetAndRestAux : Nat → List String → Option (String × List String)
   | 0, _ => none
   | _, [] => none
   | fuel + 1, tok :: rest =>
     if tok == "--" then
-      match rest with
-      | cmd :: tail => some (cmd, tail)
-      | [] => none
-    else if tok == "--unset" || tok == "--chdir" then
+      skipEnvAssignments rest
+    else if tok == "--unset" || tok == "--chdir" || tok == "--argv0" then
       match rest with
       | _ :: tail => envTargetAndRestAux fuel tail
       | [] => none
@@ -322,16 +330,19 @@ inductive EnvShortFlagEffect where
 
 inductive ShortFlagEffect where
   | inlineCommand
-  | takesNextArg
-  | standalone
+  | consumeArgs (count : Nat)
   deriving @[expose] DecidableEq, @[expose] Repr
 
-@[expose] def classifyPosixShellShortFlags : List Char → ShortFlagEffect
-  | [] => .standalone
-  | 'c' :: _ => .inlineCommand
-  | 'o' :: [] => .takesNextArg
-  | 'o' :: _ => .standalone
-  | _ :: rest => classifyPosixShellShortFlags rest
+@[expose] def classifyPosixShellShortFlags (allowInlineC : Bool) (chars : List Char) : ShortFlagEffect :=
+  if allowInlineC && chars.contains 'c' then
+    .inlineCommand
+  else
+    .consumeArgs (chars.filter (· == 'o')).length
+
+@[expose] def dropExactArgs? : Nat → List String → Option (List String)
+  | 0, xs => some xs
+  | _ + 1, [] => none
+  | n + 1, _ :: xs => dropExactArgs? n xs
 
 @[expose] def nodeValueFlags : List String :=
   [ "-r",
@@ -349,9 +360,11 @@ inductive ShortFlagEffect where
     "--max-old-space-size",
     "--heapsnapshot-signal" ]
 
-@[expose] def shellScriptTargetAndRest (wrapper : String) : List String → Option (String × List String)
-  | [] => none
-  | tok :: rest =>
+@[expose] def shellScriptTargetAndRestAux (wrapper : String) :
+    Nat → List String → Option (String × List String)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, tok :: rest =>
     if tok == "--" then
       match rest with
       | script :: tail => some (script, tail)
@@ -364,25 +377,24 @@ inductive ShortFlagEffect where
       else if tok.startsWith "--" then
         if tok == "--rcfile" || tok == "--init-file" then
           match rest with
-          | _ :: tail => shellScriptTargetAndRest wrapper tail
+          | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
           | [] => none
         else
-          shellScriptTargetAndRest wrapper rest
+          shellScriptTargetAndRestAux wrapper fuel rest
       else if tok.startsWith "-" then
-        match classifyPosixShellShortFlags ((tok.dropPrefix "-").toString.toList) with
+        match classifyPosixShellShortFlags true ((tok.dropPrefix "-").toString.toList) with
         | .inlineCommand => none
-        | .takesNextArg =>
-          match rest with
-          | _ :: tail => shellScriptTargetAndRest wrapper tail
-          | [] => none
-        | .standalone => shellScriptTargetAndRest wrapper rest
+        | .consumeArgs n =>
+          match dropExactArgs? n rest with
+          | some tail => shellScriptTargetAndRestAux wrapper fuel tail
+          | none => none
       else if tok.startsWith "+" && tok != "+" && !tok.startsWith "++" then
-        match classifyPosixShellShortFlags ((tok.dropPrefix "+").toString.toList) with
-        | .takesNextArg =>
-          match rest with
-          | _ :: tail => shellScriptTargetAndRest wrapper tail
-          | [] => none
-        | _ => shellScriptTargetAndRest wrapper rest
+        match classifyPosixShellShortFlags false ((tok.dropPrefix "+").toString.toList) with
+        | .inlineCommand => none
+        | .consumeArgs n =>
+          match dropExactArgs? n rest with
+          | some tail => shellScriptTargetAndRestAux wrapper fuel tail
+          | none => none
       else
         some (tok, rest)
     else if wrapper == "node" then
@@ -391,10 +403,10 @@ inductive ShortFlagEffect where
         none
       else if nodeValueFlags.contains tok then
         match rest with
-        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
         | [] => none
       else if tok.startsWith "-" then
-        shellScriptTargetAndRest wrapper rest
+        shellScriptTargetAndRestAux wrapper fuel rest
       else
         some (tok, rest)
     else if wrapper == "python" || wrapper == "python3" then
@@ -404,13 +416,13 @@ inductive ShortFlagEffect where
         | [] => none
       else if tok == "-W" || tok == "-X" then
         match rest with
-        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
         | [] => none
       else if tok.startsWith "--" then
-        shellScriptTargetAndRest wrapper rest
+        shellScriptTargetAndRestAux wrapper fuel rest
       else if tok.startsWith "-" then
         if ((tok.dropPrefix "-").toString.toList).contains 'c' then none
-        else shellScriptTargetAndRest wrapper rest
+        else shellScriptTargetAndRestAux wrapper fuel rest
       else
         some (tok, rest)
     else
@@ -418,12 +430,16 @@ inductive ShortFlagEffect where
         none
       else if tok == "-I" || tok == "-r" || tok == "-C" then
         match rest with
-        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
         | [] => none
       else if tok.startsWith "-" then
-        shellScriptTargetAndRest wrapper rest
+        shellScriptTargetAndRestAux wrapper fuel rest
       else
         some (tok, rest)
+
+@[expose] def shellScriptTargetAndRest (wrapper : String) (tokens : List String) :
+    Option (String × List String) :=
+  shellScriptTargetAndRestAux wrapper (tokens.length + 1) tokens
 
 @[expose] def extractWrappedExeNamesAux : Nat → List String → List String → List String
   | 0, _, acc => acc.reverse
