@@ -7,14 +7,24 @@ lint:
 	env -u REGULA_FULL lake lint
 
 audit:
-	lake build --wfail vandv-audit
+	lake build --wfail VandVCore VandVShell VandVCLI vandv vandv-audit
 	lake env ./.lake/build/bin/vandv-audit --self-test
 	lake env ./.lake/build/bin/vandv-audit
 
 smoke:
-	./.lake/build/bin/vandv --version
-	./.lake/build/bin/vandv --help >/dev/null
-	./.lake/build/bin/vandv capabilities --json
+	@set -eu; \
+	bin="./.lake/build/bin/vandv"; \
+	test ! -L "$$bin" && test -f "$$bin" && test -x "$$bin"; \
+	"$$bin" --version; \
+	"$$bin" --help >/dev/null; \
+	"$$bin" capabilities --json; \
+	size_bytes="$$(wc -c < "$$bin" | tr -d '[:space:]')"; \
+	max_bytes=10485760; \
+	echo "vandv binary size: $${size_bytes} bytes (limit: $${max_bytes} bytes)"; \
+	if [ "$$size_bytes" -gt "$$max_bytes" ]; then \
+		echo "vandv binary exceeds 10 MiB limit: $${size_bytes} > $${max_bytes}" >&2; \
+		exit 1; \
+	fi
 
 check-comments:
 	@set -eu; \
@@ -120,6 +130,8 @@ check-spec:
 	fi
 
 check-hygiene:
+	./scripts/check-hygiene.sh --self-test
+	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
 check: build lint audit smoke check-comments check-spec check-hygiene

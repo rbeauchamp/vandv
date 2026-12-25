@@ -22,10 +22,10 @@ def parseArgs : List String → Except String Command
   | ["--version"] => .ok .version
   | ["--help"] => .ok .help
   | ["capabilities", "--json"] => .ok .capabilitiesJson
-  | [] => .error "missing command (expected '--version', '--help', or 'capabilities --json')"
+  | [] => .error ("missing command (" ++ VandVCore.expectedCommandsHint ++ ")")
   | args =>
       let joined := String.intercalate " " (args.map sanitizeTerminalText)
-      .error ("unknown arguments '" ++ joined ++ "' (expected '--version', '--help', or 'capabilities --json')")
+      .error ("unknown arguments '" ++ joined ++ "' (" ++ VandVCore.expectedCommandsHint ++ ")")
 
 theorem parseArgs_version : parseArgs ["--version"] = .ok .version := rfl
 

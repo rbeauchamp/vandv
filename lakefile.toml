@@ -22,14 +22,17 @@ linter.unusedVariables.analyzeTactics = true
 [[lean_lib]]
 name = "VandVCore"
 roots = ["VandVCore"]
+globs = ["VandVCore.*"]
 
 [[lean_lib]]
 name = "VandVShell"
 roots = ["VandVShell"]
+globs = ["VandVShell.*"]
 
 [[lean_lib]]
 name = "VandVCLI"
 roots = ["VandVCLI"]
+globs = ["VandVCLI.*"]
 
 [[lean_exe]]
 name = "vandv"
@@ -38,4 +41,4 @@ root = "VandVCLI.Main"
 [[lean_exe]]
 name = "vandv-audit"
 root = "VandVAudit.Main"
-needs = ["VandVCore"]
+needs = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]

@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, check comments, and verify binary size
+      - name: Build, lint, audit, smoke-test, and check comments
         timeout-minutes: 20
         shell: bash
         env:
@@ -107,15 +107,6 @@ jobs:
           make audit
           make smoke
           make check-comments
-          BIN="./.lake/build/bin/vandv"
-          test -f "$BIN" && test -x "$BIN"
-          SIZE_BYTES="$(wc -c < "$BIN" | tr -d '[:space:]')"
-          MAX_BYTES=$((10 * 1024 * 1024))
-          echo "vandv binary size: ${SIZE_BYTES} bytes (limit: ${MAX_BYTES} bytes)"
-          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
-            echo "vandv binary exceeds 10 MiB limit: ${SIZE_BYTES} > ${MAX_BYTES}" >&2
-            exit 1
-          fi
 
       - name: Build and verify isolated specification sub-package (when present)
         timeout-minutes: 15
@@ -257,9 +248,13 @@ jobs:
           fi
           shellcheck --version
 
-      - name: Run repository hygiene checks
+      - name: Run repository hygiene self-tests and checks
         shell: bash
-        run: ./scripts/check-hygiene.sh
+        run: |
+          set -euo pipefail
+          ./scripts/check-hygiene.sh --self-test
+          ./scripts/ci-hostile-tmpdir --self-test
+          ./scripts/check-hygiene.sh
 
       - name: Run SHA-256-verified gitleaks secret scan
         shell: bash

@@ -36,11 +36,23 @@ review:
         machine-checked theorems with zero sorry, custom axioms, partial, unsafe, opaque,
         @[implemented_by], @[extern], IO, dbgTrace, or panic/* helpers. Zero Lean comments
         (0 comment(s), 0 line(s)).
+    - path: "VandVShell.lean"
+      instructions: |
+        Thin imperative Init/Std shell barrel/module only (never import Lean or Lake). Keep
+        decision logic in VandVCore; require real OS/FFI/SQLite/Git/process integration tests
+        outside VandVCore/ for runtime boundaries rather than mocked unit tests. Zero Lean
+        comments (0 comment(s), 0 line(s)).
     - path: "VandVShell/**"
       instructions: |
         Thin imperative Init/Std shell only (never import Lean or Lake). Keep decision logic in
         VandVCore; require real OS/FFI/SQLite/Git/process integration tests outside VandVCore/
         for runtime boundaries rather than mocked unit tests. Zero Lean comments.
+    - path: "VandVCLI.lean"
+      instructions: |
+        Thin Init/Std CLI layer only (never import Lean or Lake; compiled vandv binary must stay
+        <= 10 MiB). Require real end-to-end CLI integration tests outside VandVCore/ covering
+        commands, exit codes, and fail-closed refusal paths. Zero Lean comments (0 comment(s),
+        0 line(s)).
     - path: "VandVCLI/**"
       instructions: |
         Thin Init/Std CLI layer only (never import Lean or Lake; compiled vandv binary must stay
