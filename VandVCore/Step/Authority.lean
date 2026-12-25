@@ -242,21 +242,36 @@ def checkCertifierAgainstActors
         .ok ())
     candidateActors
 
+def proposalIsElimination (p : PersistedClosureProposal) : Bool :=
+  match p.systemicAction with
+  | .proposeEliminatedUpstream _ _ => true
+  | _ => false
+
+def proposalIsSourceWide (p : PersistedClosureProposal) : Bool :=
+  proposalIsElimination p ||
+  p.churnAck.isSome ||
+  match p.systemicAction with
+  | .requestOwnerAcceptedRisk _ => true
+  | _ => false
+
 def checkDefectCertifiersCompatibility
     (occHits : OccurrenceKey → Bool)
     (candidateActors : List ActorId)
     (d : ChangeDefect) : Except DomainRejection Unit :=
-  if !occHits d.attributedChanges then
-    .ok ()
-  else
-    let instRes : Except DomainRejection Unit :=
-      match d.instanceClosure with
-      | some (.scopedShippedException _ approvedBy _ _) =>
+  let instRes : Except DomainRejection Unit :=
+    match d.instanceClosure with
+    | some (.scopedShippedException _ approvedBy _ attrChanges) =>
+      if occHits d.attributedChanges || occHits attrChanges then
         checkCertifierAgainstActors candidateActors approvedBy false
-      | _ => .ok ()
-    match instRes with
-    | .error err => .error err
-    | .ok () =>
+      else
+        .ok ()
+    | _ => .ok ()
+  match instRes with
+  | .error err => .error err
+  | .ok () =>
+    if !occHits d.attributedChanges then
+      .ok ()
+    else
       match d.systemicClosure with
       | some (.eliminatedUpstream _ _ certifiedBy _) =>
         checkCertifierAgainstActors candidateActors certifiedBy true
@@ -278,12 +293,10 @@ def checkProposalListCertifiersCompatibility
       match br.defects.find? (fun d => d.defectId == p.defectId) with
       | none => .ok ()
       | some d =>
-        let forElim :=
-          match p.systemicAction with
-          | .proposeEliminatedUpstream _ _ => true
-          | _ => false
+        let forElim := proposalIsElimination p
+        let sourceWide := proposalIsSourceWide p
         if occHits d.attributedChanges ||
-           (forElim && (activeAndEjectedDefs.any (fun d2 => d2.source == d.source && occHits d2.attributedChanges) || srcSeenOccHits d.source)) then
+           (sourceWide && (activeAndEjectedDefs.any (fun d2 => d2.source == d.source && occHits d2.attributedChanges) || srcSeenOccHits d.source)) then
           checkCertifierAgainstActors candidateActors p.certifierRecord forElim
         else
           .ok ())

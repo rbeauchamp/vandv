@@ -44,14 +44,37 @@ def currentHeadOfRun (br : BranchRunState) : CommitSha :=
     | some (.pushInProgress _ h _ _) => h
     | some (.userOwned h) => h
     | some (.custodyReturned h _) => h
-    | some (.strandedRecoverable h _ _) => h
+    | some (.strandedRecoverable _ h _ _) => h
     | none => br.submittedHead
 
-def activeWorktreeId (br : BranchRunState) : String :=
+def validateWorktreeId (wtId : String) : Except DomainRejection String :=
+  let trimmed := trimStr wtId
+  if trimmed.isEmpty then
+    .error (.authorityRejected (.emptyValue "worktreeId"))
+  else if hasForbiddenControl wtId false then
+    .error (.authorityRejected (.controlCharacters "worktreeId"))
+  else
+    .ok trimmed
+
+def activeWorktreeId? (br : BranchRunState) : Option String :=
   match br.custody with
-  | some (.pipelineOwned w _ _ _) => w
-  | some (.pushInProgress w _ _ _) => w
-  | _ => "worktree"
+  | some (.pipelineOwned w _ _ _) => some w
+  | some (.pushInProgress w _ _ _) => some w
+  | some (.strandedRecoverable w _ _ _) => some w
+  | _ => none
+
+def requireActiveWorktreeId (br : BranchRunState) : Except DomainRejection String :=
+  match activeWorktreeId? br with
+  | some w => validateWorktreeId w
+  | none => .error (.internalInvariantViolation "missing active pipeline worktreeId in custody state")
+
+def requireCleanPipelineCustody (br : BranchRunState) : Except DomainRejection String :=
+  match br.custody with
+  | some (.pipelineOwned w _ _ .clean) => validateWorktreeId w
+  | some (.pipelineOwned _ _ _ cl) =>
+    .error (.authorityRejected (.worktreeNotClean (reprStr cl)))
+  | _ =>
+    .error (.authorityRejected (.worktreeNotClean "clean pipeline-owned worktree custody required"))
 
 def updateCustodyHead
     (custody : Option WorktreeCustodyState)
@@ -61,10 +84,10 @@ def updateCustodyHead
   match custody with
   | some (.pipelineOwned w sub _ _) => some (.pipelineOwned w sub newHead cleanliness)
   | some (.pushInProgress w _ _ _) => some (.pipelineOwned w submittedHead newHead cleanliness)
-  | some (.strandedRecoverable _ _ _) => some (.pipelineOwned "worktree" submittedHead newHead cleanliness)
-  | some (.userOwned _) => some (.pipelineOwned "worktree" submittedHead newHead cleanliness)
+  | some (.strandedRecoverable w _ _ _) => some (.pipelineOwned w submittedHead newHead cleanliness)
+  | some (.userOwned _) => some (.userOwned newHead)
   | some (.custodyReturned _ arch) => some (.custodyReturned newHead arch)
-  | none => some (.pipelineOwned "worktree" submittedHead newHead cleanliness)
+  | none => none
 
 def resolveStepNeutralization
     (pol : TrustedPolicySnapshot)
@@ -94,7 +117,6 @@ def checkStepCommands (br : BranchRunState) (step : CheckStep) (headSha : Commit
   match br.policy with
   | none => .error .policyNotLoaded
   | some pol =>
-    let wtId := activeWorktreeId br
     let intents := changeIntentsOf br
     match step with
     | .rebase =>
@@ -104,28 +126,37 @@ def checkStepCommands (br : BranchRunState) (step : CheckStep) (headSha : Commit
         | .merge => "git merge"
       .ok [.runTrustedCommand br.runId .rebase cmd]
     | .review =>
-      match resolveStepNeutralization pol .readOnlyReview wtId with
+      match requireActiveWorktreeId br with
       | .error err => .error err
-      | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyReview, neut, headSha, intents, false⟩]
+      | .ok wtId =>
+        match resolveStepNeutralization pol .readOnlyReview wtId with
+        | .error err => .error err
+        | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyReview, neut, headSha, intents, false⟩]
     | .document =>
-      match resolveStepNeutralization pol .readOnlyDocument wtId with
+      match requireActiveWorktreeId br with
       | .error err => .error err
-      | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyDocument, neut, headSha, intents, false⟩]
+      | .ok wtId =>
+        match resolveStepNeutralization pol .readOnlyDocument wtId with
+        | .error err => .error err
+        | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyDocument, neut, headSha, intents, false⟩]
     | .verify =>
-      match resolveStepNeutralization pol .readOnlyVerify wtId with
+      match requireActiveWorktreeId br with
       | .error err => .error err
-      | .ok neut =>
-        let fastPath := noSurfaceFastPathQualifies pol br.lastObservedChangedPaths
-        let agentCmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyVerify, neut, headSha, intents, fastPath⟩
-        let listCmds : List EffectCommand :=
-          match pol.testsAsEvidence with
-          | .forbid (some listCmd) _ => [.runTrustedCommand br.runId .verify listCmd]
-          | _ => []
-        let verifyCmds : List EffectCommand :=
-          match pol.commands.verify with
-          | some cmd => [.runTrustedCommand br.runId .verify cmd]
-          | none => []
-        .ok (listCmds ++ verifyCmds ++ [agentCmd])
+      | .ok wtId =>
+        match resolveStepNeutralization pol .readOnlyVerify wtId with
+        | .error err => .error err
+        | .ok neut =>
+          let fastPath := noSurfaceFastPathQualifies pol br.lastObservedChangedPaths
+          let agentCmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyVerify, neut, headSha, intents, fastPath⟩
+          let listCmds : List EffectCommand :=
+            match pol.testsAsEvidence with
+            | .forbid (some listCmd) _ => [.runTrustedCommand br.runId .verify listCmd]
+            | _ => []
+          let verifyCmds : List EffectCommand :=
+            match pol.commands.verify with
+            | some cmd => [.runTrustedCommand br.runId .verify cmd]
+            | none => []
+          .ok (listCmds ++ verifyCmds ++ [agentCmd])
     | .lint =>
       match pol.commands.lint with
       | some cmd => .ok [.runTrustedCommand br.runId .lint cmd]
@@ -133,9 +164,12 @@ def checkStepCommands (br : BranchRunState) (step : CheckStep) (headSha : Commit
         match pol.commands.format with
         | some fmt => .ok [.runTrustedCommand br.runId .lint fmt]
         | none =>
-          match resolveStepNeutralization pol .readOnlyLint wtId with
+          match requireActiveWorktreeId br with
           | .error err => .error err
-          | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyLint, neut, headSha, intents, false⟩]
+          | .ok wtId =>
+            match resolveStepNeutralization pol .readOnlyLint wtId with
+            | .error err => .error err
+            | .ok neut => .ok [.invokeNeutralizedAgent ⟨br.runId, .readOnlyLint, neut, headSha, intents, false⟩]
 
 def enterFirstPrinciplesRCA
     (br : BranchRunState)
@@ -146,16 +180,19 @@ def enterFirstPrinciplesRCA
   match br.policy with
   | none => .error .policyNotLoaded
   | some pol =>
-    match resolveStepNeutralization pol .readOnlyRca (activeWorktreeId br) with
+    match requireActiveWorktreeId br with
     | .error err => .error err
-    | .ok neut =>
-      let cmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyRca, neut, headSha, changeIntentsOf br, false⟩
-      .ok
-        ({ br with
-           phase := .firstPrinciplesRCA openIds (normalizeCheckSteps pendingRecheck) headSha
-           stepResumeAttempts := 0
-           stepStartedAtMs := nowMs
-           lastActivityAtMs := nowMs }, [cmd])
+    | .ok wtId =>
+      match resolveStepNeutralization pol .readOnlyRca wtId with
+      | .error err => .error err
+      | .ok neut =>
+        let cmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyRca, neut, headSha, changeIntentsOf br, false⟩
+        .ok
+          ({ br with
+             phase := .firstPrinciplesRCA openIds (normalizeCheckSteps pendingRecheck) headSha
+             stepResumeAttempts := 0
+             stepStartedAtMs := nowMs
+             lastActivityAtMs := nowMs }, [cmd])
 
 def emitRepairCommitEffect
     (ledger : RepoLedger)
@@ -169,22 +206,25 @@ def emitRepairCommitEffect
   match br.policy with
   | none => .error .policyNotLoaded
   | some pol =>
-    let (led1, br1) := recordFixerOnRun ledger br fixerActor
-    let turnKind := AgentTurnKind.fixerRepair repairStep fixerActor
-    match resolveStepNeutralization pol turnKind (activeWorktreeId br1) with
+    match requireCleanPipelineCustody br with
     | .error err => .error err
-    | .ok neut =>
-      let normRecheck := normalizeCheckSteps nextRecheck
-      let cmd := EffectCommand.invokeNeutralizedAgent ⟨br1.runId, turnKind, neut, baseHead, changeIntentsOf br1, false⟩
-      let pend := mkPendingEffectAtSeq led1.repo br1.runId nextSeq .repairCommit cmd
-      .ok (led1,
-        { br1 with
-          phase := .awaitingEffect pend (.afterRepairCommit baseHead normRecheck fixerActor)
-          reconcileAttempts := 0
-          stepResumeAttempts := 0
-          stepStartedAtMs := nowMs
-          roundStartedAtMs := nowMs
-          lastActivityAtMs := nowMs }, [pend.command])
+    | .ok wtId =>
+      let (led1, br1) := recordFixerOnRun ledger br fixerActor
+      let turnKind := AgentTurnKind.fixerRepair repairStep fixerActor
+      match resolveStepNeutralization pol turnKind wtId with
+      | .error err => .error err
+      | .ok neut =>
+        let normRecheck := normalizeCheckSteps nextRecheck
+        let cmd := EffectCommand.invokeNeutralizedAgent ⟨br1.runId, turnKind, neut, baseHead, changeIntentsOf br1, false⟩
+        let pend := mkPendingEffectAtSeq led1.repo br1.runId nextSeq .repairCommit cmd
+        .ok (led1,
+          { br1 with
+            phase := .awaitingEffect pend (.afterRepairCommit baseHead normRecheck fixerActor)
+            reconcileAttempts := 0
+            stepResumeAttempts := 0
+            stepStartedAtMs := nowMs
+            roundStartedAtMs := nowMs
+            lastActivityAtMs := nowMs }, [pend.command])
 
 def autoFixBudgetForStep (budgets : AutoFixBudgets) : CheckStep → Nat
   | .rebase => 0
@@ -524,49 +564,45 @@ def handlePass1AutoEditReported
                 { brEd with
                   custody := updateCustodyHead brEd.custody brEd.submittedHead headSha .clean
                   verifiedUpstreamCommits := if headSha != sweptHead then [] else brEd.verifiedUpstreamCommits }
-              match NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
-              | some protNel =>
-                let parkRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
-                .ok (finalizeTransition s ledEd
-                  { br0 with
-                    stagedClosures := []
-                    phase := .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
-                      (.resumeSweepStep step headSha parkRecheck)
-                    stepStartedAtMs := nowMs } nowMs [])
-              | none =>
+              let ingRes : Except DomainRejection (KernelState × BranchRunState × List DefectId) :=
                 if !kind.emitsConfirmedDefect then
                   if defectIfFactual.isSome then
                     .error (.invalidPhase "deterministicMechanicalFormat without defect" "some ConfirmedDefectFinding")
-                  else if headSha != sweptHead then
-                    match enterSweepStep s.branchRuns ledEd nextSeq br0 CheckStep.allCore headSha nowMs with
-                    | .error err => .error err
-                    | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
                   else
-                    match advanceAfterCleanStep s.branchRuns ledEd nextSeq br0 step pendingRecheck headSha nowMs with
-                    | .error err => .error err
-                    | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+                    .ok ({ s with ledger := ledEd }, br0, [])
                 else
                   match defectIfFactual with
                   | none => .error .factualPass1MissingDefect
-                  | some f =>
-                    match ingestConfirmedDefects s ledEd br0 sweptHead [f] with
+                  | some f => ingestConfirmedDefects s ledEd br0 sweptHead [f]
+              match ingRes with
+              | .error err => .error err
+              | .ok (sIng, br1, openIds) =>
+                match NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
+                | some protNel =>
+                  let parkRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                  .ok (finalizeTransition sIng sIng.ledger
+                    { br1 with
+                      stagedClosures := []
+                      phase := .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+                        (.resumeSweepStep step headSha parkRecheck)
+                      stepStartedAtMs := nowMs } nowMs [])
+                | none =>
+                  let effectiveRecheck := if headSha != sweptHead then CheckStep.allCore else pendingRecheck
+                  match NonEmptyList.ofList? openIds with
+                  | some nel =>
+                    match enterFirstPrinciplesRCA br1 nel effectiveRecheck headSha nowMs with
                     | .error err => .error err
-                    | .ok (sIng, br1, openIds) =>
-                      let effectiveRecheck := if headSha != sweptHead then CheckStep.allCore else pendingRecheck
-                      match NonEmptyList.ofList? openIds with
-                      | some nel =>
-                        match enterFirstPrinciplesRCA br1 nel effectiveRecheck headSha nowMs with
-                        | .error err => .error err
-                        | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
-                      | none =>
-                        if headSha != sweptHead then
-                          match enterSweepStep sIng.branchRuns sIng.ledger nextSeq { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } CheckStep.allCore headSha nowMs with
-                          | .error err => .error err
-                          | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
-                        else
-                          match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 step pendingRecheck headSha nowMs with
-                          | .error err => .error err
-                          | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+                    | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
+                  | none =>
+                    if headSha != sweptHead then
+                      let brNext := if kind.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                      match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
+                      | .error err => .error err
+                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+                    else
+                      match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 step pendingRecheck headSha nowMs with
+                      | .error err => .error err
+                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
         | other => .error (.invalidPhase "sweeping" (reprStr other))
       | _, _ =>
         .error (.invalidPhase "document(factual) or lint(factual/deterministicMechanicalFormat)" s!"({reprStr step}, {reprStr kind})")
@@ -666,8 +702,14 @@ def handleVerifyNoSurface
     (flakes : List String)
     (pendingRecheck : List CheckStep)
     (nextSeq nowMs : Nat) : Except DomainRejection StepJournalDisposition :=
+  let forbidTests :=
+    match pol.testsAsEvidence with
+    | .forbid _ _ => true
+    | .allow => false
   if claims.any VerifyClaimStatus.isLivePassOrFail then
     .error .verifyNoSurfaceWithLiveClaims
+  else if forbidTests && report.unexpectedTestsDetected then
+    .error .verifyUnexpectedTestsUnderForbid
   else
     let ingRes :=
       if !confirmed.isEmpty then ingestConfirmedDefects s ledObs br report.headSha confirmed

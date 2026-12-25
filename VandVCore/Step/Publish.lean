@@ -31,20 +31,23 @@ def applyWorktreePrepared
     (wtId : String)
     (headSha : CommitSha)
     (cleanliness : WorktreeCleanliness) : Except DomainRejection StepJournalDisposition :=
-  if headSha != brSettled.submittedHead then
-    .error (.headMismatch brSettled.submittedHead headSha)
-  else if cleanliness != .clean then
-    let reason := ParkingReason.pushSafetyBlocked s!"prepared worktree not clean: {reprStr cleanliness}"
-    .ok (finalizeTransition s s.ledger
-      { brSettled with
-        custody := some (.pipelineOwned wtId brSettled.submittedHead headSha cleanliness)
-        phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeWorktreePrepare brSettled.submittedHead)
-        stepStartedAtMs := nowMs } nowMs [])
-  else
-    let brWt := { brSettled with custody := some (.pipelineOwned wtId brSettled.submittedHead headSha .clean) }
-    match enterSweepStep s.branchRuns s.ledger nextSeq brWt CheckStep.allCore headSha nowMs with
-    | .error err => .error err
-    | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+  match validateWorktreeId wtId with
+  | .error err => .error err
+  | .ok cleanWtId =>
+    if headSha != brSettled.submittedHead then
+      .error (.headMismatch brSettled.submittedHead headSha)
+    else if cleanliness != .clean then
+      let reason := ParkingReason.pushSafetyBlocked s!"prepared worktree not clean: {reprStr cleanliness}"
+      .ok (finalizeTransition s s.ledger
+        { brSettled with
+          custody := some (.pipelineOwned cleanWtId brSettled.submittedHead headSha cleanliness)
+          phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeWorktreePrepare brSettled.submittedHead)
+          stepStartedAtMs := nowMs } nowMs [])
+    else
+      let brWt := { brSettled with custody := some (.pipelineOwned cleanWtId brSettled.submittedHead headSha .clean) }
+      match enterSweepStep s.branchRuns s.ledger nextSeq brWt CheckStep.allCore headSha nowMs with
+      | .error err => .error err
+      | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
 
 def applyRebaseCompleted
     (s : KernelState)
@@ -157,6 +160,7 @@ def applyRepairCommitLanded
       else if newHead == baseHead then
         .error (.incompatibleEffectOutcome "repair commit did not advance commit head")
       else
+        let ledRep := { led2 with totalFixReworkRounds := led2.totalFixReworkRounds + 1 }
         let prot := matchProtectedPaths pol modifiedPaths
         let brRepaired :=
           { br2 with
@@ -164,11 +168,11 @@ def applyRepairCommitLanded
             verifiedUpstreamCommits := [] }
         match stagedConflictActor?, NonEmptyList.ofList? prot with
         | none, none =>
-          match enterSweepStep s.branchRuns led2 nextSeq brRepaired normRecheck newHead nowMs with
+          match enterSweepStep s.branchRuns ledRep nextSeq brRepaired normRecheck newHead nowMs with
           | .error err => .error err
           | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
         | none, some protNel =>
-          .ok (finalizeTransition s led2
+          .ok (finalizeTransition s ledRep
             { brRepaired with
               stagedClosures := []
               phase := .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
@@ -177,7 +181,7 @@ def applyRepairCommitLanded
         | some a, none =>
           let reason := ParkingReason.checkerProtocolViolation .verify
             s!"landed repair commit fixer ({a}) conflicted with staged certifier; staged closures cleared for re-sweep"
-          .ok (finalizeTransition s led2
+          .ok (finalizeTransition s ledRep
             { brRepaired with
               stagedClosures := []
               phase := .parkedForOwner (NonEmptyList.singleton reason)
@@ -188,7 +192,7 @@ def applyRepairCommitLanded
             ⟨.protectedPathModified protNel,
              [.checkerProtocolViolation .verify
                s!"landed repair commit fixer ({a}) conflicted with staged certifier; staged closures cleared for re-sweep"]⟩
-          .ok (finalizeTransition s led2
+          .ok (finalizeTransition s ledRep
             { brRepaired with
               stagedClosures := []
               phase := .parkedForOwner reasons
@@ -338,15 +342,17 @@ def applyPublishFactsReady
                   phase := .awaitingEffect pend (.afterPrePushAttestation plan pr.prRef effectiveBase)
                   stepStartedAtMs := nowMs } nowMs [pend.command])
             | none =>
-              let witness := PushSafetyWitness.forNewBranch plan
-              let cmd := EffectCommand.pushWithSafety brSettled.runId witness
-              let pend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .pushSafety cmd
-              let wtId := activeWorktreeId brSettled
-              .ok (finalizeTransition s s.ledger
-                { brSettled with
-                  custody := some (.pushInProgress wtId witness.proposedHead witness.archiveRef false)
-                  phase := .awaitingEffect pend (.afterPush witness.proposedHead effectiveBase none)
-                  stepStartedAtMs := nowMs } nowMs [pend.command])
+              match requireActiveWorktreeId brSettled with
+              | .error err => .error err
+              | .ok wtId =>
+                let witness := PushSafetyWitness.forNewBranch plan
+                let cmd := EffectCommand.pushWithSafety brSettled.runId witness
+                let pend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .pushSafety cmd
+                .ok (finalizeTransition s s.ledger
+                  { brSettled with
+                    custody := some (.pushInProgress wtId witness.proposedHead witness.archiveRef false)
+                    phase := .awaitingEffect pend (.afterPush witness.proposedHead effectiveBase none)
+                    stepStartedAtMs := nowMs } nowMs [pend.command])
 
 def applyPrePushAttestationWritten
     (s : KernelState)
@@ -375,15 +381,17 @@ def applyPrePushAttestationWritten
             phase := .parkedForOwner rs (.resumeTwoPartClosure plan.proposedHead [])
             stepStartedAtMs := nowMs } nowMs [])
       | none =>
-        let witness := PushSafetyWitness.afterVerifiedAttestation plan expectedPr
-        let cmd := EffectCommand.pushWithSafety brSettled.runId witness
-        let nextPend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .pushSafety cmd
-        let wtId := activeWorktreeId brSettled
-        .ok (finalizeTransition s s.ledger
-          { brSettled with
-            custody := some (.pushInProgress wtId witness.proposedHead witness.archiveRef true)
-            phase := .awaitingEffect nextPend (.afterPush witness.proposedHead baseBranch witness.existingPr)
-            stepStartedAtMs := nowMs } nowMs [nextPend.command])
+        match requireActiveWorktreeId brSettled with
+        | .error err => .error err
+        | .ok wtId =>
+          let witness := PushSafetyWitness.afterVerifiedAttestation plan expectedPr
+          let cmd := EffectCommand.pushWithSafety brSettled.runId witness
+          let nextPend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .pushSafety cmd
+          .ok (finalizeTransition s s.ledger
+            { brSettled with
+              custody := some (.pushInProgress wtId witness.proposedHead witness.archiveRef true)
+              phase := .awaitingEffect nextPend (.afterPush witness.proposedHead baseBranch witness.existingPr)
+              stepStartedAtMs := nowMs } nowMs [nextPend.command])
 
 def applyPushSucceeded
     (s : KernelState)
@@ -406,17 +414,21 @@ def applyPushCasConflict
     (s : KernelState)
     (nowMs : Nat)
     (brSettled : BranchRunState)
-    (proposedHead : CommitSha) : StepJournalDisposition :=
-  let arch :=
-    match brSettled.custody with
-    | some (.pushInProgress _ _ a _) => a
-    | _ => pendingArchiveRef
-  let reason := ParkingReason.pushSafetyBlocked "remote ref advanced concurrently; CAS refused force overwrite"
-  finalizeTransition s s.ledger
-    { brSettled with
-      custody := some (.strandedRecoverable proposedHead arch .diverged)
-      phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumePublish proposedHead)
-      stepStartedAtMs := nowMs } nowMs []
+    (proposedHead : CommitSha) : Except DomainRejection StepJournalDisposition :=
+  match requireActiveWorktreeId brSettled with
+  | .error err => .error err
+  | .ok wtId =>
+    let arch :=
+      match brSettled.custody with
+      | some (.pushInProgress _ _ a _) => a
+      | some (.strandedRecoverable _ _ a _) => a
+      | _ => pendingArchiveRef
+    let reason := ParkingReason.pushSafetyBlocked "remote ref advanced concurrently; CAS refused force overwrite"
+    .ok (finalizeTransition s s.ledger
+      { brSettled with
+        custody := some (.strandedRecoverable wtId proposedHead arch .diverged)
+        phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumePublish proposedHead)
+        stepStartedAtMs := nowMs } nowMs [])
 
 def applyPullRequestPublished
     (s : KernelState)
@@ -437,19 +449,21 @@ def applyPullRequestPublished
     | none => .error .policyNotLoaded
     | some pol =>
       if pol.noCi then
-        let wtId := activeWorktreeId brSettled
-        let withOverride := hasBranchRunOverride brSettled
-        let termOutcome : TerminalOutcomeKind :=
-          if brSettled.defects.isEmpty && !withOverride then
-            .cleanPass headSha (some prRef)
-          else
-            .passedWithClosure headSha (some prRef) withOverride
-        let nextPend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .cleanupWorktree
-          (.cleanupWorktree brSettled.runId wtId)
-        .ok (finalizeTransition s s.ledger
-          { brSettled with
-            phase := .awaitingEffect nextPend (.afterCleanup termOutcome)
-            stepStartedAtMs := nowMs } nowMs [nextPend.command])
+        match requireActiveWorktreeId brSettled with
+        | .error err => .error err
+        | .ok wtId =>
+          let withOverride := hasBranchRunOverride brSettled
+          let termOutcome : TerminalOutcomeKind :=
+            if brSettled.defects.isEmpty && !withOverride then
+              .cleanPass headSha (some prRef)
+            else
+              .passedWithClosure headSha (some prRef) withOverride
+          let nextPend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .cleanupWorktree
+            (.cleanupWorktree brSettled.runId wtId)
+          .ok (finalizeTransition s s.ledger
+            { brSettled with
+              phase := .awaitingEffect nextPend (.afterCleanup termOutcome)
+              stepStartedAtMs := nowMs } nowMs [nextPend.command])
       else
         .ok (finalizeTransition s s.ledger
           { brSettled with
@@ -497,68 +511,84 @@ def applyEffectFailed
     (nowMs : Nat)
     (brSettled : BranchRunState)
     (target : EffectResumeTarget)
-    (detail : String) : StepJournalDisposition :=
-  let brNext : BranchRunState :=
+    (detail : String) : Except DomainRejection StepJournalDisposition :=
+  let brNextRes : Except DomainRejection BranchRunState :=
     match target with
     | .afterPolicyLoad =>
-      { brSettled with
-        phase := .aborted s!"trusted policy load failed: {detail}" (currentHeadOfRun brSettled)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .aborted s!"trusted policy load failed: {detail}" (currentHeadOfRun brSettled)
+          stepStartedAtMs := nowMs }
     | .afterWorktreePrepare =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"worktree prepare failed: {detail}"))
-          (.resumeWorktreePrepare brSettled.submittedHead)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"worktree prepare failed: {detail}"))
+            (.resumeWorktreePrepare brSettled.submittedHead)
+          stepStartedAtMs := nowMs }
     | .afterRebase baseHead pendingRecheck =>
-      { brSettled with
-        stagedClosures := []
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"rebase failed: {detail}"))
-          (.resumeSweepStep .rebase baseHead (normalizeCheckSteps pendingRecheck))
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          stagedClosures := []
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"rebase failed: {detail}"))
+            (.resumeSweepStep .rebase baseHead (normalizeCheckSteps pendingRecheck))
+          stepStartedAtMs := nowMs }
     | .afterRepairCommit baseHead nextRecheck _ =>
       let normRecheck := normalizeCheckSteps nextRecheck
       let firstStep := (nextSweepStep? normRecheck).getD .rebase
-      { brSettled with
-        stagedClosures := []
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"repair commit failed: {detail}"))
-          (.resumeSweepStep firstStep baseHead normRecheck)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          stagedClosures := []
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"repair commit failed: {detail}"))
+            (.resumeSweepStep firstStep baseHead normRecheck)
+          stepStartedAtMs := nowMs }
     | .afterVerifyUpstreamCommit _ _ _ _ _ headSha rem =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.checkerProtocolViolation .verify s!"upstream commit verification failed: {detail}"))
-          (.resumeTwoPartClosure headSha (normalizeCheckSteps rem))
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.checkerProtocolViolation .verify s!"upstream commit verification failed: {detail}"))
+            (.resumeTwoPartClosure headSha (normalizeCheckSteps rem))
+          stepStartedAtMs := nowMs }
     | .afterPublishFacts headSha =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"publish facts preparation failed: {detail}"))
-          (.resumePublish headSha)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"publish facts preparation failed: {detail}"))
+            (.resumePublish headSha)
+          stepStartedAtMs := nowMs }
     | .afterPrePushAttestation plan _ _ =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"pre-push attestation failed: {detail}"))
-          (.resumePublish plan.proposedHead)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"pre-push attestation failed: {detail}"))
+            (.resumePublish plan.proposedHead)
+          stepStartedAtMs := nowMs }
     | .afterPush proposedHead _ _ =>
-      let arch :=
-        match brSettled.custody with
-        | some (.pushInProgress _ _ a _) => a
-        | _ => pendingArchiveRef
-      { brSettled with
-        custody := some (.strandedRecoverable proposedHead arch .unknown)
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"push failed: {detail}"))
-          (.resumePublish proposedHead)
-        stepStartedAtMs := nowMs }
+      match requireActiveWorktreeId brSettled with
+      | .error err => .error err
+      | .ok wtId =>
+        let arch :=
+          match brSettled.custody with
+          | some (.pushInProgress _ _ a _) => a
+          | some (.strandedRecoverable _ _ a _) => a
+          | _ => pendingArchiveRef
+        .ok
+          { brSettled with
+            custody := some (.strandedRecoverable wtId proposedHead arch .unknown)
+            phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"push failed: {detail}"))
+              (.resumePublish proposedHead)
+            stepStartedAtMs := nowMs }
     | .afterPublishPR headSha =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"pull request publish failed: {detail}"))
-          (.resumePublish headSha)
-        stepStartedAtMs := nowMs }
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"pull request publish failed: {detail}"))
+            (.resumePublish headSha)
+          stepStartedAtMs := nowMs }
     | .afterCleanup termOutcome =>
-      { brSettled with
-        phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"worktree cleanup failed: {detail}"))
-          (.resumeCleanup termOutcome)
-        stepStartedAtMs := nowMs }
-  finalizeTransition s s.ledger brNext nowMs []
+      .ok
+        { brSettled with
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"worktree cleanup failed: {detail}"))
+            (.resumeCleanup termOutcome)
+          stepStartedAtMs := nowMs }
+  match brNextRes with
+  | .error err => .error err
+  | .ok brNext => .ok (finalizeTransition s s.ledger brNext nowMs [])
 
 def applyEffectCompleted
     (s : KernelState)
@@ -603,13 +633,13 @@ def applyEffectCompleted
           | .afterPush proposedHead baseBranch _, .pushSucceeded pushedHead =>
             applyPushSucceeded s nowMs nextSeq brSettled proposedHead baseBranch pushedHead
           | .afterPush proposedHead _ _, .pushCasConflict _ =>
-            .ok (applyPushCasConflict s nowMs brSettled proposedHead)
+            applyPushCasConflict s nowMs brSettled proposedHead
           | .afterPublishPR headSha, .pullRequestPublished prRef _ pubHead attestOk closesOk =>
             applyPullRequestPublished s nowMs nextSeq brSettled headSha prRef pubHead attestOk closesOk
           | .afterCleanup termOutcome, .worktreeCleaned =>
             .ok (applyWorktreeCleaned s nowMs brSettled termOutcome)
           | _, .effectFailed detail =>
-            .ok (applyEffectFailed s nowMs brSettled target detail)
+            applyEffectFailed s nowMs brSettled target detail
           | _, _ =>
             .error (.incompatibleEffectOutcome "effect outcome does not match awaiting PendingEffect")
       | other => .error (.invalidPhase "awaitingEffect" (reprStr other))
@@ -629,21 +659,23 @@ def handleForgeCIReported
       else
         match ci with
         | .checksPassed _ | .noCiConfigured _ =>
-          let wtId := activeWorktreeId br
-          let withOverride := hasBranchRunOverride br
-          let termOutcome : TerminalOutcomeKind :=
-            if br.defects.isEmpty && !withOverride then
-              .cleanPass headSha (some prRef)
-            else
-              .passedWithClosure headSha (some prRef) withOverride
-          let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
-            (.cleanupWorktree br.runId wtId)
-          .ok (finalizeTransition s s.ledger
-            { br with
-              phase := .awaitingEffect pend (.afterCleanup termOutcome)
-              ciPollAttempts := 0
-              reconcileAttempts := 0
-              stepStartedAtMs := nowMs } nowMs [pend.command])
+          match requireActiveWorktreeId br with
+          | .error err => .error err
+          | .ok wtId =>
+            let withOverride := hasBranchRunOverride br
+            let termOutcome : TerminalOutcomeKind :=
+              if br.defects.isEmpty && !withOverride then
+                .cleanPass headSha (some prRef)
+              else
+                .passedWithClosure headSha (some prRef) withOverride
+            let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
+              (.cleanupWorktree br.runId wtId)
+            .ok (finalizeTransition s s.ledger
+              { br with
+                phase := .awaitingEffect pend (.afterCleanup termOutcome)
+                ciPollAttempts := 0
+                reconcileAttempts := 0
+                stepStartedAtMs := nowMs } nowMs [pend.command])
         | .checksPending _ =>
           if br.ciPollAttempts + 1 >= defaultMaxCIPollAttempts then
             let pr := ParkingReason.forgeCIBlocking "CI polling attempt limit exceeded"

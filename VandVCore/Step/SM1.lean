@@ -20,6 +20,7 @@ def init (ownership : RepoOwnership) : KernelState :=
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 0
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -79,6 +80,12 @@ def effectiveChurnThreshold (br : BranchRunState) : { n : Nat // n >= 2 } :=
   | some pol => ⟨pol.chronicChurnThreshold, pol.thresholdValid⟩
   | none => ⟨defaultChronicChurnThreshold, by decide⟩
 
+def occurrenceCoveredBy (container sub : OccurrenceKey) : Bool :=
+  sub.changes.all fun c => container.contains c
+
+def sm1CoversOccurrence (r : SM1Record) (occ : OccurrenceKey) : Bool :=
+  r.seenOccurrences.any fun seen => occurrenceCoveredBy seen occ
+
 def sm1ObserveOccurrence
     (sm1s : List SM1Record)
     (source : DefectSource)
@@ -100,7 +107,7 @@ def sm1ObserveOccurrence
   | some r =>
     if repairIntroduced then
       let r1 :=
-        if r.seenOccurrences.contains occ then
+        if sm1CoversOccurrence r occ then
           { r with repairIntroducedCount := r.repairIntroducedCount + 1 }
         else
           { r with seenOccurrences := r.seenOccurrences.appendList [occ] }
@@ -110,7 +117,7 @@ def sm1ObserveOccurrence
         | .eliminatedUpstream forms _ _ => .eliminationFalsified forms occ
         | other => other
       upsertSM1 sm1s { r1 with state := nextState }
-    else if r.seenOccurrences.contains occ then
+    else if sm1CoversOccurrence r occ then
       sm1s
     else
       let r1 := { r with seenOccurrences := r.seenOccurrences.appendList [occ] }
@@ -138,13 +145,14 @@ def sm1ApplyDeferredWithinBounds
   | .defectDetected =>
     if r.isChronicChurnActive then
       .error (.chronicChurnCannotDefer r.source.render)
-    else if r.hasRecurred || r.seenOccurrences.toList != [defectOcc] then
+    else if r.hasRecurred || !r.seenOccurrences.tail.isEmpty || !occurrenceCoveredBy r.seenOccurrences.head defectOcc then
       .error (.recurrenceCannotDefer r.source.render)
     else
-      let r' := { r with state := .deferredActive bounds cert defectOcc }
+      let originOcc := r.seenOccurrences.head
+      let r' := { r with state := .deferredActive bounds cert originOcc }
       .ok (r', .deferredWithinBounds r.source bounds cert)
   | .deferredActive existingBounds existingCert originOcc =>
-    if !defectRepairIntroduced && defectOcc == originOcc && !r.hasRecurred && !r.isChronicChurnActive then
+    if !defectRepairIntroduced && occurrenceCoveredBy originOcc defectOcc && !r.hasRecurred && !r.isChronicChurnActive then
       .ok (r, .deferredWithinBounds r.source existingBounds existingCert)
     else
       .error (.recurrenceCannotDefer r.source.render)
@@ -163,7 +171,7 @@ def sm1ApplyEliminatedUpstream
   | .ownerAcceptedRisk _ _ =>
     .error (.invalidSM1Transition s!"reopen owner-accepted risk before eliminating {r.source.render}")
   | .eliminatedUpstream existingForms existingCert existingSha =>
-    if !defectRepairIntroduced && !r.isChronicChurnActive && r.seenOccurrences.contains defectOcc && !r.hasRecurred then
+    if !defectRepairIntroduced && !r.isChronicChurnActive && sm1CoversOccurrence r defectOcc then
       .ok (r, .eliminatedUpstream r.source existingForms existingCert existingSha)
     else if existingSha == landedCommit && cert.wasOwnerAuthority && cert.origin == .explicitInteractive then
       .ok (r, .eliminatedUpstream r.source existingForms existingCert existingSha)

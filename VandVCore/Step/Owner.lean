@@ -214,14 +214,17 @@ def handleDirectRepair
           match prePublishParkedHead? target with
           | none => .error (.invalidPhase "parkedForOwner(pre-publish sweep/closure target)" (reprStr target))
           | some head =>
-            match advanceChronicWatermarks s br reasons ownerRec churnAck
-              "directing repair from chronic churn requires an explicit non-vacuous rationale" with
+            match requireCleanPipelineCustody br with
             | .error err => .error err
-            | .ok sm1Updated =>
-              let led1 := { s.ledger with sm1 := sm1Updated }
-              match emitRepairCommitEffect led1 nextSeq br step fixerActor head CheckStep.allCore nowMs with
+            | .ok _ =>
+              match advanceChronicWatermarks s br reasons ownerRec churnAck
+                "directing repair from chronic churn requires an explicit non-vacuous rationale" with
               | .error err => .error err
-              | .ok (led2, brWait, cmds) => .ok (finalizeTransition s led2 brWait nowMs cmds)
+              | .ok sm1Updated =>
+                let led1 := { s.ledger with sm1 := sm1Updated }
+                match emitRepairCommitEffect led1 nextSeq br step fixerActor head CheckStep.allCore nowMs with
+                | .error err => .error err
+                | .ok (led2, brWait, cmds) => .ok (finalizeTransition s led2 brWait nowMs cmds)
       | other => .error (.invalidPhase "parkedForOwner" (reprStr other))
 
 def handleResumeAfterExternalFix
@@ -271,7 +274,12 @@ def handleResumeAfterExternalFix
                   | .error err => .error err
                   | .ok sm1Updated =>
                     let led0 := { s.ledger with sm1 := sm1Updated }
-                    let (led1, br1) := recordFixerOnRun led0 br fixerActor
+                    let (ledFix, br1) := recordFixerOnRun led0 br fixerActor
+                    let led1 :=
+                      if newHead != curHead then
+                        { ledFix with totalFixReworkRounds := ledFix.totalFixReworkRounds + 1 }
+                      else
+                        ledFix
                     let brCust :=
                       { br1 with
                         custody := updateCustodyHead br1.custody br1.submittedHead newHead .clean
@@ -372,14 +380,16 @@ def handleRetryCleanup
   | .ok () =>
     match br.phase with
     | .parkedForOwner _ (.resumeCleanup termOutcome) =>
-      let wtId := activeWorktreeId br
-      let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
-        (.cleanupWorktree br.runId wtId)
-      .ok (finalizeTransition s s.ledger
-        { br with
-          phase := .awaitingEffect pend (.afterCleanup termOutcome)
-          reconcileAttempts := 0
-          stepStartedAtMs := nowMs } nowMs [pend.command])
+      match requireActiveWorktreeId br with
+      | .error err => .error err
+      | .ok wtId =>
+        let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
+          (.cleanupWorktree br.runId wtId)
+        .ok (finalizeTransition s s.ledger
+          { br with
+            phase := .awaitingEffect pend (.afterCleanup termOutcome)
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs } nowMs [pend.command])
     | other => .error (.invalidPhase "parkedForOwner(resumeCleanup)" (reprStr other))
 
 def handleOverrideBlockingCI
@@ -397,17 +407,19 @@ def handleOverrideBlockingCI
       if !reasons.toList.any (fun | .forgeCIBlocking _ => true | _ => false) then
         .error (.invalidPhase "parkedForOwner(forgeCIBlocking)" (reprStr reasons.toList))
       else
-        let wtId := activeWorktreeId br
-        let termOutcome := TerminalOutcomeKind.passedWithClosure headSha (some prRef) true
-        let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
-          (.cleanupWorktree br.runId wtId)
-        .ok (finalizeTransition s s.ledger
-          { br with
-            ciOverrideRationale := some rat
-            passedWithOverride := true
-            phase := .awaitingEffect pend (.afterCleanup termOutcome)
-            reconcileAttempts := 0
-            stepStartedAtMs := nowMs } nowMs [pend.command])
+        match requireActiveWorktreeId br with
+        | .error err => .error err
+        | .ok wtId =>
+          let termOutcome := TerminalOutcomeKind.passedWithClosure headSha (some prRef) true
+          let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
+            (.cleanupWorktree br.runId wtId)
+          .ok (finalizeTransition s s.ledger
+            { br with
+              ciOverrideRationale := some rat
+              passedWithOverride := true
+              phase := .awaitingEffect pend (.afterCleanup termOutcome)
+              reconcileAttempts := 0
+              stepStartedAtMs := nowMs } nowMs [pend.command])
     | other => .error (.invalidPhase "parkedForOwner(resumeCI)" (reprStr other))
 
 def handleApproveProtectedPathModification

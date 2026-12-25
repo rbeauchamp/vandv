@@ -275,7 +275,7 @@ structure RollingFVMetricsView where
 def projectFVMetrics (s : KernelState) : FVMetricsView :=
   let countSM1 (pred : SM1State → Bool) := (s.ledger.sm1.filter (fun r => pred r.state)).length
   let totalChanges := s.ledger.changeAuthors.length
-  let totalRework := s.branchRuns.foldl (fun acc br => acc + br.reviewRepairRounds + br.verifyRepairRounds) 0
+  let totalRework := s.ledger.totalFixReworkRounds
   let totalDefects := s.ledger.totalConfirmedDefectsObserved
   let totalEscapes := s.ledger.gateEscapes.length
   { repo := s.ledger.repo
@@ -297,42 +297,180 @@ def projectFVMetrics (s : KernelState) : FVMetricsView :=
     fixReworkPer1000Changes := scaledPer1000 totalRework totalChanges
     gateEscapesPer1000Changes := scaledPer1000 totalEscapes totalChanges }
 
+structure DefectDedupKey where
+  runId : RunId
+  source : DefectSource
+  attributedChanges : OccurrenceKey
+  contentKey : String
+  repairIntroduced : Bool
+  deriving DecidableEq
+
+structure EjectedDefectKey where
+  source : DefectSource
+  attributedChanges : OccurrenceKey
+  contentKey : String
+  repairIntroduced : Bool
+  deriving DecidableEq
+
 structure WindowAccum where
   changeIds : List ChangeId
+  seenDefects : List DefectDedupKey
+  ejectedDefects : List EjectedDefectKey
+  runHeads : List (RunId × CommitSha)
   defects : Nat
   rework : Nat
   escapes : Nat
   deriving DecidableEq
 
-def countEntryConfirmedDefects : PersistedEvent → Nat
-  | .reviewStepReported _ rep => (rep.findings.filter GateFinding.isConfirmedDefect).length
-  | .verifyStepReported _ rep => (rep.findings.filter GateFinding.isConfirmedDefect).length
-  | .pass1AutoEditReported _ _ kind _ _ _ (some _) => if kind.emitsConfirmedDefect then 1 else 0
-  | _ => 0
+def lookupRunHead (heads : List (RunId × CommitSha)) (rid : RunId) : Option CommitSha :=
+  (heads.find? fun p => p.1 == rid).map (·.2)
 
-def countEntryFixRework : PersistedEvent → Nat
-  | .effectCompleted _ (.repairCommitLanded _ _ _ _) => 1
-  | .reconcilePendingEffect _ (.repairCommitObserved _ .clean (some _) _) => 1
-  | .ownerDecided _ (.resumeAfterExternalFix _ _ _ _ _ _) => 1
-  | _ => 0
+def upsertRunHead (heads : List (RunId × CommitSha)) (rid : RunId) (sha : CommitSha) :
+    List (RunId × CommitSha) :=
+  if heads.any (fun p => p.1 == rid) then
+    heads.map fun p => if p.1 == rid then (rid, sha) else p
+  else
+    heads ++ [(rid, sha)]
+
+def entryConfirmedDefectKeys : PersistedEvent → List DefectDedupKey
+  | .reviewStepReported rid rep =>
+    rep.findings.filterMap fun
+      | .confirmedDefect f => some ⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩
+      | _ => none
+  | .verifyStepReported rid rep =>
+    rep.findings.filterMap fun
+      | .confirmedDefect f => some ⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩
+      | _ => none
+  | .pass1AutoEditReported rid _ kind _ _ _ (some f) =>
+    if kind.emitsConfirmedDefect then
+      [⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩]
+    else
+      []
+  | _ => []
+
+def applyWindowEject (seen : List DefectDedupKey) (ejected : List EjectedDefectKey)
+    (rid : RunId) (cid : ChangeId) : List DefectDedupKey × List EjectedDefectKey :=
+  seen.foldl (fun (keptAcc, ejAcc) k =>
+    if k.runId == rid && k.attributedChanges.contains cid then
+      let rem := k.attributedChanges.changes.toList.filter (· != cid)
+      let keptAcc' :=
+        match NonEmptyList.ofList? rem with
+        | some remNel => keptAcc ++ [{ k with attributedChanges := OccurrenceKey.normalize remNel }]
+        | none => keptAcc
+      let ejKey : EjectedDefectKey :=
+        { source := k.source
+          attributedChanges := OccurrenceKey.singleton cid
+          contentKey := k.contentKey
+          repairIntroduced := k.repairIntroduced }
+      let ejAcc' := if ejAcc.contains ejKey then ejAcc else ejAcc ++ [ejKey]
+      (keptAcc', ejAcc')
+    else
+      (keptAcc ++ [k], ejAcc)) ([], ejected)
+
+def applyWindowTransfer (seen : List DefectDedupKey) (ejected : List EjectedDefectKey)
+    (rid : RunId) (changeIds : List ChangeId) : List DefectDedupKey × List EjectedDefectKey :=
+  ejected.foldl (fun (seenAcc, remEjAcc) ek =>
+    let matched := ek.attributedChanges.changes.toList.filter fun c => changeIds.contains c
+    let unmatched := ek.attributedChanges.changes.toList.filter fun c => !changeIds.contains c
+    match NonEmptyList.ofList? matched with
+    | none => (seenAcc, remEjAcc ++ [ek])
+    | some matchedNel =>
+      let newKey : DefectDedupKey :=
+        { runId := rid
+          source := ek.source
+          attributedChanges := OccurrenceKey.normalize matchedNel
+          contentKey := ek.contentKey
+          repairIntroduced := ek.repairIntroduced }
+      let seenAcc' := if seenAcc.contains newKey then seenAcc else seenAcc ++ [newKey]
+      let remEjAcc' :=
+        match NonEmptyList.ofList? unmatched with
+        | some unNel => remEjAcc ++ [{ ek with attributedChanges := OccurrenceKey.normalize unNel }]
+        | none => remEjAcc
+      (seenAcc', remEjAcc')) (seen, [])
+
+def applyWindowHeadAndRework (heads : List (RunId × CommitSha)) (ev : PersistedEvent) :
+    List (RunId × CommitSha) × Nat :=
+  match ev with
+  | .enterChangeSet req => (upsertRunHead heads req.runId req.submittedHead, 0)
+  | .reviewStepReported rid rep => (upsertRunHead heads rid rep.headSha, 0)
+  | .verifyStepReported rid rep => (upsertRunHead heads rid rep.headSha, 0)
+  | .cleanStepCompleted rid _ headSha => (upsertRunHead heads rid headSha, 0)
+  | .effectCompleted key (.worktreePrepared _ headSha _) => (upsertRunHead heads key.runId headSha, 0)
+  | .effectCompleted key (.rebaseCompleted newHead _ _ _ _) => (upsertRunHead heads key.runId newHead, 0)
+  | .reconcilePendingEffect key (.worktreeObserved _ headSha _) => (upsertRunHead heads key.runId headSha, 0)
+  | .reconcilePendingEffect key (.rebaseObserved newHead _ _ _ _) => (upsertRunHead heads key.runId newHead, 0)
+  | .pass1AutoEditReported rid _ _ headSha _ _ _ => (upsertRunHead heads rid headSha, 0)
+  | .resumeInterruptedStep rid observedHead _ => (upsertRunHead heads rid observedHead, 0)
+  | .effectCompleted key (.repairCommitLanded newHead cleanliness _ _) =>
+    let advanced :=
+      match lookupRunHead heads key.runId with
+      | some prev => newHead != prev
+      | none => true
+    let count := if cleanliness == .clean && advanced then 1 else 0
+    (upsertRunHead heads key.runId newHead, count)
+  | .reconcilePendingEffect key (.repairCommitObserved observedHead cleanliness actualFixer? _) =>
+    let advanced :=
+      match lookupRunHead heads key.runId with
+      | some prev => observedHead != prev
+      | none => true
+    let count := if cleanliness == .clean && actualFixer?.isSome && advanced then 1 else 0
+    (upsertRunHead heads key.runId observedHead, count)
+  | .ownerDecided (some rid) (.resumeAfterExternalFix _ newHead cleanliness _ _ _) =>
+    if cleanliness != .clean then
+      (heads, 0)
+    else
+      let advanced :=
+        match lookupRunHead heads rid with
+        | some prev => newHead != prev
+        | none => true
+      let count := if advanced then 1 else 0
+      (upsertRunHead heads rid newHead, count)
+  | _ => (heads, 0)
+
+def foldWindowEntry (cutoffMs : Nat) (st : WindowAccum) (entry : JournalEntry) : WindowAccum :=
+  let inWin := entry.timestampMs >= cutoffMs
+  let (seen1, ej1) : List DefectDedupKey × List EjectedDefectKey :=
+    match entry.event with
+    | .enterChangeSet req =>
+      applyWindowTransfer st.seenDefects st.ejectedDefects req.runId (req.changes.toList.map ChangeRecord.changeId)
+    | .ejectChange rid cid _ =>
+      applyWindowEject st.seenDefects st.ejectedDefects rid cid
+    | _ => (st.seenDefects, st.ejectedDefects)
+  let (seen2, addedDefs) : List DefectDedupKey × Nat :=
+    (entryConfirmedDefectKeys entry.event).foldl
+      (fun (acc : List DefectDedupKey × Nat) (k : DefectDedupKey) =>
+        if acc.1.contains k then acc
+        else (acc.1 ++ [k], acc.2 + 1))
+      (seen1, 0)
+  let (heads2, addedRework) := applyWindowHeadAndRework st.runHeads entry.event
+  let newChanges : List ChangeId :=
+    if inWin then
+      match entry.event with
+      | .enterChangeSet req => req.changes.toList.map ChangeRecord.changeId
+      | _ => []
+    else
+      []
+  let newEscapes :=
+    if inWin then
+      match entry.event with
+      | .recordGateEscape _ => 1
+      | _ => 0
+    else
+      0
+  { changeIds := (st.changeIds ++ newChanges).eraseDups
+    seenDefects := seen2
+    ejectedDefects := ej1
+    runHeads := heads2
+    defects := st.defects + if inWin then addedDefs else 0
+    rework := st.rework + if inWin then addedRework else 0
+    escapes := st.escapes + newEscapes }
 
 def projectWindowFVMetrics (entries : List JournalEntry) (nowMs windowDays : Nat) : FVWindowMetrics :=
   let windowMs := windowDays * millisPerDay
   let cutoffMs := nowMs - windowMs
-  let inWindow := entries.filter fun e => e.timestampMs >= cutoffMs && e.timestampMs <= nowMs
-  let acc : WindowAccum := inWindow.foldl (fun st entry =>
-    let newChanges :=
-      match entry.event with
-      | .enterChangeSet req => req.changes.toList.map (·.changeId)
-      | _ => []
-    let newEscapes :=
-      match entry.event with
-      | .recordGateEscape _ => 1
-      | _ => 0
-    { changeIds := (st.changeIds ++ newChanges).eraseDups
-      defects := st.defects + countEntryConfirmedDefects entry.event
-      rework := st.rework + countEntryFixRework entry.event
-      escapes := st.escapes + newEscapes }) ⟨[], 0, 0, 0⟩
+  let upToNow := entries.filter fun e => e.timestampMs <= nowMs
+  let acc : WindowAccum :=
+    upToNow.foldl (foldWindowEntry cutoffMs) ⟨[], [], [], [], 0, 0, 0⟩
   let changesCount := acc.changeIds.length
   { windowDays := windowDays
     changesEntered := changesCount

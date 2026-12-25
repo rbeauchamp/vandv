@@ -60,7 +60,8 @@ def mkPolicy
     (noSurface : String := "park")
     (noCi : Bool := true)
     (disableProj : Bool := false)
-    (churnThreshold : Nat := 3) : Except String TrustedPolicySnapshot := do
+    (churnThreshold : Nat := 3)
+    (protectedPaths : List String := []) : Except String TrustedPolicySnapshot := do
   let repo ← expectOk s!"{label}-repo" (RepoId.parse "owner/vandv-smoke")
   let trustedSha ← expectOk s!"{label}-sha" (CommitSha.parse shaA)
   let digest ← expectOk s!"{label}-dig" (PolicyDigest.parse "sha256:0123456789abcdef")
@@ -71,35 +72,38 @@ def mkPolicy
       trustedCommitSha := trustedSha
       configDigest := digest
       prTemplateRegularBlob := false }
+  let protLines : List String :=
+    if protectedPaths.isEmpty then []
+    else "protected_paths:" :: protectedPaths.map (fun p => s!"  - \"{p}\"")
   let yamlStr :=
     String.intercalate "\n"
-      [ "allow_repo_commands: true"
-      , s!"disable_project_settings: {if disableProj then "true" else "false"}"
-      , s!"no_ci: {if noCi then "true" else "false"}"
-      , "ignore_patterns:"
-      , "  - \"*.lock\""
-      , "commands:"
-      , "  verify: \"lake build --wfail\""
-      , "  lint: \"make lint\""
-      , "review:"
-      , "  max_fix_rounds: 3"
-      , "verify:"
-      , "  max_fix_rounds: 3"
-      , s!"  no_surface: {noSurface}"
-      , "  open_claims: park"
-      , "  tests_as_evidence:"
-      , "    policy: forbid"
-      , "lint:"
-      , "  covered_by_verify: false"
-      , "rebase:"
-      , "  strategy: rebase"
-      , "auto_fix:"
-      , "  review: 3"
-      , "  verify: 3"
-      , "  lint: 3"
-      , "  document: 3"
-      , "  ci: 3"
-      , s!"chronic_churn_threshold: {churnThreshold}" ]
+      ([ "allow_repo_commands: true"
+       , s!"disable_project_settings: {if disableProj then "true" else "false"}"
+       , s!"no_ci: {if noCi then "true" else "false"}"
+       , "ignore_patterns:"
+       , "  - \"*.lock\"" ] ++ protLines ++
+       [ "commands:"
+       , "  verify: \"lake build --wfail\""
+       , "  lint: \"make lint\""
+       , "review:"
+       , "  max_fix_rounds: 3"
+       , "verify:"
+       , "  max_fix_rounds: 3"
+       , s!"  no_surface: {noSurface}"
+       , "  open_claims: park"
+       , "  tests_as_evidence:"
+       , "    policy: forbid"
+       , "lint:"
+       , "  covered_by_verify: false"
+       , "rebase:"
+       , "  strategy: rebase"
+       , "auto_fix:"
+       , "  review: 3"
+       , "  verify: 3"
+       , "  lint: 3"
+       , "  document: 3"
+       , "  ci: 3"
+       , s!"chronic_churn_threshold: {churnThreshold}" ])
   let decoded ← expectOk label (decodeRepoConfigYaml ctx (.content yamlStr))
   pure decoded.policy
 
@@ -699,6 +703,558 @@ def checkReplayEquivalenceAndUpstreamVerify : Except String Unit := do
      rolling.window7d.fixReworkRounds == 1 &&
      rolling.window7d.gateEscapes == 1)
 
+def checkReg1ShippedExceptionStagedSystemic : Except String Unit := do
+  let pol ← mkPolicy "reg1-pol" "park" true false
+  let headB ← expectOk "reg1-hb" (CommitSha.parse shaB)
+  let headE ← expectOk "reg1-he" (CommitSha.parse shaE)
+  let alice ← expectOk "reg1-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reg1-a1" (ActorId.parse "author-1")
+  let rat ← expectOk "reg1-rat" (NonVacuousRationale.parse "Scoped exception while systemic fix lands cleanly")
+  let entry1 ← expectOk "reg1-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg1-def" "cs-reg1-def" "feat/reg1-def" shaB
+      [⟨"chg-reg1-1", "Exercise scoped exception paired with staged deferral", ["author-1"]⟩])
+  let (sRev1, log1) ← enterToReviewRecorded "reg1-def" (init entry1.ownership) [] entry1 pol 100
+  let f1 ← expectOk "reg1-f1" <|
+    decodeGateFinding entry1.repo (mkConfirmedFindingRaw "f-reg1-1" "run-reg1-def" ["chg-reg1-1"]
+      (some "unvalidated-boundary-input") "src/exc1.lean" "exc-def-1" false)
+  let rep1 ← expectOk "reg1-rep1" (ReviewStepReport.construct pol headB ["src/exc1.lean"] ["src/exc1.lean"] [f1])
+  let (sRca1, log2, _) ← stepRecorded "reg1-rev1" sRev1 log1 110 (.reviewStepReported entry1.runId rep1)
+  let brRca1 ← getBr "reg1-br1" sRca1 entry1.runId
+  let def1 ← match brRca1.defects.head? with | some d => pure d | none => throw "[reg1] missing def1"
+  let aliceHuman ← expectOk "reg1-owner" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1])
+  let pDef : ClosureProposal :=
+    { defectId := def1.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .proposeDeferredWithinBounds (NonEmptyList.singleton .proportionality)
+      certifier := .owner aliceHuman }
+  let (sStaged1, log3, _) ← stepRecorded "reg1-sub-def" sRca1 log2 120
+    (.submitClosureProposals entry1.runId (NonEmptyList.singleton pDef))
+  let brStaged1 ← getBr "reg1-br-st1" sStaged1 entry1.runId
+  assertTrue "reg1-staged-not-committed" (!brStaged1.stagedClosures.isEmpty && (sStaged1.ledger.sm1.all fun r => r.state == .defectDetected))
+  let _ ← expectOk "reg1-snap-staged" (validatePersistedSnapshot entry1.ownership (takeSnapshot sStaged1))
+  let (sReobs1, log4, _) ← stepRecorded "reg1-reobs-rev" sStaged1 log3 130 (.reviewStepReported entry1.runId rep1)
+  let brReobs1 ← getBr "reg1-br-reobs1" sReobs1 entry1.runId
+  assertTrue "reg1-reobs-excused-to-doc" <|
+    match brReobs1.phase with
+    | .sweeping .document _ _ => !brReobs1.stagedClosures.isEmpty
+    | _ => false
+  let (sDoc1, log5, _) ← stepRecorded "reg1-doc1" sReobs1 log4 140 (.cleanStepCompleted entry1.runId .document headB)
+  let verRep1 ← expectOk "reg1-ver1"
+    (decodeVerifyOutput pol ⟨true, shaB, "go", none, [⟨"machine-checked", false, "lake build passed", none, false⟩], [], false⟩)
+  let (sVer1, log6, _) ← stepRecorded "reg1-ver1-step" sDoc1 log5 150 (.verifyStepReported entry1.runId verRep1)
+  let (sLint1, log7, _) ← stepRecorded "reg1-lint1" sVer1 log6 160 (.cleanStepCompleted entry1.runId .lint headB)
+  let brPub1 ← getBr "reg1-br-pub1" sLint1 entry1.runId
+  assertTrue "reg1-def-committed-override" (brPub1.stagedClosures.isEmpty && brPub1.passedWithOverride)
+  let (sDone1, log8) ← publishNoCiRecorded "reg1-pub1" sLint1 log7 entry1.runId headB "pr#reg1-1" 170
+  let replayed1 ← expectOk "reg1-replay1" (replayFull entry1.ownership log8)
+  assertTrue "reg1-replay1-eq" (replayed1 == sDone1)
+  let entry2 ← expectOk "reg1-e2" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg1-elim" "cs-reg1-elim" "feat/reg1-elim" shaB
+      [⟨"chg-reg1-2", "Exercise approveScopedShippedException plus certifyOwnerElimination", ["author-1"]⟩])
+  let (sRev2, _) ← enterToReviewRecorded "reg1-elim" (init entry2.ownership) [] entry2 pol 200
+  let f2 ← expectOk "reg1-f2" <|
+    decodeGateFinding entry2.repo (mkConfirmedFindingRaw "f-reg1-2" "run-reg1-elim" ["chg-reg1-2"]
+      (some "unvalidated-boundary-input") "src/exc2.lean" "exc-elim-2" false)
+  let rep2 ← expectOk "reg1-rep2" (ReviewStepReport.construct pol headB ["src/exc2.lean"] ["src/exc2.lean"] [f2])
+  let (sRca2, _) ← stepAppended "reg1-rev2" sRev2 210 (.reviewStepReported entry2.runId rep2)
+  let brRca2 ← getBr "reg1-br2" sRca2 entry2.runId
+  let def2 ← match brRca2.defects.head? with | some d => pure d | none => throw "[reg1] missing def2"
+  let checker1 ← expectOk "reg1-ch1" (ActorId.parse "checker-1")
+  let checkerProof ← expectOk "reg1-cp" (AuthorityProof.mintIndependentChecker entry2.repo checker1 .independentChecker .unattendedAutomation [author1])
+  let parkProp : ClosureProposal :=
+    { defectId := def2.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .keepStanding
+      certifier := .independentChecker checkerProof }
+  let (sParked2, _) ← stepAppended "reg1-park2" sRca2 220 (.submitClosureProposals entry2.runId (NonEmptyList.singleton parkProp))
+  let (sExc2, _) ← stepAppended "reg1-app-exc" sParked2 230
+    (.ownerDecided (some entry2.runId) (.approveScopedShippedException aliceHuman def2.defectId rat))
+  let (sCert2, _) ← stepAppended "reg1-cert-elim" sExc2 240
+    (.ownerDecided (some entry2.runId) (.certifyOwnerElimination aliceHuman def2.source (NonEmptyList.singleton .formalProof) headE none))
+  let kVerUp ← getPendingKey "reg1-kverup" sCert2 entry2.runId
+  let (sReb2, _) ← stepAppended "reg1-verup" sCert2 250 (.effectCompleted kVerUp (.upstreamCommitVerified headE true true))
+  let kReb2 ← getPendingKey "reg1-kreb2" sReb2 entry2.runId
+  let (sSw2, _) ← stepAppended "reg1-reb2" sReb2 260 (.effectCompleted kReb2 (.rebaseCompleted headB .clean true true []))
+  let (sReobs2, _) ← stepAppended "reg1-reobs2" sSw2 270 (.reviewStepReported entry2.runId rep2)
+  let (sDoc2, _) ← stepAppended "reg1-doc2" sReobs2 280 (.cleanStepCompleted entry2.runId .document headB)
+  let (sVer2, _) ← stepAppended "reg1-ver2" sDoc2 290 (.verifyStepReported entry2.runId verRep1)
+  let (sLint2, _) ← stepAppended "reg1-lint2" sVer2 300 (.cleanStepCompleted entry2.runId .lint headB)
+  let brPub2 ← getBr "reg1-br-pub2" sLint2 entry2.runId
+  assertTrue "reg1-elim-committed" <|
+    match brPub2.phase with
+    | .awaitingEffect _ (.afterPublishFacts _) => brPub2.stagedClosures.isEmpty && brPub2.passedWithOverride
+    | _ => false
+  let _ ← expectOk "reg1-snap2" (validatePersistedSnapshot entry2.ownership (takeSnapshot sLint2))
+
+def checkReg2Pass1FactualProtectedPath : Except String Unit := do
+  let pol ← mkPolicy "reg2-pol" "park" true false 3 ["docs/POLICY.md"]
+  let headB ← expectOk "reg2-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "reg2-hc" (CommitSha.parse shaC)
+  let alice ← expectOk "reg2-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reg2-a1" (ActorId.parse "author-1")
+  let editor1 ← expectOk "reg2-ed1" (ActorId.parse "editor-1")
+  let rat ← expectOk "reg2-rat" (NonVacuousRationale.parse "Approve protected policy doc update after review")
+  let entry ← expectOk "reg2-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg2" "cs-reg2" "feat/reg2-prot" shaB
+      [⟨"chg-reg2-1", "Pass-1 factual doc edit touching protected path", ["author-1"]⟩])
+  let (sRev, _) ← enterToReviewRecorded "reg2" (init entry.ownership) [] entry pol 100
+  let revRep ← expectOk "reg2-rev" (ReviewStepReport.construct pol headB ["docs/POLICY.md"] ["docs/POLICY.md"] [])
+  let (sDoc, _) ← stepAppended "reg2-step-rev" sRev 110 (.reviewStepReported entry.runId revRep)
+  let fRaw ← expectOk "reg2-f" <|
+    decodeGateFinding entry.repo (mkConfirmedFindingRaw "f-reg2-1" "run-reg2" ["chg-reg2-1"]
+      (some "unvalidated-boundary-input") "docs/POLICY.md" "doc-fact-1" false)
+  let cf ← match fRaw with | .confirmedDefect c => pure c | _ => throw "[reg2] expected confirmedDefect"
+  let rejMissing ← expectErr "reg2-missing-def"
+    (step sDoc 115 (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) none))
+  assertTrue "reg2-missing-def-err" (rejMissing == .factualPass1MissingDefect)
+  let (sParked, _) ← stepAppended "reg2-prot-park" sDoc 120
+    (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) (some cf))
+  let brParked ← getBr "reg2-br-parked" sParked entry.runId
+  assertTrue "reg2-defect-retained" (brParked.defects.length == 1 && sParked.ledger.sm1.length == 1)
+  let _ ← expectOk "reg2-snap-parked" (validatePersistedSnapshot entry.ownership (takeSnapshot sParked))
+  let aliceHuman ← expectOk "reg2-owner" (AuthorityProof.mintOwner entry.ownership alice .humanOwner .explicitInteractive [author1, editor1])
+  let (sReb, _) ← stepAppended "reg2-approve-prot" sParked 130
+    (.ownerDecided (some entry.runId) (.approveProtectedPathModification aliceHuman rat))
+  let kReb ← getPendingKey "reg2-kreb" sReb entry.runId
+  let (sSw2, _) ← stepAppended "reg2-reb2" sReb 140 (.effectCompleted kReb (.rebaseCompleted headC .clean true true []))
+  let (sPostSw, _) ← completeCleanSweepRecorded "reg2-clean-resweep" sSw2 [] pol entry.runId headC 150
+  let brPost ← getBr "reg2-br-post" sPostSw entry.runId
+  assertTrue "reg2-parks-two-part-not-cleanpass" <|
+    match brPost.phase with
+    | .parkedForOwner rs (.resumeTwoPartClosure _ []) =>
+      rs.toList.any fun | .missingTwoPartClosure _ => true | _ => false
+    | _ => false
+
+def checkReg3And4ParityAndPostRecurrenceElim : Except String Unit := do
+  let pol ← mkPolicy "reg34-pol" "park" true false 3
+  let headB ← expectOk "reg34-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "reg34-hc" (CommitSha.parse shaC)
+  let headE ← expectOk "reg34-he" (CommitSha.parse shaE)
+  let alice ← expectOk "reg34-alice" (ActorId.parse "alice")
+  let coord1 ← expectOk "reg34-coord1" (ActorId.parse "coord-1")
+  let author1 ← expectOk "reg34-a1" (ActorId.parse "author-1")
+  let fixer1 ← expectOk "reg34-fx1" (ActorId.parse "fixer-1")
+  let checker1 ← expectOk "reg34-ch1" (ActorId.parse "checker-1")
+  let rat ← expectOk "reg34-rat" (NonVacuousRationale.parse "Accepting bounded cross-branch legacy risk explicitly")
+  let entryB1 ← expectOk "reg3-eb1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg3-b1" "cs-reg3-b1" "feat/reg3-b1" shaB
+      [⟨"chg-reg3-1", "Branch one staging ownerAcceptedRisk certified by coordinator", ["author-1"]⟩])
+  let (sRev1, _) ← enterToReviewRecorded "reg3-b1" (init entryB1.ownership) [] entryB1 pol 100
+  let fB1 ← expectOk "reg3-fb1" <|
+    decodeGateFinding entryB1.repo (mkConfirmedFindingRaw "f-reg3-1" "run-reg3-b1" ["chg-reg3-1"]
+      (some "unvalidated-boundary-input") "src/shared.lean" "sh-1" false)
+  let repB1 ← expectOk "reg3-repb1" (ReviewStepReport.construct pol headB ["src/shared.lean"] ["src/shared.lean"] [fB1])
+  let (sRca1, _) ← stepAppended "reg3-rev1" sRev1 110 (.reviewStepReported entryB1.runId repB1)
+  let br1 ← getBr "reg3-br1" sRca1 entryB1.runId
+  let def1 ← match br1.defects.head? with | some d => pure d | none => throw "[reg3] missing def1"
+  let coordProof ← expectOk "reg3-coord-proof"
+    (AuthorityProof.mintOwner entryB1.ownership coord1 .authorizedOwnerCoordinator .explicitInteractive [author1])
+  let pRiskB1 : ClosureProposal :=
+    { defectId := def1.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .requestOwnerAcceptedRisk rat
+      certifier := .owner coordProof
+      fixerActor := some fixer1 }
+  let (sB1Staged, _) ← stepAppended "reg3-b1-stage" sRca1 120
+    (.submitClosureProposals entryB1.runId (NonEmptyList.singleton pRiskB1))
+  let entryB2 ← expectOk "reg3-eb2" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg3-b2" "cs-reg3-b2" "feat/reg3-b2" shaB
+      [⟨"chg-reg3-2", "Branch two authored by coord-1 hitting shared source", ["coord-1"]⟩])
+  let (sRev2, _) ← enterToReviewRecorded "reg3-b2" sB1Staged [] entryB2 pol 130
+  let fB2 ← expectOk "reg3-fb2" <|
+    decodeGateFinding entryB1.repo (mkConfirmedFindingRaw "f-reg3-2" "run-reg3-b2" ["chg-reg3-2"]
+      (some "unvalidated-boundary-input") "src/shared.lean" "sh-2" false)
+  let repB2 ← expectOk "reg3-repb2" (ReviewStepReport.construct pol headB ["src/shared.lean"] ["src/shared.lean"] [fB2])
+  let (sPruned, _) ← stepAppended "reg3-b2-hits" sRev2 140 (.reviewStepReported entryB2.runId repB2)
+  let br1After ← getBr "reg3-br1-after" sPruned entryB1.runId
+  assertTrue "reg3a-pruned-sibling-risk" br1After.stagedClosures.isEmpty
+  let _ ← expectOk "reg3a-snap-valid" (validatePersistedSnapshot entryB1.ownership (takeSnapshot sPruned))
+  let entryB3 ← expectOk "reg3-eb3" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg3-b3" "cs-reg3-b3" "feat/reg3-b3" shaB
+      [⟨"chg-reg3-3", "Branch three authored by author-1 hitting shared source", ["author-1"]⟩])
+  let (sRev3, _) ← enterToReviewRecorded "reg3-b3" sB1Staged [] entryB3 pol 150
+  let fB3 ← expectOk "reg3-fb3" <|
+    decodeGateFinding entryB1.repo (mkConfirmedFindingRaw "f-reg3-3" "run-reg3-b3" ["chg-reg3-3"]
+      (some "unvalidated-boundary-input") "src/shared.lean" "sh-3" false)
+  let repB3 ← expectOk "reg3-repb3" (ReviewStepReport.construct pol headB ["src/shared.lean"] ["src/shared.lean"] [fB3])
+  let (sRca3, _) ← stepAppended "reg3-b3-hits" sRev3 160 (.reviewStepReported entryB3.runId repB3)
+  let br3 ← getBr "reg3-br3" sRca3 entryB3.runId
+  let def3 ← match br3.defects.head? with | some d => pure d | none => throw "[reg3] missing def3"
+  let pBadFixer : ClosureProposal :=
+    { defectId := def3.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .keepStanding
+      certifier := .independentChecker (← expectOk "reg3-cp3" (AuthorityProof.mintIndependentChecker entryB1.repo checker1 .independentChecker .unattendedAutomation [author1]))
+      fixerActor := some coord1 }
+  let rej3b ← expectErr "reg3b-coord-fixer-rejected"
+    (step sRca3 170 (.submitClosureProposals entryB3.runId (NonEmptyList.singleton pBadFixer)))
+  assertTrue "reg3b-conflict-err" (rej3b == .authorityRejected (.authorFixerConflict "coord-1"))
+  let cidA ← expectOk "reg3c-ca" (ChangeId.parse "chg-reg3-a")
+  let cidB ← expectOk "reg3c-cb" (ChangeId.parse "chg-reg3-b")
+  let occAB := OccurrenceKey.normalize ⟨cidA, [cidB]⟩
+  let splitDef : ChangeDefect :=
+    { def1 with
+      attributedChanges := OccurrenceKey.singleton cidA
+      instanceClosure := some (.scopedShippedException entryB1.repo coordProof.toAuditRecord rat occAB) }
+  let rej3c ← expectErr "reg3c-attr-changes-check"
+    (checkDefectCertifiersCompatibility (fun o => o.contains cidB) [coord1] splitDef)
+  assertTrue "reg3c-conflict-err" (rej3c == .authorityRejected (.authorFixerConflict "coord-1"))
+  let entry4a ← expectOk "reg4-ea" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg4-1" "cs-reg4-1" "feat/reg4-1" shaB
+      [⟨"chg-reg4-1", "First occurrence deferred cleanly on source", ["author-1"]⟩])
+  let (s4Rev1, _) ← enterToReviewRecorded "reg4-1" (init entry4a.ownership) [] entry4a pol 200
+  let f4a ← expectOk "reg4-f4a" <|
+    decodeGateFinding entry4a.repo (mkConfirmedFindingRaw "f-reg4-1" "run-reg4-1" ["chg-reg4-1"]
+      (some "unvalidated-boundary-input") "src/recur.lean" "rec-1" false)
+  let rep4a ← expectOk "reg4-rep4a" (ReviewStepReport.construct pol headB ["src/recur.lean"] ["src/recur.lean"] [f4a])
+  let (s4Rca1, _) ← stepAppended "reg4-rev1" s4Rev1 210 (.reviewStepReported entry4a.runId rep4a)
+  let d4a ← match (← getBr "reg4-br1" s4Rca1 entry4a.runId).defects.head? with | some d => pure d | none => throw "[reg4] missing d4a"
+  let cp4 ← expectOk "reg4-cp" (AuthorityProof.mintIndependentChecker entry4a.repo checker1 .independentChecker .unattendedAutomation [author1])
+  let pDef4 : ClosureProposal :=
+    { defectId := d4a.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeDeferredWithinBounds (NonEmptyList.singleton .proportionality)
+      certifier := .independentChecker cp4
+      fixerActor := some fixer1 }
+  let (s4RepW, _) ← stepAppended "reg4-sub1" s4Rca1 220 (.submitClosureProposals entry4a.runId (NonEmptyList.singleton pDef4))
+  let k4Rep ← getPendingKey "reg4-krep" s4RepW entry4a.runId
+  let (s4AfterRep, _) ← stepAppended "reg4-fix1" s4RepW 230 (.effectCompleted k4Rep (.repairCommitLanded headC .clean fixer1 ["src/recur.lean"]))
+  let k4Reb ← getPendingKey "reg4-kreb" s4AfterRep entry4a.runId
+  let (s4Sw1, _) ← stepAppended "reg4-reb1" s4AfterRep 240 (.effectCompleted k4Reb (.rebaseCompleted headC .clean true true []))
+  let (s4Cl1, _) ← completeCleanSweepRecorded "reg4-cl1" s4Sw1 [] pol entry4a.runId headC 250
+  let (s4Done1, _) ← publishNoCiRecorded "reg4-pub1" s4Cl1 [] entry4a.runId headC "pr#reg4-1" 260
+  let entry4b ← expectOk "reg4-eb" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg4-2" "cs-reg4-2" "feat/reg4-2" shaB
+      [⟨"chg-reg4-2", "Second change recurring and eliminating post-recurrence", ["author-1"]⟩])
+  let (s4Rev2, _) ← enterToReviewRecorded "reg4-2" s4Done1 [] entry4b pol 300
+  let f4b1 ← expectOk "reg4-f4b1" <|
+    decodeGateFinding entry4a.repo (mkConfirmedFindingRaw "f-reg4-2a" "run-reg4-2" ["chg-reg4-2"]
+      (some "unvalidated-boundary-input") "src/recur.lean" "rec-2a" false)
+  let f4b2 ← expectOk "reg4-f4b2" <|
+    decodeGateFinding entry4a.repo (mkConfirmedFindingRaw "f-reg4-2b" "run-reg4-2" ["chg-reg4-2"]
+      (some "unvalidated-boundary-input") "src/recur.lean" "rec-2b" false)
+  let rep4b ← expectOk "reg4-rep4b" (ReviewStepReport.construct pol headB ["src/recur.lean"] ["src/recur.lean"] [f4b1, f4b2])
+  let (s4Rca2, _) ← stepAppended "reg4-rev2" s4Rev2 310 (.reviewStepReported entry4b.runId rep4b)
+  let br4b ← getBr "reg4-br2" s4Rca2 entry4b.runId
+  let (d4b1, d4b2) ← match br4b.defects with | [x, y] => pure (x, y) | _ => throw "[reg4] expected 2 defects"
+  let aliceHuman4 ← expectOk "reg4-alice-h" (AuthorityProof.mintOwner entry4a.ownership alice .humanOwner .explicitInteractive [author1, fixer1])
+  let pElim4 : ClosureProposal :=
+    { defectId := d4b1.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeEliminatedUpstream (NonEmptyList.singleton .formalProof) headE
+      certifier := .owner aliceHuman4
+      fixerActor := some fixer1 }
+  let pKeep4 : ClosureProposal :=
+    { defectId := d4b2.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .keepStanding
+      certifier := .owner aliceHuman4
+      fixerActor := some fixer1 }
+  let (s4VerUpWait, _) ← stepAppended "reg4-batch-post-recur" s4Rca2 320
+    (.submitClosureProposals entry4b.runId ⟨pElim4, [pKeep4]⟩)
+  let br4Wait ← getBr "reg4-br-wait" s4VerUpWait entry4b.runId
+  assertTrue "reg4-post-recurrence-not-falsified" <|
+    match br4Wait.phase with
+    | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ _ _) => true
+    | _ => false
+  let f4bRep ← expectOk "reg4-f4b-rep" <|
+    decodeGateFinding entry4a.repo (mkConfirmedFindingRaw "f-reg4-2r" "run-reg4-2" ["chg-reg4-2"]
+      (some "unvalidated-boundary-input") "src/recur.lean" "rec-2r" true)
+  let rep4bRep ← expectOk "reg4-rep4b-r" (ReviewStepReport.construct pol headB ["src/recur.lean"] ["src/recur.lean"] [f4b1, f4bRep])
+  let (s4RcaRep, _) ← stepAppended "reg4-rev2-rep" s4Rev2 310 (.reviewStepReported entry4b.runId rep4bRep)
+  let br4Rep ← getBr "reg4-br2-rep" s4RcaRep entry4b.runId
+  let (dr1, dr2) ← match br4Rep.defects with | [x, y] => pure (x, y) | _ => throw "[reg4] expected 2 rep defects"
+  let pElimR : ClosureProposal :=
+    { defectId := dr1.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeEliminatedUpstream (NonEmptyList.singleton .formalProof) headE
+      certifier := .owner aliceHuman4
+      fixerActor := some fixer1
+      churnAck := some rat }
+  let pKeepR : ClosureProposal :=
+    { defectId := dr2.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .keepStanding
+      certifier := .owner aliceHuman4
+      fixerActor := some fixer1 }
+  let (s4ParkedUncomm, _) ← stepAppended "reg4-uncommitted-no-corrupt" s4RcaRep 320
+    (.submitClosureProposals entry4b.runId ⟨pElimR, [pKeepR]⟩)
+  assertTrue "reg4-committed-sm1-stays-deferredExpired" <|
+    match findSM1? s4ParkedUncomm.ledger.sm1 dr1.source with
+    | some sm =>
+      match sm.state with
+      | .deferredExpired _ _ => true
+      | _ => false
+    | none => false
+
+def checkReg5Case108SplitDeferralAndException : Except String Unit := do
+  let pol ← mkPolicy "reg5-pol" "park" true false
+  let headB ← expectOk "reg5-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "reg5-hc" (CommitSha.parse shaC)
+  let headD ← expectOk "reg5-hd" (CommitSha.parse shaD)
+  let alice ← expectOk "reg5-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reg5-a1" (ActorId.parse "author-1")
+  let author2 ← expectOk "reg5-a2" (ActorId.parse "author-2")
+  let checker1 ← expectOk "reg5-ch1" (ActorId.parse "checker-1")
+  let fixer1 ← expectOk "reg5-fx1" (ActorId.parse "fixer-1")
+  let rat ← expectOk "reg5-rat" (NonVacuousRationale.parse "Scoped exception on interaction defect before split")
+  let entry ← expectOk "reg5-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg5-1" "cs-reg5-1" "feat/reg5-train" shaB
+      [⟨"chg-r5-a", "First change in interaction defect train", ["author-1"]⟩,
+       ⟨"chg-r5-b", "Second change in interaction defect train", ["author-2"]⟩])
+  let (sRev, _) ← enterToReviewRecorded "reg5-1" (init entry.ownership) [] entry pol 100
+  let fShared ← expectOk "reg5-fs" <|
+    decodeGateFinding entry.repo (mkConfirmedFindingRaw "f-r5-shared" "run-reg5-1" ["chg-r5-a", "chg-r5-b"]
+      (some "unvalidated-boundary-input") "src/inter.lean" "inter-1" false)
+  let rep ← expectOk "reg5-rep" (ReviewStepReport.construct pol headB ["src/inter.lean"] ["src/inter.lean"] [fShared])
+  let (sRca, _) ← stepAppended "reg5-rev" sRev 110 (.reviewStepReported entry.runId rep)
+  let cidA ← expectOk "reg5-ca" (ChangeId.parse "chg-r5-a")
+  let cidB ← expectOk "reg5-cb" (ChangeId.parse "chg-r5-b")
+  let dstCs ← expectOk "reg5-dst" (ChangeSetId.parse "cs-reg5-solo-b")
+  let (sEj, _) ← stepAppended "reg5-eject" sRca 120 (.ejectChange entry.runId cidB dstCs)
+  let dA ← match (← getBr "reg5-brA" sEj entry.runId).defects.head? with | some d => pure d | none => throw "[reg5] missing dA"
+  let cp ← expectOk "reg5-cp" (AuthorityProof.mintIndependentChecker entry.repo checker1 .independentChecker .unattendedAutomation [author1, author2])
+  let pDefA : ClosureProposal :=
+    { defectId := dA.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeDeferredWithinBounds (NonEmptyList.singleton .proportionality)
+      certifier := .independentChecker cp
+      fixerActor := some fixer1 }
+  let (sRepW, _) ← stepAppended "reg5-defA-sub" sEj 130 (.submitClosureProposals entry.runId (NonEmptyList.singleton pDefA))
+  let kRepA ← getPendingKey "reg5-krepA" sRepW entry.runId
+  let (sAfterRepA, _) ← stepAppended "reg5-fixA" sRepW 140 (.effectCompleted kRepA (.repairCommitLanded headC .clean fixer1 ["src/inter.lean"]))
+  let kRebA ← getPendingKey "reg5-krebA" sAfterRepA entry.runId
+  let (sSwA, _) ← stepAppended "reg5-rebA" sAfterRepA 150 (.effectCompleted kRebA (.rebaseCompleted headC .clean true true []))
+  let (sClA, _) ← completeCleanSweepRecorded "reg5-clA" sSwA [] pol entry.runId headC 160
+  let sm1AfterA ← match findSM1? sClA.ledger.sm1 dA.source with | some r => pure r | none => throw "[reg5] missing sm1"
+  assertTrue "reg5-origin-occ-preserved" <|
+    match sm1AfterA.state with
+    | .deferredActive _ _ originOcc => originOcc == OccurrenceKey.normalize ⟨cidA, [cidB]⟩
+    | _ => false
+  let _ ← expectOk "reg5-snap-after-A" (validatePersistedSnapshot entry.ownership (takeSnapshot sClA))
+  let (sDoneA, _) ← publishNoCiRecorded "reg5-pubA" sClA [] entry.runId headC "pr#reg5-a" 170
+  let entryB ← expectOk "reg5-eB" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg5-b" "cs-reg5-solo-b" "feat/reg5-solo-b" shaB
+      [⟨"chg-r5-b", "Second change in interaction defect train", ["author-2"]⟩])
+  let (sRevB, _) ← enterToReviewRecorded "reg5-b" sDoneA [] entryB pol 200
+  let fSplitB ← expectOk "reg5-fsb" <|
+    decodeGateFinding entry.repo (mkConfirmedFindingRaw "f-r5-b" "run-reg5-b" ["chg-r5-b"]
+      (some "unvalidated-boundary-input") "src/inter.lean" "inter-1" false)
+  let repB ← expectOk "reg5-repB" (ReviewStepReport.construct pol headB ["src/inter.lean"] ["src/inter.lean"] [fSplitB])
+  let (sRcaB, _) ← stepAppended "reg5-revB" sRevB 210 (.reviewStepReported entryB.runId repB)
+  let dB ← match (← getBr "reg5-brB" sRcaB entryB.runId).defects.head? with | some d => pure d | none => throw "[reg5] missing dB"
+  let pKeepB : ClosureProposal :=
+    { defectId := dB.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .keepStanding
+      certifier := .independentChecker cp
+      fixerActor := some fixer1 }
+  let (sRepWB, _) ← stepAppended "reg5-keepB-sub" sRcaB 220 (.submitClosureProposals entryB.runId (NonEmptyList.singleton pKeepB))
+  let kRepB ← getPendingKey "reg5-krepB" sRepWB entryB.runId
+  let (sAfterRepB, _) ← stepAppended "reg5-fixB" sRepWB 230 (.effectCompleted kRepB (.repairCommitLanded headD .clean fixer1 ["src/inter.lean"]))
+  let kRebB ← getPendingKey "reg5-krebB" sAfterRepB entryB.runId
+  let (sSwB, _) ← stepAppended "reg5-rebB" sAfterRepB 240 (.effectCompleted kRebB (.rebaseCompleted headD .clean true true []))
+  let (sClB, _) ← completeCleanSweepRecorded "reg5-clB" sSwB [] pol entryB.runId headD 250
+  let _ ← expectOk "reg5-snap-after-B" (validatePersistedSnapshot entry.ownership (takeSnapshot sClB))
+  let aliceH ← expectOk "reg5-aliceH" (AuthorityProof.mintOwner entry.ownership alice .humanOwner .explicitInteractive [author1, author2])
+  let dShared ← match (← getBr "reg5-br-orig" sRca entry.runId).defects.head? with | some d => pure d | none => throw "[reg5] missing orig"
+  let pExc : ClosureProposal :=
+    { defectId := dShared.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .requestOwnerAcceptedRisk rat
+      certifier := .owner aliceH }
+  let (sExcSw, _) ← stepAppended "reg5-exc-sub" sRca 125 (.submitClosureProposals entry.runId (NonEmptyList.singleton pExc))
+  let (sExcEj, _) ← stepAppended "reg5-exc-eject" sExcSw 130 (.ejectChange entry.runId cidB dstCs)
+  let dExcA ← match (← getBr "reg5-br-excA" sExcEj entry.runId).defects.head? with | some d => pure d | none => throw "[reg5] missing dExcA"
+  assertTrue "reg5-exc-narrowed" <|
+    match dExcA.instanceClosure with
+    | some (.scopedShippedException _ _ _ cov) => cov == OccurrenceKey.singleton cidA
+    | _ => false
+  let fSplitA ← expectOk "reg5-fsa" <|
+    decodeGateFinding entry.repo (mkConfirmedFindingRaw "f-r5-a" "run-reg5-1" ["chg-r5-a"]
+      (some "unvalidated-boundary-input") "src/inter.lean" "inter-1" false)
+  let repA ← expectOk "reg5-repA" (ReviewStepReport.construct pol headB ["src/inter.lean"] ["src/inter.lean"] [fSplitA])
+  let (sExcReobs, _) ← stepAppended "reg5-exc-reobs" sExcEj 140 (.reviewStepReported entry.runId repA)
+  let brExcReobs ← getBr "reg5-br-exc-reobs" sExcReobs entry.runId
+  assertTrue "reg5-exc-still-excused" <|
+    match brExcReobs.phase with
+    | .sweeping .document _ _ => true
+    | _ => false
+
+def checkReg6To9VerifyGuardWorktreeCustodyStranded : Except String Unit := do
+  let polProc ← mkPolicy "reg6-pol" "proceed" true false
+  let headB ← expectOk "reg6-hb" (CommitSha.parse shaB)
+  let alice ← expectOk "reg6-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reg6-a1" (ActorId.parse "author-1")
+  let fixer1 ← expectOk "reg6-fx1" (ActorId.parse "fixer-1")
+  let entry6 ← expectOk "reg6-e" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg6" "cs-reg6" "feat/reg6" shaB
+      [⟨"chg-reg6-1", "Guard no-surface against unexpected tests under forbid", ["author-1"]⟩])
+  let (s6Rev, _) ← enterToReviewRecorded "reg6" (init entry6.ownership) [] entry6 polProc 100
+  let rev6 ← expectOk "reg6-rev" (ReviewStepReport.construct polProc headB ["README.md"] ["README.md"] [])
+  let (s6Doc, _) ← stepAppended "reg6-srev" s6Rev 110 (.reviewStepReported entry6.runId rev6)
+  let (s6Ver, _) ← stepAppended "reg6-sdoc" s6Doc 120 (.cleanStepCompleted entry6.runId .document headB)
+  let badNoSurf : VerifyStepReport :=
+    { headSha := headB, verdict := .noSurface [], findings := [], unexpectedTestsDetected := true }
+  let rej6 ← expectErr "reg6-forbid-nosurf" (step s6Ver 130 (.verifyStepReported entry6.runId badNoSurf))
+  assertTrue "reg6-err-match" (rej6 == .verifyUnexpectedTestsUnderForbid)
+  let entry7 ← expectOk "reg7-e" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg7" "cs-reg7" "feat/reg7" shaB
+      [⟨"chg-reg7-1", "Reject empty or control-char worktreeId fail-closed", ["author-1"]⟩])
+  let (s7a, _) ← stepAppended "reg7-ent" (init entry7.ownership) 100 (.enterChangeSet entry7)
+  let k7pol ← getPendingKey "reg7-kpol" s7a entry7.runId
+  let (s7b, _) ← stepAppended "reg7-pol" s7a 101 (.effectCompleted k7pol (.policyLoaded polProc))
+  let k7wt ← getPendingKey "reg7-kwt" s7b entry7.runId
+  let _ ← expectErr "reg7-empty-wt" (step s7b 102 (.effectCompleted k7wt (.worktreePrepared "" headB .clean)))
+  let _ ← expectErr "reg7-ctrl-wt" (step s7b 103 (.effectCompleted k7wt (.worktreePrepared "wt\n1" headB .clean)))
+  let _ ← expectErr "reg7-rec-empty-wt" (step s7b 104 (.reconcilePendingEffect k7wt (.worktreeObserved "   " headB .clean)))
+  let headC ← expectOk "reg7-hc" (CommitSha.parse shaC)
+  let _ ← expectErr "reg7-rec-ctrl-mismatch" (step s7b 105 (.reconcilePendingEffect k7wt (.worktreeObserved "wt\n2" headC .clean)))
+  let (s8wt, _) ← stepAppended "reg8-wt" s7b 110 (.effectCompleted k7wt (.worktreePrepared "wt-real-42" headB .clean))
+  let k8reb ← getPendingKey "reg8-kreb" s8wt entry7.runId
+  let (s8dirty, _) ← stepAppended "reg8-dirty-reb" s8wt 111
+    (.effectCompleted k8reb (.rebaseCompleted headB .inProgressGitOp true true []))
+  let aliceH ← expectOk "reg8-aliceH" (AuthorityProof.mintOwner entry7.ownership alice .humanOwner .explicitInteractive [author1])
+  let rej8 ← expectErr "reg8-direct-repair-unclean"
+    (step s8dirty 112 (.ownerDecided (some entry7.runId) (.directRepair aliceH .review fixer1 none)))
+  assertTrue "reg8-worktreeNotClean" <|
+    match rej8 with
+    | .authorityRejected (.worktreeNotClean _) => true
+    | _ => false
+  let (s9rev, _) ← stepAppended "reg9-reb-clean" s8wt 120
+    (.effectCompleted k8reb (.rebaseCompleted headB .clean true true []))
+  let (s9sw, _) ← completeCleanSweepRecorded "reg9-sw" s9rev [] polProc entry7.runId headB 130
+  let plan9 ← expectOk "reg9-plan" <|
+    decodePrePushSafetyPlan
+      { proposedHeadSha := headB.value
+        expectedRemoteHeadSha := some shaA
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := false
+        archiveRef := "refs/vandv/archive/reg9"
+        gitStatus := cleanGitRaw }
+  let k9facts ← getPendingKey "reg9-kfacts" s9sw entry7.runId
+  let (s9push, _) ← stepAppended "reg9-facts" s9sw 140 (.effectCompleted k9facts (.publishFactsReady plan9 none))
+  let k9push ← getPendingKey "reg9-kpush" s9push entry7.runId
+  let (s9strand, _) ← stepAppended "reg9-cas" s9push 150 (.effectCompleted k9push (.pushCasConflict headC))
+  let br9strand ← getBr "reg9-br-strand" s9strand entry7.runId
+  assertTrue "reg9-stranded-preserves-wtid" <|
+    match br9strand.custody with
+    | some (.strandedRecoverable "wt-real-42" _ _ .diverged) => true
+    | _ => false
+  let _ ← expectOk "reg9-snap-strand" (validatePersistedSnapshot entry7.ownership (takeSnapshot s9strand))
+  let (s9retry, _) ← stepAppended "reg9-retry" s9strand 160 (.ownerDecided (some entry7.runId) (.retryParkedStep aliceH))
+  let k9facts2 ← getPendingKey "reg9-kfacts2" s9retry entry7.runId
+  let (s9push2, _) ← stepAppended "reg9-facts2" s9retry 170 (.effectCompleted k9facts2 (.publishFactsReady plan9 none))
+  let k9push2 ← getPendingKey "reg9-kpush2" s9push2 entry7.runId
+  let (s9prWait, _) ← stepAppended "reg9-push2" s9push2 180 (.effectCompleted k9push2 (.pushSucceeded headB))
+  let k9pr ← getPendingKey "reg9-kpr" s9prWait entry7.runId
+  let prRef9 ← expectOk "reg9-prref" (PullRequestRef.parse "pr#909")
+  let (_, cmds9) ← stepAppended "reg9-prpub" s9prWait 190
+    (.effectCompleted k9pr (.pullRequestPublished prRef9 "main" headB true true))
+  assertTrue "reg9-cleanup-uses-real-wtid" (cmds9 == [.cleanupWorktree entry7.runId "wt-real-42"])
+
+def checkReg10And11FVMetricsWindowAndLifetime : Except String Unit := do
+  let pol ← mkPolicy "reg10-pol" "park" true false
+  let headB ← expectOk "reg10-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "reg10-hc" (CommitSha.parse shaC)
+  let headD ← expectOk "reg10-hd" (CommitSha.parse shaD)
+  let headE ← expectOk "reg10-he" (CommitSha.parse shaE)
+  let alice ← expectOk "reg10-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reg10-a1" (ActorId.parse "author-1")
+  let fixer1 ← expectOk "reg10-fx1" (ActorId.parse "fixer-1")
+  let rat ← expectOk "reg10-rat" (NonVacuousRationale.parse "Accepting bounded legacy defect for rolling metrics test")
+  let entry1 ← expectOk "reg10-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg10-1" "cs-reg10-1" "feat/reg10-reuse" shaB
+      [⟨"chg-reg10-1", "Exercise defect deduplication and rework counters", ["author-1"]⟩])
+  let (s1, log1) ← enterToReviewRecorded "reg10-1" (init entry1.ownership) [] entry1 pol 1000
+  let f1 ← expectOk "reg10-f1" <|
+    decodeGateFinding entry1.repo (mkConfirmedFindingRaw "f-reg10-1" "run-reg10-1" ["chg-reg10-1"]
+      (some "unvalidated-boundary-input") "src/metrics.lean" "met-1" false)
+  let rep1 ← expectOk "reg10-rep1" (ReviewStepReport.construct pol headB ["src/metrics.lean"] ["src/metrics.lean"] [f1])
+  let (s2, log2, _) ← stepRecorded "reg10-rev1" s1 log1 1010 (.reviewStepReported entry1.runId rep1)
+  let d1 ← match (← getBr "reg10-br2" s2 entry1.runId).defects.head? with | some d => pure d | none => throw "[reg10] missing d1"
+  let aliceH ← expectOk "reg10-aliceH" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1])
+  let pExc : ClosureProposal :=
+    { defectId := d1.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .requestOwnerAcceptedRisk rat
+      certifier := .owner aliceH }
+  let (s3, log3, _) ← stepRecorded "reg10-exc" s2 log2 1020 (.submitClosureProposals entry1.runId (NonEmptyList.singleton pExc))
+  let (s4, log4, _) ← stepRecorded "reg10-reobs" s3 log3 1030 (.reviewStepReported entry1.runId rep1)
+  let rAfterReobs := projectRollingFVMetrics s4 log4 2000
+  assertTrue "reg10-dedup-confirmed-defect"
+    (rAfterReobs.lifetime.totalConfirmedDefectsObserved == 1 &&
+     rAfterReobs.window7d.confirmedDefectsObserved == 1)
+  let (s5, log5, _) ← stepRecorded "reg10-doc" s4 log4 1040 (.cleanStepCompleted entry1.runId .document headB)
+  let incRep : VerifyStepReport :=
+    { headSha := headB, verdict := .inconclusive "need manual fix", findings := [], unexpectedTestsDetected := false }
+  let (s6, log6, _) ← stepRecorded "reg10-inc" s5 log5 1050 (.verifyStepReported entry1.runId incRep)
+  let (s7, log7, _) ← stepRecorded "reg10-noop-ext" s6 log6 1060
+    (.ownerDecided (some entry1.runId) (.resumeAfterExternalFix aliceH headB .clean fixer1 [] none))
+  let rAfterNoopExt := projectRollingFVMetrics s7 log7 2000
+  assertTrue "reg10-noop-ext-zero-rework"
+    (rAfterNoopExt.lifetime.totalFixReworkRounds == 0 && rAfterNoopExt.window7d.fixReworkRounds == 0)
+  let kRebNoop ← getPendingKey "reg10-kreb-noop" s7 entry1.runId
+  let (s8, log8, _) ← stepRecorded "reg10-reb-noop" s7 log7 1070
+    (.effectCompleted kRebNoop (.rebaseCompleted headB .clean true true []))
+  let (s9, log9, _) ← stepRecorded "reg10-reobs2" s8 log8 1080 (.reviewStepReported entry1.runId rep1)
+  let (s10, log10, _) ← stepRecorded "reg10-doc2" s9 log9 1090 (.cleanStepCompleted entry1.runId .document headB)
+  let (s11, log11, _) ← stepRecorded "reg10-inc2" s10 log10 1100 (.verifyStepReported entry1.runId incRep)
+  let (s12, log12, _) ← stepRecorded "reg10-dir-rep" s11 log11 1110
+    (.ownerDecided (some entry1.runId) (.directRepair aliceH .verify fixer1 none))
+  let kRep1 ← getPendingKey "reg10-krep1" s12 entry1.runId
+  let (s13, log13, _) ← stepRecorded "reg10-noop-rec" s12 log12 1120
+    (.reconcilePendingEffect kRep1 (.repairCommitObserved headB .clean (some fixer1) []))
+  let rAfterNoopRec := projectRollingFVMetrics s13 log13 2000
+  assertTrue "reg10-noop-reconcile-zero-rework"
+    (rAfterNoopRec.lifetime.totalFixReworkRounds == 0 && rAfterNoopRec.window7d.fixReworkRounds == 0)
+  let (s14, log14, _) ← stepRecorded "reg10-dirty-land" s13 log13 1130
+    (.effectCompleted kRep1 (.repairCommitLanded headC .dirtyUncommitted fixer1 ["src/metrics.lean"]))
+  let rAfterDirty := projectRollingFVMetrics s14 log14 2000
+  assertTrue "reg10-dirty-repair-zero-rework"
+    (rAfterDirty.lifetime.totalFixReworkRounds == 0 && rAfterDirty.window7d.fixReworkRounds == 0)
+  let (s15, log15, _) ← stepRecorded "reg10-adv-ext" s14 log14 1140
+    (.ownerDecided (some entry1.runId) (.resumeAfterExternalFix aliceH headD .clean fixer1 ["src/metrics.lean"] none))
+  let rAfterAdvExt := projectRollingFVMetrics s15 log15 2000
+  assertTrue "reg10-adv-ext-one-rework"
+    (rAfterAdvExt.lifetime.totalFixReworkRounds == 1 && rAfterAdvExt.window7d.fixReworkRounds == 1)
+  let kReb3 ← getPendingKey "reg10-kreb3" s15 entry1.runId
+  let (s16, log16, _) ← stepRecorded "reg10-reb3" s15 log15 1150
+    (.effectCompleted kReb3 (.rebaseCompleted headD .clean true true []))
+  let (s17, log17, _) ← stepRecorded "reg10-rev3" s16 log16 1160 (.reviewStepReported entry1.runId
+    (← expectOk "reg10-rep3" (ReviewStepReport.construct pol headD ["src/metrics.lean"] ["src/metrics.lean"] [])))
+  let (s18, log18, _) ← stepRecorded "reg10-doc3" s17 log17 1170 (.cleanStepCompleted entry1.runId .document headD)
+  let incRepD : VerifyStepReport :=
+    { headSha := headD, verdict := .inconclusive "need second direct fix", findings := [], unexpectedTestsDetected := false }
+  let (s19, log19, _) ← stepRecorded "reg10-inc3" s18 log18 1180 (.verifyStepReported entry1.runId incRepD)
+  let (s20, log20, _) ← stepRecorded "reg10-dir-rep2" s19 log19 1190
+    (.ownerDecided (some entry1.runId) (.directRepair aliceH .verify fixer1 none))
+  let kRep2 ← getPendingKey "reg10-krep2" s20 entry1.runId
+  let (s21, log21, _) ← stepRecorded "reg10-adv-rec" s20 log20 1200
+    (.reconcilePendingEffect kRep2 (.repairCommitObserved headE .clean (some fixer1) ["src/metrics.lean"]))
+  let rAfterAdvRec := projectRollingFVMetrics s21 log21 2000
+  assertTrue "reg10-adv-rec-two-rework"
+    (rAfterAdvRec.lifetime.totalFixReworkRounds == 2 && rAfterAdvRec.window7d.fixReworkRounds == 2)
+  let kReb4 ← getPendingKey "reg10-kreb4" s21 entry1.runId
+  let (s22, log22, _) ← stepRecorded "reg10-reb4" s21 log21 1210
+    (.effectCompleted kReb4 (.rebaseCompleted headE .clean true true []))
+  let (s23, log23) ← completeCleanSweepRecorded "reg10-cl4" s22 log22 pol entry1.runId headE 1220
+  let (s24, log24) ← publishNoCiRecorded "reg10-pub1" s23 log23 entry1.runId headE "pr#reg10-1" 1230
+  let entry2 ← expectOk "reg11-e2" <|
+    decodeGateEntryRequest (mkEntryRaw "run-reg10-2" "cs-reg10-2" "feat/reg10-reuse" shaE
+      [⟨"chg-reg10-2", "Second run reusing same branch name preserves lifetime rework", ["author-1"]⟩])
+  let (s25, log25, _) ← stepRecorded "reg11-reuse-enter" s24 log24 1300 (.enterChangeSet entry2)
+  let rAfterReuse := projectRollingFVMetrics s25 log25 2000
+  assertTrue "reg11-lifetime-rework-preserved-on-reuse"
+    (rAfterReuse.lifetime.totalFixReworkRounds == 2 &&
+     rAfterReuse.window7d.fixReworkRounds == 2 &&
+     rAfterReuse.lifetime.totalConfirmedDefectsObserved == 1 &&
+     rAfterReuse.window7d.confirmedDefectsObserved == 1)
+  let replayed ← expectOk "reg11-replay-full" (replayFull entry1.ownership log25)
+  assertTrue "reg11-replay-eq" (replayed == s25)
+  let _ ← expectOk "reg11-snap-valid" (validatePersistedSnapshot entry1.ownership (takeSnapshot s25))
+
 def runAllChecks : Except String Unit := do
   checkCleanPassAndProjections
   check408SiblingVsDistinctExpiry
@@ -708,11 +1264,17 @@ def runAllChecks : Except String Unit := do
   checkCase80AcceptedRiskStandsOnChronicChurn
   checkCase108InteractionDefectSplitOnEjection
   checkReplayEquivalenceAndUpstreamVerify
+  checkReg1ShippedExceptionStagedSystemic
+  checkReg2Pass1FactualProtectedPath
+  checkReg3And4ParityAndPostRecurrenceElim
+  checkReg5Case108SplitDeferralAndException
+  checkReg6To9VerifyGuardWorktreeCustodyStranded
+  checkReg10And11FVMetricsWindowAndLifetime
 
 public def main : IO UInt32 := do
   match runAllChecks with
   | .ok () =>
-    IO.println "vandv-core-smoke: all 8 end-to-end kernel, replay, and projection suites passed"
+    IO.println "vandv-core-smoke: all 14 end-to-end kernel, replay, projection, and regression suites passed"
     return 0
   | .error msg =>
     IO.eprintln s!"vandv-core-smoke FAILED: {msg}"

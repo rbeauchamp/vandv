@@ -2604,6 +2604,19 @@ def validatePendingEffectCompatibility
     .error (.invalidSnapshotState
       s!"pendingEffect tag/command/target mismatch in snapshot ({tag.wireName})")
 
+def validateSnapshotCustody (custody : Option WorktreeCustodyState) :
+    Except RehydrationError Unit :=
+  match custody with
+  | none | some (.userOwned _) | some (.custodyReturned _ _) => .ok ()
+  | some (.pipelineOwned wtId _ _ _)
+  | some (.pushInProgress wtId _ _ _)
+  | some (.strandedRecoverable wtId _ _ _) =>
+    let trimmed := trimStr wtId
+    if trimmed.isEmpty || hasForbiddenControl wtId false then
+      .error (.invalidSnapshotState "custody worktreeId must be non-empty without control characters in snapshot")
+    else
+      .ok ()
+
 def validateSnapshotBranchRun (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState) :
     Except RehydrationError Unit :=
   if br.changes.isEmpty then
@@ -2696,7 +2709,9 @@ def validateSnapshotBranchRun (snap : Snapshot) (ledger : RepoLedger) (br : Bran
                     .error (.invalidSnapshotState
                       "passedWithOverride inconsistent with active defects/CI override in snapshot")
                   else
-                    validateSnapshotPhaseConsistency ledger br expectedOverride
+                    match validateSnapshotCustody br.custody with
+                    | .error err => .error err
+                    | .ok () => validateSnapshotPhaseConsistency ledger br expectedOverride
 
 def validateSnapshotGateEscape (ledger : RepoLedger) (esc : GateEscape) :
     Except RehydrationError Unit :=

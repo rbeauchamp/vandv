@@ -94,12 +94,13 @@ def pruneConflictingSiblingElimStaged
   runs.map fun sib =>
     if !sib.phase.isTerminal && sib.runId != curRunId && !sib.stagedClosures.isEmpty then
       let kept := sib.stagedClosures.filter fun p =>
-        match p.systemicAction with
-        | .proposeEliminatedUpstream _ _ =>
+        let forElim := proposalIsElimination p
+        if proposalIsSourceWide p then
           match sib.defects.find? (fun d => d.defectId == p.defectId) with
-          | some d => !(d.source == src && fAuthors.any (authorityConflictsWithAuthor p.certifierRecord true))
+          | some d => !(d.source == src && fAuthors.any (authorityConflictsWithAuthor p.certifierRecord forElim))
           | none => false
-        | _ => true
+        else
+          true
       if kept.length == sib.stagedClosures.length then sib
       else { sib with stagedClosures := kept }
     else sib
@@ -132,27 +133,89 @@ structure IngestAcc where
   openIds : List DefectId
   deriving DecidableEq
 
+def isStagedSystemicExcused
+    (defects : List ChangeDefect)
+    (sm : SM1Record)
+    (staged : List PersistedClosureProposal)
+    (existing : ChangeDefect)
+    (f : ConfirmedDefectFinding) : Bool :=
+  let standingValid : Bool :=
+    !sm.isChronicChurnActive &&
+    match sm.state with
+    | .ownerAcceptedRisk _ _ => true
+    | .eliminatedUpstream _ _ _ =>
+      !existing.repairIntroduced && sm1CoversOccurrence sm f.attributedChanges
+    | .deferredActive _ _ originOcc =>
+      !existing.repairIntroduced && occurrenceCoveredBy originOcc f.attributedChanges && !sm.hasRecurred
+    | _ => false
+  let propValid (p : PersistedClosureProposal) : Bool :=
+    let isExplicitOwner :=
+      p.certifierRecord.wasOwnerAuthority && p.certifierRecord.origin == .explicitInteractive
+    match p.systemicAction with
+    | .proposeDeferredWithinBounds _ =>
+      !existing.repairIntroduced && !sm.isChronicChurnActive && !sm.hasRecurred &&
+      match sm.state with
+      | .defectDetected =>
+        sm.seenOccurrences.tail.isEmpty && occurrenceCoveredBy sm.seenOccurrences.head f.attributedChanges
+      | .deferredActive _ _ originOcc =>
+        occurrenceCoveredBy originOcc f.attributedChanges
+      | _ => false
+    | .proposeEliminatedUpstream _ landedSha =>
+      match sm.state with
+      | .ownerAcceptedRisk _ _ => false
+      | .eliminatedUpstream _ _ existingSha =>
+        (!existing.repairIntroduced && !sm.isChronicChurnActive && sm1CoversOccurrence sm f.attributedChanges) ||
+        (existingSha == landedSha && isExplicitOwner)
+      | _ =>
+        (!sm.requiresOwnerResolution || isExplicitOwner) &&
+        (!sm.isChronicChurnActive || (isExplicitOwner && p.churnAck.isSome))
+    | .requestOwnerAcceptedRisk _ =>
+      isExplicitOwner &&
+      match sm.state with
+      | .eliminatedUpstream _ _ _ => false
+      | _ => true
+    | .keepStanding => false
+  match staged.find? (fun p => p.defectId == existing.defectId) with
+  | some p =>
+    match p.systemicAction with
+    | .keepStanding =>
+      standingValid ||
+      staged.any fun q =>
+        q.defectId != existing.defectId &&
+        (defects.any fun d2 => d2.defectId == q.defectId && d2.source == existing.source) &&
+        (match q.systemicAction with
+         | .requestOwnerAcceptedRisk _ => propValid q
+         | _ => !existing.repairIntroduced && propValid q)
+    | _ => propValid p
+  | none =>
+    existing.systemicClosure.isSome && standingValid
+
 def isDefectExcusedByShippedException
     (repo : RepoId)
+    (defects : List ChangeDefect)
     (sm1s : List SM1Record)
     (staged : List PersistedClosureProposal)
     (existing : ChangeDefect)
     (f : ConfirmedDefectFinding) : Bool :=
   let hasStagedFix : Bool :=
     staged.any fun p => p.defectId == existing.defectId && p.instanceAction == .fixedBeforeLanding
-  !hasStagedFix &&
-  match existing.instanceClosure, existing.systemicClosure, findSM1? sm1s existing.source with
-  | some (.scopedShippedException r _ _ covered), some _, some sm =>
-    r == repo &&
-    covered == f.attributedChanges &&
-    !sm.isChronicChurnActive &&
-    (match sm.state with
-     | .ownerAcceptedRisk _ _ => true
-     | .eliminatedUpstream _ _ _ => !existing.repairIntroduced
-     | .deferredActive _ _ originOcc =>
-       !existing.repairIntroduced && originOcc == f.attributedChanges && !sm.hasRecurred
-     | _ => false)
-  | _, _, _ => false
+  let instExcused : Bool :=
+    (match existing.instanceClosure with
+     | some ic@(.scopedShippedException r _ _ _) =>
+       r == repo && ic.coversOccurrence f.attributedChanges
+     | _ => false) ||
+    staged.any fun p =>
+      p.defectId == existing.defectId &&
+      p.certifierRecord.repo == repo &&
+      p.certifierRecord.wasOwnerAuthority &&
+      p.certifierRecord.origin == .explicitInteractive &&
+      match p.instanceAction with
+      | .requestScopedShippedException _ => true
+      | .fixedBeforeLanding => false
+  !hasStagedFix && instExcused &&
+  match findSM1? sm1s existing.source with
+  | some sm => isStagedSystemicExcused defects sm staged existing f
+  | none => false
 
 def checkSM1CoordAuthorConflict
     (sm1s : List SM1Record)
@@ -206,7 +269,7 @@ def ingestSingleConfirmedDefect
           let sibRuns' := pruneConflictingSiblingElimStaged acc.sibRuns br.runId f.source fAuthors
           match acc.defects.find? (fun d => defectMatchesFinding d f) with
           | some existing =>
-            if !isDefectExcusedByShippedException ledger.repo acc.sm1s acc.staged existing f then
+            if !isDefectExcusedByShippedException ledger.repo acc.defects acc.sm1s acc.staged existing f then
               let staged' :=
                 (pruneStagedForSource acc.defects acc.staged existing.source).filter fun p =>
                   p.defectId != existing.defectId
@@ -330,8 +393,8 @@ structure ProposalEvalOutcome where
 
 def matchingShippedException? (repo : RepoId) (d : ChangeDefect) : Option InstanceClosure :=
   match d.instanceClosure with
-  | some ic@(.scopedShippedException r _ _ covered) =>
-    if r == repo && covered == d.attributedChanges then some ic else none
+  | some ic@(.scopedShippedException r _ _ _) =>
+    if r == repo && ic.coversOccurrence d.attributedChanges then some ic else none
   | _ => none
 
 def stagedProposalNeedsFullRecheck
@@ -430,6 +493,13 @@ def evalKeepStandingSystemic
       { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := none,
         parkReasons := [.ownerAcceptedRiskApproval d.source], unverifiedCommit? := none }
   | .eliminatedUpstream forms cert sha =>
+    let committedWasElim : Bool :=
+      match findSM1? ledger.sm1 d.source with
+      | some comm =>
+        match comm.state with
+        | .eliminatedUpstream _ _ _ => true
+        | _ => false
+      | none => false
     match validatePersistedAuthorityRecord ledger.ownership cert false elimAuthors true with
     | .error _ =>
       let smFalsified := { sm with state := .eliminationFalsified forms d.attributedChanges }
@@ -438,26 +508,28 @@ def evalKeepStandingSystemic
           [.eliminationFalsified d.source, .chronicChurn d.source]
         else
           [.eliminationFalsified d.source]
-      { sm1s := upsertSM1 sm1s smFalsified, expirySm1s := upsertSM1 expirySm1s smFalsified,
+      let nextExpiry := if committedWasElim then upsertSM1 expirySm1s smFalsified else expirySm1s
+      { sm1s := upsertSM1 sm1s smFalsified, expirySm1s := nextExpiry,
         sysClosure? := none, parkReasons := prs, unverifiedCommit? := none }
     | .ok () =>
-      if !d.repairIntroduced && !sm.isChronicChurnActive && sm.seenOccurrences.contains d.attributedChanges && !sm.hasRecurred then
+      if !d.repairIntroduced && !sm.isChronicChurnActive && sm1CoversOccurrence sm d.attributedChanges then
         { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := some (.eliminatedUpstream d.source forms cert sha),
           parkReasons := [], unverifiedCommit? := none }
-      else if d.repairIntroduced || !sm.seenOccurrences.contains d.attributedChanges || sm.hasRecurred then
+      else if d.repairIntroduced || !sm1CoversOccurrence sm d.attributedChanges then
         let smFalsified := { sm with state := .eliminationFalsified forms d.attributedChanges }
         let prs :=
           if smFalsified.isChronicChurnActive then
             [.eliminationFalsified d.source, .chronicChurn d.source]
           else
             [.eliminationFalsified d.source]
-        { sm1s := upsertSM1 sm1s smFalsified, expirySm1s := upsertSM1 expirySm1s smFalsified,
+        let nextExpiry := if committedWasElim then upsertSM1 expirySm1s smFalsified else expirySm1s
+        { sm1s := upsertSM1 sm1s smFalsified, expirySm1s := nextExpiry,
           sysClosure? := none, parkReasons := prs, unverifiedCommit? := none }
       else
         { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := none,
           parkReasons := [.chronicChurn d.source], unverifiedCommit? := none }
   | .deferredActive bounds cert originOcc =>
-    if !d.repairIntroduced && d.attributedChanges == originOcc && !sm.hasRecurred && !sm.isChronicChurnActive then
+    if !d.repairIntroduced && occurrenceCoveredBy originOcc d.attributedChanges && !sm.hasRecurred && !sm.isChronicChurnActive then
       match validatePersistedAuthorityRecord ledger.ownership cert false authors false with
       | .ok () =>
         { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := some (.deferredWithinBounds d.source bounds cert),
@@ -466,12 +538,20 @@ def evalKeepStandingSystemic
         { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := none,
           parkReasons := [.recurrenceOwnerResolution d.source], unverifiedCommit? := none }
     else
+      let committedWasDeferred : Bool :=
+        match findSM1? ledger.sm1 d.source with
+        | some comm =>
+          match comm.state with
+          | .deferredActive _ _ _ => true
+          | _ => false
+        | none => false
       let trig : DeferralExpiryTrigger :=
         if d.repairIntroduced then .repairIntroducedDefect d.attributedChanges
         else if sm.isChronicChurnActive then .chronicChurnBreach sm.unacknowledgedChurn sm.churnThreshold
         else .recurrenceOnDistinctChange d.attributedChanges
       let smExpired := { sm with state := .deferredExpired bounds trig }
-      { sm1s := upsertSM1 sm1s smExpired, expirySm1s := upsertSM1 expirySm1s smExpired,
+      let nextExpiry := if committedWasDeferred then upsertSM1 expirySm1s smExpired else expirySm1s
+      { sm1s := upsertSM1 sm1s smExpired, expirySm1s := nextExpiry,
         sysClosure? := none, parkReasons := [.deferredExpired d.source], unverifiedCommit? := none }
   | .deferredExpired _ _ =>
     { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := none,
@@ -628,16 +708,8 @@ def evaluateSingleProposal
   | some d =>
     let authors := activeAuthorsForOccurrence ledger br d.attributedChanges
     let elimAuthors := activeAuthorsForSourceAcrossRuns allBranchRuns ledger br defects d.source
-    let forElim :=
-      match prop.systemicAction with
-      | .proposeEliminatedUpstream _ _ => true
-      | _ => false
-    let sourceWide :=
-      forElim ||
-      prop.churnAck.isSome ||
-      (match prop.systemicAction with
-        | .requestOwnerAcceptedRisk _ => true
-        | _ => false)
+    let forElim := proposalIsElimination prop
+    let sourceWide := proposalIsSourceWide prop
     let baseCertAuthors := if sourceWide then (elimAuthors ++ authors).eraseDups else authors
     let certAuthors :=
       match prop.fixerActor with

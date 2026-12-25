@@ -143,14 +143,17 @@ def reconcilePushObserved
       if witness.expectedRemoteHead.isNone then
         .ok (retryOrParkPendingEffect s br key pending target nowMs)
       else
-        let reason := ParkingReason.pushSafetyBlocked "remote ref externally deleted; CAS refused push retry"
-        .ok (finalizeTransition s s.ledger
-          { br with
-            settledEffects := br.settledEffects ++ [key]
-            reconcileAttempts := 0
-            custody := some (.strandedRecoverable proposedHead witness.archiveRef .diverged)
-            phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumePublish proposedHead)
-            stepStartedAtMs := nowMs } nowMs [])
+        match requireActiveWorktreeId br with
+        | .error err => .error err
+        | .ok wtId =>
+          let reason := ParkingReason.pushSafetyBlocked "remote ref externally deleted; CAS refused push retry"
+          .ok (finalizeTransition s s.ledger
+            { br with
+              settledEffects := br.settledEffects ++ [key]
+              reconcileAttempts := 0
+              custody := some (.strandedRecoverable wtId proposedHead witness.archiveRef .diverged)
+              phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumePublish proposedHead)
+              stepStartedAtMs := nowMs } nowMs [])
     | _ => .error (.incompatibleEffectOutcome "non-push command under afterPush target")
 
 def handleReconcilePendingEffect
@@ -175,18 +178,21 @@ def handleReconcilePendingEffect
           | .afterPolicyLoad, .policyObserved pol =>
             applyEffectCompleted s nowMs key (.policyLoaded pol)
           | .afterWorktreePrepare, .worktreeObserved wtId headSha cleanliness =>
-            if headSha != br.submittedHead then
-              let reason := ParkingReason.pushSafetyBlocked
-                s!"observed worktree head {headSha.value} does not match submittedHead {br.submittedHead.value}"
-              .ok (finalizeTransition s s.ledger
-                { br with
-                  settledEffects := br.settledEffects ++ [key]
-                  reconcileAttempts := 0
-                  custody := some (.pipelineOwned wtId br.submittedHead headSha cleanliness)
-                  phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeWorktreePrepare br.submittedHead)
-                  stepStartedAtMs := nowMs } nowMs [])
-            else
-              applyEffectCompleted s nowMs key (.worktreePrepared wtId headSha cleanliness)
+            match validateWorktreeId wtId with
+            | .error err => .error err
+            | .ok cleanWtId =>
+              if headSha != br.submittedHead then
+                let reason := ParkingReason.pushSafetyBlocked
+                  s!"observed worktree head {headSha.value} does not match submittedHead {br.submittedHead.value}"
+                .ok (finalizeTransition s s.ledger
+                  { br with
+                    settledEffects := br.settledEffects ++ [key]
+                    reconcileAttempts := 0
+                    custody := some (.pipelineOwned cleanWtId br.submittedHead headSha cleanliness)
+                    phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeWorktreePrepare br.submittedHead)
+                    stepStartedAtMs := nowMs } nowMs [])
+              else
+                applyEffectCompleted s nowMs key (.worktreePrepared cleanWtId headSha cleanliness)
           | .afterWorktreePrepare, .worktreeMissing =>
             .ok (retryOrParkPendingEffect s br key pending target nowMs)
           | .afterRebase baseHead pendingRecheck, .rebaseObserved observedHead cleanliness targetBaseAnc custodyPres modifiedPaths =>
@@ -318,11 +324,14 @@ def handleResumeInterruptedStep
         match br.policy with
         | none => .error .policyNotLoaded
         | some pol =>
-          match resolveStepNeutralization pol .readOnlyRca (activeWorktreeId br) with
+          match requireActiveWorktreeId br with
           | .error err => .error err
-          | .ok neut =>
-            let cmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyRca, neut, sweptHead, changeIntentsOf br, false⟩
-            .ok (finalizeTransition s s.ledger { br with stepResumeAttempts := br.stepResumeAttempts + 1 } nowMs [cmd])
+          | .ok wtId =>
+            match resolveStepNeutralization pol .readOnlyRca wtId with
+            | .error err => .error err
+            | .ok neut =>
+              let cmd := EffectCommand.invokeNeutralizedAgent ⟨br.runId, .readOnlyRca, neut, sweptHead, changeIntentsOf br, false⟩
+              .ok (finalizeTransition s s.ledger { br with stepResumeAttempts := br.stepResumeAttempts + 1 } nowMs [cmd])
     | .awaitingCI headSha prRef =>
       if cleanliness != .clean || observedHead != headSha then
         let reason := ParkingReason.pushSafetyBlocked
@@ -362,6 +371,13 @@ def mergeEntryChanges
       | .ok (ledFinal, restMerged) =>
         .ok (ledFinal, { c with authorsAndFixers := mergedAuthors } :: restMerged)
 
+def narrowInstanceClosure (ic? : Option InstanceClosure) (newOcc : OccurrenceKey) :
+    Option InstanceClosure :=
+  match ic? with
+  | some (.scopedShippedException r approvedBy rat _) =>
+    some (.scopedShippedException r approvedBy rat newOcc)
+  | other => other
+
 def splitTransferEjectedDefects
     (s : KernelState)
     (changeIds : List ChangeId)
@@ -378,14 +394,27 @@ def splitTransferEjectedDefects
       let matchedOcc := OccurrenceKey.normalize matchedNel
       match NonEmptyList.ofList? unmatched with
       | none =>
-        let d' := if matchedOcc == d.attributedChanges then d else { d with attributedChanges := matchedOcc }
+        let d' :=
+          if matchedOcc == d.attributedChanges then d
+          else
+            { d with
+              attributedChanges := matchedOcc
+              instanceClosure := narrowInstanceClosure d.instanceClosure matchedOcc }
         splitTransferEjectedDefects s changeIds (transferredAcc ++ [d']) remainingAcc rest
       | some unmatchedNel =>
-        let residual := { d with attributedChanges := OccurrenceKey.normalize unmatchedNel }
+        let residualOcc := OccurrenceKey.normalize unmatchedNel
+        let residual :=
+          { d with
+            attributedChanges := residualOcc
+            instanceClosure := narrowInstanceClosure d.instanceClosure residualOcc }
         match allocateFreshDefectIdFromBase s transferredAcc s!"{d.defectId.value}-split" (transferredAcc.length + 1) with
         | .error err => .error err
         | .ok freshId =>
-          let splitDef := { d with defectId := freshId, attributedChanges := matchedOcc }
+          let splitDef :=
+            { d with
+              defectId := freshId
+              attributedChanges := matchedOcc
+              instanceClosure := narrowInstanceClosure d.instanceClosure matchedOcc }
           splitTransferEjectedDefects s changeIds (transferredAcc ++ [splitDef]) (remainingAcc ++ [residual]) rest
 
 def checkEntryPreconditions (s : KernelState) (req : GateEntryRequest) : Except DomainRejection Unit :=
@@ -493,15 +522,28 @@ def splitEjectedRunDefects
       let matchedOcc := OccurrenceKey.normalize matchedNel
       match NonEmptyList.ofList? unmatched with
       | none =>
-        let dEj := if matchedOcc == d.attributedChanges then d else { d with attributedChanges := matchedOcc }
+        let dEj :=
+          if matchedOcc == d.attributedChanges then d
+          else
+            { d with
+              attributedChanges := matchedOcc
+              instanceClosure := narrowInstanceClosure d.instanceClosure matchedOcc }
         splitEjectedRunDefects s remainingIds keptAcc (ejectedAcc ++ [dEj]) rest
       | some unmatchedNel =>
         let keptOcc := OccurrenceKey.normalize unmatchedNel
-        let kept' := keptAcc ++ [{ d with attributedChanges := keptOcc }]
+        let keptDef :=
+          { d with
+            attributedChanges := keptOcc
+            instanceClosure := narrowInstanceClosure d.instanceClosure keptOcc }
+        let kept' := keptAcc ++ [keptDef]
         match allocateFreshDefectIdFromBase s (kept' ++ ejectedAcc) s!"{d.defectId.value}-split" (ejectedAcc.length + 1) with
         | .error err => .error err
         | .ok freshId =>
-          let splitDef := { d with defectId := freshId, attributedChanges := matchedOcc }
+          let splitDef :=
+            { d with
+              defectId := freshId
+              attributedChanges := matchedOcc
+              instanceClosure := narrowInstanceClosure d.instanceClosure matchedOcc }
           splitEjectedRunDefects s remainingIds kept' (ejectedAcc ++ [splitDef]) rest
 
 def handleEjectChange

@@ -803,6 +803,7 @@ theorem validatePersistedSnapshot_rejects_cross_branch_coordinator_conflict
                 totalPassedChangeSets := 2
                 pass1CleanChangeSets := 0
                 totalConfirmedDefectsObserved := 2
+                totalFixReworkRounds := 0
                 totalRefutedFalsePositives := 0
                 totalNonBlockingObservations := 0
                 falsePositiveRuleTargets := [] }
@@ -1090,6 +1091,7 @@ theorem validatePersistedSnapshot_rejects_cross_branch_watermark_conflict
                 totalPassedChangeSets := 1
                 pass1CleanChangeSets := 0
                 totalConfirmedDefectsObserved := 2
+                totalFixReworkRounds := 0
                 totalRefutedFalsePositives := 0
                 totalNonBlockingObservations := 0
                 falsePositiveRuleTargets := [] }
@@ -1420,6 +1422,7 @@ theorem validateSnapshotBranchRun_rejects_afterVerifyUpstreamCommit_seen_author
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -1734,6 +1737,7 @@ theorem validateSnapshotSM1Record_rejects_coordinator_on_seen_only_record
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -1951,6 +1955,7 @@ theorem validateSnapshotDefect_rejects_scopedShippedException_attrChanges_gaps
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2066,6 +2071,7 @@ theorem validateSnapshot_rejects_deferredExpired_and_gateEscape_missing_authors
         totalPassedChangeSets := 1
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2155,6 +2161,7 @@ theorem validateSnapshotSM1Record_rejects_dup_seen_and_deferredActive_irreversib
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 2
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2264,6 +2271,7 @@ theorem validateSnapshot_rejects_closed_defect_with_defectDetected_sm1
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2358,6 +2366,7 @@ theorem validateSnapshotBranchRun_rejects_awaitingEffect_and_churnAck_invariants
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2543,6 +2552,7 @@ theorem validatePersistedSnapshot_accepts_valid_snapshot
         totalPassedChangeSets := 0
         pass1CleanChangeSets := 0
         totalConfirmedDefectsObserved := 0
+        totalFixReworkRounds := 0
         totalRefutedFalsePositives := 0
         totalNonBlockingObservations := 0
         falsePositiveRuleTargets := [] }
@@ -2578,7 +2588,7 @@ theorem validatePersistedSnapshot_accepts_valid_snapshot
       ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
       validatePendingEffectCommand, cmd1, validatePendingEffectCompatibility,
       List.isEmpty_nil, hasBranchRunOverride, hasActiveShippedException, List.any_nil,
-      Option.isSome_none, Bool.or_false, validateSnapshotPhaseConsistency,
+      Option.isSome_none, Bool.or_false, validateSnapshotCustody, validateSnapshotPhaseConsistency,
       requiresClosedDefectsForPhase]
     rfl
   unfold validatePersistedSnapshot
@@ -2586,6 +2596,17 @@ theorem validatePersistedSnapshot_accepts_valid_snapshot
     List.map_cons, List.map_nil, brState, hSingleStr, hSingleRun, List.filter_cons,
     SM2Phase.isTerminal, Bool.not_false, List.filter_nil, List.flatMap_cons, List.flatMap_nil,
     List.append_nil, hSingleCh, hNilSrc, allExcept, hNilDef, hBrOk]
+
+theorem validateSnapshotCustody_rejects_empty_or_control_worktreeId
+    (h1 h2 : CommitSha) :
+    validateSnapshotCustody (some (.pipelineOwned "" h1 h2 .clean)) =
+      .error (.invalidSnapshotState "custody worktreeId must be non-empty without control characters in snapshot") ∧
+    validateSnapshotCustody (some (.pushInProgress "   " h1 pendingArchiveRef false)) =
+      .error (.invalidSnapshotState "custody worktreeId must be non-empty without control characters in snapshot") ∧
+    validateSnapshotCustody (some (.strandedRecoverable "wt\n1" h1 pendingArchiveRef .diverged)) =
+      .error (.invalidSnapshotState "custody worktreeId must be non-empty without control characters in snapshot") ∧
+    validateSnapshotCustody (some (.strandedRecoverable "wt-real-42" h1 pendingArchiveRef .diverged)) = .ok () :=
+  ⟨rfl, rfl, rfl, rfl⟩
 
 end
 

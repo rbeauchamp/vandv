@@ -578,6 +578,7 @@ structure RepoLedger where
   totalPassedChangeSets : Nat
   pass1CleanChangeSets : Nat
   totalConfirmedDefectsObserved : Nat
+  totalFixReworkRounds : Nat
   totalRefutedFalsePositives : Nat
   totalNonBlockingObservations : Nat
   falsePositiveRuleTargets : List (Option RepoId × Nat)
