@@ -22,9 +22,9 @@ Every pull request must uphold all seven invariants:
 
 1. **Pure Lean 4 core / logic-free shell (`leanprover/lean4:v4.37.1`):** Production targets (`VandVCore`, `VandVShell`, `VandVCLI`, `vandv`) depend strictly on `Init` and `Std` and never import `Lean` or `Lake` (`<= 10 MiB` binary, `< 20 ms` warm start). `VandVAudit` (`vandv-audit`) is dev-only.
 2. **Proved core vs. tested shell:** Pure decision logic in `VandVCore/` is verified exclusively by machine-checked Lean 4 theorems — never substitute unit, scenario, or property tests as correctness evidence inside `VandVCore/`. Cover `VandVShell/` and planned `csrc/` with real OS, FFI, SQLite WAL, Git, and end-to-end integration tests outside `VandVCore/`.
-3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`, `panic`, or `dbgTrace` in `VandVCore`.
+3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`, `panic`, or `dbgTrace` in `VandVCore`, `{VandVCore, Init, Std}` root imports in `VandVCore`, and `{VandVCore, VandVShell, VandVCLI, Init, Std}` root imports across production shell/CLI targets.
 4. **Zero Lean comments (`rbeauchamp/lean-no-comments` `v0.7.1`):** `make check-comments` must report `0 comment(s), 0 line(s)` across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in tracked `.lean` files against `comment-ratchet.json` (`[]`). Place prose documentation in Markdown files.
-5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files '*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) with no root `plugin.json` (portable agent skill integration will live in planned `skills/vandv/SKILL.md`).
+5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) with no root `plugin.json` (portable agent skill integration will live in planned `skills/vandv/SKILL.md`).
 6. **Formal specifications (planned M2):** Keep isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, zero runtime dependency weight in `vandv`) and `spec/` TLA+/TLC shell-protocol checks (`bash spec/check.sh`) synchronized with contract and shell changes once landed.
 7. **Supply-chain, Git, and public-OSS hygiene:** GPG/SSH-signed commits, Conventional Commit PR titles (`type(scope)!: summary`), zero AI co-author trailers, zero hardcoded local home directory paths or private/org identifiers, single-line GitHub prose paragraphs and list items, all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md), 40-hex SHA-pinned GitHub Actions with `persist-credentials: false` and explicit minimal `permissions:`, and immutable signed-tag or SHA-256-pinned dependencies.
 
@@ -41,13 +41,14 @@ Individual targets provided by the `Makefile`:
 ```sh
 make build           # lake build --wfail
 make lint            # env -u REGULA_FULL lake lint
-make audit           # build and run vandv-audit --self-test and vandv-audit
-make smoke           # vandv --version, --help, capabilities --json
+make audit           # build all production targets + vandv-audit and run --self-test and full audit
+make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB binary size check
 make check-comments  # SHA-256-verified no-comments check and 0-comment inventory
-make check-hygiene   # shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
+make check-spec      # run isolated specification/ and spec/check.sh checks when present (planned M2)
+make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
 
-Once `specification/` and `spec/check.sh` land in M2, also run those specification checks as part of `make check`.
+`make check` already runs `make check-spec` automatically and will execute those specification checks once `specification/` and `spec/check.sh` land in M2.
 
 ## Pull Requests, Peer Review, and Dependency Hygiene
 
