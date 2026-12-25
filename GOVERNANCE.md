@@ -1,0 +1,35 @@
+# Governance
+
+## Plain-English Overview
+
+`vandv` holds software changes to real verification and validation guarantees, and its own governance follows the same discipline: fixes, proofs, specifications, documentation, and dependency updates move through automated peer review and deterministic checks without unnecessary ceremony. Work pauses for human owners strictly on an irreversible leak, launch, or loss door, a weakening of verification, proof, or security guarantees, or a peer-review deadlock — never bypassed administratively or backed by fabricated quotes.
+
+## Roles and Shared Peer Review
+
+- **Code Owners:** [@rbeauchamp](https://github.com/rbeauchamp) (owner) and [@richardzip](https://github.com/richardzip) via [`.github/CODEOWNERS`](.github/CODEOWNERS) (`* @rbeauchamp @richardzip`).
+- **Automated Peer Review and Auto-Merge:** Pull requests converge via `@rbeauchamp` <-> `@richardzip` agent-to-agent peer review and `gh pr merge --auto --squash` under the `1`-approval `main` ruleset (verified GPG/SSH-signed commits, linear squash-only history, no force-pushes or deletions, resolved review threads, stale-review dismissal, required CI checks, zero bypass). Direct pushes to `main` and `--admin` bypasses are forbidden.
+- **No unnecessary gates:** No file path carries a human-approval lock, and no pre-PR GitHub Issue is required before code, proof, specification, or documentation changes.
+- **Pre-launch vs. public security checks:** While `rbeauchamp/vandv` is `PRIVATE` prior to its Owner-approved `v0.1.0` launch, required CI enforces cross-platform Lean/Regula/`vandv-audit`/zero-comment verification, workflow scanning (`actionlint` and `zizmor`), and secret/hygiene scanning. GitHub CodeQL default setup, Secret Scanning, Push Protection, and Private Vulnerability Reporting activate immediately upon the `PRIVATE -> PUBLIC` flip.
+- **Community and Security:** Participate under [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) ([MIT License](LICENSE)); report security or soundness flaws privately per [SECURITY.md](SECURITY.md).
+
+## Human-Owner Escalation Boundaries
+
+Pause approval and escalate to `@rbeauchamp` and `@richardzip` **only** on:
+
+1. **Un-revertible leak, launch, or loss doors:** Exposing secrets, private/org identifiers, or local home paths; destructive repository, branch, tag, or commit-history loss; or irreversible repository-lifecycle doors (`PRIVATE -> PUBLIC` visibility flip and initial public release publication).
+2. **Weakening verification, proof, or security guarantees:** Loosening Lean 4 pure-core proofs (`VandVCore`), zero-unit-test substitution inside `VandVCore/`, `vandv-audit`, `regula`, `lean-no-comments`, planned `specification/` (`lean-intent`) or TLA+/TLC invariants, hostile-repo neutralization, Fork 4 portable Owner-auth and credential-scrubbing protections, supply-chain pinning, branch/tag protections, or required CI checks.
+3. **Peer deadlock (`>= 2` rounds):** A technical or design disagreement unresolved after two or more review rounds. When peer discussion cannot settle it, [@rbeauchamp](https://github.com/rbeauchamp) makes the final call and records the rationale in the pull request or issue.
+
+## Honest Attribution
+
+Never fabricate, backdate, or rewrite human owner confirmations or `by <owner>` / `as owner` quotes. Separate Owner-confirmed decisions explicitly from peer-reviewed and agent-derived engineering refinements below [INTENT.md](INTENT.md) without mandatory confirmation stops.
+
+## Technical Invariants, Dependencies, and Releases
+
+- **Technical invariants:** Preserve `100%` pure Lean 4 `Init`/`Std`-only production binaries (`VandVCore`, `VandVShell`, `VandVCLI`, `vandv` — never `import Lean`), `vandv-audit`, `regula` (`v0.20.1`, `standard-logical`), `lean-no-comments` (`v0.7.1`, `0` comments / `0` lines), zero tracked Python, and standalone multi-harness CLI layout (root [AGENTS.md](AGENTS.md), no root `plugin.json`).
+- **Dependency pinning:** Pin `lean-toolchain`, `regula`, `lean-no-comments`, GitHub Actions, and planned `lean-intent`, `tla2tools.jar`, and `sqlite3.c` to immutable GPG/SSH-signed SemVer tags or verified SHA-256 digests with a PR diff review confirming zero soundness, security, or TCB regressions.
+- **Signed releases:** Releases follow [Semantic Versioning](https://semver.org/) via a peer-reviewed, CI-green version + [CHANGELOG.md](CHANGELOG.md) PR on `main`, followed by a signed annotated `v*` tag protected by the `release-tags` ruleset (automated signed-release publication with `SHA256SUMS.txt` and SLSA provenance is planned in M6). Unreviewed tags are forbidden, and the initial public `v0.1.0` launch requires explicit Owner sign-off alongside the `PRIVATE -> PUBLIC` flip.
+
+## Maintainer Changes
+
+[@rbeauchamp](https://github.com/rbeauchamp) invites new maintainers based on sustained, high-quality contributions aligned with the project's formal verification and security invariants. Any maintainer may step down at any time via a pull request updating this file and [`.github/CODEOWNERS`](.github/CODEOWNERS).
