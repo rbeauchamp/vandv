@@ -219,6 +219,11 @@ def runPureTests : IO Unit := do
 
   requireTrue "admitExitCode timeout err" (admitExitCode (.error (.timedOut 100 "wait")) == 124)
   requireTrue "admitExitCode refused err" (admitExitCode (.error (.invalidArgs "bad")) == 125)
+  requireTrue "admitExitCode commandNotFound" (admitExitCode (.error (.commandNotFound "nope")) == 127)
+  requireTrue "admitExitCode commandNotExecutable" (admitExitCode (.error (.commandNotExecutable "nope")) == 126)
+  requireTrue "extractPathFromEnv finds last PATH"
+    (extractPathFromEnv #["FOO=1", "PATH=/bin", "PATH=/usr/bin:/bin"] == some "/usr/bin:/bin")
+  requireTrue "extractPathFromEnv absent" (extractPathFromEnv #["FOO=1"] == none)
   let procTimeoutRes : AdmitRunResult :=
     { admitted := true
       claimFileName := none

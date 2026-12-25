@@ -32,6 +32,8 @@ inductive AdmitError where
   | invalidArgs (detail : String)
   | invalidPath (detail : String)
   | invalidCommand (detail : String)
+  | commandNotFound (exe : String)
+  | commandNotExecutable (exe : String)
   | physicalRamUnavailable (detail : String)
   | invalidSettings (detail : String)
   | exceedsBudget (requestedBytes budgetBytes physicalRamBytes reserveBytes : Nat)
@@ -502,6 +504,8 @@ structure ActiveWaiter where
   | .invalidArgs detail => s!"admit: {detail}"
   | .invalidPath detail => s!"admit: invalid path: {detail}"
   | .invalidCommand detail => s!"admit: invalid command: {detail}"
+  | .commandNotFound exe => s!"admit: command not found: {exe}"
+  | .commandNotExecutable exe => s!"admit: command not executable: {exe}"
   | .physicalRamUnavailable detail => s!"admit: cannot determine physical RAM: {detail}"
   | .invalidSettings detail => s!"admit: invalid machine settings: {detail}"
   | .exceedsBudget req budget phys reserve =>
@@ -903,6 +907,8 @@ def parseAdmitArgs (args : List String) : Except AdmitError AdmitCliAction := do
 @[expose] def admitExitCode (res : Except AdmitError AdmitRunResult) : UInt32 :=
   match res with
   | .error (.timedOut _ _) => exitCodeTimedOut
+  | .error (.commandNotFound _) => exitCodeNotFound
+  | .error (.commandNotExecutable _) => exitCodeCannotRun
   | .error _ => exitCodeRefused
   | .ok r =>
     if r.proc.timedOut then
@@ -911,6 +917,15 @@ def parseAdmitArgs (args : List String) : Except AdmitError AdmitCliAction := do
       r.proc.exitCode.toUInt32
     else
       exitCodeRefused
+
+@[expose] def extractPathFromEnv (env : Array String) : Option String :=
+  env.foldl
+    (fun acc entry =>
+      if entry.startsWith "PATH=" then
+        some (entry.dropPrefix "PATH=").toString
+      else
+        acc)
+    none
 
 def detectHostPhysicalRamBytes : IO (Except AdmitError Nat) := do
   if System.Platform.isOSX then
@@ -1593,21 +1608,87 @@ def validateCommandSpec (cmd : CommandSpec) : Except AdmitError Unit :=
   else
     .ok ()
 
+def searchExecutableInPath
+    (exe : String)
+    (cwd : String)
+    (sawNonExec : Bool) : List String → IO (Except AdmitError String)
+  | [] =>
+    if sawNonExec then
+      pure (.error (.commandNotExecutable exe))
+    else
+      pure (.error (.commandNotFound exe))
+  | dir :: rest => do
+    let isRelDir := !dir.startsWith "/"
+    let normDir := if dir.isEmpty || dir == "." then "." else stripTrailingSlashes dir
+    let statCand :=
+      if !isRelDir then
+        if normDir == "/" then "/" ++ exe else normDir ++ "/" ++ exe
+      else if cwd.isEmpty then
+        normDir ++ "/" ++ exe
+      else if normDir == "." then
+        stripTrailingSlashes cwd ++ "/" ++ exe
+      else
+        stripTrailingSlashes cwd ++ "/" ++ normDir ++ "/" ++ exe
+    let execCand :=
+      if !isRelDir then
+        statCand
+      else if normDir == "." then
+        "./" ++ exe
+      else
+        normDir ++ "/" ++ exe
+    let realOpt : Option String ←
+      try
+        let rp ← IO.FS.realPath (System.FilePath.mk statCand)
+        pure (some rp.toString)
+      catch _ =>
+        pure none
+    match realOpt with
+    | none => searchExecutableInPath exe cwd sawNonExec rest
+    | some realPath =>
+      match ← Posix.lstatPath realPath with
+      | .ok st =>
+        if st.kind == .file && (st.mode &&& 0o111) != 0 then
+          return .ok execCand
+        else
+          searchExecutableInPath exe cwd true rest
+      | .error _ =>
+        searchExecutableInPath exe cwd sawNonExec rest
+
+def resolveCommandExe (cmd : CommandSpec) : IO (Except AdmitError String) := do
+  match validateCommandSpec cmd with
+  | .error e => return .error e
+  | .ok () =>
+    if cmd.exe.toList.contains '/' then
+      return .ok cmd.exe
+    else
+      let pathValOpt ←
+        if cmd.inheritEnv then
+          IO.getEnv "PATH"
+        else
+          pure (extractPathFromEnv cmd.env)
+      match pathValOpt with
+      | none => return .error (.commandNotFound cmd.exe)
+      | some pathVal =>
+        if pathVal.isEmpty then
+          return .error (.commandNotFound cmd.exe)
+        else
+          searchExecutableInPath cmd.exe cmd.cwd false (pathVal.splitOn ":")
+
 def runWithAdmission
     (cfg : AdmitConfig)
     (req : AdmitRequest)
     (cmd : CommandSpec) : IO (Except AdmitError AdmitRunResult) := do
-  match validateCommandSpec cmd with
+  match ← resolveCommandExe cmd with
   | .error e => return .error e
-  | .ok () =>
+  | .ok resolvedExe =>
     match ← acquireClaim cfg req with
     | .error e => return .error e
     | .ok grant =>
       try
         match ← Posix.runPgid
-            cmd.exe cmd.args cmd.inheritEnv cmd.env cmd.cwd
+            resolvedExe cmd.args cmd.inheritEnv cmd.env cmd.cwd
             cmd.stdoutFd cmd.stderrFd grant.effectiveTimeoutMs.toUInt64 cmd.graceMs with
-        | .error e => return .error (.posixError s!"runPgid {cmd.exe}" e)
+        | .error e => return .error (.posixError s!"runPgid {resolvedExe}" e)
         | .ok proc =>
           return .ok
             { admitted := true
@@ -1626,14 +1707,15 @@ def runHeavyStepWithAdmission
     (timeoutMs : Option Nat := none)
     (owner : String := "")
     (worktree : String := "") : IO (Except AdmitError AdmitRunResult) := do
-  match validateCommandSpec cmd with
+  match ← resolveCommandExe cmd with
   | .error e => return .error e
-  | .ok () =>
+  | .ok resolvedExe =>
+    let resolvedCmd : CommandSpec := { cmd with exe := resolvedExe }
     match matchHeavyStep hints stepName with
     | some spec =>
       match heavyStepRequest spec timeoutMs owner worktree with
       | .error e => return .error e
-      | .ok req => runWithAdmission cfg req cmd
+      | .ok req => runWithAdmission cfg req resolvedCmd
     | none =>
       let effTimeoutMs ←
         match timeoutMs with
@@ -1648,9 +1730,9 @@ def runHeavyStepWithAdmission
           else
             pure cfg.defaultTimeoutMs
       match ← Posix.runPgid
-          cmd.exe cmd.args cmd.inheritEnv cmd.env cmd.cwd
+          resolvedExe cmd.args cmd.inheritEnv cmd.env cmd.cwd
           cmd.stdoutFd cmd.stderrFd effTimeoutMs.toUInt64 cmd.graceMs with
-      | .error e => return .error (.posixError s!"runPgid {cmd.exe}" e)
+      | .error e => return .error (.posixError s!"runPgid {resolvedExe}" e)
       | .ok proc =>
         return .ok
           { admitted := false

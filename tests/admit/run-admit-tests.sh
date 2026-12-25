@@ -261,7 +261,7 @@ wait_for_status "$s7_home" 0 0
 [ "$(count_entry_files "${s7_home}/admission" 'c-')" -eq 0 ]
 [ "$(count_entry_files "${s7_home}/admission" 'w-')" -eq 0 ]
 
-echo "=== 8. Exceeds total budget fails fast (125) without creating VANDV_HOME ==="
+echo "=== 8. Exceeds total budget & bare-PATH resolution fail fast cleanly ==="
 s8_home="${work_dir}/s8-never-created"
 s8_rc=0
 "$bin" run "$s8_home" --physical 4GiB --reserve 2GiB --memory 3GiB --limit "too-big" --timeout 10s -- \
@@ -274,6 +274,42 @@ if [ -e "$s8_home" ]; then
   echo "run-admit-tests FAILED: exceeds-budget created ${s8_home}" >&2
   exit 1
 fi
+
+s8_missing_home="${work_dir}/s8-missing-cmd"
+s8_rc=0
+"$bin" run "$s8_missing_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "missing-cmd" --timeout 5s -- \
+  vandv-nonexistent-cmd-probe-xyz >/dev/null 2>&1 || s8_rc=$?
+if [ "$s8_rc" -ne 127 ]; then
+  echo "run-admit-tests FAILED: missing bare command exited ${s8_rc}, expected 127" >&2
+  exit 1
+fi
+if [ -e "$s8_missing_home" ]; then
+  echo "run-admit-tests FAILED: missing bare command created ${s8_missing_home}" >&2
+  exit 1
+fi
+
+s8_noexec_dir="${work_dir}/s8-noexec-bin"
+s8_noexec_home="${work_dir}/s8-noexec-home"
+mkdir -p "$s8_noexec_dir"
+printf '#!/bin/sh\nexit 0\n' > "${s8_noexec_dir}/vandv-noexec-probe"
+chmod 0644 "${s8_noexec_dir}/vandv-noexec-probe"
+s8_rc=0
+PATH="${s8_noexec_dir}" "$bin" run "$s8_noexec_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "noexec" --timeout 5s -- \
+  vandv-noexec-probe >/dev/null 2>&1 || s8_rc=$?
+if [ "$s8_rc" -ne 126 ]; then
+  echo "run-admit-tests FAILED: non-executable bare command exited ${s8_rc}, expected 126" >&2
+  exit 1
+fi
+if [ -e "$s8_noexec_home" ]; then
+  echo "run-admit-tests FAILED: non-executable bare command created ${s8_noexec_home}" >&2
+  exit 1
+fi
+
+s8_bare_home="${work_dir}/s8-bare-sh"
+"$bin" run "$s8_bare_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "bare-sh" --timeout 5s -- \
+  sh -c 'touch "$1"' sh "${work_dir}/s8-bare-sh.ok"
+test -e "${work_dir}/s8-bare-sh.ok"
+wait_for_status "$s8_bare_home" 0 0
 
 echo "=== 9. Symlinks and unreadable live claims fail closed ==="
 s9_dir="${work_dir}/s9-security"
