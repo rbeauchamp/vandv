@@ -1,7 +1,8 @@
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #elif defined(__linux__)
-#define _GNU_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
 #endif
 #include "vandv_posix.h"
 #include <errno.h>
@@ -236,11 +237,13 @@ int vv_proc_info(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t cap, i
     *out_ppid = (uint32_t)kp.kp_eproc.e_ppid;
     snprintf(comm_buf, cap, "%s", proc_pidpath((int)pid, pbuf, sizeof(pbuf)) > 0 ? pbuf : kp.kp_proc.p_comm); }
 #elif defined(__linux__)
-  { char buf[4096], *lp, *rp; ssize_t cn; unsigned long pp = 0; char stc = 0; int e = 0;
+  { char buf[4096], *lp, *rp, *p; ssize_t cn; uint64_t pp = 0; int e = 0;
     if (vv_read_proc(pid, 0, buf, sizeof(buf), &e) <= 0) return vv_err((e == ENOENT || e == ESRCH) ? VV_ERR_NOT_FOUND : VV_ERR_OS, e ? e : EIO, oe);
-    lp = strchr(buf, '('); rp = strrchr(buf, ')');
-    if (!lp || !rp || rp <= lp || sscanf(rp + 1, " %c %lu", &stc, &pp) != 2) return vv_err(VV_ERR_OS, EINVAL, oe);
-    *out_ppid = (uint32_t)pp;
+    if (!(lp = strchr(buf, '(')) || !(rp = strrchr(buf, ')')) || rp <= lp) return vv_err(VV_ERR_OS, EINVAL, oe);
+    for (p = rp + 1; *p == ' '; p++) {} if (!*p || *p == '\n' || p[1] != ' ') { return vv_err(VV_ERR_OS, EINVAL, oe); }
+    for (p += 2; *p == ' '; p++) {} if (*p < '0' || *p > '9') { return vv_err(VV_ERR_OS, EINVAL, oe); }
+    for (; *p >= '0' && *p <= '9'; p++) { pp = pp * 10u + (uint64_t)(*p - '0'); if (pp > (uint64_t)INT_MAX) { return vv_err(VV_ERR_OS, EINVAL, oe); } }
+    if (*p && *p != ' ' && *p != '\n') { return vv_err(VV_ERR_OS, EINVAL, oe); } *out_ppid = (uint32_t)pp;
     if ((cn = vv_read_proc(pid, 1, comm_buf, cap, NULL)) > 0) {
       while (cn > 0 && !comm_buf[cn - 1]) cn--;
       for (ssize_t i = 0; i < cn; i++) if (!comm_buf[i]) comm_buf[i] = ' ';
