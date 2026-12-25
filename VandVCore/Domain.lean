@@ -6,21 +6,60 @@ namespace VandVCore
 
 @[expose] public section
 
+def charListLt : List Char → List Char → Bool
+  | [], [] => false
+  | [], _ :: _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs =>
+    if a.toNat < b.toNat then true
+    else if a.toNat == b.toNat then charListLt as bs
+    else false
+
+def changeIdLt (a b : ChangeId) : Bool :=
+  charListLt a.value.toList b.value.toList
+
+def insertSortedUniqueChange (x : ChangeId) : List ChangeId → List ChangeId
+  | [] => [x]
+  | y :: ys =>
+    if changeIdLt x y then x :: y :: ys
+    else if x == y then y :: ys
+    else y :: insertSortedUniqueChange x ys
+
+def isStrictlySortedChanges : List ChangeId → Bool
+  | [] => true
+  | [_] => true
+  | x :: y :: rest => changeIdLt x y && isStrictlySortedChanges (y :: rest)
+
+def sortUniqueChanges (xs : List ChangeId) : List ChangeId :=
+  xs.foldl (fun acc x => insertSortedUniqueChange x acc) []
+
+def normalizeChangeList (raw : NonEmptyList ChangeId) : NonEmptyList ChangeId :=
+  match sortUniqueChanges raw.toList with
+  | [] => NonEmptyList.singleton raw.head
+  | h :: t => ⟨h, t⟩
+
 structure OccurrenceKey where
+  private mk ::
   changes : NonEmptyList ChangeId
-  deriving DecidableEq
+  canonical : isStrictlySortedChanges changes.toList = true
+
+theorem OccurrenceKey.ext {a b : OccurrenceKey} (h : a.changes = b.changes) : a = b := by
+  cases a; cases b; cases h; rfl
+
+instance : DecidableEq OccurrenceKey := fun a b =>
+  if h : a.changes = b.changes then isTrue (OccurrenceKey.ext h)
+  else isFalse (fun hab => h (congrArg OccurrenceKey.changes hab))
 
 namespace OccurrenceKey
 
 instance : Repr OccurrenceKey where
   reprPrec k _ := s!"OccurrenceKey({repr (k.changes.toList.map (·.value))})"
 
-def normalize (raw : NonEmptyList ChangeId) : OccurrenceKey :=
-  let sorted := raw.toList.mergeSort (fun a b => a.value <= b.value)
-  let dedup := sorted.eraseDups
-  match dedup with
-  | [] => ⟨NonEmptyList.singleton raw.head⟩
-  | h :: t => ⟨⟨h, t⟩⟩
+def toList (k : OccurrenceKey) : List ChangeId :=
+  k.changes.toList
+
+def length (k : OccurrenceKey) : Nat :=
+  k.changes.length
 
 def contains (k : OccurrenceKey) (cid : ChangeId) : Bool :=
   k.changes.contains cid
@@ -616,6 +655,388 @@ end ParkedResumeTarget
 end
 
 public section
+
+private theorem charListLt_irrefl : ∀ xs : List Char, charListLt xs xs = false
+  | [] => rfl
+  | c :: cs => by
+    unfold charListLt
+    have hNotLt : ¬ c.toNat < c.toNat := by omega
+    simp [hNotLt, charListLt_irrefl cs]
+
+private theorem charListLt_trans :
+    ∀ {xs ys zs : List Char},
+      charListLt xs ys = true → charListLt ys zs = true → charListLt xs zs = true
+  | [], [], _, h1, _ => by simp [charListLt] at h1
+  | [], _ :: _, [], _, h2 => by simp [charListLt] at h2
+  | [], _ :: _, _ :: _, _, _ => rfl
+  | _ :: _, [], _, h1, _ => by simp [charListLt] at h1
+  | _ :: _, _ :: _, [], _, h2 => by simp [charListLt] at h2
+  | a :: as, b :: bs, c :: cs, h1, h2 => by
+    unfold charListLt at h1 h2 ⊢
+    by_cases hab : a.toNat < b.toNat
+    · by_cases hbc : b.toNat < c.toNat
+      · have hac : a.toNat < c.toNat := by omega
+        simp [hac]
+      · simp only [hbc, ↓reduceIte] at h2
+        by_cases hbeq : b.toNat == c.toNat
+        · have hbe : b.toNat = c.toNat := eq_of_beq hbeq
+          have hac : a.toNat < c.toNat := by omega
+          simp [hac]
+        · simp [hbeq] at h2
+    · simp only [hab, ↓reduceIte] at h1
+      by_cases haeq : a.toNat == b.toNat
+      · simp only [haeq, ↓reduceIte] at h1
+        have hae : a.toNat = b.toNat := eq_of_beq haeq
+        by_cases hbc : b.toNat < c.toNat
+        · have hac : a.toNat < c.toNat := by omega
+          simp [hac]
+        · simp only [hbc, ↓reduceIte] at h2
+          by_cases hbeq : b.toNat == c.toNat
+          · simp only [hbeq, ↓reduceIte] at h2
+            have hbe : b.toNat = c.toNat := eq_of_beq hbeq
+            have hNotAc : ¬ a.toNat < c.toNat := by omega
+            have haec : (a.toNat == c.toNat) = true := beq_iff_eq.mpr (by omega)
+            simp [hNotAc, haec, charListLt_trans h1 h2]
+          · simp [hbeq] at h2
+      · simp [haeq] at h1
+
+private theorem charListLt_trichotomy :
+    ∀ {xs ys : List Char},
+      charListLt xs ys = false → xs ≠ ys → charListLt ys xs = true
+  | [], [], _, hne => absurd rfl hne
+  | [], _ :: _, h, _ => by simp [charListLt] at h
+  | _ :: _, [], _, _ => rfl
+  | a :: as, b :: bs, h, hne => by
+    unfold charListLt at h ⊢
+    by_cases hab : a.toNat < b.toNat
+    · simp [hab] at h
+    · simp only [hab, ↓reduceIte] at h
+      by_cases haeq : a.toNat == b.toNat
+      · simp only [haeq, ↓reduceIte] at h
+        have hae : a.toNat = b.toNat := eq_of_beq haeq
+        have hac : a = b := Char.ext (UInt32.toNat_inj.mp hae)
+        subst hac
+        have htailNe : as ≠ bs := fun hEq => hne (by rw [hEq])
+        have hNotLt : ¬ a.toNat < a.toNat := by omega
+        simp [hNotLt, charListLt_trichotomy h htailNe]
+      · have hneVal : a.toNat ≠ b.toNat := fun he => haeq (beq_iff_eq.mpr he)
+        have hba : b.toNat < a.toNat := by omega
+        simp [hba]
+
+private theorem changeIdLt_irrefl (a : ChangeId) : changeIdLt a a = false :=
+  charListLt_irrefl a.value.toList
+
+private theorem changeIdLt_trans {a b c : ChangeId}
+    (h1 : changeIdLt a b = true) (h2 : changeIdLt b c = true) : changeIdLt a c = true :=
+  charListLt_trans h1 h2
+
+private theorem changeIdLt_trichotomy {a b : ChangeId}
+    (h : changeIdLt a b = false) (hne : a ≠ b) : changeIdLt b a = true := by
+  apply charListLt_trichotomy h
+  intro hListEq
+  apply hne
+  apply ChangeId.ext
+  have hStrEq : String.ofList a.value.toList = String.ofList b.value.toList :=
+    congrArg String.ofList hListEq
+  simpa [String.ofList_toList] using hStrEq
+
+private theorem insertSortedUniqueChange_nonempty (x : ChangeId) (ys : List ChangeId) :
+    insertSortedUniqueChange x ys ≠ [] := by
+  cases ys with
+  | nil => simp [insertSortedUniqueChange]
+  | cons y rest =>
+    unfold insertSortedUniqueChange
+    split
+    · simp
+    · split <;> simp
+
+private theorem insertSortedUniqueChange_sorted (x : ChangeId) :
+    ∀ ys : List ChangeId,
+      isStrictlySortedChanges ys = true →
+      isStrictlySortedChanges (insertSortedUniqueChange x ys) = true
+  | [], _ => rfl
+  | y :: ys, hSorted => by
+    unfold insertSortedUniqueChange
+    by_cases hlt : changeIdLt x y = true
+    · simp only [hlt, ↓reduceIte]
+      change (changeIdLt x y && isStrictlySortedChanges (y :: ys)) = true
+      rw [hlt, hSorted]
+      rfl
+    · have hltF : changeIdLt x y = false := by
+        cases h : changeIdLt x y
+        · rfl
+        · exact absurd h hlt
+      simp only [hltF, Bool.false_eq_true, ↓reduceIte]
+      by_cases heq : (x == y) = true
+      · simp only [heq, ↓reduceIte]
+        exact hSorted
+      · have hne : x ≠ y := fun h => heq (by simp [h])
+        have hyx : changeIdLt y x = true := changeIdLt_trichotomy hltF hne
+        simp only [heq, Bool.false_eq_true, ↓reduceIte]
+        cases ys with
+        | nil =>
+          simp [insertSortedUniqueChange, isStrictlySortedChanges, hyx]
+        | cons z zs =>
+          simp only [isStrictlySortedChanges, Bool.and_eq_true] at hSorted
+          have hRec := insertSortedUniqueChange_sorted x (z :: zs) hSorted.2
+          unfold insertSortedUniqueChange at hRec ⊢
+          by_cases hxz : changeIdLt x z = true
+          · simp only [hxz, ↓reduceIte] at hRec ⊢
+            change (changeIdLt y x && isStrictlySortedChanges (x :: z :: zs)) = true
+            rw [hyx, hRec]
+            rfl
+          · have hxzF : changeIdLt x z = false := by
+              cases h : changeIdLt x z
+              · rfl
+              · exact absurd h hxz
+            simp only [hxzF, Bool.false_eq_true, ↓reduceIte] at hRec ⊢
+            by_cases hxeqz : (x == z) = true
+            · simp only [hxeqz, ↓reduceIte] at hRec ⊢
+              change (changeIdLt y z && isStrictlySortedChanges (z :: zs)) = true
+              rw [hSorted.1, hRec]
+              rfl
+            · simp only [hxeqz, Bool.false_eq_true, ↓reduceIte] at hRec ⊢
+              change (changeIdLt y z && isStrictlySortedChanges (z :: insertSortedUniqueChange x zs)) = true
+              rw [hSorted.1, hRec]
+              rfl
+
+private theorem insertSortedUniqueChange_mem_iff (x c : ChangeId) :
+    ∀ ys : List ChangeId,
+      c ∈ insertSortedUniqueChange x ys ↔ c = x ∨ c ∈ ys
+  | [] => by simp [insertSortedUniqueChange]
+  | y :: ys => by
+    unfold insertSortedUniqueChange
+    by_cases hlt : changeIdLt x y = true
+    · simp [hlt]
+    · have hltF : changeIdLt x y = false := by
+        cases h : changeIdLt x y
+        · rfl
+        · exact absurd h hlt
+      simp only [hltF, Bool.false_eq_true, ↓reduceIte]
+      by_cases heq : (x == y) = true
+      · have hxy : x = y := eq_of_beq heq
+        subst hxy
+        simp
+      · simp only [heq, Bool.false_eq_true, ↓reduceIte, List.mem_cons]
+        rw [insertSortedUniqueChange_mem_iff x c ys]
+        constructor
+        · intro h
+          rcases h with rfl | rfl | hmem
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl rfl
+          · exact Or.inr (Or.inr hmem)
+        · intro h
+          rcases h with rfl | rfl | hmem
+          · exact Or.inr (Or.inl rfl)
+          · exact Or.inl rfl
+          · exact Or.inr (Or.inr hmem)
+
+private theorem foldl_insertSortedUnique_props :
+    ∀ (xs acc : List ChangeId),
+      isStrictlySortedChanges acc = true →
+      isStrictlySortedChanges (xs.foldl (fun a x => insertSortedUniqueChange x a) acc) = true ∧
+      (∀ c, c ∈ xs.foldl (fun a x => insertSortedUniqueChange x a) acc ↔ c ∈ xs ∨ c ∈ acc) ∧
+      ((xs ≠ [] ∨ acc ≠ []) → xs.foldl (fun a x => insertSortedUniqueChange x a) acc ≠ [])
+  | [], acc, hAcc => by
+    refine ⟨hAcc, ?_, ?_⟩
+    · intro c; simp
+    · intro hNe
+      rcases hNe with h1 | h2
+      · exact absurd rfl h1
+      · exact h2
+  | x :: xs, acc, hAcc => by
+    have hNext := insertSortedUniqueChange_sorted x acc hAcc
+    have hNextNe := insertSortedUniqueChange_nonempty x acc
+    obtain ⟨hS, hMem, hNe⟩ := foldl_insertSortedUnique_props xs (insertSortedUniqueChange x acc) hNext
+    refine ⟨hS, ?_, ?_⟩
+    · intro c
+      simp only [List.foldl_cons]
+      rw [hMem c, insertSortedUniqueChange_mem_iff x c acc]
+      simp only [List.mem_cons]
+      constructor
+      · intro h
+        rcases h with hxs | rfl | hacc
+        · exact Or.inl (Or.inr hxs)
+        · exact Or.inl (Or.inl rfl)
+        · exact Or.inr hacc
+      · intro h
+        rcases h with (rfl | hxs) | hacc
+        · exact Or.inr (Or.inl rfl)
+        · exact Or.inl hxs
+        · exact Or.inr (Or.inr hacc)
+    · intro _
+      simp only [List.foldl_cons]
+      exact hNe (Or.inr hNextNe)
+
+private theorem isStrictlySortedChanges_head_lt_mem :
+    ∀ {x : ChangeId} {xs : List ChangeId},
+      isStrictlySortedChanges (x :: xs) = true →
+      ∀ c ∈ xs, changeIdLt x c = true
+  | _, [], _, _, hc => by cases hc
+  | x, y :: ys, hSorted, c, hc => by
+    simp only [isStrictlySortedChanges, Bool.and_eq_true] at hSorted
+    simp only [List.mem_cons] at hc
+    rcases hc with rfl | hTail
+    · exact hSorted.1
+    · exact changeIdLt_trans hSorted.1 (isStrictlySortedChanges_head_lt_mem hSorted.2 c hTail)
+
+private theorem isStrictlySortedChanges_nodup :
+    ∀ {xs : List ChangeId}, isStrictlySortedChanges xs = true → xs.Nodup
+  | [], _ => List.Pairwise.nil
+  | x :: xs, hSorted => by
+    have hTailSorted : isStrictlySortedChanges xs = true := by
+      cases xs with
+      | nil => rfl
+      | cons y ys =>
+        simp only [isStrictlySortedChanges, Bool.and_eq_true] at hSorted
+        exact hSorted.2
+    refine List.nodup_cons.mpr ⟨?_, isStrictlySortedChanges_nodup hTailSorted⟩
+    intro hx
+    have hlt := isStrictlySortedChanges_head_lt_mem hSorted x hx
+    rw [changeIdLt_irrefl] at hlt
+    cases hlt
+
+private theorem isStrictlySortedChanges_ext :
+    ∀ {xs ys : List ChangeId},
+      isStrictlySortedChanges xs = true →
+      isStrictlySortedChanges ys = true →
+      (∀ c, c ∈ xs ↔ c ∈ ys) →
+      xs = ys
+  | [], [], _, _, _ => rfl
+  | [], y :: _, _, _, hMem => by
+    have := (hMem y).mpr (List.mem_cons_self ..)
+    cases this
+  | x :: _, [], _, _, hMem => by
+    have := (hMem x).mp (List.mem_cons_self ..)
+    cases this
+  | x :: xs, y :: ys, hXs, hYs, hMem => by
+    have hxInY : x ∈ y :: ys := (hMem x).mp (List.mem_cons_self ..)
+    have hyInX : y ∈ x :: xs := (hMem y).mpr (List.mem_cons_self ..)
+    have hxy : x = y := by
+      simp only [List.mem_cons] at hxInY hyInX
+      rcases hxInY with rfl | hxTail
+      · rfl
+      · rcases hyInX with rfl | hyTail
+        · rfl
+        · have h1 := isStrictlySortedChanges_head_lt_mem hYs x hxTail
+          have h2 := isStrictlySortedChanges_head_lt_mem hXs y hyTail
+          have h3 := changeIdLt_trans h1 h2
+          rw [changeIdLt_irrefl] at h3
+          cases h3
+    subst hxy
+    have hXsTail : isStrictlySortedChanges xs = true := by
+      cases xs with
+      | nil => rfl
+      | cons _ _ =>
+        simp only [isStrictlySortedChanges, Bool.and_eq_true] at hXs
+        exact hXs.2
+    have hYsTail : isStrictlySortedChanges ys = true := by
+      cases ys with
+      | nil => rfl
+      | cons _ _ =>
+        simp only [isStrictlySortedChanges, Bool.and_eq_true] at hYs
+        exact hYs.2
+    have hTailMem : ∀ c, c ∈ xs ↔ c ∈ ys := by
+      intro c
+      have hc := hMem c
+      simp only [List.mem_cons] at hc
+      constructor
+      · intro hcx
+        have hne : c ≠ x := by
+          intro hEq
+          subst hEq
+          have hlt := isStrictlySortedChanges_head_lt_mem hXs c hcx
+          rw [changeIdLt_irrefl] at hlt
+          cases hlt
+        rcases hc.mp (Or.inr hcx) with rfl | hcy
+        · exact absurd rfl hne
+        · exact hcy
+      · intro hcy
+        have hne : c ≠ x := by
+          intro hEq
+          subst hEq
+          have hlt := isStrictlySortedChanges_head_lt_mem hYs c hcy
+          rw [changeIdLt_irrefl] at hlt
+          cases hlt
+        rcases hc.mpr (Or.inr hcy) with rfl | hcx
+        · exact absurd rfl hne
+        · exact hcx
+    rw [isStrictlySortedChanges_ext hXsTail hYsTail hTailMem]
+
+private theorem sortUniqueChanges_props (raw : NonEmptyList ChangeId) :
+    isStrictlySortedChanges (normalizeChangeList raw).toList = true ∧
+    (∀ c, c ∈ (normalizeChangeList raw).toList ↔ c ∈ raw.toList) := by
+  obtain ⟨hS, hMem, hNe⟩ := foldl_insertSortedUnique_props raw.toList [] rfl
+  have hRawNe : raw.toList ≠ [] := by
+    simp [NonEmptyList.toList]
+  have hSortNe : sortUniqueChanges raw.toList ≠ [] := hNe (Or.inl hRawNe)
+  unfold normalizeChangeList
+  cases hEq : sortUniqueChanges raw.toList with
+  | nil => exact absurd hEq hSortNe
+  | cons h t =>
+    have hEq' : raw.toList.foldl (fun a x => insertSortedUniqueChange x a) [] = h :: t := hEq
+    rw [hEq'] at hS hMem
+    refine ⟨hS, ?_⟩
+    intro c
+    simpa [NonEmptyList.toList] using hMem c
+
+private theorem nonEmptyList_ext_toList {α : Type} {a b : NonEmptyList α}
+    (h : a.toList = b.toList) : a = b := by
+  cases a with
+  | mk ah atail =>
+    cases b with
+    | mk bh btail =>
+      simp only [NonEmptyList.toList] at h
+      have ⟨h1, h2⟩ := List.cons.inj h
+      subst h1
+      subst h2
+      rfl
+
+namespace OccurrenceKey
+
+def normalize (raw : NonEmptyList ChangeId) : OccurrenceKey :=
+  ⟨normalizeChangeList raw, (sortUniqueChanges_props raw).1⟩
+
+def singleton (cid : ChangeId) : OccurrenceKey :=
+  normalize (NonEmptyList.singleton cid)
+
+theorem normalize_changes (raw : NonEmptyList ChangeId) :
+    (normalize raw).changes = normalizeChangeList raw := by
+  unfold normalize
+  rfl
+
+theorem singleton_changes (cid : ChangeId) :
+    (singleton cid).changes = NonEmptyList.singleton cid := by
+  unfold singleton normalize normalizeChangeList sortUniqueChanges
+  rfl
+
+theorem normalize_mem_iff (raw : NonEmptyList ChangeId) (cid : ChangeId) :
+    cid ∈ (normalize raw).toList ↔ cid ∈ raw.toList :=
+  (sortUniqueChanges_props raw).2 cid
+
+theorem nodup (k : OccurrenceKey) : k.toList.Nodup :=
+  isStrictlySortedChanges_nodup k.canonical
+
+theorem normalize_eq_of_mem_iff (a b : NonEmptyList ChangeId)
+    (h : ∀ c, c ∈ a.toList ↔ c ∈ b.toList) :
+    normalize a = normalize b := by
+  apply OccurrenceKey.ext
+  apply nonEmptyList_ext_toList
+  apply isStrictlySortedChanges_ext (normalize a).canonical (normalize b).canonical
+  intro c
+  change c ∈ (normalize a).toList ↔ c ∈ (normalize b).toList
+  rw [normalize_mem_iff, normalize_mem_iff]
+  exact h c
+
+theorem normalize_idempotent (k : OccurrenceKey) : normalize k.changes = k := by
+  apply OccurrenceKey.ext
+  apply nonEmptyList_ext_toList
+  apply isStrictlySortedChanges_ext (normalize k.changes).canonical k.canonical
+  intro c
+  change c ∈ (normalize k.changes).toList ↔ c ∈ k.toList
+  exact normalize_mem_iff k.changes c
+
+end OccurrenceKey
 
 namespace RootCause
 

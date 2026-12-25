@@ -1157,6 +1157,36 @@ def verifyYamlDocEnd (lines : List YamlLine) : Except YamlParseError Unit :=
 def yamlFuel (lines : List YamlLine) : Nat :=
   lines.foldl (fun acc ln => acc + ln.raw.length + 4) 8
 
+def parseYamlAfterDocStart (rest : List YamlLine) (maxDepth fuel : Nat) :
+    Except YamlParseError YamlValue :=
+  match skipYamlBlankAndComments rest with
+  | .error e => .error e
+  | .ok [] => .ok .null
+  | .ok (nextLn :: nextRest) =>
+      match measureYamlIndent nextLn.raw with
+      | .blank _ => .ok .null
+      | .tab col =>
+          .error { pos := { line := nextLn.lineNum, column := col }, reason := .tabIndentation }
+      | .content nextIndent nextContent =>
+          if nextIndent == 0 && isYamlDocStart nextContent then
+            .error { pos := { line := nextLn.lineNum, column := 1 }, reason := .multiDocument }
+          else if nextIndent == 0 && isYamlDocEnd nextContent then
+            match checkYamlTrailingComment (nextContent.drop 3) nextLn.lineNum 4 with
+            | .error e => .error e
+            | .ok () =>
+                match skipYamlBlankAndComments nextRest with
+                | .error e => .error e
+                | .ok [] => .ok .null
+                | .ok (afterEnd :: _) =>
+                    .error { pos := { line := afterEnd.lineNum, column := 1 }, reason := .multiDocument }
+          else
+            match parseYamlBlockNode (nextLn :: nextRest) maxDepth fuel with
+            | .error e => .error e
+            | .ok (val, trailing) =>
+                match verifyYamlDocEnd trailing with
+                | .error e => .error e
+                | .ok () => .ok val
+
 def parseYaml (input : String) (maxDepth : Nat := 64) : Except YamlParseError YamlValue :=
   let lines := splitYamlLines input
   let fuel := yamlFuel lines
@@ -1181,62 +1211,8 @@ def parseYaml (input : String) (maxDepth : Nat := 64) : Except YamlParseError Ya
             let afterMarker := content.drop 3
             let (sp, afterSp) := skipSpacesAndTabsCount afterMarker 0
             match afterSp with
-            | [] =>
-                match skipYamlBlankAndComments rest with
-                | .error e => .error e
-                | .ok [] => .ok .null
-                | .ok (nextLn :: nextRest) =>
-                    match measureYamlIndent nextLn.raw with
-                    | .blank _ => .ok .null
-                    | .tab col =>
-                        .error { pos := { line := nextLn.lineNum, column := col }, reason := .tabIndentation }
-                    | .content nextIndent nextContent =>
-                        if nextIndent == 0 && isYamlDocStart nextContent then
-                          .error { pos := { line := nextLn.lineNum, column := 1 }, reason := .multiDocument }
-                        else if nextIndent == 0 && isYamlDocEnd nextContent then
-                          match checkYamlTrailingComment (nextContent.drop 3) nextLn.lineNum 4 with
-                          | .error e => .error e
-                          | .ok () =>
-                              match skipYamlBlankAndComments nextRest with
-                              | .error e => .error e
-                              | .ok [] => .ok .null
-                              | .ok (afterEnd :: _) =>
-                                  .error { pos := { line := afterEnd.lineNum, column := 1 }, reason := .multiDocument }
-                        else
-                          match parseYamlBlockNode (nextLn :: nextRest) maxDepth fuel with
-                          | .error e => .error e
-                          | .ok (val, trailing) =>
-                              match verifyYamlDocEnd trailing with
-                              | .error e => .error e
-                              | .ok () => .ok val
-            | '#' :: _ =>
-                match skipYamlBlankAndComments rest with
-                | .error e => .error e
-                | .ok [] => .ok .null
-                | .ok (nextLn :: nextRest) =>
-                    match measureYamlIndent nextLn.raw with
-                    | .blank _ => .ok .null
-                    | .tab col =>
-                        .error { pos := { line := nextLn.lineNum, column := col }, reason := .tabIndentation }
-                    | .content nextIndent nextContent =>
-                        if nextIndent == 0 && isYamlDocStart nextContent then
-                          .error { pos := { line := nextLn.lineNum, column := 1 }, reason := .multiDocument }
-                        else if nextIndent == 0 && isYamlDocEnd nextContent then
-                          match checkYamlTrailingComment (nextContent.drop 3) nextLn.lineNum 4 with
-                          | .error e => .error e
-                          | .ok () =>
-                              match skipYamlBlankAndComments nextRest with
-                              | .error e => .error e
-                              | .ok [] => .ok .null
-                              | .ok (afterEnd :: _) =>
-                                  .error { pos := { line := afterEnd.lineNum, column := 1 }, reason := .multiDocument }
-                        else
-                          match parseYamlBlockNode (nextLn :: nextRest) maxDepth fuel with
-                          | .error e => .error e
-                          | .ok (val, trailing) =>
-                              match verifyYamlDocEnd trailing with
-                              | .error e => .error e
-                              | .ok () => .ok val
+            | [] | '#' :: _ =>
+                parseYamlAfterDocStart rest maxDepth fuel
             | _ =>
                 let valCol := 4 + sp
                 if isBlockScalarStart afterSp then
