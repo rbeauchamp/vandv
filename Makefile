@@ -17,7 +17,9 @@ smoke:
 	test ! -L "$$bin" && test -f "$$bin" && test -x "$$bin"; \
 	"$$bin" --version; \
 	"$$bin" --help >/dev/null; \
-	"$$bin" capabilities --json; \
+	caps_json="$$("$$bin" capabilities --json)"; \
+	printf '%s\n' "$$caps_json"; \
+	[ -n "$$caps_json" ] && printf '%s\n' "$$caps_json" | jq empty; \
 	size_bytes="$$(wc -c < "$$bin" | tr -d '[:space:]')"; \
 	max_bytes=10485760; \
 	echo "vandv binary size: $${size_bytes} bytes (limit: $${max_bytes} bytes)"; \
@@ -90,7 +92,7 @@ check-comments:
 		nc_tmp="$$(mktemp "$${tmp_dir}/no-comments.XXXXXX")"; \
 		nc_stage=""; \
 		trap 'rm -f -- "$$nc_tmp" $${nc_stage:+"$$nc_stage"}' EXIT HUP INT TERM; \
-		curl -sSfL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 --retry-delay 2 \
+		curl --disable -sSfL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 --retry 2 --retry-delay 2 \
 			-o "$$nc_tmp" \
 			"https://github.com/rbeauchamp/lean-no-comments/releases/download/$${nc_ver}/$${nc_asset}"; \
 		verify_sha256 "$$nc_sha" "$$nc_tmp" || { echo "SHA-256 verification failed for $${nc_asset} ($${nc_ver})" >&2; exit 1; }; \
@@ -118,7 +120,7 @@ check-comments:
 	fi; \
 	inv_out="$$("$$nc_bin" inventory)"; \
 	printf '%s\n' "$$inv_out"; \
-	printf '%s\n' "$$inv_out" | grep -Fq "0 comment(s), 0 line(s)"
+	printf '%s\n' "$$inv_out" | grep -Eq '^0/[1-9][0-9]* files with comments, 0 comment\(s\), 0 line\(s\)$$'
 
 check-spec:
 	@set -eu; \

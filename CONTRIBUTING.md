@@ -22,10 +22,10 @@ Every pull request must uphold all seven invariants:
 
 1. **Pure Lean 4 core / logic-free shell (`leanprover/lean4:v4.37.1`):** Production targets (`VandVCore`, `VandVShell`, `VandVCLI`, `vandv`) depend strictly on `Init` and `Std` and never import `Lean` or `Lake` (`<= 10 MiB` binary, `< 20 ms` warm start). `VandVAudit` (`vandv-audit`) is dev-only.
 2. **Proved core vs. tested shell:** Pure decision logic in `VandVCore/` is verified exclusively by machine-checked Lean 4 theorems — never substitute unit, scenario, or property tests as correctness evidence inside `VandVCore/`. Cover `VandVShell/` and planned `csrc/` with real OS, FFI, SQLite WAL, Git, and end-to-end integration tests outside `VandVCore/`.
-3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`, `panic`, or `dbgTrace` in `VandVCore`, `{VandVCore, Init, Std}` root imports in `VandVCore`, and `{VandVCore, VandVShell, VandVCLI, Init, Std}` root imports across production shell/CLI targets.
+3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `@[init]`, `IO`, `panic`, or `dbgTrace` in `VandVCore` (outside structurally verified compiler-generated `ctorIdx`/`_unsafe_rec` helpers), `{VandVCore, Init, Std}` root imports in `VandVCore`, and `{VandVCore, VandVShell, VandVCLI, Init, Std}` root imports across production shell/CLI targets.
 4. **Zero Lean comments (`rbeauchamp/lean-no-comments` `v0.7.1`):** `make check-comments` must report `0 comment(s), 0 line(s)` across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in tracked `.lean` files against `comment-ratchet.json` (`[]`). Place prose documentation in Markdown files.
 5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) with no root `plugin.json` (portable agent skill integration will live in planned `skills/vandv/SKILL.md`).
-6. **Formal specifications (planned M2):** Keep isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, zero runtime dependency weight in `vandv`) and `spec/` TLA+/TLC shell-protocol checks (`bash spec/check.sh`) synchronized with contract and shell changes once landed.
+6. **Formal specifications:** Keep `spec/` TLA+/TLC shell-protocol models (`bash spec/check.sh`) and planned isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, zero runtime dependency weight in `vandv`) synchronized with contract and shell changes.
 7. **Supply-chain, Git, and public-OSS hygiene:** GPG/SSH-signed commits, Conventional Commit PR titles (`type(scope)!: summary`), zero AI co-author trailers, zero hardcoded local home directory paths or private/org identifiers, single-line GitHub prose paragraphs and list items, all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md), 40-hex SHA-pinned GitHub Actions with `persist-credentials: false` and explicit minimal `permissions:`, and immutable signed-tag or SHA-256-pinned dependencies.
 
 ## Local Verification Commands
@@ -44,11 +44,11 @@ make lint            # env -u REGULA_FULL lake lint
 make audit           # build all production targets + vandv-audit and run --self-test and full audit
 make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB binary size check
 make check-comments  # SHA-256-verified no-comments check and 0-comment inventory
-make check-spec      # run isolated specification/ and spec/check.sh checks when present (planned M2)
+make check-spec      # run spec/check.sh TLA+/TLC suite (requires java JDK 17+) and isolated specification/ checks when present
 make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
 
-`make check` already runs `make check-spec` automatically and will execute those specification checks once `specification/` and `spec/check.sh` land in M2.
+`make check` runs `make check-spec` automatically, executing `bash spec/check.sh` (requiring `java` JDK 17+) now and isolated `specification/` checks once `specification/` lands in M2.
 
 ## Pull Requests, Peer Review, and Dependency Hygiene
 
@@ -58,7 +58,7 @@ Collaborators ([@rbeauchamp](https://github.com/rbeauchamp) and [@richardzip](ht
 - **Maintainers and collaborators (gated PRs and auto-merge):** During M1–M4 bootstrap before M5 self-hosting (`vandv` gating `vandv`), validate feature branches through `.no-mistakes.yaml` (`no-mistakes axi run`). Request peer review (`gh pr edit <num> --add-reviewer <peer>`) and arm `gh pr merge --auto --squash` under the `1`-approval `main` ruleset. Never push directly to `main` and never use `gh pr merge --admin`.
 - **Escalation boundaries:** Routine fixes, proofs, specifications, docs, and dependency updates converge through automated `@rbeauchamp` <-> `@richardzip` peer review without path-based locks. Pause for human owners **only** on the three boundaries in [GOVERNANCE.md](GOVERNANCE.md#human-owner-escalation-boundaries) (irreversible leak/launch/loss doors, weakening verification/proof/security guarantees, or `>= 2`-round peer deadlock), and follow [Honest Attribution](GOVERNANCE.md#honest-attribution).
 - **Author and reviewer contracts:** On `CHANGES_REQUESTED`, address findings on the feature branch, re-run verification, push, and reply citing the updated commit SHA and checks before re-requesting review. Reviewers verify changes from primary evidence (live diff, files, executed checks) bound to the exact PR head SHA before approving.
-- **Upstream dependency upgrades:** Pin `lean-toolchain`, `regula`, `lean-no-comments`, GitHub Actions, and planned `lean-intent`, `tla2tools.jar`, and `sqlite3.c` to immutable signed tags or verified SHA-256 digests, include an upstream diff review in the PR confirming zero soundness, security, TCB, or gate regressions, and re-run the full verification suite.
+- **Upstream dependency upgrades:** Follow the pinning rules in [GOVERNANCE.md](GOVERNANCE.md#technical-invariants-dependencies-and-releases), include an upstream diff review in the PR confirming zero soundness, security, TCB, or gate regressions, and re-run the full verification suite.
 - **Isolation and GitHub Markdown hygiene:** Coordinate strictly through GitHub and authorized peer messaging — never inspect or mutate another collaborator's local checkout, state directory, or running processes. Keep public GitHub text free of private/org identifiers, secrets, hardcoded local home directory paths, and AI co-author trailers, with one line per paragraph and list item.
 
 ## Documentation SSOT Ownership Map
@@ -78,5 +78,6 @@ To prevent prose duplication and drift, each document owns one authoritative sco
 | [SUPPORT.md](SUPPORT.md) | Documentation pointers, issue-filing guidance, upstream boundaries, and best-effort support expectations |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog chronological release history and `[Unreleased]` changes |
 | `SPEC.md` *(planned)* | Normative CLI/config schema (`.vandv.yaml`), execution mechanics, storage/locking protocol, and detailed TCB |
-| `spec/` & `specification/` *(planned)* | Shell-protocol TLA+/TLC models (`bash spec/check.sh`) and isolated `lean-intent` formal specification |
+| [spec/shell-contract.md](spec/shell-contract.md) & `spec/` | Hostile-repo thin imperative shell contract and TLA+/TLC shell-protocol models (`bash spec/check.sh`) |
+| `specification/` *(planned)* | Isolated `lean-intent` formal specification package |
 | `skills/vandv/SKILL.md` *(planned)* | Portable multi-harness coding-agent skill workflow |
