@@ -1829,6 +1829,78 @@ def checkRegR4PublishToClosureRestoresCustody : Except String Unit := do
   assertTrue "r4pc-3d-restores-pipelineOwned" (br3D.custody == some (.pipelineOwned "wt-b1-real" headB headC .clean))
   let _ ← stepAppended "r4pc-3d-directRepair" s3D 250 (.ownerDecided (some entry1.runId) (.directRepair aliceH .review fixer1 none))
 
+def checkRegR4AbortHeadMismatchGuard : Except String Unit := do
+  let pol ← mkPolicy "r4ab-pol" "park" false false
+  let headB ← expectOk "r4ab-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "r4ab-hc" (CommitSha.parse shaC)
+  let alice ← expectOk "r4ab-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "r4ab-a1" (ActorId.parse "author-1")
+  let prRef ← expectOk "r4ab-pr" (PullRequestRef.parse "pr#403")
+  let entry1 ← expectOk "r4ab-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-r4ab-1" "cs-r4ab-1" "feat/r4ab-ci" shaB
+      [⟨"chg-r4ab-1", "Guard abortRun against clean head-mismatched worktree cleanup", ["author-1"]⟩])
+  let (sRev, log1) ← enterToReviewRecorded "r4ab-1" (init entry1.ownership) [] entry1 pol 100
+  let (sSw, log2) ← completeCleanSweepRecorded "r4ab-sw" sRev log1 pol entry1.runId headB 110
+  let plan ← expectOk "r4ab-plan" <|
+    decodePrePushSafetyPlan
+      { proposedHeadSha := headB.value
+        expectedRemoteHeadSha := some shaA
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := false
+        archiveRef := "refs/vandv/archive/r4ab"
+        gitStatus := cleanGitRaw }
+  let kFacts ← getPendingKey "r4ab-kf" sSw entry1.runId
+  let (sPushW, log3, _) ← stepRecorded "r4ab-facts" sSw log2 120 (.effectCompleted kFacts (.publishFactsReady plan none))
+  let kPush ← getPendingKey "r4ab-kp" sPushW entry1.runId
+  let (sPrW, log4, _) ← stepRecorded "r4ab-push" sPushW log3 121 (.effectCompleted kPush (.pushSucceeded headB))
+  let kPr ← getPendingKey "r4ab-kpr" sPrW entry1.runId
+  let (sAwaitCI, log5, _) ← stepRecorded "r4ab-prpub" sPrW log4 122
+    (.effectCompleted kPr (.pullRequestPublished prRef "main" headB true true))
+  let aliceH ← expectOk "r4ab-aliceH" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1])
+  let (_, cmdsNormalAbort) ← stepAppended "r4ab-normal-abort" sAwaitCI 125
+    (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort clean head-matched run"))
+  assertTrue "r4ab-normal-abort-emits-cleanup" (cmdsNormalAbort == [.cleanupWorktree entry1.runId "wt-1"])
+  let (sHeadPark, log6, _) ← stepRecorded "r4ab-crash-head" sAwaitCI log5 130
+    (.resumeInterruptedStep entry1.runId headC .clean)
+  let (sAbResCI, log7, cmdsAbResCI) ← stepRecorded "r4ab-abort-resumeci" sHeadPark log6 131
+    (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort with unpushed local commit"))
+  assertTrue "r4ab-resumeci-no-cleanup" cmdsAbResCI.isEmpty
+  let brAbResCI ← getBr "r4ab-br-resci" sAbResCI entry1.runId
+  assertTrue "r4ab-resumeci-aborted-preserves-custody" <|
+    brAbResCI.phase == .aborted "abort with unpushed local commit" headB &&
+    brAbResCI.custody == some (.pipelineOwned "wt-1" headB headC .clean)
+  let _ ← expectOk "r4ab-resci-snap" (validatePersistedSnapshot entry1.ownership (takeSnapshot sAbResCI))
+  let repResCI ← expectOk "r4ab-resci-replay" (replayFull entry1.ownership log7)
+  assertTrue "r4ab-resci-replay-eq" (repResCI == sAbResCI)
+  let (sHeadCI, _) ← stepAppended "r4ab-retry-ci" sHeadPark 131 (.ownerDecided (some entry1.runId) (.retryParkedStep aliceH))
+  let (sAbAwaitCI, cmdsAbAwaitCI) ← stepAppended "r4ab-abort-awaitci" sHeadCI 132
+    (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort awaitingCI with unpushed local commit"))
+  assertTrue "r4ab-awaitci-no-cleanup" cmdsAbAwaitCI.isEmpty
+  let brAbAwaitCI ← getBr "r4ab-br-awaitci" sAbAwaitCI entry1.runId
+  assertTrue "r4ab-awaitci-aborted-preserves-custody" <|
+    brAbAwaitCI.phase == .aborted "abort awaitingCI with unpushed local commit" headB &&
+    brAbAwaitCI.custody == some (.pipelineOwned "wt-1" headB headC .clean)
+  let entry2 ← expectOk "r4ab-e2" <|
+    decodeGateEntryRequest (mkEntryRaw "run-r4ab-2" "cs-r4ab-2" "feat/r4ab-wt" shaB
+      [⟨"chg-r4ab-2", "Guard abortRun after worktreeObserved head mismatch", ["author-1"]⟩])
+  let (sW0, logW0, _) ← stepRecorded "r4ab-w-ent" (init entry2.ownership) [] 200 (.enterChangeSet entry2)
+  let kWPol ← getPendingKey "r4ab-w-kpol" sW0 entry2.runId
+  let (sW1, logW1, _) ← stepRecorded "r4ab-w-pol" sW0 logW0 201 (.effectCompleted kWPol (.policyLoaded pol))
+  let kWWt ← getPendingKey "r4ab-w-kwt" sW1 entry2.runId
+  let (sWPark, logW2, _) ← stepRecorded "r4ab-w-rec" sW1 logW1 202
+    (.reconcilePendingEffect kWWt (.worktreeObserved "wt-1" headC .clean))
+  let (sWAb, logW3, cmdsWAb) ← stepRecorded "r4ab-w-abort" sWPark logW2 203
+    (.ownerDecided (some entry2.runId) (.abortRun aliceH "abort mismatched observed worktree"))
+  assertTrue "r4ab-wt-mismatch-no-cleanup" cmdsWAb.isEmpty
+  let brWAb ← getBr "r4ab-br-wab" sWAb entry2.runId
+  assertTrue "r4ab-wt-aborted-preserves-custody" <|
+    brWAb.phase == .aborted "abort mismatched observed worktree" headB &&
+    brWAb.custody == some (.pipelineOwned "wt-1" headB headC .clean)
+  let _ ← expectOk "r4ab-w-snap" (validatePersistedSnapshot entry2.ownership (takeSnapshot sWAb))
+  let repW ← expectOk "r4ab-w-replay" (replayFull entry2.ownership logW3)
+  assertTrue "r4ab-w-replay-eq" (repW == sWAb)
+
 def runAllChecks : Except String Unit := do
   checkCleanPassAndProjections
   check408SiblingVsDistinctExpiry
@@ -1849,11 +1921,12 @@ def runAllChecks : Except String Unit := do
   checkRegR4VerifyInconclusiveAndGoIngest
   checkRegR4CICleanupSafetyGuard
   checkRegR4PublishToClosureRestoresCustody
+  checkRegR4AbortHeadMismatchGuard
 
 public def main : IO UInt32 := do
   match runAllChecks with
   | .ok () =>
-    IO.println "vandv-core-smoke: all 19 end-to-end kernel, replay, projection, and regression suites passed"
+    IO.println "vandv-core-smoke: all 20 end-to-end kernel, replay, projection, and regression suites passed"
     return 0
   | .error msg =>
     IO.eprintln s!"vandv-core-smoke FAILED: {msg}"
