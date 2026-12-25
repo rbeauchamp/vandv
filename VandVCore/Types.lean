@@ -1308,7 +1308,7 @@ inductive WorktreeCustodyState where
   | pushInProgress (worktreeId : String) (proposedHead : CommitSha) (archiveRef : String)
       (prePushAttested : Bool)
   | custodyReturned (returnedHead : CommitSha) (archiveRef : Option String)
-  | strandedRecoverable (pipelineHead : CommitSha) (archiveRef : String) (relation : BranchRelation)
+  | strandedRecoverable (worktreeId : String) (pipelineHead : CommitSha) (archiveRef : String) (relation : BranchRelation)
   deriving DecidableEq
 
 inductive ContainmentEvidence where
@@ -1475,8 +1475,8 @@ instance : Repr WorktreeCustodyState where
       s!"WorktreeCustodyState.pushInProgress({repr id}, {repr head}, {repr arch}, {att})"
     | .custodyReturned h arch, _ =>
       s!"WorktreeCustodyState.custodyReturned({repr h}, {repr arch})"
-    | .strandedRecoverable h arch rel, _ =>
-      s!"WorktreeCustodyState.strandedRecoverable({repr h}, {repr arch}, {repr rel})"
+    | .strandedRecoverable id h arch rel, _ =>
+      s!"WorktreeCustodyState.strandedRecoverable({repr id}, {repr h}, {repr arch}, {repr rel})"
 end WorktreeCustodyState
 
 namespace PrePushSafetyPlan

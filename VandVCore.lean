@@ -7,5 +7,7 @@ public import VandVCore.Json
 public import VandVCore.Yaml
 public import VandVCore.Events
 public import VandVCore.Decoders
+public import VandVCore.Step
+public import VandVCore.Projections
 public import VandVCore.Proofs.CodecProps
 public import VandVCore.Proofs.DecoderProps
