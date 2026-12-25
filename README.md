@@ -4,7 +4,7 @@
 
 `vandv` is a local, correct-by-construction **Verification** (*built correctly*) and **Validation** (*the right software is built*) gate for individual software owners directing one or many coding agents. Catching mistakes before a change is shared is the temporary job; driving every confirmed defect back to first principles so its root cause is eliminated permanently upstream is the real one.
 
-> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development (M2 core & shell-protocol specifications). Signed cross-platform release binaries (`darwin-arm64` and `linux-x86_64`) and the public `v0.1.0` launch are tracked on the repository roadmap.
+> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development (M2 core & shell-protocol specifications and M3 thin imperative shell). Signed cross-platform release binaries (`darwin-arm64` and `linux-x86_64`) and the public `v0.1.0` launch are tracked on the repository roadmap.
 
 ## Why `vandv`
 
@@ -15,13 +15,13 @@
 
 ## Local Development & Verification
 
-Building and verifying from source requires the pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`), `make`, `java` (JDK 17+), `ruby`, `jq`, and `shellcheck`:
+Building and verifying from source requires the pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`), a C11 compiler (`cc` with ASan/UBSan support), `make`, `java` (JDK 17+), `ruby`, `jq`, and `shellcheck`:
 
 ```sh
 make check
 ```
 
-See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, zero-comment, TLA+/TLC spec, and hygiene targets.
+See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI test, zero-comment, TLA+/TLC spec, and hygiene targets.
 
 ## Documentation & Governance
 
