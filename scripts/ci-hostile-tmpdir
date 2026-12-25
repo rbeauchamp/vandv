@@ -1,0 +1,114 @@
+#!/bin/sh
+# Shared hostile TMPDIR fixture lifecycle for CI jobs (.github/workflows/ci.yml):
+# creates a >= 92-byte padded subdirectory inside a fresh temporary Git
+# checkout under RUNNER_TEMP (outside github.workspace) and removes it cleanly
+# on exit so any test or build step that assumes a short or non-git ambient
+# TMPDIR fails unless it isolates its temporary paths cleanly.
+set -eu
+
+normalize_runner_temp() {
+  mode="$1"
+  if [ -z "${RUNNER_TEMP:-}" ]; then
+    echo "$0 $mode: RUNNER_TEMP must be set" >&2
+    exit 2
+  fi
+  tmp_base="$RUNNER_TEMP"
+  nl='
+'
+  cr="$(printf '\r')"
+  case "$tmp_base" in
+    *"$nl"*|*"$cr"*)
+      echo "$0 $mode: RUNNER_TEMP must not contain control line breaks" >&2
+      exit 2
+      ;;
+  esac
+  case "$tmp_base" in
+    /*) ;;
+    *)
+      echo "$0 $mode: RUNNER_TEMP must be an absolute path: $tmp_base" >&2
+      exit 2
+      ;;
+  esac
+  case "$tmp_base/" in
+    */../*|*/./*)
+      echo "$0 $mode: RUNNER_TEMP must not contain '.' or '..' segments: $tmp_base" >&2
+      exit 2
+      ;;
+  esac
+  while [ "$tmp_base" != "/" ] && [ "${tmp_base%/}" != "$tmp_base" ]; do
+    tmp_base="${tmp_base%/}"
+  done
+  if [ "$tmp_base" = "/" ]; then
+    echo "$0 $mode: RUNNER_TEMP must not be '/': $RUNNER_TEMP" >&2
+    exit 2
+  fi
+}
+
+case "${1:-}" in
+  prepare)
+    if [ "$#" -ne 1 ]; then
+      echo "usage: $0 prepare" >&2
+      exit 2
+    fi
+    if [ -z "${GITHUB_OUTPUT:-}" ]; then
+      echo "$0 prepare: GITHUB_OUTPUT must be set" >&2
+      exit 2
+    fi
+    normalize_runner_temp prepare
+    tmp_repo="$(mktemp -d "${tmp_base}/vandv-ci-tmpdir-XXXXXX")"
+    ok=0
+    cleanup_on_fail() {
+      if [ "$ok" -eq 0 ]; then
+        rm -rf -- "$tmp_repo"
+      fi
+    }
+    trap cleanup_on_fail EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    git init -q "$tmp_repo"
+    tmpdir="${tmp_repo}/inherited-tmpdir"
+    while [ "${#tmpdir}" -lt 92 ]; do
+      tmpdir="${tmpdir}/pad-segment"
+    done
+    mkdir -p "$tmpdir"
+    printf 'repo=%s\ntmpdir=%s\n' "$tmp_repo" "$tmpdir" >> "$GITHUB_OUTPUT"
+    ok=1
+    ;;
+  cleanup)
+    if [ "$#" -ne 2 ]; then
+      echo "usage: $0 cleanup <tmp-repo-dir>" >&2
+      exit 2
+    fi
+    normalize_runner_temp cleanup
+    tmp_repo="$2"
+    base_name="$(basename -- "$tmp_repo")"
+    if [ "$tmp_repo" != "${tmp_base}/${base_name}" ]; then
+      echo "$0 cleanup: refusing path outside RUNNER_TEMP ($tmp_base): $tmp_repo" >&2
+      exit 2
+    fi
+    case "$base_name" in
+      vandv-ci-tmpdir-?*) ;;
+      *)
+        echo "$0 cleanup: refusing non-fixture path under RUNNER_TEMP: $tmp_repo" >&2
+        exit 2
+        ;;
+    esac
+    if [ -L "$tmp_repo" ]; then
+      echo "$0 cleanup: refusing symlink: $tmp_repo" >&2
+      exit 2
+    fi
+    if [ ! -e "$tmp_repo" ]; then
+      exit 0
+    fi
+    if [ ! -d "$tmp_repo" ]; then
+      echo "$0 cleanup: refusing non-directory path: $tmp_repo" >&2
+      exit 2
+    fi
+    chmod -R u+w -- "$tmp_repo" 2>/dev/null || true
+    rm -rf -- "$tmp_repo"
+    ;;
+  *)
+    echo "usage: $0 {prepare|cleanup <tmp-repo-dir>}" >&2
+    exit 2
+    ;;
+esac

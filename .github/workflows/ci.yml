@@ -1,0 +1,281 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure refs/remotes/origin/main exists for merge-base checks
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! git show-ref --verify --quiet refs/remotes/origin/main || ! git rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' >/dev/null; then
+            cleanup_git_auth() {
+              unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
+            }
+            trap cleanup_git_auth EXIT
+            if [ -n "${GH_TOKEN:-}" ]; then
+              basic_auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\r\n')"
+              export GIT_CONFIG_COUNT=1
+              export GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader"
+              export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${basic_auth}"
+            fi
+            LS_REMOTE_OUT="$(git ls-remote --heads --refs origin refs/heads/main)"
+            MAIN_OID=""
+            MAIN_COUNT=0
+            while IFS=$'\t' read -r oid ref; do
+              if [ "$ref" = "refs/heads/main" ]; then
+                MAIN_OID="$oid"
+                MAIN_COUNT=$((MAIN_COUNT + 1))
+              fi
+            done <<< "$LS_REMOTE_OUT"
+            if [ "$MAIN_COUNT" -ne 1 ] || [ -z "$MAIN_OID" ]; then
+              echo "Expected unique refs/heads/main on origin" >&2
+              exit 1
+            fi
+            git fetch --no-tags origin refs/heads/main
+            cleanup_git_auth
+            FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
+            if [ "$(wc -l < "$FETCH_HEAD_PATH" | tr -d '[:space:]')" -ne 1 ]; then
+              echo "Expected single entry in FETCH_HEAD for refs/heads/main" >&2
+              exit 1
+            fi
+            IFS= read -r FETCH_HEAD_LINE < "$FETCH_HEAD_PATH"
+            FETCH_OID="$(git rev-parse --verify FETCH_HEAD)"
+            EXPECTED_FETCH_PREFIX="${MAIN_OID}"$'\t\t'"branch 'main' of "
+            if [ "$FETCH_OID" != "$MAIN_OID" ] || [ "${FETCH_HEAD_LINE:0:${#EXPECTED_FETCH_PREFIX}}" != "$EXPECTED_FETCH_PREFIX" ]; then
+              echo "Fetched object did not resolve from exact refs/heads/main" >&2
+              exit 1
+            fi
+            MAIN_COMMIT="$(git rev-parse --verify 'FETCH_HEAD^{commit}')"
+            git update-ref --no-deref refs/remotes/origin/main "$MAIN_COMMIT"
+          fi
+
+      - name: Install Lean from lean-toolchain with SHA-256 verification
+        id: install-lean
+        uses: ./.github/actions/install-lean # zizmor: ignore[self-repository] -- actionlint 1.7.12 does not yet support $/ self-repository syntax
+
+      - name: Add installed Lean toolchain to PATH
+        shell: bash
+        env:
+          LEAN_BIN: ${{ steps.install-lean.outputs.bin-dir }}
+        run: |
+          set -euo pipefail
+          test -d "$LEAN_BIN" && test -x "${LEAN_BIN}/lean" && test -x "${LEAN_BIN}/lake"
+          printf '%s\n' "$LEAN_BIN" >> "$GITHUB_PATH"
+
+      - name: Prepare hostile TMPDIR
+        id: hostile-tmpdir
+        shell: bash
+        run: ./scripts/ci-hostile-tmpdir prepare
+
+      - name: Build, lint, audit, smoke-test, check comments, and verify binary size
+        timeout-minutes: 20
+        shell: bash
+        env:
+          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+        run: |
+          set -euo pipefail
+          make build
+          make lint
+          make audit
+          make smoke
+          make check-comments
+          BIN="./.lake/build/bin/vandv"
+          test -f "$BIN" && test -x "$BIN"
+          SIZE_BYTES="$(wc -c < "$BIN" | tr -d '[:space:]')"
+          MAX_BYTES=$((10 * 1024 * 1024))
+          echo "vandv binary size: ${SIZE_BYTES} bytes (limit: ${MAX_BYTES} bytes)"
+          if [ "$SIZE_BYTES" -gt "$MAX_BYTES" ]; then
+            echo "vandv binary exceeds 10 MiB limit: ${SIZE_BYTES} > ${MAX_BYTES}" >&2
+            exit 1
+          fi
+
+      - name: Build and verify isolated specification sub-package (when present)
+        timeout-minutes: 15
+        shell: bash
+        env:
+          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+        run: |
+          set -euo pipefail
+          if [ ! -f specification/lakefile.toml ]; then
+            echo "specification/lakefile.toml not present yet; skipping isolated specification check."
+            exit 0
+          fi
+          cd specification
+          lake build --wfail
+          env -u REGULA_FULL lake lint
+          lake build --wfail spec-check
+          lake exe spec-check
+
+      - name: Run TLA+/TLC specification check (when present)
+        timeout-minutes: 15
+        shell: bash
+        env:
+          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+        run: |
+          set -euo pipefail
+          if [ ! -f spec/check.sh ]; then
+            echo "spec/check.sh not present yet; skipping TLA+/TLC check."
+            exit 0
+          fi
+          if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "${JAVA_HOME_17_X64}/bin/java" ]; then
+            export PATH="${JAVA_HOME_17_X64}/bin:$PATH"
+          elif [ -n "${JAVA_HOME_17_ARM64:-}" ] && [ -x "${JAVA_HOME_17_ARM64}/bin/java" ]; then
+            export PATH="${JAVA_HOME_17_ARM64}/bin:$PATH"
+          elif [ -n "${JAVA_HOME_21_X64:-}" ] && [ -x "${JAVA_HOME_21_X64}/bin/java" ]; then
+            export PATH="${JAVA_HOME_21_X64}/bin:$PATH"
+          elif [ -n "${JAVA_HOME_21_ARM64:-}" ] && [ -x "${JAVA_HOME_21_ARM64}/bin/java" ]; then
+            export PATH="${JAVA_HOME_21_ARM64}/bin:$PATH"
+          elif [ "$(uname -s)" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+            JAVA_HOME_MAC="$(/usr/libexec/java_home -v 17+ 2>/dev/null || true)"
+            if [ -n "$JAVA_HOME_MAC" ] && [ -x "${JAVA_HOME_MAC}/bin/java" ]; then
+              export PATH="${JAVA_HOME_MAC}/bin:$PATH"
+            fi
+          fi
+          java -version
+          bash spec/check.sh
+
+      - name: Clean up hostile TMPDIR
+        if: always() && steps.hostile-tmpdir.outputs.repo != ''
+        shell: bash
+        env:
+          TMP_REPO: ${{ steps.hostile-tmpdir.outputs.repo }}
+        run: ./scripts/ci-hostile-tmpdir cleanup "$TMP_REPO"
+
+  lint-workflows:
+    name: lint-workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure shellcheck is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+
+      - name: Run actionlint with shellcheck
+        shell: bash
+        env:
+          ACTIONLINT_VERSION: "1.7.12"
+          ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 \
+            --location --fail --silent --show-error --retry 3 --retry-delay 2 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
+          printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${tmpdir}/${archive}" | sha256sum --check --strict
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" actionlint
+          "${tmpdir}/actionlint" -shellcheck "$(command -v shellcheck)"
+
+      - name: Run zizmor workflow security audit
+        shell: bash
+        env:
+          ZIZMOR_VERSION: "1.33.1"
+          ZIZMOR_SHA256: "3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="zizmor-x86_64-unknown-linux-gnu.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 \
+            --location --fail --silent --show-error --retry 3 --retry-delay 2 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/${archive}"
+          printf '%s  %s\n' "${ZIZMOR_SHA256}" "${tmpdir}/${archive}" | sha256sum --check --strict
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" zizmor
+          "${tmpdir}/zizmor" \
+            --persona=regular \
+            --format=github \
+            --collect=all \
+            --strict-collection \
+            --no-online-audits \
+            --color=always \
+            -- .
+
+  hygiene-and-secrets:
+    name: hygiene-and-secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Ensure shellcheck is available
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          shellcheck --version
+
+      - name: Run repository hygiene checks
+        shell: bash
+        run: ./scripts/check-hygiene.sh
+
+      - name: Run SHA-256-verified gitleaks secret scan
+        shell: bash
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --disable --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 \
+            --location --fail --silent --show-error --retry 3 --retry-delay 2 \
+            --output "${tmpdir}/${archive}" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
+          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${tmpdir}/${archive}" | sha256sum --check --strict
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" gitleaks
+          "${tmpdir}/gitleaks" version
+          "${tmpdir}/gitleaks" git --no-banner --redact --verbose .
