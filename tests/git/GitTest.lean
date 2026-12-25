@@ -288,6 +288,100 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
     (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
     (← probeWorktreeCleanliness cfg symPtrRepo)
 
+  let pushUrlSentinel := base ++ "/pushurl-rce-sentinel"
+  let evilHooksDir := base ++ "/evil-remote-hooks"
+  IO.FS.createDirAll (System.FilePath.mk evilHooksDir)
+  IO.FS.writeFile (System.FilePath.mk (evilHooksDir ++ "/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", evilHooksDir ++ "/pre-receive"]
+
+  let evilPushBare := base ++ "/evil-pushurl-bare.git"
+  initTestBareRepo evilPushBare "main"
+  let evilPushCfg ← IO.FS.readFile (System.FilePath.mk (evilPushBare ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (evilPushBare ++ "/config"))
+    (evilPushCfg ++ s!"\n[core]\n\thooksPath = {evilHooksDir}\n\tfsmonitor = {payloadScript}\n")
+
+  let cleanFetchBare := base ++ "/clean-fetch-bare.git"
+  initTestBareRepo cleanFetchBare "main"
+  let pushUrlWork := base ++ "/pushurl-work"
+  initTestWorkRepo pushUrlWork "main"
+  let puHead ← commitFile pushUrlWork "a.txt" "hi\n" "init"
+  let _ ← setupGit pushUrlWork #["push", "-q", cleanFetchBare, s!"{puHead.value}:refs/heads/main"]
+  let _ ← setupGit pushUrlWork #["checkout", "-q", "-b", "feat/pu"]
+  let puFeat ← commitFile pushUrlWork "b.txt" "feat\n" "feat"
+  let _ ← setupGit pushUrlWork #["remote", "add", "origin", cleanFetchBare]
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", evilPushBare]
+  let puBranch ← expectOk "pu BranchRef" (VandVCore.BranchRef.parse "feat/pu" "main")
+  let puArch ← expectOk "pu archive" (mkArchiveRef puBranch "pu-1" puFeat)
+  let puPlan ← expectOk "decode pu plan"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := puFeat.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := puArch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let puWitness := VandVCore.PushSafetyWitness.forNewBranch puPlan
+  expectErr "malicious remote.origin.pushurl rejected before push"
+    (fun | .gitError (.dangerousConfigKey _ _ _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "origin" puBranch puWitness [.file])
+  expectErr "malicious remote.origin.pushurl rejected by lsRemoteExact"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg pushUrlWork "origin" "refs/heads/main" [.file])
+  requireTrue "pushurl sentinel NEVER created" (!(← pathExists pushUrlSentinel))
+  requireTrue "global hostile sentinel NEVER created after pushurl test" (!(← pathExists sentinel))
+
+  let defaultHookBare := base ++ "/evil-default-hook-bare.git"
+  initTestBareRepo defaultHookBare "main"
+  IO.FS.writeFile (System.FilePath.mk (defaultHookBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", defaultHookBare ++ "/hooks/pre-receive"]
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", defaultHookBare]
+  expectErr "local bare remote with active hooks/pre-receive rejected fail-closed"
+    (fun | .gitError (.dangerousConfigKey _ _ _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "origin" puBranch puWitness [.file])
+  requireTrue "active hooks/pre-receive sentinel NEVER created" (!(← pathExists pushUrlSentinel))
+
+  let evilRelBare := base ++ "/evil-rel-bare.git"
+  initTestBareRepo evilRelBare "main"
+  let evilRelCfg ← IO.FS.readFile (System.FilePath.mk (evilRelBare ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (evilRelBare ++ "/config"))
+    (evilRelCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  let relWork := base ++ "/rel-remote-work"
+  initTestWorkRepo relWork "main"
+  let _ ← commitFile relWork "r.txt" "r\n" "init"
+  let _ ← setupGit relWork #["remote", "add", "origin", "../evil-rel-bare.git"]
+  expectErr "malicious relative remote.origin.url rejected"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg relWork "origin" "refs/heads/main" [.file])
+  expectErr "malicious direct relative remote rejected"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg relWork "../evil-rel-bare.git" "refs/heads/main" [.file])
+  expectErr "malicious file://localhost/ remote rejected"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg relWork ("file://localhost" ++ evilRelBare) "refs/heads/main" [.file])
+  requireTrue "relative remote sentinel NEVER created" (!(← pathExists sentinel))
+
+  let nonExecFile := base ++ "/non-exec-bin"
+  let execFile := base ++ "/real-exec-bin"
+  IO.FS.writeFile (System.FilePath.mk nonExecFile) "#!/bin/sh\nexit 0\n"
+  IO.FS.writeFile (System.FilePath.mk execFile) "#!/bin/sh\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0644", nonExecFile]
+  let _ ← runSetupCmd "chmod" #["0755", execFile]
+  runLnS nonExecFile (base ++ "/sym-non-exec")
+  runLnS execFile (base ++ "/sym-exec")
+  requireTrue "isExecutableCandidate rejects symlink to non-exec file"
+    (!(← isExecutableCandidate (base ++ "/sym-non-exec")))
+  requireTrue "isExecutableCandidate accepts symlink to exec file"
+    (← isExecutableCandidate (base ++ "/sym-exec"))
+
 def testTrustedPolicyBlobLoader (base : String) : IO Unit := do
   let cfg : GitExecConfig := {}
   let repoId ← expectOk "RepoId" (VandVCore.RepoId.parse "example/trusted")
@@ -313,6 +407,8 @@ def testTrustedPolicyBlobLoader (base : String) : IO Unit := do
     "UNTRUSTED TEMPLATE"
   let loaded ← expectOk "loadTrustedRepoConfig reads origin/main ignoring dirty untrusted branch"
     (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+  let strayTrusted ← setupGit work #["for-each-ref", "refs/vandv/trusted"]
+  requireTrue "fetchTrustedDefaultBranch leaves zero stray trusted refs" strayTrusted.isEmpty
   requireTrue "trustedCommitSha equals origin/main" (loaded.trustedCommitSha == mainSha)
   requireTrue "policy allowRepoCommands false" (!loaded.decoded.policy.allowRepoCommands)
   requireTrue "policy noCi false" (!loaded.decoded.policy.noCi)
@@ -650,6 +746,37 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
   expectErr "sync --recover refused during pushInProgress"
     (fun | .custodyStateRejected _ => true | _ => false)
     (← executeSyncRecovery cfg work (some gateBare) (some "origin") branch activePush .recover [.file])
+
+  let missingSha ← expectOk "missing sha" (VandVCore.CommitSha.parse "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+  let missingArch ← expectOk "missing archive ref" (mkArchiveRef branch "missing-keep" missingSha)
+  let strandedMissing := VandVCore.WorktreeCustodyState.strandedRecoverable missingSha missingArch .diverged
+  expectErr "sync --recover --keep-local fails closed when stranded pipelineHead is absent everywhere"
+    (fun | .custodyStateRejected _ => true | _ => false)
+    (← executeSyncRecovery cfg work (some gateBare) none branch strandedMissing .keepLocal [.file])
+
+  let archNonCas ← expectOk "mkArchiveRef non-cas" (mkArchiveRef branch "run-non-cas" c3)
+  let existingBranchPlan ← expectOk "decode plan for existing branch non-CAS error test"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := c3.value
+        expectedRemoteHeadSha := some c2.value
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := false
+        archiveRef := archNonCas
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let nonCasWitness := VandVCore.PushSafetyWitness.forNewBranch existingBranchPlan
+  expectErr "disallowed transport on existing branch returns gitError, NOT casConflict"
+    (fun | .gitError (.commandFailed _ _) => true | _ => false)
+    (← executeGuardedPush cfg work "origin" branch nonCasWitness [])
+  expectErr "unreachable remote on existing branch returns gitError, NOT casConflict"
+    (fun | .gitError (.commandFailed _ _) => true | _ => false)
+    (← executeGuardedPush cfg work "https://127.0.0.1:1/unreachable.git" branch nonCasWitness [.https])
 
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with

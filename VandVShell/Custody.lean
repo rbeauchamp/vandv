@@ -167,7 +167,9 @@ def fetchRemoteCommitForProbe
     (remote : String)
     (branch : VandVCore.BranchRef)
     (transports : List Git.TrustedTransport) : IO (Except Git.GitError Unit) := do
-  let probeRef := s!"refs/vandv/probe/{branch.branch}"
+  let pid ← Posix.getPid
+  let ns ← IO.monoNanosNow
+  let probeRef := s!"refs/vandv/probe/tmp-{pid}-{ns}/{branch.branch}"
   let refspec := s!"+refs/heads/{branch.branch}:{probeRef}"
   match ← Git.scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
@@ -276,30 +278,38 @@ def executeGuardedPush
         else
           return .error (.postPushVerificationFailed witness.proposedHead observed)
     else
-      let observedRemote ← match ← Git.lsRemoteExact cfg worktreeDir remote fullRef transports with
-        | .ok o => pure o
-        | .error _ => pure none
-      let isCas := observedRemote != witness.expectedRemoteHead || isCasPushFailureStderr pushOut.stderr
-      if isCas then
-        match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
-        | .error e => return .error e
-        | .ok () => pure ()
-        let rel ←
-          match observedRemote with
-          | none => pure .unknown
-          | some obs =>
-            let hasObs ← match ← Git.commitObjectExists cfg worktreeDir obs with
-              | .ok b => pure b
-              | .error _ => pure false
-            if !hasObs then
-              let _ ← fetchRemoteCommitForProbe cfg worktreeDir remote branch transports
-            let r ← probeBranchRelation cfg worktreeDir witness.proposedHead obs
-            if r == .unknown && obs != witness.proposedHead then pure .diverged else pure r
-        let custody := VandVCore.WorktreeCustodyState.strandedRecoverable witness.proposedHead witness.archiveRef rel
-        let effectOutcome? := observedRemote.map VandVCore.EffectOutcome.pushCasConflict
-        return .ok (.casConflict observedRemote custody effectOutcome?)
-      else
-        return .error (.gitError (.commandFailed pushOut.exitCode (VandVCore.trimStr pushOut.stderr)))
+      match ← Git.lsRemoteExact cfg worktreeDir remote fullRef transports with
+      | .ok observedRemote =>
+        let isCas := observedRemote != witness.expectedRemoteHead || isCasPushFailureStderr pushOut.stderr
+        if isCas then
+          match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
+          | .error e => return .error e
+          | .ok () => pure ()
+          let rel ←
+            match observedRemote with
+            | none => pure .unknown
+            | some obs =>
+              let hasObs ← match ← Git.commitObjectExists cfg worktreeDir obs with
+                | .ok b => pure b
+                | .error _ => pure false
+              if !hasObs then
+                let _ ← fetchRemoteCommitForProbe cfg worktreeDir remote branch transports
+              let r ← probeBranchRelation cfg worktreeDir witness.proposedHead obs
+              if r == .unknown && obs != witness.proposedHead then pure .diverged else pure r
+          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable witness.proposedHead witness.archiveRef rel
+          let effectOutcome? := observedRemote.map VandVCore.EffectOutcome.pushCasConflict
+          return .ok (.casConflict observedRemote custody effectOutcome?)
+        else
+          return .error (.gitError (.commandFailed pushOut.exitCode (VandVCore.trimStr pushOut.stderr)))
+      | .error _ =>
+        if isCasPushFailureStderr pushOut.stderr then
+          match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
+          | .error e => return .error e
+          | .ok () => pure ()
+          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable witness.proposedHead witness.archiveRef .unknown
+          return .ok (.casConflict none custody none)
+        else
+          return .error (.gitError (.commandFailed pushOut.exitCode (VandVCore.trimStr pushOut.stderr)))
 
 def requireCleanCheckedOutBranch
     (cfg : Git.GitExecConfig)
@@ -341,25 +351,33 @@ def fetchCommitBetweenLocalRepos
     (dstRepoDir : String)
     (srcRepoDir : String)
     (commitSha : VandVCore.CommitSha)
-    (stageRef : String) : IO (Except CustodyError Unit) := do
+    (stageRefPrefix : String) : IO (Except CustodyError Unit) := do
   match ← Git.commitObjectExists cfg dstRepoDir commitSha with
   | .error e => return .error (.gitError e)
   | .ok true => return .ok ()
   | .ok false =>
-    match ← Git.scanLocalRemoteIfPath cfg srcRepoDir with
+    match ← Git.resolveAndScanRepo cfg srcRepoDir with
     | .error e => return .error (.gitError e)
-    | .ok () =>
-      let refspec := s!"+{commitSha.value}:{stageRef}"
-      match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", srcRepoDir, refspec] [.file] with
+    | .ok srcLayout =>
+      match ← Git.scanHooksDirForActiveHooks (Git.joinPath srcLayout.commonDir "hooks") with
       | .error e => return .error (.gitError e)
-      | .ok _ =>
-        match ← Git.revParseCommit cfg dstRepoDir stageRef with
+      | .ok () =>
+        let pid ← Posix.getPid
+        let ns ← IO.monoNanosNow
+        let stageRef := s!"{stageRefPrefix}-{pid}-{ns}"
+        let refspec := s!"+{commitSha.value}:{stageRef}"
+        match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", srcLayout.repoDir, refspec] [.file] with
         | .error e => return .error (.gitError e)
-        | .ok fetched =>
-          let _ ← Git.deleteRefCas cfg dstRepoDir stageRef fetched
-          if fetched != commitSha then
-            return .error (.custodyStateRejected s!"fetched commit {fetched.value} != expected {commitSha.value}")
-          return .ok ()
+        | .ok _ =>
+          match ← Git.revParseCommit cfg dstRepoDir stageRef with
+          | .error e =>
+            let _ ← Git.runGitOnRepo cfg dstRepoDir #["update-ref", "--no-deref", "-d", stageRef]
+            return .error (.gitError e)
+          | .ok fetched =>
+            let _ ← Git.deleteRefCas cfg dstRepoDir stageRef fetched
+            if fetched != commitSha then
+              return .error (.custodyStateRejected s!"fetched commit {fetched.value} != expected {commitSha.value}")
+            return .ok ()
 
 def syncGateBranchToHead
     (cfg : Git.GitExecConfig)
@@ -505,10 +523,11 @@ def executeSyncRecovery
       let hasLocalPipeline ← match ← Git.commitObjectExists cfg worktreeDir pipelineHead with
         | .ok b => pure b
         | .error e => return .error (.gitError e)
+      let mut verifiedArchive := false
       if hasLocalPipeline then
         match ← ensureArchiveRef cfg worktreeDir archiveRef pipelineHead with
         | .error e => return .error e
-        | .ok () => pure ()
+        | .ok () => verifiedArchive := true
       let gateArch? ←
         match gateDir? with
         | none => pure none
@@ -519,10 +538,14 @@ def executeSyncRecovery
           if hasGatePipeline then
             match ← ensureArchiveRef cfg gateDir archiveRef pipelineHead with
             | .error e => return .error e
-            | .ok () => pure ()
+            | .ok () => verifiedArchive := true
+          if !verifiedArchive then
+            return .error (.custodyStateRejected s!"stranded pipelineHead {pipelineHead.value} is absent in worktree and gate; cannot verify archive {archiveRef}")
           match ← syncGateBranchToHead cfg gateDir worktreeDir branch localHead "keep-local" with
           | .error e => return .error e
           | .ok (_, arch?) => pure arch?
+      if !verifiedArchive then
+        return .error (.custodyStateRejected s!"stranded pipelineHead {pipelineHead.value} is absent; cannot verify archive {archiveRef}")
       return .ok
         { mode := .keepLocal
           changed := true

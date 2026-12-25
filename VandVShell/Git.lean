@@ -695,10 +695,13 @@ def isExecutableCandidate (path : String) : IO Bool := do
     match st.kind with
     | .file => return (st.mode &&& 0o111) != 0
     | .symlink =>
-      let fp := System.FilePath.mk path
-      if !(← fp.pathExists) then
+      try
+        let resolved ← IO.FS.realPath (System.FilePath.mk path)
+        match ← Posix.lstatPath resolved.toString with
+        | .ok tst => return tst.kind == .file && (tst.mode &&& 0o111) != 0
+        | .error _ => return false
+      catch _ =>
         return false
-      return !(← fp.isDir)
     | _ => return false
 
 def resolveGitExe (override? : Option String := none) : IO (Except GitError String) := do
@@ -824,20 +827,77 @@ def runGitRawPgid
   finally
     removeDirQuiet scratchDir
 
-def scanLocalRemoteIfPath (cfg : GitExecConfig) (remote : String) : IO (Except GitError Unit) := do
-  let localPath? :=
-    if remote.startsWith "file://" then
-      some ((remote.dropPrefix "file://").toString)
-    else if remote.startsWith "/" then
-      some remote
+@[expose] def hasColonBeforeSlash (s : String) : Bool :=
+  let rec go : List Char → Bool
+    | [] => false
+    | ':' :: _ => true
+    | '/' :: _ => false
+    | _ :: rest => go rest
+  go s.toList
+
+@[expose] def classifyLocalRemotePath (baseRepoDir : String) (rawRemote : String) :
+    Except GitError (Option String) :=
+  let r := VandVCore.trimStr rawRemote
+  let rLow := VandVCore.asciiLower r
+  if r.isEmpty || hasNulChar r || VandVCore.hasForbiddenControl r false then
+    .error (.invalidArgument s!"invalid remote url or path: {rawRemote}")
+  else if rLow.startsWith "file://" then
+    let afterScheme := String.ofList (r.toList.drop 7)
+    if afterScheme.startsWith "/" then
+      .ok (some (normalizeLexicalPath afterScheme))
     else
-      none
-  match localPath? with
-  | none => return .ok ()
-  | some p =>
-    match ← resolveAndScanRepo cfg p with
-    | .ok _ => return .ok ()
+      let afterLow := VandVCore.asciiLower afterScheme
+      if afterLow.startsWith "localhost/" then
+        let rest := String.ofList (afterScheme.toList.drop 9)
+        .ok (some (normalizeLexicalPath rest))
+      else
+        .error (.invalidArgument s!"unsupported file:// remote host: {rawRemote}")
+  else if (r.splitOn "://").length > 1 then
+    .ok none
+  else if r.startsWith "/" then
+    .ok (some (normalizeLexicalPath r))
+  else if !r.startsWith "./" && !r.startsWith "../" && hasColonBeforeSlash r then
+    .ok none
+  else
+    .ok (some (normalizeLexicalPath (joinPath baseRepoDir r)))
+
+def scanHooksDirForActiveHooks (hooksDir : String) : IO (Except GitError Unit) := do
+  match ← Posix.lstatPath hooksDir with
+  | .error .notFound => return .ok ()
+  | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused hooksDir "symlinked hooks dir refused")
+  | .error e => return .error (.posixError e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.symlinkOrTraversalRefused hooksDir "symlinked hooks dir refused")
+    if st.kind != .dir then
+      return .error (.invalidGitDir hooksDir "hooks entry is not a directory")
+    let entries ←
+      try
+        (System.FilePath.mk hooksDir).readDir
+      catch e =>
+        return .error (.configUnreadable hooksDir s!"unreadable hooks dir: {e}")
+    for entry in entries do
+      let name := entry.fileName
+      if !name.endsWith ".sample" then
+        return .error (.dangerousConfigKey (joinPath hooksDir name) "hooks.active" 1)
+    return .ok ()
+
+def scanLocalRemoteIfPath (cfg : GitExecConfig) (baseRepoDir : String) (remote : String) :
+    IO (Except GitError Unit) := do
+  match classifyLocalRemotePath baseRepoDir remote with
+  | .error e => return .error e
+  | .ok none => return .ok ()
+  | .ok (some localPath) =>
+    match ← resolveAndScanRepo cfg localPath with
     | .error e => return .error e
+    | .ok layout =>
+      match ← scanHooksDirForActiveHooks (joinPath layout.commonDir "hooks") with
+      | .error e => return .error e
+      | .ok () =>
+        if layout.gitDir != layout.commonDir then
+          scanHooksDirForActiveHooks (joinPath layout.gitDir "hooks")
+        else
+          return .ok ()
 
 def runGitOnRepo
     (cfg : GitExecConfig)
@@ -872,22 +932,6 @@ def runGitOnRepoChecked
     | some s => return .ok s
     | none => return .error (.invalidUtf8 "git stdout")
 
-def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : String) :
-    IO (Except GitError Unit) := do
-  if remote.startsWith "file://" || remote.startsWith "/" then
-    scanLocalRemoteIfPath cfg remote
-  else if (remote.splitOn "://").length > 1 then
-    return .ok ()
-  else
-    match ← runGitOnRepo cfg repoDir #["config", "--get", "--", s!"remote.{remote}.url"] with
-    | .error e => return .error e
-    | .ok out =>
-      if out.exitCode != 0 then
-        return .ok ()
-      match String.fromUTF8? out.stdoutBytes with
-      | some rawUrl => scanLocalRemoteIfPath cfg (VandVCore.trimStr rawUrl)
-      | none => return .error (.invalidUtf8 "remote url")
-
 @[expose] def splitNulBytes (bs : ByteArray) : Except GitError (List ByteArray) :=
   if bs.isEmpty then
     .ok []
@@ -905,6 +949,47 @@ def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : S
             go rest (b :: cur) acc
       .ok (go bytes [] [])
     | _ => .error (.commandFailed 1 "truncated NUL-delimited git output")
+
+def readConfiguredRemoteUrls (cfg : GitExecConfig) (repoDir : String) (configKey : String) :
+    IO (Except GitError (List String)) := do
+  match ← runGitOnRepo cfg repoDir #["config", "--null", "--get-all", "--", configKey] with
+  | .error e => return .error e
+  | .ok out =>
+    if out.exitCode == 1 && out.stdoutBytes.isEmpty then
+      return .ok []
+    else if out.exitCode != 0 then
+      return .error (.commandFailed out.exitCode (VandVCore.trimStr out.stderr))
+    else
+      match splitNulBytes out.stdoutBytes with
+      | .error e => return .error e
+      | .ok recs =>
+        let mut urls : List String := []
+        for recBytes in recs do
+          match String.fromUTF8? recBytes with
+          | some s => urls := urls ++ [s]
+          | none => return .error (.invalidUtf8 configKey)
+        return .ok urls
+
+def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : String) :
+    IO (Except GitError Unit) := do
+  let layout ← match ← resolveAndScanRepo cfg repoDir with
+    | .ok l => pure l
+    | .error e => return .error e
+  let urls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.url" with
+    | .ok us => pure us
+    | .error e => return .error e
+  let pushUrls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.pushurl" with
+    | .ok ps => pure ps
+    | .error e => return .error e
+  let configured := urls ++ pushUrls
+  if !configured.isEmpty then
+    for rawUrl in configured do
+      match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
+      | .error e => return .error e
+      | .ok () => pure ()
+    return .ok ()
+  else
+    scanLocalRemoteIfPath cfg layout.repoDir remote
 
 @[expose] def isValidRemoteToken (remote : String) : Bool :=
   !remote.isEmpty && !remote.startsWith "-" && !hasNulChar remote && !VandVCore.hasForbiddenControl remote false
@@ -1038,17 +1123,26 @@ def fetchTrustedDefaultBranch
     | .error e => return .error e
     | .ok none => return .error (.commandFailed 1 s!"remote {remote} does not advertise {remoteRef}")
     | .ok (some sha) => pure sha
-  let localTrackingRef := s!"refs/vandv/trusted/{branch}"
+  let pid ← Posix.getPid
+  let ns ← IO.monoNanosNow
+  let localTrackingRef := s!"refs/vandv/trusted/tmp-{pid}-{ns}/{branch}"
   let refspec := s!"+{remoteRef}:{localTrackingRef}"
-  match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, refspec] transports with
+  match ← scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
-  | .ok _ =>
-    match ← revParseCommit cfg repoDir localTrackingRef with
+  | .ok () =>
+    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, refspec] transports with
     | .error e => return .error e
-    | .ok fetchedSha =>
-      if fetchedSha != expectedSha then
-        return .error (.commandFailed 1 s!"fetched {remoteRef} resolved to {fetchedSha.value}, expected {expectedSha.value}")
-      return .ok fetchedSha
+    | .ok _ =>
+      let fetchedRes ← revParseCommit cfg repoDir localTrackingRef
+      match fetchedRes with
+      | .error e =>
+        let _ ← runGitOnRepo cfg repoDir #["update-ref", "--no-deref", "-d", localTrackingRef]
+        return .error e
+      | .ok fetchedSha =>
+        let _ ← runGitOnRepo cfg repoDir #["update-ref", "--no-deref", "-d", localTrackingRef, fetchedSha.value]
+        if fetchedSha != expectedSha then
+          return .error (.commandFailed 1 s!"fetched {remoteRef} resolved to {fetchedSha.value}, expected {expectedSha.value}")
+        return .ok fetchedSha
 
 @[expose] def parseSingleLsTreeRecord (relPath : String) (recStr : String) :
     Except GitError (String × String × String) :=
