@@ -42,6 +42,12 @@
       "module": "VandVShell",
       "imported": "VandVShell.Runtime",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Runtime for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Posix",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Posix for downstream Lean importers."
     }
   ]
 }

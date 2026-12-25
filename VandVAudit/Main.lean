@@ -38,7 +38,8 @@ def isAllowedCoreModule (modName : Name) : Bool :=
 
 def isAllowedProductionModule (modName : Name) : Bool :=
   let root := modName.getRoot
-  root == `VandVCore || root == `VandVShell || root == `VandVCLI || root == `Init || root == `Std
+  root == `VandVCore || root == `VandVShell || root == `VandVCLI || root == `VandVFFI ||
+    root == `Init || root == `Std
 
 def checkImportedModuleRoots (modNames : Array Name) : List String := Id.run do
   let mut errs : List String := []
@@ -51,7 +52,7 @@ def checkProductionImportedModuleRoots (modNames : Array Name) : List String := 
   let mut errs : List String := []
   for modName in modNames do
     if !isAllowedProductionModule modName then
-      errs := errs ++ [s!"forbidden imported module `{modName}` in production environment (allowed roots: VandVCore, VandVShell, VandVCLI, Init, Std)"]
+      errs := errs ++ [s!"forbidden imported module `{modName}` in production environment (allowed roots: VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std)"]
   errs
 
 def checkProductionCoreCoverage (coreModNames : Array Name) (prodModNames : Array Name) : List String := Id.run do
@@ -563,6 +564,7 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       #[`Init, `VandVCore, `Lake],
       #[`Init, `VandVCore, `Lake.DSL],
       #[`Init, `VandVCore, `VandVShell],
+      #[`Init, `VandVCore, `VandVFFI],
       #[`Init, `VandVCore, `VandVCLI],
       #[`Init, `VandVCore, `VandVAudit],
       #[`Init, `VandVCore, `ExternalPkg.Foo] ] do
@@ -570,7 +572,8 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       throw s!"self-test failed: forbidden core module root in {reprStr badMods} was not rejected"
   if !(checkProductionImportedModuleRoots
         #[`Init, `Init.Prelude, `Std.Data, `VandVCore, `VandVCore.Version,
-          `VandVShell, `VandVShell.Runtime, `VandVCLI, `VandVCLI.Main]).isEmpty then
+          `VandVShell, `VandVShell.Runtime, `VandVShell.Posix, `VandVFFI.Posix,
+          `VandVCLI, `VandVCLI.Main]).isEmpty then
     throw "self-test failed: allowed production module roots were falsely rejected"
   for badProdMods in
     [ #[`Init, `VandVShell, `Lean],
@@ -881,17 +884,20 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
     throw "self-test failed: non-stdlib getObjTagNat was falsely exempted for ctorIdx._impl"
   pure ()
 
-def resolveExtraSearchPaths : IO SearchPath := do
+def resolveExtraSearchPathsFrom (appDir cwd : System.FilePath) : IO SearchPath := do
+  let candidates : List System.FilePath :=
+    [ (appDir / ".." / "lib" / "lean").normalize,
+      (appDir / ".." / ".." / ".." / "csrc" / ".lake" / "build" / "lib" / "lean").normalize,
+      (cwd / ".lake" / "build" / "lib" / "lean").normalize,
+      (cwd / "csrc" / ".lake" / "build" / "lib" / "lean").normalize ]
   let mut paths : SearchPath := []
-  let appDir ← IO.appDir
-  let siblingLib := (appDir / ".." / "lib" / "lean").normalize
-  if ← siblingLib.pathExists then
-    paths := paths ++ [siblingLib]
-  let cwd ← IO.currentDir
-  let localLib := (cwd / ".lake" / "build" / "lib" / "lean").normalize
-  if (← localLib.pathExists) && !paths.contains localLib then
-    paths := paths ++ [localLib]
+  for p in candidates do
+    if (← p.isDir) && !paths.contains p then
+      paths := paths ++ [p]
   return paths
+
+def resolveExtraSearchPaths : IO SearchPath := do
+  resolveExtraSearchPathsFrom (← IO.appDir) (← IO.currentDir)
 
 def statNoFollow (p : System.FilePath) : IO (Option IO.FS.Metadata) := do
   try
@@ -983,6 +989,28 @@ def runIOSelfTests : IO (Except String Unit) := do
     | .error msg =>
       if (msg.splitOn "refusing symlink").length <= 1 then
         return .error s!"self-test failed: unexpected error for symlink under VandVCore/: {msg}"
+    let spRepo := tmpDir / "sp-repo"
+    let spEmpty := tmpDir / "sp-empty"
+    let spAppDir := spRepo / ".lake" / "build" / "bin"
+    let spRootLib := spRepo / ".lake" / "build" / "lib" / "lean"
+    let spFfiLib := spRepo / "csrc" / ".lake" / "build" / "lib" / "lean"
+    IO.FS.createDirAll spAppDir
+    IO.FS.createDirAll spRootLib
+    IO.FS.createDirAll spFfiLib
+    IO.FS.createDirAll spEmpty
+    let byApp ← resolveExtraSearchPathsFrom spAppDir spEmpty
+    let wantAppRoot := (spAppDir / ".." / "lib" / "lean").normalize
+    let wantAppFfi := (spAppDir / ".." / ".." / ".." / "csrc" / ".lake" / "build" / "lib" / "lean").normalize
+    if byApp != [wantAppRoot, wantAppFfi] then
+      return .error s!"self-test failed: appDir search path resolution mismatch (expected {reprStr [wantAppRoot, wantAppFfi]}, got {reprStr byApp})"
+    let byCwd ← resolveExtraSearchPathsFrom spEmpty spRepo
+    let wantCwdRoot := spRootLib.normalize
+    let wantCwdFfi := spFfiLib.normalize
+    if byCwd != [wantCwdRoot, wantCwdFfi] then
+      return .error s!"self-test failed: cwd search path resolution mismatch (expected {reprStr [wantCwdRoot, wantCwdFfi]}, got {reprStr byCwd})"
+    let byNone ← resolveExtraSearchPathsFrom spEmpty spEmpty
+    if !byNone.isEmpty then
+      return .error s!"self-test failed: empty search path resolution returned non-empty {reprStr byNone}"
     return .ok ()
   finally
     IO.FS.removeDirAll tmpDir

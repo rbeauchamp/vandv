@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, and check comments
+      - name: Build, lint, audit, smoke-test, test-ffi, and check comments
         timeout-minutes: 20
         shell: bash
         env:
@@ -106,6 +106,7 @@ jobs:
           make lint
           make audit
           make smoke
+          make test-ffi
           make check-comments
 
       - name: Build and verify isolated specification sub-package (when present)

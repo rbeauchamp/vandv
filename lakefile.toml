@@ -8,6 +8,10 @@ name = "regula"
 git = "https://github.com/rbeauchamp/regula"
 rev = "v0.20.1"
 
+[[require]]
+name = "vandv_ffi"
+path = "csrc"
+
 [leanOptions]
 autoImplicit = false
 relaxedAutoImplicit = false
@@ -42,3 +46,8 @@ root = "VandVCLI.Main"
 name = "vandv-audit"
 root = "VandVAudit.Main"
 needs = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]
+
+[[lean_exe]]
+name = "vandv-posix-test"
+srcDir = "tests/ffi"
+root = "PosixTest"
