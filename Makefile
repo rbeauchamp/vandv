@@ -120,11 +120,6 @@ check-spec:
 	fi
 
 check-hygiene:
-	@set -eu; \
-	if [ -e scripts/check-hygiene.sh ]; then \
-		./scripts/check-hygiene.sh; \
-	else \
-		echo "check-hygiene: scripts/check-hygiene.sh not present (skipped prior to M1 integration)"; \
-	fi
+	./scripts/check-hygiene.sh
 
 check: build lint audit smoke check-comments check-spec check-hygiene
