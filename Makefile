@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke check-comments check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi check-comments check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -27,6 +27,9 @@ smoke:
 		echo "vandv binary exceeds 10 MiB limit: $${size_bytes} > $${max_bytes}" >&2; \
 		exit 1; \
 	fi
+
+test-ffi:
+	./tests/ffi/run-posix-tests.sh
 
 check-comments:
 	@set -eu; \
@@ -136,4 +139,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke check-comments check-spec check-hygiene
+check: build lint audit smoke test-ffi check-comments check-spec check-hygiene

@@ -1,0 +1,54 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+cc_bin="${CC:-cc}"
+tmp_base="${TMPDIR:-/tmp}"
+tmp_base="${tmp_base%/}"
+work_dir="$(mktemp -d "${tmp_base}/vandv-ffi-test-XXXXXX")"
+cleanup() {
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+c_test_bin="${work_dir}/test_posix_asan"
+c_test_dir="${work_dir}/c-run"
+lean_test_dir="${work_dir}/lean-run"
+mkdir -p "$c_test_dir" "$lean_test_dir"
+
+"$cc_bin" \
+  -std=c11 \
+  -O1 \
+  -g \
+  -fno-omit-frame-pointer \
+  -Wall \
+  -Wextra \
+  -Werror \
+  -Wpedantic \
+  -fstack-protector-strong \
+  -fsanitize=address,undefined \
+  -DVANDV_NO_LEAN_FFI \
+  -I "${repo_root}/csrc" \
+  -o "$c_test_bin" \
+  "${repo_root}/csrc/vandv_posix.c" \
+  "${repo_root}/tests/ffi/test_posix.c"
+
+if [ "$(uname -s)" = "Linux" ]; then
+  asan_opts="detect_leaks=1:halt_on_error=1"
+else
+  asan_opts="halt_on_error=1"
+fi
+if [ -n "${ASAN_OPTIONS:-}" ]; then
+  asan_opts="${ASAN_OPTIONS}:${asan_opts}"
+fi
+
+ASAN_OPTIONS="$asan_opts" \
+UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+  "$c_test_bin" "$c_test_dir"
+
+lake build --wfail vandv-posix-test
+./.lake/build/bin/vandv-posix-test "$lean_test_dir"

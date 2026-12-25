@@ -38,7 +38,8 @@ def isAllowedCoreModule (modName : Name) : Bool :=
 
 def isAllowedProductionModule (modName : Name) : Bool :=
   let root := modName.getRoot
-  root == `VandVCore || root == `VandVShell || root == `VandVCLI || root == `Init || root == `Std
+  root == `VandVCore || root == `VandVShell || root == `VandVCLI || root == `VandVFFI ||
+    root == `Init || root == `Std
 
 def checkImportedModuleRoots (modNames : Array Name) : List String := Id.run do
   let mut errs : List String := []
@@ -51,7 +52,7 @@ def checkProductionImportedModuleRoots (modNames : Array Name) : List String := 
   let mut errs : List String := []
   for modName in modNames do
     if !isAllowedProductionModule modName then
-      errs := errs ++ [s!"forbidden imported module `{modName}` in production environment (allowed roots: VandVCore, VandVShell, VandVCLI, Init, Std)"]
+      errs := errs ++ [s!"forbidden imported module `{modName}` in production environment (allowed roots: VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std)"]
   errs
 
 def checkProductionCoreCoverage (coreModNames : Array Name) (prodModNames : Array Name) : List String := Id.run do
@@ -563,6 +564,7 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       #[`Init, `VandVCore, `Lake],
       #[`Init, `VandVCore, `Lake.DSL],
       #[`Init, `VandVCore, `VandVShell],
+      #[`Init, `VandVCore, `VandVFFI],
       #[`Init, `VandVCore, `VandVCLI],
       #[`Init, `VandVCore, `VandVAudit],
       #[`Init, `VandVCore, `ExternalPkg.Foo] ] do
@@ -570,7 +572,8 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       throw s!"self-test failed: forbidden core module root in {reprStr badMods} was not rejected"
   if !(checkProductionImportedModuleRoots
         #[`Init, `Init.Prelude, `Std.Data, `VandVCore, `VandVCore.Version,
-          `VandVShell, `VandVShell.Runtime, `VandVCLI, `VandVCLI.Main]).isEmpty then
+          `VandVShell, `VandVShell.Runtime, `VandVShell.Posix, `VandVFFI.Posix,
+          `VandVCLI, `VandVCLI.Main]).isEmpty then
     throw "self-test failed: allowed production module roots were falsely rejected"
   for badProdMods in
     [ #[`Init, `VandVShell, `Lean],
