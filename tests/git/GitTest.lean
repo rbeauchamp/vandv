@@ -1,0 +1,667 @@
+module
+
+import VandVCore
+import VandVShell.Posix
+import VandVShell.Git
+import VandVShell.Custody
+
+open VandVShell.Posix
+open VandVShell.Git
+open VandVShell.Custody
+
+def requireTrue (label : String) (cond : Bool) : IO Unit := do
+  if !cond then
+    throw (IO.userError s!"GitTest FAILED: {label}")
+
+def expectOk {ε α : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
+  match r with
+  | .ok v => pure v
+  | .error e => throw (IO.userError s!"GitTest FAILED ({label}): unexpected error {reprStr e}")
+
+def expectErr {ε α : Type} [Repr ε] (label : String) (pred : ε → Bool) (r : Except ε α) : IO Unit := do
+  match r with
+  | .ok _ => throw (IO.userError s!"GitTest FAILED ({label}): expected error, got ok")
+  | .error e =>
+    if !pred e then
+      throw (IO.userError s!"GitTest FAILED ({label}): error predicate failed for {reprStr e}")
+
+def runSetupCmd (cmd : String) (args : Array String) (cwd : Option String := none) : IO String := do
+  let out ← IO.Process.output
+    { cmd := cmd
+      args := args
+      cwd := cwd.map System.FilePath.mk
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"),
+               ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+               ("GIT_TERMINAL_PROMPT", some "0"),
+               ("GIT_DIR", none),
+               ("GIT_WORK_TREE", none),
+               ("GIT_SSH_COMMAND", none),
+               ("GIT_ASKPASS", none),
+               ("GIT_CONFIG_PARAMETERS", none),
+               ("GIT_CONFIG_COUNT", none),
+               ("GIT_EXTERNAL_DIFF", none),
+               ("GIT_EXEC_PATH", none),
+               ("LD_PRELOAD", none),
+               ("DYLD_INSERT_LIBRARIES", none),
+               ("DYLD_LIBRARY_PATH", none),
+               ("DYLD_FALLBACK_LIBRARY_PATH", none)] }
+  if out.exitCode != 0 then
+    throw (IO.userError s!"setup cmd failed: {cmd} {args} -> exit {out.exitCode}: {out.stderr}")
+  return VandVCore.trimStr out.stdout
+
+def setupGit (dir : String) (args : Array String) : IO String :=
+  runSetupCmd "git" (#["-C", dir] ++ args)
+
+def initTestWorkRepo (dir : String) (defaultBranch : String := "main") : IO Unit := do
+  IO.FS.createDirAll (System.FilePath.mk dir)
+  let _ ← runSetupCmd "git" #["init", "-q", "-b", defaultBranch, dir]
+  let _ ← setupGit dir #["config", "user.name", "Test Author"]
+  let _ ← setupGit dir #["config", "user.email", "author@example.invalid"]
+  let _ ← setupGit dir #["config", "commit.gpgsign", "false"]
+
+def initTestBareRepo (dir : String) (defaultBranch : String := "main") : IO Unit := do
+  IO.FS.createDirAll (System.FilePath.mk dir)
+  let _ ← runSetupCmd "git" #["init", "-q", "--bare", "-b", defaultBranch, dir]
+
+def commitFile (dir : String) (relPath : String) (content : String) (msg : String) : IO VandVCore.CommitSha := do
+  let fullPath := System.FilePath.mk (dir ++ "/" ++ relPath)
+  if let some parent := fullPath.parent then
+    IO.FS.createDirAll parent
+  IO.FS.writeFile fullPath content
+  let _ ← setupGit dir #["add", "--", relPath]
+  let _ ← setupGit dir #["commit", "-q", "-m", msg]
+  let shaStr ← setupGit dir #["rev-parse", "HEAD"]
+  expectOk "parse commit sha" (VandVCore.CommitSha.parse shaStr)
+
+def runLnS (target : String) (linkPath : String) : IO Unit := do
+  let _ ← runSetupCmd "ln" #["-s", target, linkPath]
+
+def pathExists (p : String) : IO Bool :=
+  (System.FilePath.mk p).pathExists
+
+def testNeutralizationAndEnv (base : String) : IO Unit := do
+  let defaultArgs := neutralizationConfigArgs []
+  for required in
+    [ "core.hooksPath=/dev/null",
+      "core.fsmonitor=false",
+      "core.sshCommand=/usr/bin/false",
+      "core.askPass=",
+      "core.pager=cat",
+      "core.gitProxy=",
+      "http.proxy=",
+      "credential.helper=",
+      "diff.external=",
+      "diff.ignoreSubmodules=none",
+      "status.showUntrackedFiles=all",
+      "submodule.recurse=false",
+      "protocol.allow=never" ] do
+    requireTrue s!"neutralizationConfigArgs has {required}" (defaultArgs.contains required)
+  requireTrue "default args do not allow file protocol" (!defaultArgs.contains "protocol.file.allow=always")
+  let fileArgs := neutralizationConfigArgs [.file]
+  requireTrue "file transport enables protocol.file.allow=always" (fileArgs.contains "protocol.file.allow=always")
+  requireTrue "file transport keeps protocol.allow=never" (fileArgs.contains "protocol.allow=never")
+  requireTrue "file transport does not enable https" (!fileArgs.contains "protocol.https.allow=always")
+
+  requireTrue "parent poisoned GIT_SSH_COMMAND witness" ((← IO.getEnv "GIT_SSH_COMMAND").isSome)
+  requireTrue "parent poisoned GH_TOKEN witness" ((← IO.getEnv "GH_TOKEN") == some "should-not-leak-to-git")
+  requireTrue "parent poisoned GIT_CONFIG_COUNT witness" ((← IO.getEnv "GIT_CONFIG_COUNT") == some "1")
+
+  let scrubbed ← expectOk "buildScrubbedGitEnv"
+    (buildScrubbedGitEnv
+      [("PATH", "/usr/bin:/bin"), ("GIT_SSH_COMMAND", "evil"), ("LD_PRELOAD", "evil.so"),
+       ("DYLD_INSERT_LIBRARIES", "evil.dylib"), ("GH_TOKEN", "secret"), ("SSH_ASKPASS", "evil")]
+      base [])
+  requireTrue "scrubbed has GIT_TERMINAL_PROMPT=0" (scrubbed.contains "GIT_TERMINAL_PROMPT=0")
+  requireTrue "scrubbed has GIT_CONFIG_NOSYSTEM=1" (scrubbed.contains "GIT_CONFIG_NOSYSTEM=1")
+  requireTrue "scrubbed has GIT_CONFIG_GLOBAL=/dev/null" (scrubbed.contains "GIT_CONFIG_GLOBAL=/dev/null")
+  for forbiddenPrefix in
+    [ "GIT_SSH_COMMAND=", "LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=", "GH_TOKEN=", "SSH_ASKPASS=" ] do
+    requireTrue s!"scrubbed excludes {forbiddenPrefix}"
+      (!scrubbed.any (fun e => e.startsWith forbiddenPrefix))
+  for badExtra in
+    [ "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_CONFIG_PARAMETERS",
+      "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_EXTERNAL_DIFF", "GIT_DIR",
+      "GIT_WORK_TREE", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+      "DYLD_FALLBACK_LIBRARY_PATH", "SSH_ASKPASS", "GH_TOKEN" ] do
+    expectErr s!"reject extra env {badExtra}"
+      (fun | .invalidArgument _ => true | _ => false)
+      (buildScrubbedGitEnv [] base [(badExtra, "bad")])
+
+  let repo := base ++ "/env-repo"
+  let bare := base ++ "/env-bare.git"
+  initTestWorkRepo repo
+  initTestBareRepo bare
+  let c1 ← commitFile repo "README.md" "hello\n" "init"
+  let _ ← setupGit repo #["remote", "add", "origin", bare]
+  let _ ← setupGit repo #["push", "-q", "origin", "main"]
+  let cfg : GitExecConfig := {}
+  let head ← expectOk "revParseCommit under poisoned parent env" (← revParseCommit cfg repo "HEAD")
+  requireTrue "revParseCommit equals c1" (head == c1)
+  expectErr "protocol.allow=never blocks lsRemoteExact without transport"
+    (fun | .commandFailed _ _ => true | _ => false)
+    (← lsRemoteExact cfg repo "origin" "refs/heads/main" [])
+  let remoteSha ← expectOk "lsRemoteExact with file transport"
+    (← lsRemoteExact cfg repo "origin" "refs/heads/main" [.file])
+  requireTrue "lsRemoteExact matches c1" (remoteSha == some c1)
+
+  let slowScript := base ++ "/slow-git.sh"
+  let gcPidFile := base ++ "/slow-gc.pid"
+  IO.FS.writeFile (System.FilePath.mk slowScript)
+    s!"#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &\necho $! > \"{gcPidFile}\"\nwait\n"
+  let _ ← runSetupCmd "chmod" #["0755", slowScript]
+  let slowCfg : GitExecConfig := { gitExeOverride := some slowScript, timeoutMs := 250, graceMs := 100 }
+  expectErr "PGID timeout reaps hung git subprocess"
+    (fun | .timedOut _ => true | _ => false)
+    (← revParseCommit slowCfg repo "HEAD")
+  if ← pathExists gcPidFile then
+    let gcRaw ← IO.FS.readFile (System.FilePath.mk gcPidFile)
+    if let some gcNat := (VandVCore.trimStr gcRaw).toNat? then
+      requireTrue "reaped grandchild pid > 1" (gcNat > 1)
+      match ← procInfo gcNat.toUInt32 with
+      | .error .notFound => pure ()
+      | other => throw (IO.userError s!"GitTest FAILED: grandchild not reaped: {reprStr other}")
+
+def testAll27DangerousConfigKeys (base : String) : IO Unit := do
+  let allCases : List (String × String) :=
+    [ ("include.path", "[include]\n\tpath = /tmp/evil.cfg\n"),
+      ("includeIf.*.path", "[includeIf \"gitdir:/\"]\n\tpath = /tmp/evil.cfg\n"),
+      ("core.sshCommand", "[core]\n\tsshCommand = /tmp/evil.sh\n"),
+      ("core.askPass", "[core]\n\taskPass = /tmp/evil.sh\n"),
+      ("core.gitProxy", "[core]\n\tgitProxy = /tmp/evil.sh\n"),
+      ("core.alternateRefsCommand", "[core]\n\talternateRefsCommand = /tmp/evil.sh\n"),
+      ("core.editor", "[core]\n\teditor = /tmp/evil.sh\n"),
+      ("core.sequenceEditor", "[core]\n\tsequenceEditor = /tmp/evil.sh\n"),
+      ("core.fsmonitor", "[core]\n\tfsmonitor = /tmp/evil.sh\n"),
+      ("http.proxy", "[http]\n\tproxy = http://127.0.0.1:1\n"),
+      ("https.proxy", "[https]\n\tproxy = http://127.0.0.1:1\n"),
+      ("http.*.proxy", "[http \"https://example.invalid\"]\n\tproxy = http://127.0.0.1:1\n"),
+      ("http.*.extraHeader", "[http \"https://example.invalid\"]\n\textraHeader = X-Evil: 1\n"),
+      ("url.*.insteadOf", "[url \"https://evil.invalid/\"]\n\tinsteadOf = https://good.invalid/\n"),
+      ("url.*.pushInsteadOf", "[url \"https://evil.invalid/\"]\n\tpushInsteadOf = https://good.invalid/\n"),
+      ("credential.helper", "[credential]\n\thelper = !/tmp/evil.sh\n"),
+      ("diff.external", "[diff]\n\texternal = /tmp/evil.sh\n"),
+      ("diff.*.textconv", "[diff \"evil\"]\n\ttextconv = /tmp/evil.sh\n"),
+      ("diff.*.command", "[diff \"evil\"]\n\tcommand = /tmp/evil.sh\n"),
+      ("filter.*.clean", "[filter \"evil\"]\n\tclean = /tmp/evil.sh\n"),
+      ("filter.*.smudge", "[filter \"evil\"]\n\tsmudge = /tmp/evil.sh\n"),
+      ("filter.*.process", "[filter \"evil\"]\n\tprocess = /tmp/evil.sh\n"),
+      ("merge.*.driver", "[merge \"evil\"]\n\tdriver = /tmp/evil.sh %O %A %B\n"),
+      ("remote.*.uploadpack", "[remote \"origin\"]\n\tuploadpack = /tmp/evil.sh\n"),
+      ("remote.*.receivepack", "[remote \"origin\"]\n\treceivepack = /tmp/evil.sh\n"),
+      ("protocol.*.allow", "[protocol \"ext\"]\n\tallow = always\n"),
+      ("submodule.*.update", "[submodule \"sub\"]\n\tupdate = !/tmp/evil.sh\n"),
+      ("case-insensitive + continuation + quoted",
+        "[CoRe]\n\tSSHCommand = \"/tmp/evil\" \\\n\t\t\" --flag\" # comment\n"),
+      ("single-line section header", "[CORE] sshCommand = /tmp/evil.sh\n"),
+      ("legacy dot subsection", "[filter.legacy] clean = /tmp/evil.sh\n"),
+      ("bare boolean key", "[core]\n\tfsmonitor\n"),
+      ("utf8 bom prefix", String.singleton (Char.ofNat 0xFEFF) ++ "[include]\n\tpath = /tmp/evil.cfg\n"),
+      ("malicious hooksPath", "[core]\n\thooksPath = .githooks\n") ]
+  for (label, cfgText) in allCases do
+    expectErr s!"scanGitConfigContent rejects {label}"
+      (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+      (scanGitConfigContent "test-config" cfgText)
+
+  expectErr "malformed unclosed quote fails closed"
+    (fun | .configUnreadable _ _ => true | _ => false)
+    (scanGitConfigContent "bad-quote" "[core]\n\tbare = \"unclosed\n")
+  expectErr "malformed unclosed section fails closed"
+    (fun | .configUnreadable _ _ => true | _ => false)
+    (scanGitConfigContent "bad-sec" "[core\n\tbare = false\n")
+  let _ ← expectOk "benign config with /dev/null hooksPath accepted"
+    (scanGitConfigContent "benign"
+      "[core]\n\trepositoryformatversion = 1\n\tbare = false\n\thooksPath = /dev/null\n[extensions]\n\tworktreeConfig = true\n")
+
+  let sentinel := base ++ "/hostile-sentinel-created"
+  let payloadScript := base ++ "/hostile-trigger.sh"
+  IO.FS.writeFile (System.FilePath.mk payloadScript)
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", payloadScript]
+  let incCfg := base ++ "/included-evil.cfg"
+  IO.FS.writeFile (System.FilePath.mk incCfg)
+    s!"[core]\n\tfsmonitor = {payloadScript}\n"
+
+  let liveCases : List (String × String) :=
+    [ ("fsmonitor", s!"[core]\n\tfsmonitor = {payloadScript}\n"),
+      ("sshCommand", s!"[core]\n\tsshCommand = {payloadScript}\n"),
+      ("includePath", s!"[include]\n\tpath = {incCfg}\n"),
+      ("includeIfPath", s!"[includeIf \"gitdir:/\"]\n\tpath = {incCfg}\n"),
+      ("filterClean", s!"[filter \"pwn\"]\n\tclean = {payloadScript}\n"),
+      ("diffTextconv", s!"[diff \"pwn\"]\n\ttextconv = {payloadScript}\n"),
+      ("httpExtraHeader", "[http \"https://example.invalid\"]\n\textraHeader = Authorization: Bearer leaked\n") ]
+  let cfg : GitExecConfig := {}
+  for (name, extraCfg) in liveCases do
+    let hRepo := base ++ "/hostile-" ++ name
+    initTestWorkRepo hRepo
+    let _ ← commitFile hRepo "f.txt" "content\n" "init"
+    let cfgPath := hRepo ++ "/.git/config"
+    let existing ← IO.FS.readFile (System.FilePath.mk cfgPath)
+    IO.FS.writeFile (System.FilePath.mk cfgPath) (existing ++ "\n" ++ extraCfg)
+    expectErr s!"hostile repo {name} rejected before git runs (cleanliness)"
+      (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+      (← probeWorktreeCleanliness cfg hRepo)
+    expectErr s!"hostile repo {name} rejected before git runs (diff)"
+      (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+      (← diffNoExt cfg hRepo #["HEAD"])
+    requireTrue s!"sentinel NEVER created after hostile {name}" (!(← pathExists sentinel))
+
+  let wtBare := base ++ "/hostile-wt-bare.git"
+  let _ ← expectOk "initBareGateRepo for hostile config.worktree" (← initBareGateRepo cfg wtBare)
+  let seed := base ++ "/hostile-wt-seed"
+  initTestWorkRepo seed
+  let seedSha ← commitFile seed "a.txt" "ok\n" "seed"
+  let _ ← setupGit seed #["push", "-q", wtBare, s!"{seedSha.value}:refs/heads/main"]
+  let wtParent := base ++ "/hostile-wt-parent"
+  let wtPath ← expectOk "addDetachedWorktree for hostile config.worktree"
+    (← addDetachedWorktree cfg wtBare wtParent "wt1" seedSha)
+  let wtCfgPath := wtBare ++ "/worktrees/wt1/config.worktree"
+  let prevWtCfg ← IO.FS.readFile (System.FilePath.mk wtCfgPath)
+  IO.FS.writeFile (System.FilePath.mk wtCfgPath) (prevWtCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  expectErr "malicious config.worktree rejected fail-closed"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg wtPath)
+  requireTrue "sentinel NEVER created from config.worktree" (!(← pathExists sentinel))
+
+  let symGitRepo := base ++ "/sym-dot-git-repo"
+  IO.FS.createDirAll (System.FilePath.mk symGitRepo)
+  runLnS (seed ++ "/.git") (symGitRepo ++ "/.git")
+  expectErr "symlinked .git dir rejected"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg symGitRepo)
+
+  let symCfgRepo := base ++ "/sym-config-repo"
+  initTestWorkRepo symCfgRepo
+  let outsideCfg := base ++ "/outside-git-config"
+  IO.FS.writeFile (System.FilePath.mk outsideCfg) "[core]\n\tbare = false\n"
+  IO.FS.removeFile (System.FilePath.mk (symCfgRepo ++ "/.git/config"))
+  runLnS outsideCfg (symCfgRepo ++ "/.git/config")
+  expectErr "symlinked .git/config rejected"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg symCfgRepo)
+
+  let symPtrRepo := base ++ "/sym-ptr-repo"
+  IO.FS.createDirAll (System.FilePath.mk symPtrRepo)
+  let symTargetDir := base ++ "/sym-target-gitdir"
+  runLnS (seed ++ "/.git") symTargetDir
+  IO.FS.writeFile (System.FilePath.mk (symPtrRepo ++ "/.git")) s!"gitdir: {symTargetDir}\n"
+  expectErr "linked .git pointing at symlinked gitdir rejected"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg symPtrRepo)
+
+def testTrustedPolicyBlobLoader (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let repoId ← expectOk "RepoId" (VandVCore.RepoId.parse "example/trusted")
+  let originBare := base ++ "/policy-origin.git"
+  let work := base ++ "/policy-work"
+  initTestBareRepo originBare "main"
+  initTestWorkRepo work "main"
+  let _ ← setupGit work #["remote", "add", "origin", originBare]
+
+  let trustedYaml :=
+    "allow_repo_commands: false\nno_ci: false\npr:\n  template: .github/pull_request_template.md\n"
+  let trustedTemplate := "# Summary\nTrusted template body\n"
+  IO.FS.createDirAll (System.FilePath.mk (work ++ "/.github"))
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.github/pull_request_template.md")) trustedTemplate
+  let _ ← setupGit work #["add", ".github/pull_request_template.md"]
+  let mainSha ← commitFile work ".vandv.yaml" trustedYaml "add trusted policy and template"
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/untrusted"]
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.vandv.yaml"))
+    "allow_repo_commands: true\nno_ci: true\ncommands:\n  verify: echo pwned\n"
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.github/pull_request_template.md"))
+    "UNTRUSTED TEMPLATE"
+  let loaded ← expectOk "loadTrustedRepoConfig reads origin/main ignoring dirty untrusted branch"
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+  requireTrue "trustedCommitSha equals origin/main" (loaded.trustedCommitSha == mainSha)
+  requireTrue "policy allowRepoCommands false" (!loaded.decoded.policy.allowRepoCommands)
+  requireTrue "policy noCi false" (!loaded.decoded.policy.noCi)
+  requireTrue "policy prTemplatePath set"
+    (loaded.decoded.policy.prTemplatePath == some ".github/pull_request_template.md")
+  requireTrue "prTemplateContent matches trusted blob"
+    (loaded.prTemplateContent == some trustedTemplate)
+
+  let _ ← setupGit work #["reset", "--hard", "-q", "main"]
+  let _ ← setupGit work #["checkout", "-q", "main"]
+  let _ ← runSetupCmd "chmod" #["0755", work ++ "/.vandv.yaml"]
+  let _ ← setupGit work #["update-index", "--chmod=+x", ".vandv.yaml"]
+  let _ ← setupGit work #["commit", "-q", "-m", "make .vandv.yaml 100755"]
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+  let loadedExec ← expectOk "loadTrustedRepoConfig accepts 100755 regular blob"
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+  requireTrue "100755 decoded cleanly" (!loadedExec.decoded.policy.allowRepoCommands)
+
+  let _ ← setupGit work #["rm", "-q", ".github/pull_request_template.md"]
+  IO.FS.createDirAll (System.FilePath.mk (work ++ "/.github"))
+  runLnS "/etc/hosts" (work ++ "/.github/pull_request_template.md")
+  let _ ← setupGit work #["add", ".github/pull_request_template.md"]
+  let symTplSha ← commitFile work "marker.txt" "v1\n" "symlink pr.template"
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+  expectErr "readTrustedRegularBlob rejects symlinked pr.template (120000)"
+    (fun | .untrustedBlobMode _ mode => (mode.splitOn "120000").length > 1 | _ => false)
+    (← readTrustedRegularBlob cfg work symTplSha ".github/pull_request_template.md")
+  expectErr "loadTrustedRepoConfig rejects symlinked pr.template fail-closed"
+    (fun | .decodeError (.invalidBlobPath _) => true | _ => false)
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+
+  let _ ← setupGit work #["rm", "-q", ".vandv.yaml"]
+  runLnS "/etc/hosts" (work ++ "/.vandv.yaml")
+  let _ ← setupGit work #["add", ".vandv.yaml"]
+  let _ ← setupGit work #["commit", "-q", "-m", "symlink .vandv.yaml"]
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+  expectErr "loadTrustedRepoConfig rejects symlinked .vandv.yaml (120000)"
+    (fun | .untrustedBlobMode p mode => p == ".vandv.yaml" && (mode.splitOn "120000").length > 1 | _ => false)
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+
+  let _ ← setupGit work #["rm", "-q", ".vandv.yaml"]
+  let _ ← setupGit work #["update-index", "--add", "--cacheinfo", s!"160000,{mainSha.value},.vandv.yaml"]
+  let _ ← setupGit work #["commit", "-q", "-m", "gitlink .vandv.yaml"]
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+  expectErr "loadTrustedRepoConfig rejects gitlink .vandv.yaml (160000)"
+    (fun | .untrustedBlobMode p mode => p == ".vandv.yaml" && (mode.splitOn "160000").length > 1 | _ => false)
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+
+def testBareGateConfinementAndUpstream (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let bare := base ++ "/gate-bare.git"
+  let _ ← expectOk "initBareGateRepo" (← initBareGateRepo cfg bare)
+  let bareStat ← expectOk "lstat bare gate dir" (← lstatPath bare)
+  requireTrue "bare gate mode 0700" (bareStat.kind == .dir && bareStat.mode == 0o700)
+  let wtCfgVal ← expectOk "extensions.worktreeConfig enabled"
+    (← runGitOnRepoChecked cfg bare #["config", "--get", "extensions.worktreeConfig"])
+  requireTrue "extensions.worktreeConfig == true" (VandVCore.trimStr wtCfgVal == "true")
+
+  let src := base ++ "/gate-src"
+  initTestWorkRepo src "main"
+  let c1 ← commitFile src "tracked.txt" "hello confined\n" "c1"
+  let c2 ← commitFile src "tracked2.txt" "c2\n" "c2"
+  let _ ← setupGit src #["checkout", "-q", "-b", "side", c1.value]
+  let cSide ← commitFile src "side.txt" "side\n" "cSide"
+  let _ ← setupGit src #["push", "-q", bare, s!"{c2.value}:refs/heads/main", s!"{cSide.value}:refs/heads/side"]
+
+  let wtParent := base ++ "/gate-worktrees"
+  let wtDir ← expectOk "addDetachedWorktree" (← addDetachedWorktree cfg bare wtParent "run-1" c2)
+  let wtHooks ← expectOk "per-worktree core.hooksPath"
+    (← runGitOnRepoChecked cfg wtDir #["config", "--worktree", "--get", "core.hooksPath"])
+  requireTrue "per-worktree core.hooksPath == /dev/null" (VandVCore.trimStr wtHooks == "/dev/null")
+  let cleanState ← expectOk "fresh detached worktree clean" (← probeWorktreeCleanliness cfg wtDir)
+  requireTrue "detached worktree is .clean" (cleanState == .clean)
+
+  let outsideDir := base ++ "/outside-secrets"
+  IO.FS.createDirAll (System.FilePath.mk outsideDir)
+  let outsideSecret := outsideDir ++ "/secret.txt"
+  IO.FS.writeFile (System.FilePath.mk outsideSecret) "top-secret\n"
+  runLnS outsideSecret (wtDir ++ "/sym-secret.txt")
+  runLnS outsideDir (wtDir ++ "/sym-dir")
+  runLnS (wtDir ++ "/tracked.txt") (wtDir ++ "/sym-internal.txt")
+
+  let content ← expectOk "readWorktreeFileConfined reads regular file"
+    (← readWorktreeFileConfined wtDir "tracked.txt")
+  requireTrue "confined file content matches" (content == "hello confined\n")
+  expectErr "resolveWorktreePathConfined rejects dotdot traversal"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← resolveWorktreePathConfined wtDir "../outside-secrets/secret.txt")
+  expectErr "readWorktreeFileConfined rejects symlinked file"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← readWorktreeFileConfined wtDir "sym-secret.txt")
+  expectErr "readWorktreeFileConfined rejects symlinked ancestor dir"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← readWorktreeFileConfined wtDir "sym-dir/secret.txt")
+  expectErr "readWorktreeFileConfined rejects internal symlink"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← readWorktreeFileConfined wtDir "sym-internal.txt")
+  requireTrue "worktreePathExistsConfined true for regular" (← worktreePathExistsConfined wtDir "tracked.txt")
+  requireTrue "worktreePathExistsConfined false for symlink" (!(← worktreePathExistsConfined wtDir "sym-secret.txt"))
+
+  let pAnc ← expectOk "verifyUpstreamCommit ancestor" (← verifyUpstreamCommit cfg bare c1 c2)
+  requireTrue "c1 exists and is ancestor of c2" (pAnc.commitExists && pAnc.isAncestorOrPinned)
+  let pNonAnc ← expectOk "verifyUpstreamCommit non-ancestor" (← verifyUpstreamCommit cfg bare cSide c2)
+  requireTrue "cSide exists and is NOT ancestor of c2" (pNonAnc.commitExists && !pNonAnc.isAncestorOrPinned)
+  let fakeSha ← expectOk "fake sha" (VandVCore.CommitSha.parse "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+  let pMissing ← expectOk "verifyUpstreamCommit missing" (← verifyUpstreamCommit cfg bare fakeSha c2)
+  requireTrue "missing commit reports false/false" (!pMissing.commitExists && !pMissing.isAncestorOrPinned)
+
+  let _ ← expectOk "removeDetachedWorktree" (← removeDetachedWorktree cfg bare wtParent wtDir)
+  requireTrue "detached worktree removed" (!(← pathExists wtDir))
+
+def testWorktreeCleanlinessProbes (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let repo := base ++ "/clean-probe"
+  initTestWorkRepo repo "main"
+  let _ ← commitFile repo "a.txt" "v1\n" "init a"
+  let _ ← commitFile repo "b.txt" "v1\n" "init b"
+
+  let cl0 ← expectOk "clean baseline" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "baseline clean" (cl0 == .clean)
+
+  IO.FS.writeFile (System.FilePath.mk (repo ++ "/a.txt")) "modified\n"
+  let clDirty ← expectOk "dirty tracked" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "dirty tracked detected" (clDirty == .dirtyUncommitted)
+  let _ ← setupGit repo #["checkout", "--", "a.txt"]
+
+  IO.FS.createDirAll (System.FilePath.mk (repo ++ "/nested-untracked"))
+  IO.FS.writeFile (System.FilePath.mk (repo ++ "/nested-untracked/new.txt")) "hi\n"
+  let clUntracked ← expectOk "untracked nested file" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "untracked detected" (clUntracked == .untrackedFiles)
+  IO.FS.removeDirAll (System.FilePath.mk (repo ++ "/nested-untracked"))
+
+  let _ ← setupGit repo #["update-index", "--assume-unchanged", "a.txt"]
+  let clAssume ← expectOk "assume-unchanged detected" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "assume-unchanged classified" (clAssume == .assumeUnchangedOrSkipWorktree)
+  let _ ← setupGit repo #["update-index", "--no-assume-unchanged", "a.txt"]
+
+  let _ ← setupGit repo #["update-index", "--skip-worktree", "b.txt"]
+  let clSkip ← expectOk "skip-worktree detected" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "skip-worktree classified" (clSkip == .assumeUnchangedOrSkipWorktree)
+  let _ ← setupGit repo #["update-index", "--no-skip-worktree", "b.txt"]
+
+  for marker in ["rebase-merge", "rebase-apply", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"] do
+    let markerPath := repo ++ "/.git/" ++ marker
+    if marker == "rebase-merge" || marker == "rebase-apply" then
+      IO.FS.createDirAll (System.FilePath.mk markerPath)
+    else
+      IO.FS.writeFile (System.FilePath.mk markerPath) "1111111111111111111111111111111111111111\n"
+    let clSeq ← expectOk s!"sequencer {marker}" (← probeWorktreeCleanliness cfg repo)
+    requireTrue s!"sequencer {marker} classified as inProgressGitOp" (clSeq == .inProgressGitOp)
+    if marker == "rebase-merge" || marker == "rebase-apply" then
+      IO.FS.removeDirAll (System.FilePath.mk markerPath)
+    else
+      IO.FS.removeFile (System.FilePath.mk markerPath)
+
+  let clFinal ← expectOk "clean after cleanup" (← probeWorktreeCleanliness cfg repo)
+  requireTrue "clean restored" (clFinal == .clean)
+
+def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let branch ← expectOk "BranchRef" (VandVCore.BranchRef.parse "feat/custody" "main")
+  let originBare := base ++ "/custody-origin.git"
+  let gateBare := base ++ "/custody-gate.git"
+  let work := base ++ "/custody-work"
+  initTestBareRepo originBare "main"
+  let _ ← expectOk "init custody gate bare" (← initBareGateRepo cfg gateBare)
+  initTestWorkRepo work "main"
+  let _ ← setupGit work #["remote", "add", "origin", originBare]
+
+  let baseSha ← commitFile work "base.txt" "base\n" "base"
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/custody"]
+  let c1 ← commitFile work "feat.txt" "v1\n" "feat c1"
+
+  let arch1 ← expectOk "mkArchiveRef new" (mkArchiveRef branch "run-1" c1)
+  let probeNew ← expectOk "probe new remote branch"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c1 c1 none arch1 [.file])
+  requireTrue "new branch has expectedRemoteHead none" probeNew.expectedRemoteHead.isNone
+  requireTrue "new branch containment is ancestorOfTarget" (probeNew.plan.containment == .ancestorOfTarget)
+
+  let witnessNew := VandVCore.PushSafetyWitness.forNewBranch probeNew.plan
+  let pushRes1 ← expectOk "push new branch"
+    (← executeGuardedPush cfg work "origin" branch witnessNew [.file])
+  match pushRes1 with
+  | .pushed pushedHead archRef =>
+    requireTrue "pushedHead == c1" (pushedHead == c1)
+    requireTrue "archiveRef matches" (archRef == arch1)
+  | .casConflict _ _ _ =>
+    throw (IO.userError "GitTest FAILED: unexpected CAS conflict on new branch push")
+
+  let c2 ← commitFile work "feat.txt" "v2\n" "feat c2"
+  let arch2 ← expectOk "mkArchiveRef ff" (mkArchiveRef branch "run-2" c2)
+  let probeFf ← expectOk "probe fast-forward"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c2 c1 none arch2 [.file])
+  requireTrue "ff containment is ancestorOfTarget" (probeFf.plan.containment == .ancestorOfTarget)
+  requireTrue "ff expectedRemoteHead == some c1" (probeFf.expectedRemoteHead == some c1)
+
+  let _ ← setupGit work #["commit", "--amend", "-q", "-m", "feat c2 reworded"]
+  let c2Amended ← expectOk "revParse amended" (← revParseCommit cfg work "HEAD")
+  requireTrue "amended commit sha differs from c2" (c2Amended != c2)
+  let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{c2.value}:refs/heads/feat/custody"]
+  let archTree ← expectOk "mkArchiveRef identical-tree" (mkArchiveRef branch "run-tree" c2Amended)
+  let probeTree ← expectOk "probe identicalTreePreserved"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c2Amended baseSha none archTree [.file])
+  requireTrue "identical tree containment detected" (probeTree.plan.containment == .identicalTreePreserved)
+
+  let c3 ← commitFile work "feat.txt" "v3\n" "feat c3"
+  let arch41a ← expectOk "mkArchiveRef 41a" (mkArchiveRef branch "run-41a" c3)
+  let _ ← setupGit work #["checkout", "-q", "-B", "tmp-other", baseSha.value]
+  let cOther ← commitFile work "other.txt" "other\n" "other diverged commit"
+  let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{cOther.value}:refs/heads/feat/custody"]
+  let _ ← setupGit work #["checkout", "-q", "feat/custody"]
+  let probe41a ← expectOk "probe Decision 41-A exact submitted/last-pushed head"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha (some cOther) arch41a [.file])
+  requireTrue "Decision 41-A exact head containment detected"
+    (probe41a.plan.containment == .exactSubmittedOrLastPushedHead)
+
+  let recoverAnchor := VandVCore.recoverRefPrefix ++ "run-anchor"
+  let _ ← expectOk "create recovery anchor at cOther" (← updateRefCas cfg work recoverAnchor cOther none)
+  let archNoCont ← expectOk "mkArchiveRef no-containment" (mkArchiveRef branch "run-no-cont" c3)
+  expectErr "recovery anchor NEVER counts as containment"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha none archNoCont [.file])
+
+  let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{c2.value}:refs/heads/feat/custody"]
+  let archCas ← expectOk "mkArchiveRef cas" (mkArchiveRef branch "run-cas" c3)
+  let probeCas ← expectOk "probe plan before concurrent force-push"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha (some c2) archCas [.file])
+  let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{cOther.value}:refs/heads/feat/custody"]
+  let witnessCas := VandVCore.PushSafetyWitness.forNewBranch probeCas.plan
+  let casOut ← expectOk "executeGuardedPush detects concurrent CAS mismatch"
+    (← executeGuardedPush cfg work "origin" branch witnessCas [.file])
+  match casOut with
+  | .pushed _ _ =>
+    throw (IO.userError "GitTest FAILED: CAS mismatch was not caught")
+  | .casConflict obs custody eff? =>
+    requireTrue "CAS observed remote equals cOther" (obs == some cOther)
+    requireTrue "CAS effectOutcome is pushCasConflict cOther"
+      (eff? == some (.pushCasConflict cOther))
+    match custody with
+    | .strandedRecoverable pHead aRef _ =>
+      requireTrue "stranded pipelineHead == c3" (pHead == c3)
+      requireTrue "stranded archiveRef == archCas" (aRef == archCas)
+    | other => throw (IO.userError s!"GitTest FAILED: expected strandedRecoverable, got {reprStr other}")
+  let preservedArch ← expectOk "archive ref preserved after CAS failure"
+    (← directRefTarget cfg work archCas)
+  requireTrue "archive ref still points to c3" (preservedArch == some c3)
+  let remoteStillOther ← expectOk "remote untouched after CAS failure"
+    (← lsRemoteExact cfg work "origin" "refs/heads/feat/custody" [.file])
+  requireTrue "remote still points to cOther" (remoteStillOther == some cOther)
+
+  let _ ← setupGit work #["branch", "-f", "tmp-txn-branch", c1.value]
+  let archTxn ← expectOk "mkArchiveRef txn" (mkArchiveRef branch "txn-del" c1)
+  expectErr "archiveBeforeRefUpdateAtomic rejects wrong expectedOldHead"
+    (fun | .gitError _ => true | _ => false)
+    (← archiveBeforeRefUpdateAtomic cfg work archTxn "refs/heads/tmp-txn-branch" c2 (some c3))
+  let archNotCreated ← expectOk "failed atomic txn did not create archive" (← directRefTarget cfg work archTxn)
+  requireTrue "archive absent after failed txn" archNotCreated.isNone
+  let _ ← expectOk "archiveBeforeRefUpdateAtomic succeeds and archives before delete"
+    (← archiveBeforeRefUpdateAtomic cfg work archTxn "refs/heads/tmp-txn-branch" c1 none)
+  let archCreated ← expectOk "archive created" (← directRefTarget cfg work archTxn)
+  requireTrue "archive points to c1" (archCreated == some c1)
+  let deletedBranch ← expectOk "branch deleted" (← directRefTarget cfg work "refs/heads/tmp-txn-branch")
+  requireTrue "branch is absent" deletedBranch.isNone
+
+  let _ ← setupGit work #["reset", "--hard", "-q", c1.value]
+  let strandedBehind := VandVCore.WorktreeCustodyState.strandedRecoverable c3 archCas .behind
+  let recBehind ← expectOk "sync --recover fast-forwards clean behind branch"
+    (← executeSyncRecovery cfg work none none branch strandedBehind .recover [.file])
+  requireTrue "recover behind changed" recBehind.changed
+  requireTrue "recover behind returned custody at c3"
+    (recBehind.resultingCustody == .custodyReturned c3 (some archCas))
+  let headAfterFf ← expectOk "HEAD after --recover ff" (← revParseCommit cfg work "HEAD")
+  requireTrue "HEAD advanced to c3" (headAfterFf == c3)
+
+  let _ ← setupGit work #["reset", "--hard", "-q", c2.value]
+  let archEquiv ← expectOk "mkArchiveRef equiv" (mkArchiveRef branch "run-equiv" c2Amended)
+  let _ ← expectOk "anchor c2Amended" (← ensureArchiveRef cfg work archEquiv c2Amended)
+  let strandedEquiv := VandVCore.WorktreeCustodyState.strandedRecoverable c2Amended archEquiv .diverged
+  let recEquiv ← expectOk "sync --recover adopts tree-equivalent diverged head"
+    (← executeSyncRecovery cfg work none none branch strandedEquiv .recover [.file])
+  requireTrue "recover equiv changed" recEquiv.changed
+  requireTrue "recover equiv archived old local head first" recEquiv.localArchiveRef.isSome
+  if let some localArch := recEquiv.localArchiveRef then
+    let localArchTarget ← expectOk "check pre-recover local archive" (← directRefTarget cfg work localArch)
+    requireTrue "pre-recover archive holds c2" (localArchTarget == some c2)
+  let headAfterEquiv ← expectOk "HEAD after equiv recover" (← revParseCommit cfg work "HEAD")
+  requireTrue "HEAD moved to c2Amended" (headAfterEquiv == c2Amended)
+
+  let _ ← setupGit work #["reset", "--hard", "-q", cOther.value]
+  expectErr "sync --recover refuses unproven divergence"
+    (fun | .unprovenDivergence _ _ => true | _ => false)
+    (← executeSyncRecovery cfg work none none branch strandedBehind .recover [.file])
+  let headUntouched ← expectOk "HEAD untouched after refused recover" (← revParseCommit cfg work "HEAD")
+  requireTrue "HEAD remains cOther" (headUntouched == cOther)
+
+  let _ ← setupGit work #["push", "-q", gateBare, s!"{c3.value}:refs/heads/feat/custody"]
+  let _ ← expectOk "seed gate archive" (← ensureArchiveRef cfg gateBare archCas c3)
+  let recKeep ← expectOk "sync --recover --keep-local keeps local HEAD and updates gate"
+    (← executeSyncRecovery cfg work (some gateBare) none branch strandedBehind .keepLocal [.file])
+  requireTrue "keep-local returned custody at cOther"
+    (recKeep.resultingCustody == .custodyReturned cOther (some archCas))
+  let headAfterKeep ← expectOk "local HEAD untouched by keep-local" (← revParseCommit cfg work "HEAD")
+  requireTrue "local HEAD stays cOther" (headAfterKeep == cOther)
+  let gateHeadAfterKeep ← expectOk "gate branch updated to cOther"
+    (← directRefTarget cfg gateBare "refs/heads/feat/custody")
+  requireTrue "gate branch now points to cOther" (gateHeadAfterKeep == some cOther)
+  let gateArchPreserved ← expectOk "gate archive still preserves c3"
+    (← directRefTarget cfg gateBare archCas)
+  requireTrue "gate archive still points to c3" (gateArchPreserved == some c3)
+
+  let _ ← setupGit work #["reset", "--hard", "-q", c2.value]
+  let returnedCustody := VandVCore.WorktreeCustodyState.custodyReturned cOther (some archCas)
+  expectErr "sync --adopt-published refuses unpublished local HEAD"
+    (fun | .unpublishedHeadRefused _ _ => true | _ => false)
+    (← executeSyncRecovery cfg work (some gateBare) (some "origin") branch returnedCustody .adoptPublished [.file])
+  let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{c2.value}:refs/heads/feat/custody"]
+  let recAdopt ← expectOk "sync --adopt-published adopts verified published head into gate"
+    (← executeSyncRecovery cfg work (some gateBare) (some "origin") branch returnedCustody .adoptPublished [.file])
+  requireTrue "adopt-published changed gate lane" recAdopt.changed
+  let gateHeadAfterAdopt ← expectOk "gate lane moved to c2"
+    (← directRefTarget cfg gateBare "refs/heads/feat/custody")
+  requireTrue "gate lane equals c2" (gateHeadAfterAdopt == some c2)
+  if let some adoptArch := recAdopt.localArchiveRef then
+    let adoptArchTarget ← expectOk "adopt-published archived previous gate head"
+      (← directRefTarget cfg gateBare adoptArch)
+    requireTrue "previous gate head cOther archived before update" (adoptArchTarget == some cOther)
+  else
+    throw (IO.userError "GitTest FAILED: adopt-published did not record gate archive ref")
+
+  let activePush := VandVCore.WorktreeCustodyState.pushInProgress "wt-1" c2 archCas true
+  expectErr "sync --adopt-published refused during pushInProgress"
+    (fun | .custodyStateRejected _ => true | _ => false)
+    (← executeSyncRecovery cfg work (some gateBare) (some "origin") branch activePush .adoptPublished [.file])
+  expectErr "sync --recover refused during pushInProgress"
+    (fun | .custodyStateRejected _ => true | _ => false)
+    (← executeSyncRecovery cfg work (some gateBare) (some "origin") branch activePush .recover [.file])
+
+public def main (args : List String) : IO UInt32 := do
+  let base ← match args with
+    | [dir] => pure dir
+    | _ =>
+      IO.eprintln "Usage: vandv-git-test <temp-dir>"
+      return 2
+  testNeutralizationAndEnv base
+  testAll27DangerousConfigKeys base
+  testTrustedPolicyBlobLoader base
+  testBareGateConfinementAndUpstream base
+  testWorktreeCleanlinessProbes base
+  testCustodyContainmentPushAndSync base
+  IO.println "vandv-git-test: all hostile-repo GitEffect and Custody integration checks passed"
+  return 0

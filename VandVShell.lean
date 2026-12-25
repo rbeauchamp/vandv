@@ -5,3 +5,5 @@ public import VandVShell.Posix
 public import VandVShell.Admit
 public import VandVShell.Auth
 public import VandVShell.Agent
+public import VandVShell.Git
+public import VandVShell.Custody

@@ -144,6 +144,18 @@
       "module": "VandVShell",
       "imported": "VandVShell.Agent",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Agent for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Git",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Git for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Custody",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Custody for downstream Lean importers."
     }
   ]
 }

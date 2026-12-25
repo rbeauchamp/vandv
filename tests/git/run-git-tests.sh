@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+tmp_base="${TMPDIR:-/tmp}"
+tmp_base="${tmp_base%/}"
+work_dir="$(mktemp -d "${tmp_base}/vandv-git-test-XXXXXX")"
+cleanup() {
+  chmod -R u+w -- "$work_dir" 2>/dev/null || true
+  rm -rf -- "$work_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+lake build --wfail vandv-git-test
+
+GIT_SSH_COMMAND="/usr/bin/false-poisoned" \
+GIT_ASKPASS="/usr/bin/false-poisoned" \
+GIT_EXEC_PATH="/nonexistent-git-exec" \
+GIT_CONFIG_PARAMETERS="'core.fsmonitor=/usr/bin/false-poisoned'" \
+GIT_CONFIG_COUNT="1" \
+GIT_CONFIG_KEY_0="core.fsmonitor" \
+GIT_CONFIG_VALUE_0="/usr/bin/false-poisoned" \
+GIT_EXTERNAL_DIFF="/usr/bin/false-poisoned" \
+GIT_DIR="/nonexistent-git-dir" \
+GIT_WORK_TREE="/nonexistent-work-tree" \
+SSH_ASKPASS="/usr/bin/false-poisoned" \
+GH_TOKEN="should-not-leak-to-git" \
+GITHUB_TOKEN="should-not-leak-to-git" \
+  ./.lake/build/bin/vandv-git-test "$work_dir"
