@@ -42,7 +42,8 @@ theorem neutralization_fails_closed_on_unsafe_probes
       probe.ancestorHasWorkspaceMarker = true ∨
       probe.detectedAncestorMarkers ≠ [] ∨
       probe.hasNonAllowlistedFlag = true ∨
-      (trimStr probe.targetWorktreeRel).isEmpty = true) :
+      (trimStr probe.targetWorktreeRel).isEmpty = true ∨
+      hasForbiddenControl (trimStr probe.targetWorktreeRel) false = true) :
     ∃ err, decideAgentNeutralization probe = .error err :=
   decideAgentNeutralization_disable_rejects_unsafe probe hDis hUnsafe
 
@@ -1487,7 +1488,7 @@ theorem validateSnapshotBranchRun_rejects_afterVerifyUpstreamCommit_seen_author
   simp only [brState, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
     List.map_cons, List.map_nil, hCh2One, allExcept, hCh2InAuthors, pend, key, IdempotencyKey.derive,
     hRepoNe, hSrcRepoNe, bne_self_eq_false, hSeqOk, List.contains_nil, validatePendingEffectCommand,
-    tgt, hSm1Any, Bool.not_true, Option.isSome_none, hAuthErr]
+    validatePendingEffectCompatibility, tgt, hSm1Any, Bool.not_true, Option.isSome_none, hAuthErr]
 
 theorem validateSnapshotBranchRun_rejects_empty_changes
     (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
@@ -2461,20 +2462,130 @@ theorem validateSnapshotBranchRun_rejects_awaitingEffect_and_churnAck_invariants
     simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
       List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
       ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
-      validatePendingEffectCommand, okCmd, src, tgtCross, otherSrc, hCrossRepo]
+      validatePendingEffectCommand, validatePendingEffectCompatibility, okCmd, src, tgtCross, otherSrc, hCrossRepo]
   · unfold validateSnapshotBranchRun
     simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
       List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1OkNoSm1, okKey, IdempotencyKey.derive,
       ledgerNoSm1, ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
-      validatePendingEffectCommand, okCmd, src, tgtNoSm1, List.any_nil, Bool.not_false]
+      validatePendingEffectCommand, validatePendingEffectCompatibility, okCmd, src, tgtNoSm1, List.any_nil, Bool.not_false]
   · unfold validateSnapshotBranchRun
     simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
       List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
       ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
-      validatePendingEffectCommand, okCmd, src, tgtChurn, hSm1Any, Bool.not_true, Option.isSome_some]
+      validatePendingEffectCommand, validatePendingEffectCompatibility, okCmd, src, tgtChurn, hSm1Any, Bool.not_true, Option.isSome_some]
     unfold validateSnapshotAuthority
     simp only [bobChecker, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
     rfl
+
+theorem decodeYamlHeavyStepEntry_rejects_newline_in_limit :
+    decodeYamlHeavyStepEntry
+      ("verify",
+        .map [("memory", .str "2GiB"), ("limit", .str "1\n2")]) =
+      .error (.controlCharacters "heavy_steps.verify.limit") := by
+  rfl
+
+theorem validatePendingEffectCompatibility_rejects_tag_target_mismatch
+    (repo : RepoId) (run1 : RunId) (src : DefectSource) (landedSha head1 : CommitSha) :
+    validatePendingEffectCompatibility
+      .verifyUpstreamCommit
+      (.verifyUpstreamCommit run1 repo src landedSha head1)
+      .afterPolicyLoad =
+      .error (.invalidSnapshotState "pendingEffect tag/command/target mismatch in snapshot (verify-upstream-commit)") := by
+  rfl
+
+theorem validatePersistedSnapshot_accepts_valid_snapshot
+    (repo : RepoId) (alice : ActorId)
+    (br1 : BranchRef) (run1 : RunId) (cs1 : ChangeSetId) (ch1 : ChangeId)
+    (head1 : CommitSha) (intent1 : NonVacuousIntent) :
+    let ownership : RepoOwnership :=
+      { repo := repo
+        owners := NonEmptyList.singleton alice
+        humanOnlyGovernance := false }
+    let key1 := IdempotencyKey.derive repo run1 1 .loadPolicy
+    let cmd1 := EffectCommand.loadTrustedPolicy repo br1.defaultBranch
+    let brState : BranchRunState :=
+      { branch := br1
+        runId := run1
+        changeSetId := cs1
+        submittedHead := head1
+        closingRefs := []
+        policy := none
+        changes := [{ changeId := ch1, repo := repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice }]
+        ejectedChanges := []
+        sweptChanges := [ch1]
+        lastObservedChangedPaths := []
+        custody := some (.userOwned head1)
+        phase := .awaitingEffect { idempotencyKey := key1, command := cmd1 } .afterPolicyLoad
+        defects := []
+        stagedClosures := []
+        verifiedUpstreamCommits := []
+        settledEffects := []
+        reviewRepairRounds := 0
+        verifyRepairRounds := 0
+        autoFixUsed := defaultAutoFixBudgets
+        reconcileAttempts := 0
+        stepResumeAttempts := 0
+        ciPollAttempts := 0
+        sweepsCompleted := 0
+        passedWithOverride := false
+        ciOverrideRationale := none
+        stepStartedAtMs := 100
+        roundStartedAtMs := 100
+        lastActivityAtMs := 100 }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := []
+        changeAuthors := [(ch1, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 0
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 1
+        state := { ledger := ledger, seqNo := 1, lastTimestampMs := 100, branchRuns := [brState] } }
+    validatePersistedSnapshot ownership snap = .ok snap := by
+  intro ownership key1 cmd1 brState ledger snap
+  have hSingleStr : ([br1.branch].eraseDups.length != [br1.branch].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hSingleRun : ([run1].eraseDups.length != [run1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hSingleCh : ([ch1].eraseDups.length != [ch1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hNilDef : (([] : List DefectId).eraseDups.length != ([] : List DefectId).length) = false := by
+    rfl
+  have hNilSrc : (([] : List DefectSource).eraseDups.length != ([] : List DefectSource).length) = false := by
+    rfl
+  have hChOk :
+      validateSnapshotChangeRecord ledger
+        { changeId := ch1, repo := repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice } = .ok () := by
+    unfold validateSnapshotChangeRecord
+    simp [ledger, NonEmptyList.toList, NonEmptyList.singleton, allExcept, NonEmptyList.contains]
+  have hBrOk : validateSnapshotBranchRun snap ledger brState = .ok () := by
+    unfold validateSnapshotBranchRun
+    simp only [brState, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hSingleCh, allExcept, hChOk, key1, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
+      validatePendingEffectCommand, cmd1, validatePendingEffectCompatibility,
+      List.isEmpty_nil, hasBranchRunOverride, hasActiveShippedException, List.any_nil,
+      Option.isSome_none, Bool.or_false, validateSnapshotPhaseConsistency,
+      requiresClosedDefectsForPhase]
+    rfl
+  unfold validatePersistedSnapshot
+  simp only [snap, ledger, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+    List.map_cons, List.map_nil, brState, hSingleStr, hSingleRun, List.filter_cons,
+    SM2Phase.isTerminal, Bool.not_false, List.filter_nil, List.flatMap_cons, List.flatMap_nil,
+    List.append_nil, hSingleCh, hNilSrc, allExcept, hNilDef, hBrOk]
 
 end
 

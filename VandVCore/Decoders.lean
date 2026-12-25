@@ -595,7 +595,7 @@ def decodeYamlHeavyStepEntry (pair : String × YamlValue) : Except DecodeError H
           match parseMemoryMiB ("heavy_steps." ++ stepName ++ ".memory") memRaw with
           | .error err => .error err
           | .ok memMiB =>
-            match decodeYamlOptionalNonEmptyString stepEntries "limit" ("heavy_steps." ++ stepName ++ ".limit") true with
+            match decodeYamlOptionalNonEmptyString stepEntries "limit" ("heavy_steps." ++ stepName ++ ".limit") false with
             | .error err => .error err
             | .ok none => .error (.emptyValue ("heavy_steps." ++ stepName ++ ".limit"))
             | .ok (some _) =>
@@ -2582,6 +2582,28 @@ def validatePendingEffectCommand (ledger : RepoLedger) (br : BranchRunState) :
     if rid != br.runId then .error (.invalidSnapshotState "pendingEffect command runId mismatch in snapshot")
     else .ok ()
 
+def validatePendingEffectCompatibility
+    (tag : EffectTag)
+    (cmd : EffectCommand)
+    (tgt : EffectResumeTarget) : Except RehydrationError Unit :=
+  match tag, cmd, tgt with
+  | .loadPolicy, .loadTrustedPolicy _ _, .afterPolicyLoad => .ok ()
+  | .prepareWorktree, .prepareWorktree _ _ _ _, .afterWorktreePrepare => .ok ()
+  | .sweepRebase, .runTrustedCommand _ .rebase _, .afterRebase _ _ => .ok ()
+  | .repairCommit, .invokeNeutralizedAgent spec, .afterRepairCommit _ _ _ =>
+    match spec.turnKind with
+    | .fixerRepair _ _ => .ok ()
+    | _ => .error (.invalidSnapshotState "pendingEffect repairCommit command must use fixerRepair turnKind")
+  | .verifyUpstreamCommit, .verifyUpstreamCommit _ _ _ _ _, .afterVerifyUpstreamCommit _ _ _ _ _ _ _ => .ok ()
+  | .preparePublishFacts, .preparePublishFacts _ _ _ _, .afterPublishFacts _ => .ok ()
+  | .prePushAttest, .writePrePushAttestation _ _ _, .afterPrePushAttestation _ _ _ => .ok ()
+  | .pushSafety, .pushWithSafety _ _, .afterPush _ _ _ => .ok ()
+  | .publishPr, .publishPullRequest _ _ _ _ _, .afterPublishPR _ => .ok ()
+  | .cleanupWorktree, .cleanupWorktree _ _, .afterCleanup _ => .ok ()
+  | _, _, _ =>
+    .error (.invalidSnapshotState
+      s!"pendingEffect tag/command/target mismatch in snapshot ({tag.wireName})")
+
 def validateSnapshotBranchRun (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState) :
     Except RehydrationError Unit :=
   if br.changes.isEmpty then
@@ -2636,18 +2658,21 @@ def validateSnapshotBranchRun (snap : Snapshot) (ledger : RepoLedger) (br : Bran
                     match validatePendingEffectCommand ledger br p.command with
                     | .error err => .error err
                     | .ok () =>
-                      match tgt with
-                      | .afterVerifyUpstreamCommit src _ _ certRec churnAck _ _ =>
-                        if src.repo != ledger.repo then
-                          .error (.crossRepoEntry ledger.repo src.repo)
-                        else if !ledger.sm1.any (fun r => r.source == src) then
-                          .error (.invalidSnapshotState
-                            s!"missing SM1 record for {src.render} in afterVerifyUpstreamCommit")
-                        else
-                          let elimAuthors := eliminationAuthorsForSourceInSnapshot snap ledger src
-                          validateSnapshotAuthority ledger.ownership certRec churnAck.isSome elimAuthors true
-                            "afterVerifyUpstreamCommit.certRec"
-                      | _ => .ok ()
+                      match validatePendingEffectCompatibility p.idempotencyKey.tag p.command tgt with
+                      | .error err => .error err
+                      | .ok () =>
+                        match tgt with
+                        | .afterVerifyUpstreamCommit src _ _ certRec churnAck _ _ =>
+                          if src.repo != ledger.repo then
+                            .error (.crossRepoEntry ledger.repo src.repo)
+                          else if !ledger.sm1.any (fun r => r.source == src) then
+                            .error (.invalidSnapshotState
+                              s!"missing SM1 record for {src.render} in afterVerifyUpstreamCommit")
+                          else
+                            let elimAuthors := eliminationAuthorsForSourceInSnapshot snap ledger src
+                            validateSnapshotAuthority ledger.ownership certRec churnAck.isSome elimAuthors true
+                              "afterVerifyUpstreamCommit.certRec"
+                        | _ => .ok ()
                 | _ => .ok ()
               match pendingRes with
               | .error err => .error err

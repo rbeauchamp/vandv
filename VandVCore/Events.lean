@@ -801,7 +801,8 @@ theorem decideAgentNeutralization_disable_rejects_unsafe
       probe.ancestorHasWorkspaceMarker = true ∨
       probe.detectedAncestorMarkers ≠ [] ∨
       probe.hasNonAllowlistedFlag = true ∨
-      (trimStr probe.targetWorktreeRel).isEmpty = true) :
+      (trimStr probe.targetWorktreeRel).isEmpty = true ∨
+      hasForbiddenControl (trimStr probe.targetWorktreeRel) false = true) :
     ∃ err, decideAgentNeutralization probe = .error err := by
   unfold decideAgentNeutralization
   simp only [hDis, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -821,7 +822,7 @@ theorem decideAgentNeutralization_disable_rejects_unsafe
             · exact ⟨_, by simp [h1, h2, h3, h4, h5]; rfl⟩
             · by_cases h6 : probe.hasNonAllowlistedFlag = true
               · exact ⟨_, by simp [h1, h2, h3, h4, h5, h6]; rfl⟩
-              · rcases hUnsafe with ⟨st, fx, hFix⟩ | hU | hU | hU | hU | hU | hU | hU | hU
+              · rcases hUnsafe with ⟨st, fx, hFix⟩ | hU | hU | hU | hU | hU | hU | hU | hU | hU
                 · rw [hTurn] at hFix; cases hFix
                 · exact absurd hU h1
                 · exact absurd hU h2
@@ -834,6 +835,7 @@ theorem decideAgentNeutralization_disable_rejects_unsafe
                     | cons _ _ => rfl
                   exact absurd (by simp [hNe]) h5
                 · exact absurd hU h6
+                · exact ⟨_, by simp [h1, h2, h3, h4, h5, h6, hU]; rfl⟩
                 · exact ⟨_, by simp [h1, h2, h3, h4, h5, h6, hU]; rfl⟩
 
 theorem decideAgentNeutralization_standard_rejects_flag

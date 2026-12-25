@@ -46,6 +46,66 @@
     {
       "rule": "RG3010",
       "module": "VandVCore",
+      "imported": "VandVCore.Step",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Step for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Projections",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Projections for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.SM1",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.SM1."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Authority",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Authority."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Proposals",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Proposals."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Sweep",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Sweep."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Publish",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Publish."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Recovery",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Recovery."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Owner",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Owner."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore.Step",
+      "imported": "VandVCore.Step.Kernel",
+      "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.Kernel."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
       "imported": "VandVCore.Proofs.CodecProps",
       "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.CodecProps for downstream Lean importers."
     },

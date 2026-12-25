@@ -51,3 +51,7 @@ needs = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]
 name = "vandv-posix-test"
 srcDir = "tests/ffi"
 root = "PosixTest"
+
+[[lean_exe]]
+name = "vandv-core-smoke"
+root = "VandVCoreSmoke.Main"

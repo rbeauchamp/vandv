@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi check-comments check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi test-core-smoke check-comments check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -30,6 +30,10 @@ smoke:
 
 test-ffi:
 	./tests/ffi/run-posix-tests.sh
+
+test-core-smoke:
+	lake build --wfail vandv-core-smoke
+	./.lake/build/bin/vandv-core-smoke
 
 check-comments:
 	@set -eu; \
@@ -139,4 +143,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi check-comments check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke check-comments check-spec check-hygiene
