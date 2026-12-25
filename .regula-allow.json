@@ -126,6 +126,12 @@
       "module": "VandVShell",
       "imported": "VandVShell.Posix",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Posix for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Admit",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Admit for downstream Lean importers."
     }
   ]
 }
