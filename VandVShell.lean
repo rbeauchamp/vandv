@@ -10,3 +10,5 @@ public import VandVShell.Custody
 public import VandVShell.Host
 public import VandVShell.GitHub
 public import VandVShell.Store
+public import VandVShell.Locks
+public import VandVShell.GC

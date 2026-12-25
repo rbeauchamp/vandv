@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, check-sqlite-pin, and check comments
+      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, test-locks, check-sqlite-pin, and check comments
         timeout-minutes: 20
         shell: bash
         env:
@@ -113,6 +113,7 @@ jobs:
           make test-git
           make test-forge
           make test-store
+          make test-locks
           make check-sqlite-pin
           make check-comments
 

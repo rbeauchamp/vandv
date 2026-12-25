@@ -58,6 +58,11 @@ srcDir = "tests/store"
 root = "StoreTest"
 
 [[lean_exe]]
+name = "vandv-locks-test"
+srcDir = "tests/locks"
+root = "LocksTest"
+
+[[lean_exe]]
 name = "vandv-core-smoke"
 root = "VandVCoreSmoke.Main"
 

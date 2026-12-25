@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store check-sqlite-pin check-comments check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-comments check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -49,6 +49,9 @@ test-forge:
 
 test-store:
 	./tests/store/run-store-tests.sh
+
+test-locks:
+	./tests/locks/run-locks-tests.sh
 
 check-sqlite-pin:
 	./scripts/check-hygiene.sh --check-sqlite-pin
@@ -161,4 +164,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store check-sqlite-pin check-comments check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-comments check-spec check-hygiene
