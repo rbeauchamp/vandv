@@ -261,36 +261,191 @@ def scrubCurrentRepoCommandEnv (extraEnv : Array String := #[]) : IO (Except Aut
         go rest (c :: cur) acc
   go s.toList [] []
 
-@[expose] def isShellWrapperName (name : String) : Bool :=
-  ["sh", "bash", "zsh", "dash", "ash", "ksh", "node", "python", "python3", "ruby", "perl"].contains name
+@[expose] def isPosixShellName (name : String) : Bool :=
+  ["sh", "bash", "zsh", "dash", "ash", "ksh"].contains name
 
-@[expose] def envTargetToken : List String → Option String
+@[expose] def isShellWrapperName (name : String) : Bool :=
+  isPosixShellName name || ["node", "python", "python3", "ruby", "perl"].contains name
+
+inductive EnvShortFlagEffect where
+  | takesNextArg
+  | splitString (inlineRest : String)
+  | standalone
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+@[expose] def classifyEnvShortFlags : List Char → EnvShortFlagEffect
+  | [] => .standalone
+  | 'u' :: [] => .takesNextArg
+  | 'u' :: _ => .standalone
+  | 'C' :: [] => .takesNextArg
+  | 'C' :: _ => .standalone
+  | 'S' :: rest => .splitString (String.ofList rest)
+  | _ :: rest => classifyEnvShortFlags rest
+
+@[expose] def envTargetAndRestAux : Nat → List String → Option (String × List String)
+  | 0, _ => none
+  | _, [] => none
+  | fuel + 1, tok :: rest =>
+    if tok == "--" then
+      match rest with
+      | cmd :: tail => some (cmd, tail)
+      | [] => none
+    else if tok == "--unset" || tok == "--chdir" then
+      match rest with
+      | _ :: tail => envTargetAndRestAux fuel tail
+      | [] => none
+    else if tok == "--split-string" then
+      envTargetAndRestAux fuel rest
+    else if tok.startsWith "--split-string=" then
+      let sub := (tok.dropPrefix "--split-string=").toString
+      if sub.isEmpty then envTargetAndRestAux fuel rest
+      else envTargetAndRestAux fuel (sub :: rest)
+    else if tok.startsWith "--" || tok == "-" then
+      envTargetAndRestAux fuel rest
+    else if tok.startsWith "-" then
+      match classifyEnvShortFlags ((tok.dropPrefix "-").toString.toList) with
+      | .takesNextArg =>
+        match rest with
+        | _ :: tail => envTargetAndRestAux fuel tail
+        | [] => none
+      | .splitString inlineRest =>
+        if inlineRest.isEmpty then envTargetAndRestAux fuel rest
+        else envTargetAndRestAux fuel (inlineRest :: rest)
+      | .standalone => envTargetAndRestAux fuel rest
+    else if tok.toList.contains '=' then
+      envTargetAndRestAux fuel rest
+    else
+      some (tok, rest)
+
+@[expose] def envTargetAndRest (tokens : List String) : Option (String × List String) :=
+  envTargetAndRestAux (tokens.length * 2 + 1) tokens
+
+inductive ShortFlagEffect where
+  | inlineCommand
+  | takesNextArg
+  | standalone
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+@[expose] def classifyPosixShellShortFlags : List Char → ShortFlagEffect
+  | [] => .standalone
+  | 'c' :: _ => .inlineCommand
+  | 'o' :: [] => .takesNextArg
+  | 'o' :: _ => .standalone
+  | _ :: rest => classifyPosixShellShortFlags rest
+
+@[expose] def nodeValueFlags : List String :=
+  [ "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "-C",
+    "--conditions",
+    "--env-file",
+    "--redirect-warnings",
+    "--title",
+    "--diagnostic-dir",
+    "--icu-data-dir",
+    "--inspect-port",
+    "--max-old-space-size",
+    "--heapsnapshot-signal" ]
+
+@[expose] def shellScriptTargetAndRest (wrapper : String) : List String → Option (String × List String)
   | [] => none
   | tok :: rest =>
     if tok == "--" then
-      rest.head?
-    else if tok == "-u" || tok == "-C" || tok == "-S" then
       match rest with
-      | _ :: tail => envTargetToken tail
+      | script :: tail => some (script, tail)
       | [] => none
-    else if tok.startsWith "-" then
-      envTargetToken rest
-    else if tok.toList.contains '=' then
-      envTargetToken rest
+    else if isPosixShellName wrapper then
+      if tok == "-" then
+        match rest with
+        | script :: tail => some (script, tail)
+        | [] => none
+      else if tok.startsWith "--" then
+        if tok == "--rcfile" || tok == "--init-file" then
+          match rest with
+          | _ :: tail => shellScriptTargetAndRest wrapper tail
+          | [] => none
+        else
+          shellScriptTargetAndRest wrapper rest
+      else if tok.startsWith "-" then
+        match classifyPosixShellShortFlags ((tok.dropPrefix "-").toString.toList) with
+        | .inlineCommand => none
+        | .takesNextArg =>
+          match rest with
+          | _ :: tail => shellScriptTargetAndRest wrapper tail
+          | [] => none
+        | .standalone => shellScriptTargetAndRest wrapper rest
+      else if tok.startsWith "+" && tok != "+" && !tok.startsWith "++" then
+        match classifyPosixShellShortFlags ((tok.dropPrefix "+").toString.toList) with
+        | .takesNextArg =>
+          match rest with
+          | _ :: tail => shellScriptTargetAndRest wrapper tail
+          | [] => none
+        | _ => shellScriptTargetAndRest wrapper rest
+      else
+        some (tok, rest)
+    else if wrapper == "node" then
+      if tok == "-e" || tok == "--eval" || tok == "-p" || tok == "--print" ||
+         tok.startsWith "--eval=" || tok.startsWith "--print=" then
+        none
+      else if nodeValueFlags.contains tok then
+        match rest with
+        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | [] => none
+      else if tok.startsWith "-" then
+        shellScriptTargetAndRest wrapper rest
+      else
+        some (tok, rest)
+    else if wrapper == "python" || wrapper == "python3" then
+      if tok == "-m" then
+        match rest with
+        | modName :: tail => some (modName, tail)
+        | [] => none
+      else if tok == "-W" || tok == "-X" then
+        match rest with
+        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | [] => none
+      else if tok.startsWith "--" then
+        shellScriptTargetAndRest wrapper rest
+      else if tok.startsWith "-" then
+        if ((tok.dropPrefix "-").toString.toList).contains 'c' then none
+        else shellScriptTargetAndRest wrapper rest
+      else
+        some (tok, rest)
     else
-      some tok
+      if tok == "-e" || tok == "-E" then
+        none
+      else if tok == "-I" || tok == "-r" || tok == "-C" then
+        match rest with
+        | _ :: tail => shellScriptTargetAndRest wrapper tail
+        | [] => none
+      else if tok.startsWith "-" then
+        shellScriptTargetAndRest wrapper rest
+      else
+        some (tok, rest)
 
-@[expose] def shellScriptTargetToken : List String → Option String
-  | [] => none
-  | tok :: rest =>
-    if tok == "-c" || tok == "-lc" || tok == "-ec" || tok == "-euo" then
-      none
-    else if tok == "--" then
-      rest.head?
-    else if tok.startsWith "-" then
-      if tok.toList.contains 'c' then none else shellScriptTargetToken rest
+@[expose] def extractWrappedExeNamesAux : Nat → List String → List String → List String
+  | 0, _, acc => acc.reverse
+  | _ + 1, [], acc => acc.reverse
+  | fuel + 1, first :: rest, acc =>
+    let b0 := asciiLower (basenameOf first)
+    if b0.isEmpty then
+      acc.reverse
     else
-      some tok
+      let acc' := if acc.contains b0 then acc else b0 :: acc
+      if b0 == "env" then
+        match envTargetAndRest rest with
+        | some (wrapped, wrappedRest) =>
+          extractWrappedExeNamesAux fuel (wrapped :: wrappedRest) acc'
+        | none => acc'.reverse
+      else if isShellWrapperName b0 then
+        match shellScriptTargetAndRest b0 rest with
+        | some (scriptTok, scriptRest) =>
+          extractWrappedExeNamesAux fuel (scriptTok :: scriptRest) acc'
+        | none => acc'.reverse
+      else
+        acc'.reverse
 
 @[expose] def extractProcessExeNames (isSinglePath : Bool) (command : String) : List String :=
   let trimmed := VandVCore.trimStr command
@@ -300,26 +455,7 @@ def scrubCurrentRepoCommandEnv (extraEnv : Array String := #[]) : IO (Except Aut
     let base := asciiLower (basenameOf trimmed)
     if base.isEmpty then [] else [base]
   else
-    match splitAsciiSpaceTokens trimmed with
-    | [] => []
-    | first :: rest =>
-      let b0 := asciiLower (basenameOf first)
-      if b0.isEmpty then
-        []
-      else if b0 == "env" then
-        match envTargetToken rest with
-        | some wrapped =>
-          let bw := asciiLower (basenameOf wrapped)
-          if bw.isEmpty || bw == b0 then [b0] else [b0, bw]
-        | none => [b0]
-      else if isShellWrapperName b0 then
-        match shellScriptTargetToken rest with
-        | some scriptTok =>
-          let bs := asciiLower (basenameOf scriptTok)
-          if bs.isEmpty || bs == b0 then [b0] else [b0, bs]
-        | none => [b0]
-      else
-        [b0]
+    extractWrappedExeNamesAux 8 (splitAsciiSpaceTokens trimmed) []
 
 @[expose] def firstBlockedToken? (blockedLower : List String) (candidates : List String) : Option String :=
   candidates.find? fun c => blockedLower.contains c
@@ -331,6 +467,19 @@ def scrubCurrentRepoCommandEnv (extraEnv : Array String := #[]) : IO (Except Aut
   ancestors.findSome? fun info =>
     let names := extractProcessExeNames isSinglePath info.command
     (firstBlockedToken? blockedLower names).map fun tok => (info, tok)
+
+@[expose] def ancestryChainValidAux (seen : List UInt32) : List Posix.ProcInfo → Bool
+  | [] => false
+  | [last] => !seen.contains last.pid && (last.ppid == 0 || last.ppid == last.pid)
+  | a :: b :: rest =>
+    !seen.contains a.pid &&
+    a.ppid != 0 &&
+    a.ppid == b.pid &&
+    a.pid != b.pid &&
+    ancestryChainValidAux (a.pid :: seen) (b :: rest)
+
+@[expose] def ancestryChainReachesRoot (chain : List Posix.ProcInfo) : Bool :=
+  ancestryChainValidAux [] chain
 
 @[expose] def evaluateOwnerAuth
     (cfg : OwnerAuthConfig)
@@ -367,8 +516,6 @@ where
         | first :: rest =>
           if first.pid != ev.selfPid then
             .error (.ancestryUnavailable s!"ancestry head pid {first.pid} does not match self pid {ev.selfPid}")
-          else if first.ppid != 0 && rest.isEmpty then
-            .error (.ancestryUnavailable s!"parent process {first.ppid} could not be inspected")
           else
             let strictAncestors := rest.filter fun info => info.pid != ev.selfPid
             let blockedLower :=
@@ -377,13 +524,8 @@ where
             match findBlockedAncestor? blockedLower ev.isSinglePathCommand strictAncestors with
             | some (info, tok) => .error (.agentProcessAncestryDetected info.pid info.command tok)
             | none =>
-              let truncated :=
-                ev.ancestry.length >= cfg.maxAncestryDepth &&
-                match ev.ancestry.getLast? with
-                | some last => last.ppid != 0 && last.ppid != last.pid
-                | none => true
-              if truncated then
-                .error (.ancestryUnavailable s!"process ancestry truncated at depth limit {cfg.maxAncestryDepth} before reaching init root")
+              if !ancestryChainReachesRoot ev.ancestry then
+                .error (.ancestryUnavailable s!"process ancestry chain is discontinuous or did not reach init root (depth {ev.ancestry.length}, limit {cfg.maxAncestryDepth})")
               else
                 match VandVCore.AuthorityProof.mintOwner
                   ownership actor principal .explicitInteractive changeAuthorsAndFixers with

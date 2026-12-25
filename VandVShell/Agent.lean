@@ -104,44 +104,51 @@ structure AgyAdapterConfig where
     effort := cfg.antigravity.effort
     argsOverride := cfg.antigravity.argsOverride }
 
-def defaultGlobalConfigPath : IO (Except AgentError String) := do
-  match ← IO.getEnv "VANDV_HOME" with
-  | some vh =>
-    let trimmed := VandVCore.trimStr vh
-    if !trimmed.isEmpty then
-      let clean := if trimmed.endsWith "/" && trimmed != "/" then
-        String.ofList (trimmed.toList.reverse.dropWhile (· == '/')).reverse
-      else
-        trimmed
-      return .ok (clean ++ "/config.yaml")
+@[expose] def stripTrailingSlashes (p : String) : String :=
+  if p.isEmpty then
+    ""
+  else
+    let rev := p.toList.reverse.dropWhile (· == '/')
+    if rev.isEmpty then "/" else String.ofList rev.reverse
+
+@[expose] def hasDotPathSegment (path : String) : Bool :=
+  (path.splitOn "/").any fun seg => seg == "." || seg == ".."
+
+@[expose] def validateHomeBasePath (varName : String) (raw : String) : Except AgentError String :=
+  if raw.isEmpty || raw.toList.contains (Char.ofNat 0) then
+    .error (.configError s!"{varName} must be non-empty without NUL bytes")
+  else if hasDotPathSegment raw then
+    .error (.configError s!"{varName} must not contain '.' or '..' path segments")
+  else
+    let norm := stripTrailingSlashes raw
+    if norm.isEmpty || norm == "/" then
+      .error (.configError s!"{varName} must not be '/'")
     else
-      match ← IO.getEnv "HOME" with
-      | some home =>
-        let h := VandVCore.trimStr home
-        if h.isEmpty then
-          return .error (.configError "HOME environment variable is empty")
-        else
-          let clean := if h.endsWith "/" && h != "/" then
-            String.ofList (h.toList.reverse.dropWhile (· == '/')).reverse
-          else
-            h
-          return .ok (clean ++ "/.vandv/config.yaml")
-      | none =>
-        return .error (.configError "neither VANDV_HOME nor HOME is set")
-  | none =>
-    match ← IO.getEnv "HOME" with
+      .ok norm
+
+@[expose] def resolveGlobalConfigPathFromEnv (vandvHome? home? : Option String) :
+    Except AgentError String :=
+  let trimmedVh := (vandvHome?.map VandVCore.trimStr).getD ""
+  if !trimmedVh.isEmpty then
+    match validateHomeBasePath "VANDV_HOME" trimmedVh with
+    | .ok clean => .ok (clean ++ "/config.yaml")
+    | .error err => .error err
+  else
+    match home? with
+    | none => .error (.configError "neither VANDV_HOME nor HOME is set")
     | some home =>
-      let h := VandVCore.trimStr home
-      if h.isEmpty then
-        return .error (.configError "HOME environment variable is empty")
+      let trimmedHome := VandVCore.trimStr home
+      if trimmedHome.isEmpty then
+        .error (.configError "HOME environment variable is empty")
       else
-        let clean := if h.endsWith "/" && h != "/" then
-          String.ofList (h.toList.reverse.dropWhile (· == '/')).reverse
-        else
-          h
-        return .ok (clean ++ "/.vandv/config.yaml")
-    | none =>
-      return .error (.configError "neither VANDV_HOME nor HOME is set")
+        match validateHomeBasePath "HOME" trimmedHome with
+        | .ok clean => .ok (clean ++ "/.vandv/config.yaml")
+        | .error err => .error err
+
+def defaultGlobalConfigPath : IO (Except AgentError String) := do
+  let vh? ← IO.getEnv "VANDV_HOME"
+  let home? ← IO.getEnv "HOME"
+  return resolveGlobalConfigPathFromEnv vh? home?
 
 def maxGlobalConfigBytes : UInt64 := 1048576
 
@@ -190,13 +197,6 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
       finally
         let _ ← Posix.closeFd fd
 
-@[expose] def stripTrailingSlashes (p : String) : String :=
-  if p.isEmpty then
-    ""
-  else
-    let rev := p.toList.reverse.dropWhile (· == '/')
-    if rev.isEmpty then "/" else String.ofList rev.reverse
-
 @[expose] def isPathWithin (candidate root : String) : Bool :=
   let c := stripTrailingSlashes candidate
   let r := stripTrailingSlashes root
@@ -208,9 +208,6 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
 @[expose] def fnv1a64Bytes (seed : UInt64) (bytes : ByteArray) : UInt64 :=
   let prime : UInt64 := 0x00000100000001B3
   bytes.foldl (fun h b => (h ^^^ b.toUInt64) * prime) seed
-
-@[expose] def fnv1a64 (seed : UInt64) (s : String) : UInt64 :=
-  fnv1a64Bytes seed s.toUTF8
 
 @[expose] def u64Hex (v : UInt64) : String :=
   let rec go : Nat → UInt64 → List Char → List Char
@@ -226,11 +223,19 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
   let h2 := fnv1a64Bytes 0xAF63DC4C8601EC8C bytes
   u64Hex h1 ++ u64Hex h2 ++ "-" ++ toString bytes.size
 
-@[expose] def digestTwoStrings (a b : String) : String :=
-  let payload := a ++ String.singleton (Char.ofNat 0) ++ b
-  let h1 := fnv1a64 0xCBF29CE484222325 payload
-  let h2 := fnv1a64 0xAF63DC4C8601EC8C payload
-  u64Hex h1 ++ u64Hex h2 ++ "-" ++ toString payload.utf8ByteSize
+@[expose] def digestByteArrays (parts : List ByteArray) : String :=
+  let sep : ByteArray := ByteArray.mk #[0]
+  let (h1, h2, total) :=
+    parts.foldl
+      (fun (a, b, tot) bs =>
+        let hdr := (toString bs.size ++ ":").toUTF8
+        let a1 := fnv1a64Bytes a hdr
+        let b1 := fnv1a64Bytes b hdr
+        let a2 := fnv1a64Bytes a1 bs
+        let b2 := fnv1a64Bytes b1 bs
+        (fnv1a64Bytes a2 sep, fnv1a64Bytes b2 sep, tot + bs.size))
+      (0xCBF29CE484222325, 0xAF63DC4C8601EC8C, 0)
+  u64Hex h1 ++ u64Hex h2 ++ "-" ++ toString total
 
 @[expose] def isReadOnlyTurnKind : VandVCore.AgentTurnKind → Bool
   | .readOnlyReview
@@ -254,14 +259,21 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
   let low := VandVCore.asciiLower (VandVCore.trimStr s)
   low == "true" || low == "false" || low == "1" || low == "0"
 
-@[expose] def stripLeadingDashes (flagPart : String) : Option String :=
-  match flagPart.toList with
-  | '-' :: '-' :: '-' :: _ => none
-  | '-' :: '-' :: rest =>
-    if rest.isEmpty then none else some (String.ofList rest)
-  | '-' :: rest =>
-    if rest.isEmpty then none else some (String.ofList rest)
-  | _ => none
+@[expose] def parseExactFlagToken (arg : String) : Option (String × Option String) :=
+  if arg.startsWith "--" then
+    let (flagPart, valPart?) :=
+      match cutChar arg '=' with
+      | some (f, v) => (f, some v)
+      | none => (arg, none)
+    match flagPart.toList with
+    | '-' :: '-' :: c1 :: c2 :: rest =>
+      if c1 == '-' then none else some (String.ofList (c1 :: c2 :: rest), valPart?)
+    | _ => none
+  else
+    match arg.toList with
+    | '-' :: [c] =>
+      if c == '-' then none else some (String.singleton c, none)
+    | _ => none
 
 @[expose] def validateAgyNeutralizedArgs (args : List String) : Except String (List String) :=
   let rec go : List String → List String → Except String (List String)
@@ -272,13 +284,9 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
       else if arg == "--" then
         .error "--"
       else
-        let (flagPart, valPart?) :=
-          match cutChar arg '=' with
-          | some (f, v) => (f, some v)
-          | none => (arg, none)
-        match stripLeadingDashes flagPart with
+        match parseExactFlagToken arg with
         | none => .error arg
-        | some flagName =>
+        | some (flagName, valPart?) =>
           if ["model", "effort", "print-timeout", "t", "log-file", "mode"].contains flagName then
             match valPart? with
             | some v =>
@@ -306,12 +314,8 @@ def loadGlobalConfig (path : String) : IO (Except AgentError VandVCore.GlobalCon
   let rec go : List String → List String → List String
     | [], acc => acc.reverse
     | arg :: rest, acc =>
-      let (flagPart, valPart?) :=
-        match cutChar arg '=' with
-        | some (f, v) => (f, some v)
-        | none => (arg, none)
-      match stripLeadingDashes flagPart with
-      | some name =>
+      match parseExactFlagToken arg with
+      | some (name, valPart?) =>
         if name == targetFlag then
           match valPart? with
           | some v => go rest (v :: acc)
@@ -566,14 +570,24 @@ def inspectStrictAncestors (canonicalIso : String) (isoStat : Posix.StatInfo) :
     return .error (.neutralizationProbeFailed s!"isolated directory {canonicalIso} has no strict parent")
   collectAncestorMarkersAux parent [(isoStat.dev, isoStat.ino)] [] 256
 
-def runCapturedPgid
+@[expose] def decodeStderrLossy (bs : ByteArray) : String :=
+  match String.fromUTF8? bs with
+  | some s => s
+  | none =>
+    String.ofList (bs.toList.map fun b =>
+      if (b.toNat >= 32 && b.toNat <= 126) || b == 10 || b == 13 || b == 9 then
+        Char.ofNat b.toNat
+      else
+        '?')
+
+def runCapturedPgidBytes
     (exe : String)
     (args : Array String)
     (env : Array String)
     (cwd : String)
     (scratchRoot : String)
     (timeoutMs : UInt64)
-    (graceMs : UInt64) : IO (Except AgentError (Posix.ProcResult × String × String)) := do
+    (graceMs : UInt64) : IO (Except AgentError (Posix.ProcResult × ByteArray × ByteArray)) := do
   match ← allocateUnique0700Dir scratchRoot "vandv-io" with
   | .error err => return .error err
   | .ok (ioDir, ioStat) =>
@@ -594,15 +608,40 @@ def runCapturedPgid
           match runRes with
           | .error err => return .error (.posixFailure s!"runPgid {exe}" err)
           | .ok procRes =>
-            let outText ←
-              try IO.FS.readFile (System.FilePath.mk outPath)
-              catch _ => pure ""
-            let errText ←
-              try IO.FS.readFile (System.FilePath.mk errPath)
-              catch _ => pure ""
-            return .ok (procRes, outText, errText)
+            let outBytesRes : Except AgentError ByteArray ←
+              try
+                pure (.ok (← IO.FS.readBinFile (System.FilePath.mk outPath)))
+              catch e =>
+                pure (.error (.posixFailure s!"read stdout capture {outPath}: {e}" (.osError 5)))
+            match outBytesRes with
+            | .error err => return .error err
+            | .ok outBytes =>
+              let errBytesRes : Except AgentError ByteArray ←
+                try
+                  pure (.ok (← IO.FS.readBinFile (System.FilePath.mk errPath)))
+                catch e =>
+                  pure (.error (.posixFailure s!"read stderr capture {errPath}: {e}" (.osError 5)))
+              match errBytesRes with
+              | .error err => return .error err
+              | .ok errBytes =>
+                return .ok (procRes, outBytes, errBytes)
     finally
       safeRemoveOwnedDir ioDir ioStat
+
+def runCapturedPgid
+    (exe : String)
+    (args : Array String)
+    (env : Array String)
+    (cwd : String)
+    (scratchRoot : String)
+    (timeoutMs : UInt64)
+    (graceMs : UInt64) : IO (Except AgentError (Posix.ProcResult × String × String)) := do
+  match ← runCapturedPgidBytes exe args env cwd scratchRoot timeoutMs graceMs with
+  | .error err => return .error err
+  | .ok (procRes, outBytes, errBytes) =>
+    match String.fromUTF8? outBytes with
+    | none => return .error (.providerError "captured stdout contained invalid UTF-8 bytes")
+    | some outText => return .ok (procRes, outText, decodeStderrLossy errBytes)
 
 @[expose] def neutralizedGitPrefixArgs : Array String :=
   #[ "-c", "core.hooksPath=/dev/null",
@@ -623,7 +662,7 @@ def runCapturedPgid
 @[expose] def parseOctalDigit? (c : Char) : Option Nat :=
   if '0' <= c && c <= '7' then some (c.toNat - '0'.toNat) else none
 
-@[expose] def unquoteGitCPath (raw : String) : String :=
+@[expose] def unquoteGitCPath? (raw : String) : Option String :=
   let cs := raw.toList
   match cs with
   | '"' :: rest =>
@@ -647,17 +686,41 @@ def runCapturedPgid
           let bytes := (String.singleton c).toUTF8.toList
           go tl (bytes.reverse ++ acc)
       let decoded := ByteArray.mk (go innerRev.reverse []).toArray
-      (String.fromUTF8? decoded).getD raw
-    | _ => raw
-  | _ => raw
+      String.fromUTF8? decoded
+    | _ => none
+  | _ => some raw
 
-@[expose] def extractUntrackedPaths (porcelainV1 : String) : List String :=
-  (porcelainV1.splitOn "\n").filterMap fun ln =>
-    if ln.startsWith "?? " then
-      let raw := (ln.dropPrefix "?? ").toString
-      if raw.isEmpty then none else some (unquoteGitCPath raw)
-    else
-      none
+@[expose] def splitByteLines (bs : ByteArray) : List ByteArray :=
+  let n := bs.size
+  let rec go (idx start : Nat) (acc : List ByteArray) : Nat → List ByteArray
+    | 0 => acc.reverse
+    | fuel + 1 =>
+      if idx >= n then
+        let acc' := if start < n then bs.extract start n :: acc else acc
+        acc'.reverse
+      else if bs[idx]? == some 10 then
+        go (idx + 1) (idx + 1) (bs.extract start idx :: acc) fuel
+      else
+        go (idx + 1) start acc fuel
+  go 0 0 [] (n + 1)
+
+@[expose] def extractUntrackedPathsBytes (porcelainV1 : ByteArray) :
+    Except AgentError (List String) := do
+  let mut paths : List String := []
+  for ln in splitByteLines porcelainV1 do
+    if ln.size >= 3 && ln[0]? == some 63 && ln[1]? == some 63 && ln[2]? == some 32 then
+      let rawBytes := ln.extract 3 ln.size
+      if !rawBytes.isEmpty then
+        match String.fromUTF8? rawBytes with
+        | none =>
+          throw (.worktreeProbeFailed "git status emitted non-UTF-8 untracked filename")
+        | some rawStr =>
+          match unquoteGitCPath? rawStr with
+          | none =>
+            throw (.worktreeProbeFailed "git status emitted invalid C-quoted or non-UTF-8 untracked filename")
+          | some decoded =>
+            paths := decoded :: paths
+  return paths.reverse
 
 def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String) :
     IO (Except AgentError String) := do
@@ -699,15 +762,17 @@ def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String) :
     | .other =>
       return .ok s!"O:{relPath}:{st.dev}:{st.ino}:{st.size}:{st.mode}"
 
-def hashAllUntrackedEntries (canonicalWt : String) (porcelainV1 : String) :
+def hashAllUntrackedEntries (canonicalWt : String) (porcelainV1 : ByteArray) :
     IO (Except AgentError String) := do
-  let paths := extractUntrackedPaths porcelainV1
-  let mut records : List String := []
-  for rel in paths do
-    match ← hashConfinedUntrackedEntry canonicalWt rel with
-    | .error err => return .error err
-    | .ok rec => records := rec :: records
-  return .ok (String.intercalate "\n" records.reverse)
+  match extractUntrackedPathsBytes porcelainV1 with
+  | .error err => return .error err
+  | .ok paths =>
+    let mut records : List String := []
+    for rel in paths do
+      match ← hashConfinedUntrackedEntry canonicalWt rel with
+      | .error err => return .error err
+      | .ok rec => records := rec :: records
+    return .ok (String.intercalate "\n" records.reverse)
 
 def buildNeutralizedGitEnv : IO (Array String) := do
   let pathVal := (← IO.getEnv "PATH").getD "/usr/local/bin:/usr/bin:/bin"
@@ -720,23 +785,23 @@ def buildNeutralizedGitEnv : IO (Array String) := do
        "GIT_CONFIG_NOSYSTEM=1",
        "GIT_CONFIG_GLOBAL=/dev/null" ]
 
-def runNeutralizedGit
+def runNeutralizedGitBytes
     (gitExe : String)
     (worktreePath : String)
     (subArgs : Array String)
     (gitEnv : Array String)
     (scratchRoot : String)
-    (timeoutMs : UInt64) : IO (Except AgentError String) := do
+    (timeoutMs : UInt64) : IO (Except AgentError ByteArray) := do
   let args := (#["-C", worktreePath] ++ neutralizedGitPrefixArgs) ++ subArgs
-  match ← runCapturedPgid gitExe args gitEnv worktreePath scratchRoot timeoutMs 1000 with
+  match ← runCapturedPgidBytes gitExe args gitEnv worktreePath scratchRoot timeoutMs 1000 with
   | .error err => return .error err
-  | .ok (res, stdoutText, stderrText) =>
+  | .ok (res, stdoutBytes, stderrBytes) =>
     if res.timedOut then
       return .error (.worktreeProbeFailed s!"git snapshot command timed out after {timeoutMs}ms")
     else if res.exitCode != 0 then
-      return .error (.worktreeProbeFailed s!"git snapshot command failed (exit {res.exitCode}): {VandVCore.trimStr stderrText}")
+      return .error (.worktreeProbeFailed s!"git snapshot command failed (exit {res.exitCode}): {VandVCore.trimStr (decodeStderrLossy stderrBytes)}")
     else
-      return .ok stdoutText
+      return .ok stdoutBytes
 
 def defaultGitSnapshotProbe
     (targetWorktreePath : String)
@@ -751,26 +816,34 @@ def defaultGitSnapshotProbe
         | .ok canonicalWt =>
           let scratchRoot ← resolveTempRoot scratchRootOverride
           let gitEnv ← buildNeutralizedGitEnv
-          match ← runNeutralizedGit gitExe canonicalWt #["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"] gitEnv scratchRoot timeoutMs with
+          match ← runNeutralizedGitBytes gitExe canonicalWt #["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"] gitEnv scratchRoot timeoutMs with
           | .error err => return .error err
-          | .ok revOut =>
-            let revLines := (revOut.splitOn "\n").filterMap fun ln =>
-              let t := VandVCore.trimStr ln
-              if t.isEmpty then none else some t
-            match revLines with
-            | headSha :: symRef :: _ =>
-              match ← runNeutralizedGit gitExe canonicalWt #["status", "--porcelain=v1", "-uall", "--ignored=no"] gitEnv scratchRoot timeoutMs with
-              | .error err => return .error err
-              | .ok statusOut =>
-                match ← runNeutralizedGit gitExe canonicalWt #["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--binary"] gitEnv scratchRoot timeoutMs with
-                | .error err => return .error err
-                | .ok diffOut =>
-                  match ← hashAllUntrackedEntries canonicalWt statusOut with
+          | .ok revBytes =>
+            let revByteLines := (splitByteLines revBytes).filter fun ln => !ln.isEmpty
+            match revByteLines with
+            | headLine :: symLine :: _ =>
+              match String.fromUTF8? headLine with
+              | none => return .error (.worktreeProbeFailed "git rev-parse HEAD returned non-UTF-8 SHA")
+              | some headShaRaw =>
+                let headSha := VandVCore.trimStr headShaRaw
+                if headSha.isEmpty then
+                  return .error (.worktreeProbeFailed "git rev-parse HEAD returned empty SHA")
+                else
+                  match ← runNeutralizedGitBytes gitExe canonicalWt #["status", "--porcelain=v1", "-uall", "--ignored=no"] gitEnv scratchRoot timeoutMs with
                   | .error err => return .error err
-                  | .ok untrackedDigest =>
-                    return .ok
-                      { headSha := headSha
-                        treeDigest := digestTwoStrings (symRef ++ "\n" ++ statusOut ++ "\n" ++ untrackedDigest) diffOut }
+                  | .ok statusBytes =>
+                    match ← runNeutralizedGitBytes gitExe canonicalWt #["diff", "--cached", "HEAD", "--no-ext-diff", "--no-textconv", "--binary"] gitEnv scratchRoot timeoutMs with
+                    | .error err => return .error err
+                    | .ok cachedDiffBytes =>
+                      match ← runNeutralizedGitBytes gitExe canonicalWt #["diff", "HEAD", "--no-ext-diff", "--no-textconv", "--binary"] gitEnv scratchRoot timeoutMs with
+                      | .error err => return .error err
+                      | .ok diffBytes =>
+                        match ← hashAllUntrackedEntries canonicalWt statusBytes with
+                        | .error err => return .error err
+                        | .ok untrackedDigest =>
+                          return .ok
+                            { headSha := headSha
+                              treeDigest := digestByteArrays [symLine, statusBytes, cachedDiffBytes, diffBytes, untrackedDigest.toUTF8] }
             | _ =>
               return .error (.worktreeProbeFailed "git rev-parse HEAD returned incomplete output") }
 
@@ -834,12 +907,51 @@ structure StreamParseState where
   sawResult : Bool := false
   deriving @[expose] DecidableEq, @[expose] Repr
 
-@[expose] def foldStreamEvent (st : StreamParseState) (v : VandVCore.JsonValue) :
+@[expose] def checkModelSwap (pinnedModel : Option String) (reportedModel : Option String) :
+    Except AgentError Unit :=
+  match pinnedModel, reportedModel with
+  | some pinned, some reported =>
+    let p := VandVCore.trimStr pinned
+    let r := VandVCore.trimStr reported
+    if !r.isEmpty && r != p then
+      .error (.modelSwapDetected p r)
+    else
+      .ok ()
+  | _, _ => .ok ()
+
+@[expose] def extractJsonErrorDetail? (v : VandVCore.JsonValue) : Option String :=
+  match v with
+  | .null => none
+  | .str s =>
+    let t := VandVCore.trimStr s
+    if t.isEmpty then none else some t
+  | other => some (VandVCore.renderJson other)
+
+@[expose] def checkEventModels (pinnedModel : Option String) (v : VandVCore.JsonValue) :
+    Except AgentError Unit := do
+  let checkObj (obj : VandVCore.JsonValue) : Except AgentError Unit :=
+    match (obj.getField? "model").bind VandVCore.JsonValue.asString? with
+    | some m => checkModelSwap pinnedModel (some m)
+    | none => .ok ()
+  checkObj v
+  match v.getField? "init" with
+  | some obj => checkObj obj
+  | none => pure ()
+  match v.getField? "step_update" with
+  | some obj => checkObj obj
+  | none => pure ()
+  match v.getField? "result" with
+  | some obj => checkObj obj
+  | none => pure ()
+
+@[expose] def foldStreamEvent (pinnedModel : Option String) (st : StreamParseState) (v : VandVCore.JsonValue) :
     Except AgentError StreamParseState := do
+  checkEventModels pinnedModel v
   let evName :=
     match (v.getField? "event").bind VandVCore.JsonValue.asString? with
     | some s => VandVCore.trimStr s
     | none => ""
+  let topErr? := (v.getField? "error").bind extractJsonErrorDetail?
   match evName with
   | "init" =>
     let model? :=
@@ -848,16 +960,23 @@ structure StreamParseState where
         let tm := VandVCore.trimStr m
         if tm.isEmpty then st.model else some tm
       | none => st.model
-    return { st with model := model? }
+    return { st with model := model?, providerError := st.providerError.orElse (fun _ => topErr?) }
   | "step_update" =>
     let su :=
       match (v.getField? "step_update").bind (fun s => s.getField? "usage") with
       | some u => addRawUsage st.stepUsage (extractUsageFromJson u)
       | none => st.stepUsage
-    return { st with stepUsage := su }
+    return { st with stepUsage := su, providerError := st.providerError.orElse (fun _ => topErr?) }
+  | "error" =>
+    let errMsg :=
+      topErr?.orElse (fun _ => (v.getField? "message").bind extractJsonErrorDetail?)
+      |>.getD "provider reported error event"
+    return { st with providerError := st.providerError.orElse (fun _ => some errMsg) }
   | "result" =>
     match v.getField? "result" with
-    | none => return st
+    | none =>
+      let errMsg := topErr?.getD "malformed result event in stream-json output"
+      return { st with providerError := st.providerError.orElse (fun _ => some errMsg) }
     | some res =>
       let model? :=
         match (res.getField? "model").bind VandVCore.JsonValue.asString? with
@@ -865,19 +984,21 @@ structure StreamParseState where
           let tm := VandVCore.trimStr m
           if tm.isEmpty then st.model else some tm
         | none => st.model
-      let status :=
-        match (res.getField? "status").bind VandVCore.JsonValue.asString? with
-        | some s => VandVCore.asciiLower (VandVCore.trimStr s)
-        | none => ""
-      let errMsg? :=
-        if status == "error" then
-          match (res.getField? "error").bind VandVCore.JsonValue.asString? with
-          | some msg =>
-            let t := VandVCore.trimStr msg
-            some (if t.isEmpty then "provider reported ERROR status" else t)
-          | none => some "provider reported ERROR status"
-        else
-          st.providerError
+      let statusErr? : Option String :=
+        match res.getField? "status" with
+        | none | some .null => none
+        | some (.str s) =>
+          let trimmedStatus := VandVCore.trimStr s
+          let low := VandVCore.asciiLower trimmedStatus
+          if low == "" || low == "success" || low == "ok" then none
+          else some s!"provider reported non-success status '{trimmedStatus}'"
+        | some other =>
+          some s!"provider reported non-string status '{VandVCore.renderJson other}'"
+      let fieldErr? : Option String :=
+        ((res.getField? "error").bind extractJsonErrorDetail?).orElse (fun _ => topErr?)
+      let newErr? : Option String :=
+        fieldErr?.orElse (fun _ => statusErr?)
+      let errMsg? := st.providerError.orElse (fun _ => newErr?)
       let structOut? :=
         match res.getField? "structured_output" with
         | some .null | none => st.resultStructured
@@ -908,81 +1029,58 @@ structure StreamParseState where
           providerError := errMsg?
           numTurns := turns
           sawResult := true }
-  | _ => return st
-
-@[expose] def checkModelSwap (pinnedModel : Option String) (reportedModel : Option String) :
-    Except AgentError Unit :=
-  match pinnedModel, reportedModel with
-  | some pinned, some reported =>
-    let p := VandVCore.trimStr pinned
-    let r := VandVCore.trimStr reported
-    if !r.isEmpty && r != p then
-      .error (.modelSwapDetected p r)
-    else
-      .ok ()
-  | _, _ => .ok ()
+  | _ =>
+    return { st with providerError := st.providerError.orElse (fun _ => topErr?) }
 
 @[expose] def parseStreamJsonLines (lines : List String) (durationMs : Nat)
     (pinnedModel : Option String := none) :
     Except AgentError (Option (String × AgentUsageMetrics)) := do
   let mut st : StreamParseState := {}
   let mut hasEventEnvelope := false
-  let mut sawNonEventJson := false
+  let mut firstNonEventErr : Option String := none
   for ln in lines do
     match VandVCore.parseJson ln with
     | .error err =>
-      if hasEventEnvelope then
-        checkModelSwap pinnedModel st.model
-        match st.providerError with
-        | some msg => throw (.providerError msg)
-        | none => throw (.providerError s!"malformed JSON line in stream-json output: {err.format}")
-      else
-        return none
+      if firstNonEventErr.isNone then
+        firstNonEventErr := some s!"malformed JSON line in stream-json output: {err.format}"
     | .ok val =>
       match val.getField? "event" with
       | some (.str _) =>
         hasEventEnvelope := true
-        st ← foldStreamEvent st val
-        if sawNonEventJson then
-          checkModelSwap pinnedModel st.model
-          match st.providerError with
-          | some msg => throw (.providerError msg)
-          | none => throw (.providerError "non-event JSON line preceded stream-json output")
+        st ← foldStreamEvent pinnedModel st val
       | _ =>
-        if hasEventEnvelope then
-          checkModelSwap pinnedModel st.model
-          match st.providerError with
-          | some msg => throw (.providerError msg)
-          | none => throw (.providerError "non-event JSON line in stream-json output")
-        else
-          sawNonEventJson := true
+        if firstNonEventErr.isNone then
+          firstNonEventErr := some "non-event JSON line in stream-json output"
   if !hasEventEnvelope then
     return none
   checkModelSwap pinnedModel st.model
   match st.providerError with
   | some msg => throw (.providerError msg)
   | none =>
-    if !st.sawResult then
-      throw (.providerError "stream-json output ended without terminal result event")
-    let merged := maxRawUsage st.stepUsage st.resultUsage
-    let normalizedInput :=
-      match merged.inputTokens, merged.cacheReadTokens, merged.cacheCreationTokens with
-      | none, none, none => none
-      | inp, cr, cc => some (inp.getD 0 + cr.getD 0 + cc.getD 0)
-    let payload :=
-      match st.resultStructured with
-      | some s => s
-      | none => st.resultResponse.getD ""
-    let metrics : AgentUsageMetrics :=
-      { inputTokens := normalizedInput
-        outputTokens := merged.outputTokens
-        cacheReadTokens := merged.cacheReadTokens
-        cacheCreationTokens := merged.cacheCreationTokens
-        reasoningTokens := merged.reasoningTokens
-        durationMs := durationMs
-        numTurns := max 1 st.numTurns
-        model := st.model }
-    return some (payload, metrics)
+    match firstNonEventErr with
+    | some msg => throw (.providerError msg)
+    | none =>
+      if !st.sawResult then
+        throw (.providerError "stream-json output ended without terminal result event")
+      let merged := maxRawUsage st.stepUsage st.resultUsage
+      let normalizedInput :=
+        match merged.inputTokens, merged.cacheReadTokens, merged.cacheCreationTokens with
+        | none, none, none => none
+        | inp, cr, cc => some (inp.getD 0 + cr.getD 0 + cc.getD 0)
+      let payload :=
+        match st.resultStructured with
+        | some s => s
+        | none => st.resultResponse.getD ""
+      let metrics : AgentUsageMetrics :=
+        { inputTokens := normalizedInput
+          outputTokens := merged.outputTokens
+          cacheReadTokens := merged.cacheReadTokens
+          cacheCreationTokens := merged.cacheCreationTokens
+          reasoningTokens := merged.reasoningTokens
+          durationMs := durationMs
+          numTurns := max 1 st.numTurns
+          model := st.model }
+      return some (payload, metrics)
 
 @[expose] def parseAgyWireOutput (rawStdout : String) (durationMs : Nat)
     (pinnedModel : Option String := none) :
@@ -1029,7 +1127,7 @@ def executeAgyReadOnlyTurn
     | .error err => return .error err
   let args := buildAgyArgs allowlistedFlags req.jsonSchemaPath req.timeoutMs effectivePrompt
   let startMs ← IO.monoMsNow
-  let runRes ← runCapturedPgid exe args scrubbedEnv execCwd tempRoot req.timeoutMs req.graceMs
+  let runRes ← runCapturedPgidBytes exe args scrubbedEnv execCwd tempRoot req.timeoutMs req.graceMs
   let endMs ← IO.monoMsNow
   let durationMs := endMs - startMs
   let afterSnap ←
@@ -1042,22 +1140,26 @@ def executeAgyReadOnlyTurn
     return .error (.readOnlyWorktreeMutated beforeSnap.treeDigest afterSnap.treeDigest)
   match runRes with
   | .error err => return .error err
-  | .ok (procRes, stdoutText, stderrText) =>
+  | .ok (procRes, stdoutBytes, stderrBytes) =>
     if procRes.timedOut then
       return .error (.timedOut req.timeoutMs)
     if procRes.exitCode != 0 then
-      return .error (.processFailed procRes.exitCode procRes.termSignal (truncateStderrSummary stderrText))
-    match parseAgyWireOutput stdoutText durationMs cfg.model with
-    | .error err => return .error err
-    | .ok (payload, metrics) =>
-      match checkModelSwap cfg.model metrics.model with
+      return .error (.processFailed procRes.exitCode procRes.termSignal (truncateStderrSummary (decodeStderrLossy stderrBytes)))
+    match String.fromUTF8? stdoutBytes with
+    | none =>
+      return .error (.providerError "agent stdout contained invalid UTF-8 bytes")
+    | some stdoutText =>
+      match parseAgyWireOutput stdoutText durationMs cfg.model with
       | .error err => return .error err
-      | .ok () =>
-        return .ok
-          { rawOutput := payload
-            usage := metrics
-            neutralization := decision
-            exitCode := procRes.exitCode }
+      | .ok (payload, metrics) =>
+        match checkModelSwap cfg.model metrics.model with
+        | .error err => return .error err
+        | .ok () =>
+          return .ok
+            { rawOutput := payload
+              usage := metrics
+              neutralization := decision
+              exitCode := procRes.exitCode }
 
 def runAgyReadOnly (cfg : AgyAdapterConfig) (req : ReadOnlyTurnRequest) :
     IO (Except AgentError HarnessTurnResult) := do
@@ -1173,27 +1275,31 @@ def runAgyFixer (cfg : AgyAdapterConfig) (req : FixerTurnRequest) :
       | .error err => return .error (.authEnvError err)
     let args := buildAgyArgs allowlistedFlags none req.timeoutMs req.prompt
     let startMs ← IO.monoMsNow
-    let runRes ← runCapturedPgid exe args scrubbedEnv canonicalTarget tempRoot req.timeoutMs req.graceMs
+    let runRes ← runCapturedPgidBytes exe args scrubbedEnv canonicalTarget tempRoot req.timeoutMs req.graceMs
     let endMs ← IO.monoMsNow
     let durationMs := endMs - startMs
     match runRes with
     | .error err => return .error err
-    | .ok (procRes, stdoutText, stderrText) =>
+    | .ok (procRes, stdoutBytes, stderrBytes) =>
       if procRes.timedOut then
         return .error (.timedOut req.timeoutMs)
       if procRes.exitCode != 0 then
-        return .error (.processFailed procRes.exitCode procRes.termSignal (truncateStderrSummary stderrText))
-      match parseAgyWireOutput stdoutText durationMs cfg.model with
-      | .error err => return .error err
-      | .ok (payload, metrics) =>
-        match checkModelSwap cfg.model metrics.model with
+        return .error (.processFailed procRes.exitCode procRes.termSignal (truncateStderrSummary (decodeStderrLossy stderrBytes)))
+      match String.fromUTF8? stdoutBytes with
+      | none =>
+        return .error (.providerError "agent stdout contained invalid UTF-8 bytes")
+      | some stdoutText =>
+        match parseAgyWireOutput stdoutText durationMs cfg.model with
         | .error err => return .error err
-        | .ok () =>
-          return .ok
-            { rawOutput := payload
-              usage := metrics
-              neutralization := decision
-              exitCode := procRes.exitCode }
+        | .ok (payload, metrics) =>
+          match checkModelSwap cfg.model metrics.model with
+          | .error err => return .error err
+          | .ok () =>
+            return .ok
+              { rawOutput := payload
+                usage := metrics
+                neutralization := decision
+                exitCode := procRes.exitCode }
 
 def mkAgyHarness (cfg : AgyAdapterConfig) : Harness :=
   { name := "antigravity"
@@ -1214,6 +1320,8 @@ def invokeReadOnlyDecoded {α : Type}
     (req : ReadOnlyTurnRequest)
     (decode : VandVCore.BoundaryPayload → Except VandVCore.DecodeError α) :
     IO (Except AgentError (DecodedTurnResult α)) := do
+  if !isReadOnlyTurnKind req.turnKind then
+    return .error (.readOnlyTurnRequired req.turnKind)
   match ← harness.invokeReadOnly req with
   | .error err => return .error err
   | .ok firstTurn =>
@@ -1243,24 +1351,43 @@ def invokeReadOnlyDecoded {α : Type}
         | .error secondDecodeErr =>
           return .error (.malformedOutputAfterCorrection firstDecodeErr secondDecodeErr combinedUsage)
 
+@[expose] def validatePolicyReadOnlyRequest
+    (expectedTurnKind : VandVCore.AgentTurnKind)
+    (policy : VandVCore.TrustedPolicySnapshot)
+    (req : ReadOnlyTurnRequest) : Except AgentError Unit :=
+  if req.turnKind != expectedTurnKind then
+    .error (.neutralizationRefused (.neutralizationRefused
+      s!"read-only turn kind mismatch: expected {reprStr expectedTurnKind}, got {reprStr req.turnKind}"))
+  else if policy.disableProjectSettings && !req.disableProjectSettings then
+    .error (.neutralizationRefused (.neutralizationRefused
+      "trusted repository policy requires disable_project_settings=true"))
+  else
+    .ok ()
+
 def invokeReview
     (harness : Harness)
     (req : ReadOnlyTurnRequest)
     (policy : VandVCore.TrustedPolicySnapshot)
     (allChangedPaths : List String)
     (pathExistsInRepo : String → Bool) :
-    IO (Except AgentError (DecodedTurnResult VandVCore.ReviewStepReport)) :=
-  invokeReadOnlyDecoded harness req
-    (VandVCore.decodeReviewOutputJson policy allChangedPaths pathExistsInRepo)
+    IO (Except AgentError (DecodedTurnResult VandVCore.ReviewStepReport)) := do
+  match validatePolicyReadOnlyRequest .readOnlyReview policy req with
+  | .error err => return .error err
+  | .ok () =>
+    invokeReadOnlyDecoded harness req
+      (VandVCore.decodeReviewOutputJson policy allChangedPaths pathExistsInRepo)
 
 def invokeDocument
     (harness : Harness)
     (req : ReadOnlyTurnRequest)
     (policy : VandVCore.TrustedPolicySnapshot)
     (pathExistsInRepo : String → Bool) :
-    IO (Except AgentError (DecodedTurnResult VandVCore.DocumentStepReport)) :=
-  invokeReadOnlyDecoded harness req
-    (VandVCore.decodeDocumentOutputJson policy pathExistsInRepo)
+    IO (Except AgentError (DecodedTurnResult VandVCore.DocumentStepReport)) := do
+  match validatePolicyReadOnlyRequest .readOnlyDocument policy req with
+  | .error err => return .error err
+  | .ok () =>
+    invokeReadOnlyDecoded harness req
+      (VandVCore.decodeDocumentOutputJson policy pathExistsInRepo)
 
 def invokeVerify
     (harness : Harness)
@@ -1269,8 +1396,11 @@ def invokeVerify
     (unexpectedTestsDetected : Bool)
     (pathExistsInRepo : String → Bool)
     (trackedByExistsAtHead : String → Bool) :
-    IO (Except AgentError (DecodedTurnResult VandVCore.VerifyStepReport)) :=
-  invokeReadOnlyDecoded harness req
-    (VandVCore.decodeVerifyOutputJson policy unexpectedTestsDetected pathExistsInRepo trackedByExistsAtHead)
+    IO (Except AgentError (DecodedTurnResult VandVCore.VerifyStepReport)) := do
+  match validatePolicyReadOnlyRequest .readOnlyVerify policy req with
+  | .error err => return .error err
+  | .ok () =>
+    invokeReadOnlyDecoded harness req
+      (VandVCore.decodeVerifyOutputJson policy unexpectedTestsDetected pathExistsInRepo trackedByExistsAtHead)
 
 end VandVShell.Agent

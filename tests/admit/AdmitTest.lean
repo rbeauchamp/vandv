@@ -213,9 +213,35 @@ def runPureTests : IO Unit := do
     (.run (2 * 1073741824) "lean -M 1024" (some 10000) "lake" #["build", "--wfail"])
     (parseAdmitArgs ["--memory", "2GiB", "--limit", "lean -M 1024", "--timeout", "10s", "--", "lake", "build", "--wfail"])
   expectErr "parseAdmitArgs status with command" (parseAdmitArgs ["status", "--", "true"])
+  expectErr "parseAdmitArgs rejects --status alias" (parseAdmitArgs ["--status"])
+  expectErr "parseAdmitArgs rejects --status --json alias" (parseAdmitArgs ["--status", "--json"])
   expectErr "parseAdmitArgs missing limit" (parseAdmitArgs ["--memory", "1GiB", "--", "true"])
   expectErr "parseAdmitArgs missing command" (parseAdmitArgs ["--memory", "1GiB", "--limit", "t"])
   expectErr "parseAdmitArgs duplicate memory" (parseAdmitArgs ["--memory", "1GiB", "--memory", "2GiB", "--limit", "t", "--", "true"])
+
+  expectOkEq "validateVandVHome strips trailing slashes" "/tmp/myhome" (validateVandVHome "/tmp/myhome///")
+  expectOkEq "validateVandVHome allows .vandv segment" "/tmp/.vandv" (validateVandVHome "/tmp/.vandv")
+  expectOkEq "validateVandVHome allows a..b segment" "/tmp/a..b" (validateVandVHome "/tmp/a..b")
+  expectErr "validateVandVHome rejects empty" (validateVandVHome "")
+  expectErr "validateVandVHome rejects root" (validateVandVHome "/")
+  expectErr "validateVandVHome rejects multi-slash root" (validateVandVHome "///")
+  expectErr "validateVandVHome rejects NUL" (validateVandVHome ("/tmp/a" ++ String.singleton (Char.ofNat 0)))
+  expectErr "validateVandVHome rejects dot" (validateVandVHome ".")
+  expectErr "validateVandVHome rejects dotdot" (validateVandVHome "..")
+  expectErr "validateVandVHome rejects trailing dotdot" (validateVandVHome "/tmp/..")
+  expectErr "validateVandVHome rejects trailing dot" (validateVandVHome "/tmp/.")
+  expectErr "validateVandVHome rejects embedded dotdot" (validateVandVHome "/tmp/nonexistent/../myhome")
+  expectErr "validateVandVHome rejects embedded dot" (validateVandVHome "/tmp/./myhome")
+
+  requireTrue "classifyCoordinatorLockTimeout preserves coordinator lock when overall wait remains"
+    (classifyCoordinatorLockTimeout 1000 6000 1801000 1800000 5000 "coordinator lock" ==
+      .timedOut 5000 "coordinator lock")
+  requireTrue "classifyCoordinatorLockTimeout reports admission wait when remMs <= cap"
+    (classifyCoordinatorLockTimeout 1000 1350 1350 350 350 "coordinator lock" ==
+      .timedOut 350 "admission wait")
+  requireTrue "classifyCoordinatorLockTimeout reports admission wait when nowAfter >= deadline"
+    (classifyCoordinatorLockTimeout 1000 7100 7000 6000 5000 "coordinator lock" ==
+      .timedOut 6000 "admission wait")
 
   requireTrue "admitExitCode timeout err" (admitExitCode (.error (.timedOut 100 "wait")) == 124)
   requireTrue "admitExitCode refused err" (admitExitCode (.error (.invalidArgs "bad")) == 125)

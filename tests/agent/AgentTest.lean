@@ -341,6 +341,15 @@ def testSuite1Neutralization
       ["--resume", "conv-1"],
       ["-r", "conv-1"],
       ["-c"],
+      ["-sandbox"],
+      ["-print-timeout", "30s"],
+      ["-mode", "plan"],
+      ["-model", "gemini-4-neon-xhigh"],
+      ["-effort", "xhigh"],
+      ["-log-file", "/tmp/a.log"],
+      ["-disable-slash-commands"],
+      ["--t", "30s"],
+      ["-t=30s"],
       ["--", "--model", "gemini-4-neon-xhigh"],
       ["--unknown-flag"],
       ["--model", "--add-dir"] ]
@@ -358,6 +367,53 @@ def testSuite1Neutralization
     match ← badHarness.invokeReadOnly req with
     | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
     | other => failTest s!"defeating flag {reprStr badArgs} not refused: {reprStr other}"
+
+  requireTrue "validateAgyNeutralizedArgs accepts exact -t and --sandbox=true"
+    ((validateAgyNeutralizedArgs ["-t", "30s", "--sandbox=true"]).isOk)
+  requireTrue "hasPrintTimeoutArg accepts -t and rejects --t / -print-timeout"
+    (hasPrintTimeoutArg ["-t", "30s"] &&
+     !hasPrintTimeoutArg ["--t", "30s"] &&
+     !hasPrintTimeoutArg ["-print-timeout", "30s"])
+
+  let unneutralizedRevReq : ReadOnlyTurnRequest :=
+    { turnKind := .readOnlyReview
+      disableProjectSettings := false
+      targetWorktreePath := repoDir
+      prompt := "Must fail closed when policy requires disable_project_settings."
+      tempRootOverride := some cleanIsoRoot
+      extraEnv := #[ "VANDV_FAKE_AGY_RECORD_DIR=" ++ recDir ] }
+  match ← invokeReview harness unneutralizedRevReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeReview allowed disableProjectSettings=false under strict policy: {reprStr other}"
+
+  let unneutralizedDocReq : ReadOnlyTurnRequest := { unneutralizedRevReq with turnKind := .readOnlyDocument }
+  match ← invokeDocument harness unneutralizedDocReq policy (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeDocument allowed disableProjectSettings=false under strict policy: {reprStr other}"
+
+  let unneutralizedVerReq : ReadOnlyTurnRequest := { unneutralizedRevReq with turnKind := .readOnlyVerify }
+  match ← invokeVerify harness unneutralizedVerReq policy false (fun _ => true) (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeVerify allowed disableProjectSettings=false under strict policy: {reprStr other}"
+
+  let wrongKindRevReq : ReadOnlyTurnRequest :=
+    { turnKind := .readOnlyVerify
+      disableProjectSettings := true
+      targetWorktreePath := repoDir
+      prompt := "Mismatched turnKind for review."
+      tempRootOverride := some cleanIsoRoot
+      extraEnv := #[ "VANDV_FAKE_AGY_RECORD_DIR=" ++ recDir ] }
+  match ← invokeReview harness wrongKindRevReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeReview accepted mismatched turnKind: {reprStr other}"
+
+  match ← invokeDocument harness { wrongKindRevReq with turnKind := .readOnlyReview } policy (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeDocument accepted mismatched turnKind: {reprStr other}"
+
+  match ← invokeVerify harness { wrongKindRevReq with turnKind := .readOnlyDocument } policy false (fun _ => true) (fun _ => true) with
+  | .error (.neutralizationRefused (.neutralizationRefused _)) => pure ()
+  | other => failTest s!"invokeVerify accepted mismatched turnKind: {reprStr other}"
 
   requireTrue "zero fake-agy launches across all refusal cases" ((← readCountOrZero recDir) == 0)
 
@@ -577,6 +633,93 @@ def testSuite2StrictDecodingAndConfig
   | .error (.modelSwapDetected "gemini-4-neon-xhigh" "other-model") => pure ()
   | other => failTest s!"expected override modelSwapDetected, got {reprStr other}"
 
+  match resolveGlobalConfigPathFromEnv (some "/tmp/vh///") none with
+  | .ok p => requireTrue "resolveGlobalConfigPathFromEnv normalizes VANDV_HOME trailing slashes" (p == "/tmp/vh/config.yaml")
+  | .error err => failTest s!"resolveGlobalConfigPathFromEnv VANDV_HOME failed: {reprStr err}"
+  match resolveGlobalConfigPathFromEnv none (some "/Users/alice///") with
+  | .ok p => requireTrue "resolveGlobalConfigPathFromEnv normalizes HOME trailing slashes" (p == "/Users/alice/.vandv/config.yaml")
+  | .error err => failTest s!"resolveGlobalConfigPathFromEnv HOME failed: {reprStr err}"
+  for badHome in ["/", "///", "/tmp/..", "/tmp/.", "/tmp/a/../b", "/tmp/./b", "/tmp/a" ++ String.singleton (Char.ofNat 0)] do
+    requireTrue s!"resolveGlobalConfigPathFromEnv rejects bad VANDV_HOME '{badHome}'"
+      (!(resolveGlobalConfigPathFromEnv (some badHome) none).isOk)
+    requireTrue s!"resolveGlobalConfigPathFromEnv rejects bad HOME '{badHome}'"
+      (!(resolveGlobalConfigPathFromEnv none (some badHome)).isOk)
+
+  let bannerSwapWire :=
+    "WARNING: leading non-json banner\n" ++
+    "{\"event\":\"init\",\"init\":{\"model\":\"unauthorized-swapped-model\"}}\n" ++
+    "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"ok\"}}\n"
+  match parseAgyWireOutput bannerSwapWire 10 (some "gemini-4-neon-xhigh") with
+  | .error (.modelSwapDetected "gemini-4-neon-xhigh" "unauthorized-swapped-model") => pure ()
+  | other => failTest s!"leading banner + swapped init not rejected: {reprStr other}"
+
+  let initSwapResultPinnedWire :=
+    "{\"event\":\"init\",\"init\":{\"model\":\"unauthorized-swapped-model\"}}\n" ++
+    "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"ok\"}}\n"
+  match parseAgyWireOutput initSwapResultPinnedWire 10 (some "gemini-4-neon-xhigh") with
+  | .error (.modelSwapDetected "gemini-4-neon-xhigh" "unauthorized-swapped-model") => pure ()
+  | other => failTest s!"init swapped followed by pinned result not rejected: {reprStr other}"
+
+  let bannerCleanWire :=
+    "WARNING: leading banner\n" ++
+    "{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-xhigh\"}}\n" ++
+    "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"ok\"}}\n"
+  match parseAgyWireOutput bannerCleanWire 10 (some "gemini-4-neon-xhigh") with
+  | .error (.providerError _) => pure ()
+  | other => failTest s!"mixed banner + stream-json not rejected fail-closed: {reprStr other}"
+
+  for badStatus in ["FAILED", "cancelled", "timeout", "partial"] do
+    let wire :=
+      "{\"event\":\"init\",\"init\":{\"model\":\"gemini-4-neon-xhigh\"}}\n" ++
+      "{\"event\":\"result\",\"result\":{\"status\":\"" ++ badStatus ++ "\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"ok\"}}\n"
+    match parseAgyWireOutput wire 10 (some "gemini-4-neon-xhigh") with
+    | .error (.providerError _) => pure ()
+    | other => failTest s!"non-success status '{badStatus}' not rejected: {reprStr other}"
+
+  let errWithSuccessWire :=
+    "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"error\":\"quota exceeded\",\"response\":\"ok\"}}\n"
+  match parseAgyWireOutput errWithSuccessWire 10 (some "gemini-4-neon-xhigh") with
+  | .error (.providerError msg) => requireTrue "result.error preserved" (msg == "quota exceeded")
+  | other => failTest s!"non-empty result.error with SUCCESS status not rejected: {reprStr other}"
+
+  let nonUtf8Script := cleanDir ++ "/fake-agy-nonutf8.sh"
+  IO.FS.writeFile (System.FilePath.mk nonUtf8Script)
+    "#!/bin/sh\nprintf '\\377\\376non-utf8-stdout\\n'\n"
+  let _ ← runCmdChecked "chmod" #["0755", nonUtf8Script]
+  let nonUtf8Harness := mkAgyHarness
+    { binPath := some nonUtf8Script
+      model := some "gemini-4-neon-xhigh" }
+  match ← invokeReview nonUtf8Harness revReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.providerError _) => pure ()
+  | other => failTest s!"non-UTF-8 agy stdout in read-only turn not refused fail-closed: {reprStr other}"
+  let fixerActor2 ← expectDecodeOk "fixerActor2" (ActorId.parse "fixer-2")
+  match ← nonUtf8Harness.invokeFixer
+    { step := .review
+      fixerActor := fixerActor2
+      disableProjectSettings := false
+      targetWorktreePath := repoDir
+      prompt := "Fix with non-UTF-8 stdout."
+      tempRootOverride := some isoRoot } with
+  | .error (.providerError _) => pure ()
+  | other => failTest s!"non-UTF-8 agy stdout in fixer turn not refused fail-closed: {reprStr other}"
+
+  let bannerSwapScript := cleanDir ++ "/fake-agy-bannerswap.sh"
+  IO.FS.writeFile (System.FilePath.mk bannerSwapScript)
+    "#!/bin/sh\nprintf 'WARNING: startup notice\\n'\nprintf '{\"event\":\"init\",\"init\":{\"model\":\"unauthorized-swapped-model\"}}\\n'\nprintf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"fixed\"}}\\n'\n"
+  let _ ← runCmdChecked "chmod" #["0755", bannerSwapScript]
+  let bannerSwapHarness := mkAgyHarness
+    { binPath := some bannerSwapScript
+      model := some "gemini-4-neon-xhigh" }
+  match ← bannerSwapHarness.invokeFixer
+    { step := .review
+      fixerActor := fixerActor2
+      disableProjectSettings := false
+      targetWorktreePath := repoDir
+      prompt := "Fix with leading banner and swapped model."
+      tempRootOverride := some isoRoot } with
+  | .error (.modelSwapDetected "gemini-4-neon-xhigh" "unauthorized-swapped-model") => pure ()
+  | other => failTest s!"fixer leading-banner model swap not rejected: {reprStr other}"
+
 def testSuite3ReadOnlyMutationGuard
     (cleanDir repoDir headSha fakeAgy : String)
     (policy : TrustedPolicySnapshot) : IO Unit := do
@@ -642,6 +785,58 @@ def testSuite3ReadOnlyMutationGuard
   | .error (.readOnlyWorktreeMutated b a) =>
     requireTrue "binary file mutation changes treeDigest" (b != a)
   | other => failTest s!"expected readOnlyWorktreeMutated on binary mutation, got {reprStr other}"
+  let _ ← runCmdChecked "git" #["-C", repoDir, "reset", "--hard", "-q", headSha]
+
+  let latinPath := repoDir ++ "/latin1.txt"
+  IO.FS.writeBinFile (System.FilePath.mk latinPath) (ByteArray.mk #[104, 101, 108, 108, 111, 10])
+  let _ ← runCmdChecked "git" #["-C", repoDir, "add", "latin1.txt"]
+  let _ ← runCmdChecked "git" #["-C", repoDir, "commit", "-q", "-m", "chore: add latin1 fixture"]
+  let latinHead := trimStr (← runCmdChecked "git" #["-C", repoDir, "rev-parse", "HEAD"])
+  IO.FS.writeBinFile (System.FilePath.mk latinPath) (ByteArray.mk #[65, 255, 10])
+  let mutLatinScript := cleanDir ++ "/fake-agy-mutate-latin1.sh"
+  IO.FS.writeFile (System.FilePath.mk mutLatinScript)
+    "#!/bin/sh\nprintf 'A\\376\\n' > \"${VANDV_FAKE_AGY_TARGET_REPO}/latin1.txt\"\nprintf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"{\\\\\"head_sha\\\\\":\\\\\"%s\\\\\",\\\\\"reviewed_paths\\\\\":[\\\\\"src/main.lean\\\\\"],\\\\\"findings\\\\\":[]}\"}}\\n' \"$VANDV_FAKE_AGY_HEAD\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", mutLatinScript]
+  let mutLatinHarness := mkAgyHarness
+    { binPath := some mutLatinScript
+      model := some "gemini-4-neon-xhigh" }
+  let mutLatinReq : ReadOnlyTurnRequest :=
+    { mutFileReq with
+      prompt := "Mutate non-UTF-8 tracked text file without NUL byte."
+      extraEnv :=
+        #[ "VANDV_FAKE_AGY_HEAD=" ++ latinHead,
+           "VANDV_FAKE_AGY_TARGET_REPO=" ++ repoDir ] }
+  match ← invokeReview mutLatinHarness mutLatinReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.readOnlyWorktreeMutated b a) =>
+    requireTrue "non-UTF-8 tracked text diff mutation changes treeDigest" (b != a)
+  | other => failTest s!"expected readOnlyWorktreeMutated on non-UTF-8 tracked text mutation, got {reprStr other}"
+  let _ ← runCmdChecked "git" #["-C", repoDir, "reset", "--hard", "-q", headSha]
+
+  let badUntrackedBytes := ByteArray.mk #[63, 63, 32, 101, 118, 105, 108, 255, 46, 116, 120, 116, 10]
+  match extractUntrackedPathsBytes badUntrackedBytes with
+  | .error (.worktreeProbeFailed _) => pure ()
+  | other => failTest s!"non-UTF-8 untracked filename in porcelain status did not fail closed: {reprStr other}"
+
+  IO.FS.writeFile (System.FilePath.mk (repoDir ++ "/src/main.lean")) "def x : Nat := 10\n"
+  let _ ← runCmdChecked "git" #["-C", repoDir, "add", "src/main.lean"]
+  IO.FS.writeFile (System.FilePath.mk (repoDir ++ "/src/main.lean")) "def x : Nat := 20\n"
+  let mutIndexScript := cleanDir ++ "/fake-agy-mutate-index.sh"
+  IO.FS.writeFile (System.FilePath.mk mutIndexScript)
+    "#!/bin/sh\nset -eu\nblob=\"$(printf 'def x : Nat := 99\\n' | git -C \"$VANDV_FAKE_AGY_TARGET_REPO\" hash-object -w --stdin)\"\ngit -C \"$VANDV_FAKE_AGY_TARGET_REPO\" update-index --cacheinfo \"100644,${blob},src/main.lean\"\nprintf '{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"model\":\"gemini-4-neon-xhigh\",\"response\":\"{\\\\\"head_sha\\\\\":\\\\\"%s\\\\\",\\\\\"reviewed_paths\\\\\":[\\\\\"src/main.lean\\\\\"],\\\\\"findings\\\\\":[]}\"}}\\n' \"$VANDV_FAKE_AGY_HEAD\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", mutIndexScript]
+  let mutIndexHarness := mkAgyHarness
+    { binPath := some mutIndexScript
+      model := some "gemini-4-neon-xhigh" }
+  let mutIndexReq : ReadOnlyTurnRequest :=
+    { mutFileReq with
+      prompt := "Mutate staged index only on MM tracked file."
+      extraEnv :=
+        #[ "VANDV_FAKE_AGY_HEAD=" ++ headSha,
+           "VANDV_FAKE_AGY_TARGET_REPO=" ++ repoDir ] }
+  match ← invokeReview mutIndexHarness mutIndexReq policy ["src/main.lean"] (fun _ => true) with
+  | .error (.readOnlyWorktreeMutated b a) =>
+    requireTrue "index-only mutation on MM tracked file changes treeDigest" (b != a)
+  | other => failTest s!"expected readOnlyWorktreeMutated on index-only MM mutation, got {reprStr other}"
   let _ ← runCmdChecked "git" #["-C", repoDir, "reset", "--hard", "-q", headSha]
 
   let mutHeadReq : ReadOnlyTurnRequest :=
@@ -798,6 +993,8 @@ def testSuite6OwnerAuth
   requireTrue s!"real vandv parent process ancestry refused without env marker (got '{out6f}')" (out6f == "ERR:ancestry:vandv")
 
   let selfEv ← probeOwnerAuth 64
+  requireTrue "live procAncestry chain reaches init root cleanly"
+    (ancestryChainReachesRoot selfEv.ancestry)
   let blockedLower := blockedAncestryCommands.map VandVShell.Auth.asciiLower
   let outerBlocked :=
     findBlockedAncestor? blockedLower selfEv.isSinglePathCommand selfEv.ancestry
@@ -820,7 +1017,8 @@ def testSuite6OwnerAuth
       selfPid := 500
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv respond" },
-          { pid := 400, ppid := 1, command := "/bin/zsh" } ]
+          { pid := 400, ppid := 1, command := "/bin/zsh" },
+          { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
       envMarkers := []
       isSinglePathCommand := false }
   match evaluateOwnerAuth {} cleanTtyEv ownership alice .humanOwner [author] with
@@ -840,32 +1038,76 @@ def testSuite6OwnerAuth
     { cleanTtyEv with
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/bin/sh -c cd /tmp/work/vandv/vandv && make test-agent" } ] }
+          { pid := 400, ppid := 1, command := "/bin/sh -c cd /tmp/work/vandv/vandv && make test-agent" },
+          { pid := 1, ppid := 0, command := "/sbin/init" } ] }
   match evaluateOwnerAuth {} linuxCiShellEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -c path containing vandv falsely rejected: {reprStr err}"
 
-  let linuxScriptAgyEv : OwnerAuthEvidence :=
+  let linuxEuoInlineEv : OwnerAuthEvidence :=
     { cleanTtyEv with
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/bin/sh /tmp/test/agy --print hi" } ] }
-  match evaluateOwnerAuth {} linuxScriptAgyEv ownership alice .humanOwner [author] with
-  | .error (.agentProcessAncestryDetected 400 _ "agy") => pure ()
-  | other => failTest s!"Linux shell script agy ancestor not rejected: {reprStr other}"
+          { pid := 400, ppid := 1, command := "/bin/sh -euo pipefail -c echo /tmp/vandv" },
+          { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  match evaluateOwnerAuth {} linuxEuoInlineEv ownership alice .humanOwner [author] with
+  | .ok _ => pure ()
+  | .error err => failTest s!"Linux sh -euo pipefail -c inline command falsely rejected: {reprStr err}"
 
-  let linuxEnvVandvEv : OwnerAuthEvidence :=
-    { cleanTtyEv with
-      ancestry :=
-        [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/usr/bin/env -u VANDV_AGENT_TURN /tmp/test/vandv respond" } ] }
-  match evaluateOwnerAuth {} linuxEnvVandvEv ownership alice .humanOwner [author] with
-  | .error (.agentProcessAncestryDetected 400 _ "vandv") => pure ()
-  | other => failTest s!"Linux env-wrapped vandv ancestor not rejected: {reprStr other}"
+  let linuxBlockedCmdCases : List (String × String) :=
+    [ ("/bin/sh /tmp/test/agy --print hi", "agy"),
+      ("/usr/bin/env -u VANDV_AGENT_TURN /tmp/test/vandv respond", "vandv"),
+      ("/usr/bin/env -S agy --print", "agy"),
+      ("/usr/bin/env -S FOO=1 node --no-deprecation /usr/local/bin/claude", "claude"),
+      ("/usr/bin/env /bin/sh /tmp/agy", "agy"),
+      ("/usr/bin/env node /usr/local/bin/claude", "claude"),
+      ("/bin/sh -euo pipefail /tmp/agy", "agy"),
+      ("/bin/sh -o pipefail /tmp/agy", "agy"),
+      ("/bin/bash --norc /tmp/agy", "agy"),
+      ("node --no-deprecation /usr/local/bin/claude", "claude"),
+      ("node --trace-warnings /usr/local/bin/agy", "agy") ]
+  for (cmd, expectedTok) in linuxBlockedCmdCases do
+    let ev : OwnerAuthEvidence :=
+      { cleanTtyEv with
+        ancestry :=
+          [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
+            { pid := 400, ppid := 1, command := cmd },
+            { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+    match evaluateOwnerAuth {} ev ownership alice .humanOwner [author] with
+    | .error (.agentProcessAncestryDetected 400 _ tok) =>
+      requireTrue s!"Linux cmd '{cmd}' expected token '{expectedTok}', got '{tok}'" (tok == expectedTok)
+    | other => failTest s!"Linux wrapped blocked ancestor '{cmd}' not rejected: {reprStr other}"
 
   match evaluateOwnerAuth { maxAncestryDepth := 0 } cleanTtyEv ownership alice .humanOwner [author] with
   | .error (.ancestryUnavailable _) => pure ()
   | other => failTest s!"maxAncestryDepth == 0 not rejected: {reprStr other}"
+
+  let midWalkTruncatedEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv respond" },
+          { pid := 400, ppid := 300, command := "/bin/sh" } ] }
+  match evaluateOwnerAuth {} midWalkTruncatedEv ownership alice .humanOwner [author] with
+  | .error (.ancestryUnavailable _) => pure ()
+  | other => failTest s!"mid-walk broken ancestry chain below maxAncestryDepth not rejected: {reprStr other}"
+
+  let discontinuousEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv respond" },
+          { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  match evaluateOwnerAuth {} discontinuousEv ownership alice .humanOwner [author] with
+  | .error (.ancestryUnavailable _) => pure ()
+  | other => failTest s!"discontinuous ancestry chain not rejected: {reprStr other}"
+
+  let cyclicEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv respond" },
+          { pid := 400, ppid := 500, command := "/bin/sh" } ] }
+  match evaluateOwnerAuth {} cyclicEv ownership alice .humanOwner [author] with
+  | .error (.ancestryUnavailable _) => pure ()
+  | other => failTest s!"cyclic ancestry chain not rejected: {reprStr other}"
 
   let truncatedEv : OwnerAuthEvidence :=
     { cleanTtyEv with

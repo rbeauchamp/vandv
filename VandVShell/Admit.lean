@@ -525,9 +525,14 @@ instance : ToString AdmitError where
     let rev := path.toList.reverse.dropWhile (· == '/')
     if rev.isEmpty then "/" else String.ofList rev.reverse
 
+@[expose] def hasDotPathSegment (path : String) : Bool :=
+  (path.splitOn "/").any fun seg => seg == "." || seg == ".."
+
 @[expose] def validateVandVHome (vandvHome : String) : Except AdmitError String :=
   if vandvHome.isEmpty || vandvHome.toList.contains (Char.ofNat 0) then
     .error (.invalidPath "VANDV_HOME must be non-empty without NUL bytes")
+  else if hasDotPathSegment vandvHome then
+    .error (.invalidPath "VANDV_HOME must not contain '.' or '..' path segments")
   else
     let norm := stripTrailingSlashes vandvHome
     if norm == "/" || norm.isEmpty then
@@ -819,13 +824,6 @@ def parseAdmitFlagsLoop : List String → ParsedCliFlags → Except AdmitError P
       .error (.invalidArgs "admit status cannot be combined with --memory, --limit, or --timeout")
     else
       parseAdmitFlagsLoop rest { st with isStatus := true }
-  | "--status" :: rest, st =>
-    if st.isStatus then
-      .error (.invalidArgs "duplicate --status flag")
-    else if st.memoryRaw.isSome || st.limitRaw.isSome || st.timeoutRaw.isSome then
-      .error (.invalidArgs "admit --status cannot be combined with --memory, --limit, or --timeout")
-    else
-      parseAdmitFlagsLoop rest { st with isStatus := true }
   | "--json" :: rest, st =>
     if st.isJson then
       .error (.invalidArgs "duplicate --json flag")
@@ -963,7 +961,9 @@ def resolveVandVHome : IO (Except AdmitError String) := do
     if trimmed.isEmpty then
       return .error (.invalidPath "VANDV_HOME and HOME are empty")
     else
-      return validateVandVHome (stripTrailingSlashes trimmed ++ "/.vandv")
+      match validateVandVHome trimmed with
+      | .error e => return .error e
+      | .ok cleanHome => return validateVandVHome (cleanHome ++ "/.vandv")
   | none =>
     return .error (.invalidPath "VANDV_HOME and HOME are unset")
 
@@ -1427,6 +1427,16 @@ inductive AcquireStepOutcome where
   | keepWaiting (waiter : Option ActiveWaiter)
   | failed (err : AdmitError) (waiter : Option ActiveWaiter)
 
+@[expose] def classifyCoordinatorLockTimeout
+    (nowBeforeMs nowAfterMs waitDeadlineMs effectiveWaitTimeoutMs lockWaitMs : Nat)
+    (phase : String) : AdmitError :=
+  if nowBeforeMs >= waitDeadlineMs ||
+     waitDeadlineMs - nowBeforeMs <= maxCoordinatorLockWaitMs ||
+     nowAfterMs >= waitDeadlineMs then
+    .timedOut effectiveWaitTimeoutMs "admission wait"
+  else
+    .timedOut lockWaitMs phase
+
 def runOneDecisionStep
     (settings : MachineSettings)
     (admDir : String)
@@ -1442,8 +1452,11 @@ def runOneDecisionStep
   let lockWaitMs := if remMs < maxCoordinatorLockWaitMs then remMs else maxCoordinatorLockWaitMs
   let lockPath := admDir ++ "/" ++ coordinatorLockName
   match ← acquireCoordinatorLock admDir lockPath .exclusive true lockWaitMs with
-  | .error (.timedOut _ _) =>
-    return .failed (.timedOut effectiveWaitTimeoutMs "admission wait") curWaiter
+  | .error (.timedOut waitMs phase) =>
+    let nowAfter ← IO.monoMsNow
+    return .failed
+      (classifyCoordinatorLockTimeout nowMs nowAfter waitDeadlineMs effectiveWaitTimeoutMs waitMs phase)
+      curWaiter
   | .error e =>
     return .failed e curWaiter
   | .ok none =>
