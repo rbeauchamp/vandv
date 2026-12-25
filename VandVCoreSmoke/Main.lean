@@ -1432,6 +1432,125 @@ def checkRegRound2SplitAuthorityKeepStandingAbort : Except String Unit := do
   let repAb ← expectOk "r2-3-replay" (replayFull entryAb.ownership logAb7)
   assertTrue "r2-3-replay-eq" (repAb == sAbDone)
 
+def checkRegRound3UpstreamVerifyPreservesStagedException : Except String Unit := do
+  let pol ← mkPolicy "r3-pol" "park" true false
+  let headB ← expectOk "r3-hb" (CommitSha.parse shaB)
+  let headC ← expectOk "r3-hc" (CommitSha.parse shaC)
+  let headE ← expectOk "r3-he" (CommitSha.parse shaE)
+  let alice ← expectOk "r3-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "r3-a1" (ActorId.parse "author-1")
+  let checker1 ← expectOk "r3-ch1" (ActorId.parse "checker-1")
+  let fixer1 ← expectOk "r3-fx1" (ActorId.parse "fixer-1")
+  let rat ← expectOk "r3-rat" (NonVacuousRationale.parse "Scoped exception paired with upstream verified elimination")
+  let entry1 ← expectOk "r3-e1" <|
+    decodeGateEntryRequest (mkEntryRaw "run-r3-1" "cs-r3-1" "feat/r3-1" shaB
+      [⟨"chg-r3-1", "Two defects with owner shipped exception plus upstream elimination", ["author-1"]⟩])
+  let (sRev1, log1) ← enterToReviewRecorded "r3-1" (init entry1.ownership) [] entry1 pol 100
+  let f1a ← expectOk "r3-f1a" <|
+    decodeGateFinding entry1.repo (mkConfirmedFindingRaw "f-r3-1a" "run-r3-1" ["chg-r3-1"]
+      (some "unvalidated-boundary-input") "src/r3.lean" "r3-1a" false)
+  let f1b ← expectOk "r3-f1b" <|
+    decodeGateFinding entry1.repo (mkConfirmedFindingRaw "f-r3-1b" "run-r3-1" ["chg-r3-1"]
+      (some "unvalidated-boundary-input") "src/r3.lean" "r3-1b" false)
+  let rep1 ← expectOk "r3-rep1" (ReviewStepReport.construct pol headB ["src/r3.lean"] ["src/r3.lean"] [f1a, f1b])
+  let (sRca1, log2, _) ← stepRecorded "r3-rev1" sRev1 log1 110 (.reviewStepReported entry1.runId rep1)
+  let br1 ← getBr "r3-br1" sRca1 entry1.runId
+  let (d1a, d1b) ← match br1.defects with | [x, y] => pure (x, y) | _ => throw "[r3] expected 2 defects"
+  let aliceH ← expectOk "r3-aliceH" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1])
+  let p1a : ClosureProposal :=
+    { defectId := d1a.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .proposeEliminatedUpstream (NonEmptyList.singleton .formalProof) headE
+      certifier := .owner aliceH }
+  let p1b : ClosureProposal :=
+    { defectId := d1b.defectId
+      instanceAction := .requestScopedShippedException rat
+      systemicAction := .keepStanding
+      certifier := .owner aliceH }
+  let (sVerW1, log3, _) ← stepRecorded "r3-1a-sub" sRca1 log2 120
+    (.submitClosureProposals entry1.runId ⟨p1a, [p1b]⟩)
+  let kVer1 ← getPendingKey "r3-1a-kver" sVerW1 entry1.runId
+  let (sRebW1, log4, _) ← stepRecorded "r3-1a-verup" sVerW1 log3 130
+    (.effectCompleted kVer1 (.upstreamCommitVerified headE true true))
+  let brAfterVer1 ← getBr "r3-1a-brafter" sRebW1 entry1.runId
+  assertTrue "r3-1a-keepstanding-exception-preserved" <|
+    brAfterVer1.stagedClosures.any fun p =>
+      p.defectId == d1b.defectId &&
+      p.instanceAction == .requestScopedShippedException rat &&
+      p.systemicAction == .keepStanding
+  let kReb1 ← getPendingKey "r3-1a-kreb" sRebW1 entry1.runId
+  let (sSw1, log5, _) ← stepRecorded "r3-1a-reb" sRebW1 log4 140
+    (.effectCompleted kReb1 (.rebaseCompleted headB .clean true true []))
+  let (sReobs1, log6, _) ← stepRecorded "r3-1a-reobs" sSw1 log5 150 (.reviewStepReported entry1.runId rep1)
+  let (sDoc1, log7, _) ← stepRecorded "r3-1a-doc" sReobs1 log6 160 (.cleanStepCompleted entry1.runId .document headB)
+  let verGoB ← expectOk "r3-vergoB"
+    (decodeVerifyOutput pol ⟨true, shaB, "go", none, [⟨"machine-checked", false, "lake build passed", none, false⟩], [], false⟩)
+  let (sVer1, log8, _) ← stepRecorded "r3-1a-ver" sDoc1 log7 170 (.verifyStepReported entry1.runId verGoB)
+  let (sLint1, log9, _) ← stepRecorded "r3-1a-lint" sVer1 log8 180 (.cleanStepCompleted entry1.runId .lint headB)
+  let brPub1 ← getBr "r3-1a-brpub" sLint1 entry1.runId
+  assertTrue "r3-1a-committed-publish" <|
+    match brPub1.phase with
+    | .awaitingEffect _ (.afterPublishFacts _) =>
+      brPub1.stagedClosures.isEmpty && brPub1.defects.all ChangeDefect.isClosed && brPub1.passedWithOverride
+    | _ => false
+  let _ ← expectOk "r3-1a-snap" (validatePersistedSnapshot entry1.ownership (takeSnapshot sLint1))
+  let repFull1 ← expectOk "r3-1a-replay" (replayFull entry1.ownership log9)
+  assertTrue "r3-1a-replay-eq" (repFull1 == sLint1)
+  let cp1 ← expectOk "r3-cp1" (AuthorityProof.mintIndependentChecker entry1.repo checker1 .independentChecker .unattendedAutomation [author1])
+  let p2a : ClosureProposal :=
+    { defectId := d1a.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeEliminatedUpstream (NonEmptyList.singleton .formalProof) headE
+      certifier := .independentChecker cp1
+      fixerActor := some fixer1 }
+  let (sVerW2, log2b3, _) ← stepRecorded "r3-1b-sub" sRca1 log2 220
+    (.submitClosureProposals entry1.runId ⟨p2a, [p1b]⟩)
+  let kVer2 ← getPendingKey "r3-1b-kver" sVerW2 entry1.runId
+  let (sRepW2, log2b4, _) ← stepRecorded "r3-1b-verup" sVerW2 log2b3 230
+    (.effectCompleted kVer2 (.upstreamCommitVerified headE true true))
+  let brRepW2 ← getBr "r3-1b-brrep" sRepW2 entry1.runId
+  assertTrue "r3-1b-cross-principal-exception-preserved" <|
+    brRepW2.stagedClosures.any fun p =>
+      p.defectId == d1b.defectId &&
+      p.instanceAction == .requestScopedShippedException rat &&
+      p.systemicAction == .keepStanding &&
+      p.certifierRecord == aliceH.toAuditRecord
+  let kRep2 ← getPendingKey "r3-1b-krep" sRepW2 entry1.runId
+  let (sRebW2, log2b5, _) ← stepRecorded "r3-1b-fixland" sRepW2 log2b4 240
+    (.effectCompleted kRep2 (.repairCommitLanded headC .clean fixer1 ["src/r3.lean"]))
+  let kReb2 ← getPendingKey "r3-1b-kreb" sRebW2 entry1.runId
+  let (sSw2, log2b6, _) ← stepRecorded "r3-1b-reb" sRebW2 log2b5 250
+    (.effectCompleted kReb2 (.rebaseCompleted headC .clean true true []))
+  let rep2OnlyB ← expectOk "r3-1b-rep2b" (ReviewStepReport.construct pol headC ["src/r3.lean"] ["src/r3.lean"] [f1b])
+  let (sReobs2, log2b7, _) ← stepRecorded "r3-1b-reobs2" sSw2 log2b6 260 (.reviewStepReported entry1.runId rep2OnlyB)
+  let (sDoc2, log2b8, _) ← stepRecorded "r3-1b-doc2" sReobs2 log2b7 270 (.cleanStepCompleted entry1.runId .document headC)
+  let verGoC ← expectOk "r3-vergoC"
+    (decodeVerifyOutput pol ⟨true, shaC, "go", none, [⟨"machine-checked", false, "lake build passed", none, false⟩], [], false⟩)
+  let (sVer2, log2b9, _) ← stepRecorded "r3-1b-ver2" sDoc2 log2b8 280 (.verifyStepReported entry1.runId verGoC)
+  let (sPostVerW, log2b10, _) ← stepRecorded "r3-1b-lint2" sVer2 log2b9 290 (.cleanStepCompleted entry1.runId .lint headC)
+  let kPostVer ← getPendingKey "r3-1b-kpostver" sPostVerW entry1.runId
+  let (sPub2, log2b11, _) ← stepRecorded "r3-1b-post-verup" sPostVerW log2b10 300
+    (.effectCompleted kPostVer (.upstreamCommitVerified headE true true))
+  let brPub2 ← getBr "r3-1b-brpub" sPub2 entry1.runId
+  assertTrue "r3-1b-post-sweep-commits-without-spurious-resweep" <|
+    match brPub2.phase with
+    | .awaitingEffect _ (.afterPublishFacts _) =>
+      brPub2.stagedClosures.isEmpty && brPub2.defects.all ChangeDefect.isClosed && brPub2.passedWithOverride
+    | _ => false
+  let _ ← expectOk "r3-1b-snap" (validatePersistedSnapshot entry1.ownership (takeSnapshot sPub2))
+  let repFull2 ← expectOk "r3-1b-replay" (replayFull entry1.ownership log2b11)
+  assertTrue "r3-1b-replay-eq" (repFull2 == sPub2)
+  let p1bErased := eraseClosureProposal p1b
+  let upgraded? :=
+    buildVerifiedElimStagedProposal entry1.repo [p1bErased] false (NonEmptyList.singleton .formalProof) headE aliceH.toAuditRecord none d1b
+  assertTrue "r3-1c-owner-upgrade-preserves-staged-exception" <|
+    match upgraded? with
+    | some p => p.instanceAction == .requestScopedShippedException rat && p.systemicAction == .proposeEliminatedUpstream (NonEmptyList.singleton .formalProof) headE
+    | none => false
+  let nonOwnerSkip? :=
+    buildVerifiedElimStagedProposal entry1.repo [p1bErased] false (NonEmptyList.singleton .formalProof) headE cp1.toAuditRecord none d1b
+  assertTrue "r3-1c-nonowner-cannot-overwrite-staged-exception" nonOwnerSkip?.isNone
+
 def runAllChecks : Except String Unit := do
   checkCleanPassAndProjections
   check408SiblingVsDistinctExpiry
@@ -1448,11 +1567,12 @@ def runAllChecks : Except String Unit := do
   checkReg6To9VerifyGuardWorktreeCustodyStranded
   checkReg10And11FVMetricsWindowAndLifetime
   checkRegRound2SplitAuthorityKeepStandingAbort
+  checkRegRound3UpstreamVerifyPreservesStagedException
 
 public def main : IO UInt32 := do
   match runAllChecks with
   | .ok () =>
-    IO.println "vandv-core-smoke: all 15 end-to-end kernel, replay, projection, and regression suites passed"
+    IO.println "vandv-core-smoke: all 16 end-to-end kernel, replay, projection, and regression suites passed"
     return 0
   | .error msg =>
     IO.eprintln s!"vandv-core-smoke FAILED: {msg}"

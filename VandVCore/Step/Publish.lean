@@ -199,26 +199,44 @@ def applyRepairCommitLanded
                 (.resumeSweepStep .rebase newHead CheckStep.allCore)
               stepStartedAtMs := nowMs } nowMs [])
 
+def isStagedOwnerShippedException (repo : RepoId) (p : PersistedClosureProposal) : Bool :=
+  p.certifierRecord.repo == repo &&
+  p.certifierRecord.wasOwnerAuthority &&
+  p.certifierRecord.origin == .explicitInteractive &&
+  match p.instanceAction with
+  | .requestScopedShippedException _ => true
+  | .fixedBeforeLanding => false
+
 def buildVerifiedElimStagedProposal
     (repo : RepoId)
     (stagedClosures : List PersistedClosureProposal)
+    (hasMatchingElimForSource : Bool)
     (forms : NonEmptyList EliminationForm)
     (landedSha : CommitSha)
     (certRec : PersistedAuthorityRecord)
     (churnAck : Option NonVacuousRationale)
     (d : ChangeDefect) : Option PersistedClosureProposal :=
   let isExplicitOwner := certRec.wasOwnerAuthority && certRec.origin == .explicitInteractive
-  let hasShippedExc := (matchingShippedException? repo d).isSome
+  let prev? := stagedClosures.find? (fun p => p.defectId == d.defectId)
+  let stagedShippedExc :=
+    match prev? with
+    | some prev => isStagedOwnerShippedException repo prev
+    | none => false
+  let hasShippedExc := (matchingShippedException? repo d).isSome || stagedShippedExc
   if hasShippedExc && !isExplicitOwner then
     none
   else
-    match stagedClosures.find? (fun p => p.defectId == d.defectId) with
+    match prev? with
     | some prev =>
       if prev.systemicAction == .proposeEliminatedUpstream forms landedSha &&
          prev.certifierRecord == certRec then
         some { prev with churnAck := churnAck.orElse (fun _ => prev.churnAck) }
+      else if prev.systemicAction == .keepStanding && hasMatchingElimForSource then
+        none
       else
-        let instAct := defaultInstanceActionForDefect repo d
+        let instAct :=
+          if stagedShippedExc then prev.instanceAction
+          else defaultInstanceActionForDefect repo d
         let keptFixer :=
           match prev.fixerActor with
           | some fx => if authorityConflictsWithAuthor certRec true fx then none else some fx
@@ -280,8 +298,14 @@ def applyUpstreamCommitVerified
             phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeTwoPartClosure headSha (normalizeCheckSteps rem))
             stepStartedAtMs := nowMs } nowMs [])
       | .ok () =>
+        let hasMatchingElimForSource : Bool :=
+          brSettled.stagedClosures.any fun p =>
+            p.systemicAction == .proposeEliminatedUpstream forms landedSha &&
+            matchingDefs.any (fun md => md.defectId == p.defectId)
         let newStaged :=
-          matchingDefs.filterMap (buildVerifiedElimStagedProposal s.ledger.repo brSettled.stagedClosures forms landedSha certRec churnAck)
+          matchingDefs.filterMap
+            (buildVerifiedElimStagedProposal s.ledger.repo brSettled.stagedClosures hasMatchingElimForSource
+              forms landedSha certRec churnAck)
         let newIds := newStaged.map (·.defectId)
         let keptStaged := brSettled.stagedClosures.filter fun p => !newIds.contains p.defectId
         let allStaged := orderProposalsForEval (keptStaged ++ newStaged)
