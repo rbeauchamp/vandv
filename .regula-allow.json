@@ -34,8 +34,26 @@
     {
       "rule": "RG3010",
       "module": "VandVCore",
+      "imported": "VandVCore.Events",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Events for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Decoders",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Decoders for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
       "imported": "VandVCore.Proofs.CodecProps",
       "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.CodecProps for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Proofs.DecoderProps",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.DecoderProps for downstream Lean importers."
     },
     {
       "rule": "RG3010",

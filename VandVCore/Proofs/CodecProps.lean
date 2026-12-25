@@ -1760,6 +1760,34 @@ private theorem parseYaml_invariants_aux :
               · exact ihNode _ remDepth v rest h
               · cases h; exact ⟨trivial, Nat.zero_le _⟩
 
+private theorem parseYamlAfterDocStart_uniqueKeys_and_depth
+    (rest : List YamlLine) (maxDepth fuel : Nat) (v : YamlValue)
+    (h : parseYamlAfterDocStart rest maxDepth fuel = .ok v) :
+    v.UniqueKeys ∧ v.depth ≤ maxDepth := by
+  unfold parseYamlAfterDocStart at h
+  split at h
+  · cases h
+  · cases h; exact ⟨trivial, Nat.zero_le _⟩
+  · split at h
+    · cases h; exact ⟨trivial, Nat.zero_le _⟩
+    · cases h
+    · split at h
+      · cases h
+      · split at h
+        · split at h
+          · cases h
+          · split at h
+            · cases h
+            · cases h; exact ⟨trivial, Nat.zero_le _⟩
+            · cases h
+        · split at h
+          · cases h
+          · rename_i val1 trailing hNode
+            split at h
+            · cases h
+            · cases h
+              exact (parseYaml_invariants_aux _).1 _ maxDepth v trailing hNode
+
 theorem parseYaml_uniqueKeys_and_depth (input : String) (maxDepth : Nat) (v : YamlValue)
     (h : parseYaml input maxDepth = .ok v) : v.UniqueKeys ∧ v.depth ≤ maxDepth := by
   unfold parseYaml at h
@@ -1779,50 +1807,8 @@ theorem parseYaml_uniqueKeys_and_depth (input : String) (maxDepth : Nat) (v : Ya
           · cases h
       · split at h
         · split at h
-          · split at h
-            · cases h
-            · cases h; exact ⟨trivial, Nat.zero_le _⟩
-            · split at h
-              · cases h; exact ⟨trivial, Nat.zero_le _⟩
-              · cases h
-              · split at h
-                · cases h
-                · split at h
-                  · split at h
-                    · cases h
-                    · split at h
-                      · cases h
-                      · cases h; exact ⟨trivial, Nat.zero_le _⟩
-                      · cases h
-                  · split at h
-                    · cases h
-                    · rename_i val1 trailing hNode
-                      split at h
-                      · cases h
-                      · cases h
-                        exact (parseYaml_invariants_aux _).1 _ maxDepth v trailing hNode
-          · split at h
-            · cases h
-            · cases h; exact ⟨trivial, Nat.zero_le _⟩
-            · split at h
-              · cases h; exact ⟨trivial, Nat.zero_le _⟩
-              · cases h
-              · split at h
-                · cases h
-                · split at h
-                  · split at h
-                    · cases h
-                    · split at h
-                      · cases h
-                      · cases h; exact ⟨trivial, Nat.zero_le _⟩
-                      · cases h
-                  · split at h
-                    · cases h
-                    · rename_i val1 trailing hNode
-                      split at h
-                      · cases h
-                      · cases h
-                        exact (parseYaml_invariants_aux _).1 _ maxDepth v trailing hNode
+          · exact parseYamlAfterDocStart_uniqueKeys_and_depth _ maxDepth _ v h
+          · exact parseYamlAfterDocStart_uniqueKeys_and_depth _ maxDepth _ v h
           · split at h
             · split at h
               · cases h
