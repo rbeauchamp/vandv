@@ -38,12 +38,6 @@ def hasPrefixChars : List Char → List Char → Bool
 def strStartsWith (s pre : String) : Bool :=
   hasPrefixChars pre.toList s.toList
 
-def asciiLowerChar (c : Char) : Char :=
-  if 'A' <= c && c <= 'Z' then Char.ofNat (c.toNat + 32) else c
-
-def asciiLower (s : String) : String :=
-  String.ofList (s.toList.map asciiLowerChar)
-
 def parsePositiveDigits (cs : List Char) : Option Nat :=
   match cs with
   | [] => none
@@ -625,7 +619,7 @@ structure RepoConfigTrustContext where
   trustedDefaultBranch : String
   trustedCommitSha : CommitSha
   configDigest : PolicyDigest
-  prTemplateRegularBlob : Bool := true
+  prTemplateRegularBlob : Bool := false
   deriving DecidableEq
 
 structure DecodedRepoConfig where
@@ -2144,6 +2138,7 @@ def decodeVerifyOutput (policy : TrustedPolicySnapshot) (raw : RawVerifyOutput) 
               else
                 let r := trimStr (raw.inconclusiveReason.getD "verify verdict inconclusive")
                 if r.isEmpty then .error (.emptyValue "verify.inconclusive_reason")
+                else if hasForbiddenControl r true then .error (.controlCharacters "verify.inconclusive_reason")
                 else .ok (.inconclusive r)
             | "no-surface" =>
               if hasLivePassFail then
@@ -2337,6 +2332,17 @@ def validateSnapshotAuthority
     | _, _, _ =>
       .error (.persistedAuthorityInvalid s!"{context}: invalid principal/origin/owner-authority provenance")
 
+def validateOccurrenceInLedgerAuthors
+    (ledger : RepoLedger)
+    (occ : OccurrenceKey)
+    (context : String) : Except RehydrationError Unit :=
+  allExcept
+    (fun cid =>
+      if ledger.changeAuthors.any (fun p => p.1 == cid) then .ok ()
+      else .error (.invalidSnapshotState
+        s!"{context}: missing ledger.changeAuthors entry for {cid.value} in snapshot"))
+    occ.changes.toList
+
 def validateSnapshotDefect
     (ledger : RepoLedger)
     (extraChanges : List ChangeRecord)
@@ -2346,38 +2352,41 @@ def validateSnapshotDefect
   else if !ledger.sm1.any (fun r => r.source == d.source) then
     .error (.invalidSnapshotState s!"missing SM1 record for defect source {d.source.render} in snapshot")
   else
-    let authors := lookupLedgerAuthors ledger d.attributedChanges extraChanges
-    let instRes : Except RehydrationError Unit :=
-      match d.instanceClosure with
-      | none | some .fixedBeforeLanding => .ok ()
-      | some (.scopedShippedException r approvedBy _ attrChanges) =>
-        if r != ledger.repo then
-          .error (.crossRepoEntry ledger.repo r)
-        else if !d.attributedChanges.changes.all (fun c => attrChanges.contains c) then
-          .error (.invalidSnapshotState
-            "scoped shipped exception does not cover defect attributedChanges in snapshot")
-        else
-          validateSnapshotAuthority ledger.ownership approvedBy true authors false
-            "scopedShippedException.approvedBy"
-    match instRes with
+    match validateOccurrenceInLedgerAuthors ledger d.attributedChanges "defect.attributedChanges" with
     | .error err => .error err
     | .ok () =>
-      match d.systemicClosure with
-      | none => .ok ()
-      | some sc =>
-        if sc.source != d.source then
-          .error (.invalidSnapshotState "systemic closure source mismatch in snapshot")
-        else
-          match sc with
-          | .eliminatedUpstream _ _ certifiedBy _ =>
-            validateSnapshotAuthority ledger.ownership certifiedBy false authors true
-              "systemicClosure.eliminatedUpstream.certifiedBy"
-          | .deferredWithinBounds _ _ certifiedBy =>
-            validateSnapshotAuthority ledger.ownership certifiedBy false authors false
-              "systemicClosure.deferredWithinBounds.certifiedBy"
-          | .ownerAcceptedRisk _ acceptedBy _ =>
-            validateSnapshotAuthority ledger.ownership acceptedBy true authors false
-              "systemicClosure.ownerAcceptedRisk.acceptedBy"
+      let authors := lookupLedgerAuthors ledger d.attributedChanges extraChanges
+      let instRes : Except RehydrationError Unit :=
+        match d.instanceClosure with
+        | none | some .fixedBeforeLanding => .ok ()
+        | some (.scopedShippedException r approvedBy _ attrChanges) =>
+          if r != ledger.repo then
+            .error (.crossRepoEntry ledger.repo r)
+          else if !d.attributedChanges.changes.all (fun c => attrChanges.contains c) then
+            .error (.invalidSnapshotState
+              "scoped shipped exception does not cover defect attributedChanges in snapshot")
+          else
+            validateSnapshotAuthority ledger.ownership approvedBy true authors false
+              "scopedShippedException.approvedBy"
+      match instRes with
+      | .error err => .error err
+      | .ok () =>
+        match d.systemicClosure with
+        | none => .ok ()
+        | some sc =>
+          if sc.source != d.source then
+            .error (.invalidSnapshotState "systemic closure source mismatch in snapshot")
+          else
+            match sc with
+            | .eliminatedUpstream _ _ certifiedBy _ =>
+              validateSnapshotAuthority ledger.ownership certifiedBy false authors true
+                "systemicClosure.eliminatedUpstream.certifiedBy"
+            | .deferredWithinBounds _ _ certifiedBy =>
+              validateSnapshotAuthority ledger.ownership certifiedBy false authors false
+                "systemicClosure.deferredWithinBounds.certifiedBy"
+            | .ownerAcceptedRisk _ acceptedBy _ =>
+              validateSnapshotAuthority ledger.ownership acceptedBy true authors false
+                "systemicClosure.ownerAcceptedRisk.acceptedBy"
 
 def requiresClosedDefectsForPhase : SM2Phase → Bool
   | .awaitingEffect _ (.afterPublishFacts _)
@@ -2387,6 +2396,10 @@ def requiresClosedDefectsForPhase : SM2Phase → Bool
   | .awaitingEffect _ (.afterCleanup (.cleanPass _ _))
   | .awaitingEffect _ (.afterCleanup (.passedWithClosure _ _ _))
   | .awaitingCI _ _
+  | .parkedForOwner _ (.resumePublish _)
+  | .parkedForOwner _ (.resumeCI _ _)
+  | .parkedForOwner _ (.resumeCleanup (.cleanPass _ _))
+  | .parkedForOwner _ (.resumeCleanup (.passedWithClosure _ _ _))
   | .cleanPass _ _
   | .passedWithClosure _ _ _ => true
   | _ => false
@@ -2447,58 +2460,67 @@ def validateSnapshotSM1Record (snap : Snapshot) (ledger : RepoLedger) (r : SM1Re
   if r.source.repo != ledger.repo then
     .error (.crossRepoEntry ledger.repo r.source.repo)
   else
-    let stateRes : Except RehydrationError Unit :=
-      match r.state with
-      | .defectDetected | .eliminationFalsified _ _ | .deferredExpired _ _ => .ok ()
-      | .eliminatedUpstream _ certifiedBy _ =>
-        let elimAuthors := eliminationAuthorsForSourceInSnapshot snap ledger r.source (some r)
-        validateSnapshotAuthority ledger.ownership certifiedBy false elimAuthors true
-          "sm1.eliminatedUpstream.certifiedBy"
-      | .deferredActive _ certifiedBy originOcc =>
-        let originAuthors := lookupLedgerAuthors ledger originOcc
-        validateSnapshotAuthority ledger.ownership certifiedBy false originAuthors false
-          "sm1.deferredActive.certifiedBy"
-      | .ownerAcceptedRisk acceptedBy _ =>
-        let acceptedAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
-          match d.systemicClosure with
-          | some (.ownerAcceptedRisk _ acc _) => acc.actor == acceptedBy.actor
-          | _ => false
-        validateSnapshotAuthority ledger.ownership acceptedBy true acceptedAuthors false
-          "sm1.ownerAcceptedRisk.acceptedBy"
-      | .reopenedByOwner priorAcceptedBy reopenedBy _ =>
-        let priorAcceptedAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
-          match d.systemicClosure with
-          | some (.ownerAcceptedRisk _ acc _) => acc.actor == priorAcceptedBy.actor
-          | _ => false
-        let reopenAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
-          match d.systemicClosure with
-          | some (.ownerAcceptedRisk _ acc _) =>
-            acc.actor == priorAcceptedBy.actor || acc.actor == reopenedBy.actor
-          | _ => false
-        match validateSnapshotAuthority ledger.ownership priorAcceptedBy true priorAcceptedAuthors false
-          "sm1.reopenedByOwner.priorAcceptedBy" with
-        | .error err => .error err
-        | .ok () =>
-          validateSnapshotAuthority ledger.ownership reopenedBy true reopenAuthors false
-            "sm1.reopenedByOwner.reopenedBy"
-    match stateRes with
+    match allExcept (fun occ => validateOccurrenceInLedgerAuthors ledger occ "sm1.seenOccurrences")
+      r.seenOccurrences.toList with
     | .error err => .error err
     | .ok () =>
-      match r.watermark with
-      | none => .ok ()
-      | some wm =>
-        if wm.source != r.source then
-          .error (.invalidSnapshotState "watermark source mismatch in snapshot")
-        else if wm.acknowledgedCount > r.totalDistinctOccurrences then
-          .error (.invalidSnapshotState "watermark acknowledgedCount exceeds seen occurrences")
-        else
-          let wmAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
+      let stateRes : Except RehydrationError Unit :=
+        match r.state with
+        | .defectDetected | .deferredExpired _ _ => .ok ()
+        | .eliminationFalsified _ falsifyingOcc =>
+          validateOccurrenceInLedgerAuthors ledger falsifyingOcc "sm1.eliminationFalsified.falsifyingOccurrence"
+        | .eliminatedUpstream _ certifiedBy _ =>
+          let elimAuthors := eliminationAuthorsForSourceInSnapshot snap ledger r.source (some r)
+          validateSnapshotAuthority ledger.ownership certifiedBy false elimAuthors true
+            "sm1.eliminatedUpstream.certifiedBy"
+        | .deferredActive _ certifiedBy originOcc =>
+          match validateOccurrenceInLedgerAuthors ledger originOcc "sm1.deferredActive.originOccurrence" with
+          | .error err => .error err
+          | .ok () =>
+            let originAuthors := lookupLedgerAuthors ledger originOcc
+            validateSnapshotAuthority ledger.ownership certifiedBy false originAuthors false
+              "sm1.deferredActive.certifiedBy"
+        | .ownerAcceptedRisk acceptedBy _ =>
+          let acceptedAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
             match d.systemicClosure with
-            | some (.ownerAcceptedRisk _ acc _) => acc.actor == wm.acknowledgedBy.actor
-            | some (.eliminatedUpstream _ _ cert _) => cert.actor == wm.acknowledgedBy.actor
+            | some (.ownerAcceptedRisk _ acc _) => acc.actor == acceptedBy.actor
             | _ => false
-          validateSnapshotAuthority ledger.ownership wm.acknowledgedBy true wmAuthors false
-            "sm1.watermark.acknowledgedBy"
+          validateSnapshotAuthority ledger.ownership acceptedBy true acceptedAuthors false
+            "sm1.ownerAcceptedRisk.acceptedBy"
+        | .reopenedByOwner priorAcceptedBy reopenedBy _ =>
+          let priorAcceptedAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
+            match d.systemicClosure with
+            | some (.ownerAcceptedRisk _ acc _) => acc.actor == priorAcceptedBy.actor
+            | _ => false
+          let reopenAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
+            match d.systemicClosure with
+            | some (.ownerAcceptedRisk _ acc _) =>
+              acc.actor == priorAcceptedBy.actor || acc.actor == reopenedBy.actor
+            | _ => false
+          match validateSnapshotAuthority ledger.ownership priorAcceptedBy true priorAcceptedAuthors false
+            "sm1.reopenedByOwner.priorAcceptedBy" with
+          | .error err => .error err
+          | .ok () =>
+            validateSnapshotAuthority ledger.ownership reopenedBy true reopenAuthors false
+              "sm1.reopenedByOwner.reopenedBy"
+      match stateRes with
+      | .error err => .error err
+      | .ok () =>
+        match r.watermark with
+        | none => .ok ()
+        | some wm =>
+          if wm.source != r.source then
+            .error (.invalidSnapshotState "watermark source mismatch in snapshot")
+          else if wm.acknowledgedCount > r.totalDistinctOccurrences then
+            .error (.invalidSnapshotState "watermark acknowledgedCount exceeds seen occurrences")
+          else
+            let wmAuthors := defectsAuthorsForSource snap ledger r.source fun d =>
+              match d.systemicClosure with
+              | some (.ownerAcceptedRisk _ acc _) => acc.actor == wm.acknowledgedBy.actor
+              | some (.eliminatedUpstream _ _ cert _) => cert.actor == wm.acknowledgedBy.actor
+              | _ => false
+            validateSnapshotAuthority ledger.ownership wm.acknowledgedBy true wmAuthors false
+              "sm1.watermark.acknowledgedBy"
 
 def validateSnapshotChangeRecord (ledger : RepoLedger) (c : ChangeRecord) :
     Except RehydrationError Unit :=
@@ -2531,6 +2553,13 @@ def validateSnapshotStagedProposal (snap : Snapshot) (ledger : RepoLedger) (br :
   | none =>
     .error (.invalidSnapshotState "staged closure references unknown active defect in snapshot")
   | some d =>
+    let requireOwner :=
+      (match p.instanceAction with
+        | .requestScopedShippedException _ => true
+        | .fixedBeforeLanding => false) ||
+      (match p.systemicAction with
+        | .requestOwnerAcceptedRisk _ => true
+        | _ => false)
     let forElim :=
       match p.systemicAction with
       | .proposeEliminatedUpstream _ _ => true
@@ -2540,7 +2569,7 @@ def validateSnapshotStagedProposal (snap : Snapshot) (ledger : RepoLedger) (br :
         eliminationAuthorsForSourceInSnapshot snap ledger d.source
       else
         lookupLedgerAuthors ledger d.attributedChanges brAllChanges
-    validateSnapshotAuthority ledger.ownership p.certifierRecord false authors forElim
+    validateSnapshotAuthority ledger.ownership p.certifierRecord requireOwner authors forElim
       "stagedClosures.certifierRecord"
 
 def validateSnapshotPhaseConsistency (ledger : RepoLedger) (br : BranchRunState)
@@ -2569,12 +2598,16 @@ def validateSnapshotPhaseConsistency (ledger : RepoLedger) (br : BranchRunState)
         .error (.invalidSnapshotState "parked clearVerifyNoSurface snapshot missing required .lint step in pendingRecheck")
       else
         .ok ()
-    | .cleanPass _ _ | .awaitingEffect _ (.afterCleanup (.cleanPass _ _)) =>
+    | .cleanPass _ _
+    | .awaitingEffect _ (.afterCleanup (.cleanPass _ _))
+    | .parkedForOwner _ (.resumeCleanup (.cleanPass _ _)) =>
       if !br.defects.isEmpty || expectedOverride then
         .error (.invalidSnapshotState "cleanPass phase inconsistent with active defects/override in snapshot")
       else
         .ok ()
-    | .passedWithClosure _ _ ov | .awaitingEffect _ (.afterCleanup (.passedWithClosure _ _ ov)) =>
+    | .passedWithClosure _ _ ov
+    | .awaitingEffect _ (.afterCleanup (.passedWithClosure _ _ ov))
+    | .parkedForOwner _ (.resumeCleanup (.passedWithClosure _ _ ov)) =>
       if (br.defects.isEmpty && !expectedOverride) || ov != expectedOverride then
         .error (.invalidSnapshotState "passedWithClosure inconsistent with active defects/override in snapshot")
       else
@@ -2583,74 +2616,75 @@ def validateSnapshotPhaseConsistency (ledger : RepoLedger) (br : BranchRunState)
 
 def validateSnapshotBranchRun (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState) :
     Except RehydrationError Unit :=
-  let polRes : Except RehydrationError Unit :=
-    match br.policy with
-    | none => .ok ()
-    | some pol =>
-      if pol.repo != ledger.repo then
-        .error (.crossRepoEntry ledger.repo pol.repo)
-      else if pol.trustedDefaultBranch != br.branch.defaultBranch then
-        .error (.invalidSnapshotState "policy trustedDefaultBranch mismatch in snapshot")
-      else
-        .ok ()
-  match polRes with
-  | .error err => .error err
-  | .ok () =>
-    let brAllChanges := br.changes ++ br.ejectedChanges
-    match allExcept (validateSnapshotChangeRecord ledger) brAllChanges with
+  if br.changes.isEmpty then
+    .error (.invalidSnapshotState "branchRun must contain at least one ChangeRecord in snapshot")
+  else
+    let polRes : Except RehydrationError Unit :=
+      match br.policy with
+      | none => .ok ()
+      | some pol =>
+        if pol.repo != ledger.repo then
+          .error (.crossRepoEntry ledger.repo pol.repo)
+        else if pol.trustedDefaultBranch != br.branch.defaultBranch then
+          .error (.invalidSnapshotState "policy trustedDefaultBranch mismatch in snapshot")
+        else
+          .ok ()
+    match polRes with
     | .error err => .error err
     | .ok () =>
-      match allExcept (validateSnapshotBranchDefect ledger br brAllChanges) br.defects with
+      let brAllChanges := br.changes ++ br.ejectedChanges
+      match allExcept (validateSnapshotChangeRecord ledger) brAllChanges with
       | .error err => .error err
       | .ok () =>
-        match allExcept
-          (fun k =>
-            if k.repo != ledger.repo then .error (.crossRepoEntry ledger.repo k.repo)
-            else if k.runId != br.runId then .error (.invalidSnapshotState "settledEffect runId mismatch in snapshot")
-            else .ok ())
-          br.settledEffects with
+        match allExcept (validateSnapshotBranchDefect ledger br brAllChanges) br.defects with
         | .error err => .error err
         | .ok () =>
-          let pendingRes : Except RehydrationError Unit :=
-            match br.phase with
-            | .awaitingEffect p tgt =>
-              if p.idempotencyKey.repo != ledger.repo then
-                .error (.crossRepoEntry ledger.repo p.idempotencyKey.repo)
-              else if p.idempotencyKey.runId != br.runId then
-                .error (.invalidSnapshotState "pendingEffect runId mismatch in snapshot")
-              else
-                match tgt with
-                | .afterVerifyUpstreamCommit src _ _ certRec _ _ _ =>
-                  let brOwnElimAuthors :=
-                    ((br.defects.filter fun d => d.source == src).flatMap fun d =>
-                      lookupLedgerAuthors ledger d.attributedChanges brAllChanges).eraseDups
-                  validateSnapshotAuthority ledger.ownership certRec false brOwnElimAuthors true
-                    "afterVerifyUpstreamCommit.certRec"
-                | _ => .ok ()
-            | _ => .ok ()
-          match pendingRes with
+          match allExcept
+            (fun k =>
+              if k.repo != ledger.repo then .error (.crossRepoEntry ledger.repo k.repo)
+              else if k.runId != br.runId then .error (.invalidSnapshotState "settledEffect runId mismatch in snapshot")
+              else .ok ())
+            br.settledEffects with
           | .error err => .error err
           | .ok () =>
-            let stagedRes : Except RehydrationError Unit :=
-              if br.stagedClosures.isEmpty then
-                .ok ()
-              else if !allowStagedClosuresInPhase br.phase then
-                .error (.invalidSnapshotState "non-empty stagedClosures forbidden in snapshot phase")
-              else
-                let stagedIds := br.stagedClosures.map (·.defectId)
-                if stagedIds.eraseDups.length != stagedIds.length then
-                  .error (.invalidSnapshotState "duplicate defectId in stagedClosures in snapshot")
+            let pendingRes : Except RehydrationError Unit :=
+              match br.phase with
+              | .awaitingEffect p tgt =>
+                if p.idempotencyKey.repo != ledger.repo then
+                  .error (.crossRepoEntry ledger.repo p.idempotencyKey.repo)
+                else if p.idempotencyKey.runId != br.runId then
+                  .error (.invalidSnapshotState "pendingEffect runId mismatch in snapshot")
                 else
-                  allExcept (validateSnapshotStagedProposal snap ledger br brAllChanges) br.stagedClosures
-            match stagedRes with
+                  match tgt with
+                  | .afterVerifyUpstreamCommit src _ _ certRec _ _ _ =>
+                    let elimAuthors := eliminationAuthorsForSourceInSnapshot snap ledger src
+                    validateSnapshotAuthority ledger.ownership certRec false elimAuthors true
+                      "afterVerifyUpstreamCommit.certRec"
+                  | _ => .ok ()
+              | _ => .ok ()
+            match pendingRes with
             | .error err => .error err
             | .ok () =>
-              let expectedOverride := hasBranchRunOverride br
-              if br.passedWithOverride != expectedOverride then
-                .error (.invalidSnapshotState
-                  "passedWithOverride inconsistent with active defects/CI override in snapshot")
-              else
-                validateSnapshotPhaseConsistency ledger br expectedOverride
+              let stagedRes : Except RehydrationError Unit :=
+                if br.stagedClosures.isEmpty then
+                  .ok ()
+                else if !allowStagedClosuresInPhase br.phase then
+                  .error (.invalidSnapshotState "non-empty stagedClosures forbidden in snapshot phase")
+                else
+                  let stagedIds := br.stagedClosures.map (·.defectId)
+                  if stagedIds.eraseDups.length != stagedIds.length then
+                    .error (.invalidSnapshotState "duplicate defectId in stagedClosures in snapshot")
+                  else
+                    allExcept (validateSnapshotStagedProposal snap ledger br brAllChanges) br.stagedClosures
+              match stagedRes with
+              | .error err => .error err
+              | .ok () =>
+                let expectedOverride := hasBranchRunOverride br
+                if br.passedWithOverride != expectedOverride then
+                  .error (.invalidSnapshotState
+                    "passedWithOverride inconsistent with active defects/CI override in snapshot")
+                else
+                  validateSnapshotPhaseConsistency ledger br expectedOverride
 
 def validateSnapshotGateEscape (ledger : RepoLedger) (esc : GateEscape) :
     Except RehydrationError Unit :=

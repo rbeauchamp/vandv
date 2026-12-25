@@ -28,14 +28,23 @@ instance : Repr AgentTurnKind where
 
 end AgentTurnKind
 
+def asciiLowerChar (c : Char) : Char :=
+  if 'A' <= c && c <= 'Z' then Char.ofNat (c.toNat + 32) else c
+
+def asciiLower (s : String) : String :=
+  String.ofList (s.toList.map asciiLowerChar)
+
 def forbiddenWorkspaceMarkers : List String :=
   [".git", "AGENTS.md", "GEMINI.md", ".agents", ".agent", "_agents", "_agent"]
 
+def forbiddenWorkspaceMarkersLower : List String :=
+  forbiddenWorkspaceMarkers.map asciiLower
+
 def isForbiddenWorkspaceMarker (name : String) : Bool :=
-  forbiddenWorkspaceMarkers.contains (trimStr name)
+  forbiddenWorkspaceMarkersLower.contains (asciiLower (trimStr name))
 
 def detectForbiddenWorkspaceMarkers (entries : List String) : List String :=
-  ((entries.map trimStr).filter fun e => forbiddenWorkspaceMarkers.contains e).eraseDups
+  ((entries.map trimStr).filter fun e => forbiddenWorkspaceMarkersLower.contains (asciiLower e)).eraseDups
 
 inductive NeutralizationKind where
   | isolatedEmptyTempCwd (targetWorktreeRel : String) (allowlistedFlags : List String)

@@ -58,13 +58,46 @@ theorem neutralization_rejects_every_forbidden_workspace_marker
   · have hTrimMarker : trimStr marker = marker := by
       simp only [forbiddenWorkspaceMarkers, List.mem_cons, List.not_mem_nil, or_false] at hMarker
       rcases hMarker with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    have hInLower : asciiLower marker ∈ forbiddenWorkspaceMarkersLower := by
+      unfold forbiddenWorkspaceMarkersLower
+      exact List.mem_map_of_mem hMarker
     have hInFiltered :
-        marker ∈ (raw.ancestorEntries.map trimStr).filter (fun e => forbiddenWorkspaceMarkers.contains e) := by
+        marker ∈ (raw.ancestorEntries.map trimStr).filter
+          (fun e => forbiddenWorkspaceMarkersLower.contains (asciiLower e)) := by
       rw [List.mem_filter]
       refine ⟨?_, ?_⟩
       · rw [List.mem_map]
         exact ⟨marker, hPresent, hTrimMarker⟩
-      · exact List.contains_iff_mem.mpr hMarker
+      · exact List.contains_iff_mem.mpr hInLower
+    have hNotNil :
+        detectForbiddenWorkspaceMarkers raw.ancestorEntries ≠ [] := by
+      intro hNil
+      unfold detectForbiddenWorkspaceMarkers at hNil
+      have hSub := List.mem_eraseDups.mpr hInFiltered
+      rw [hNil] at hSub
+      cases hSub
+    exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hNotNil))))))
+
+theorem neutralization_rejects_case_variant_workspace_markers
+    (raw : RawNeutralizationEnvProbe) (variant : String)
+    (hDis : raw.disableProjectSettings = true)
+    (hVariant : variant ∈ ["agents.md", ".GIT", "gemini.md", ".Agents", "_AGENT"])
+    (hPresent : variant ∈ raw.ancestorEntries) :
+    ∃ err, decodeAgentNeutralizationProbe raw = .error err := by
+  unfold decodeAgentNeutralizationProbe
+  apply decideAgentNeutralization_disable_rejects_unsafe
+  · exact hDis
+  · have hTrimAndHit :
+        trimStr variant = variant ∧ forbiddenWorkspaceMarkersLower.contains (asciiLower variant) = true := by
+      simp only [List.mem_cons, List.not_mem_nil, or_false] at hVariant
+      rcases hVariant with rfl | rfl | rfl | rfl | rfl <;> exact ⟨rfl, rfl⟩
+    have hInFiltered :
+        variant ∈ (raw.ancestorEntries.map trimStr).filter
+          (fun e => forbiddenWorkspaceMarkersLower.contains (asciiLower e)) := by
+      rw [List.mem_filter]
+      refine ⟨?_, hTrimAndHit.2⟩
+      rw [List.mem_map]
+      exact ⟨variant, hPresent, hTrimAndHit.1⟩
     have hNotNil :
         detectForbiddenWorkspaceMarkers raw.ancestorEntries ≠ [] := by
       intro hNil
@@ -331,6 +364,22 @@ theorem repoConfigYaml_rejects_non_regular_blob_pr_template
     decodeYamlLintSection, decodeYamlPrSection, decodeYamlOptionalNonEmptyString,
     yamlFindEntry]
   rfl
+
+theorem repoConfigYaml_default_prTemplateRegularBlob_fails_closed
+    (repo : RepoId) (defaultBranch : String) (sha : CommitSha) (digest : PolicyDigest) :
+    let ctx : RepoConfigTrustContext :=
+      { fromTrustedDefaultBranch := true
+        repo := repo
+        trustedDefaultBranch := defaultBranch
+        trustedCommitSha := sha
+        configDigest := digest }
+    decodeRepoConfigYaml ctx (.content "pr:\n  template: .github/pull_request_template.md\n") =
+      .error (.invalidBlobPath
+        "pr.template '.github/pull_request_template.md' is not a verified regular blob on the trusted default branch") ∧
+    decodeYamlPrSection [("pr", .map [("appendix", .str "minimal")])] ctx.prTemplateRegularBlob =
+      .ok { templatePath := none, baseBranchOverride := none, publishIntent := true, minimalAppendix := true } := by
+  intro ctx
+  exact ⟨repoConfigYaml_rejects_non_regular_blob_pr_template ctx rfl rfl, rfl⟩
 
 theorem globalConfigYaml_rejects_retired_daemon_ipc_jev :
     decodeGlobalConfigYaml (.content "daemon_connect_timeout: \"3s\"\n") =
@@ -758,7 +807,23 @@ theorem validatePersistedSnapshot_rejects_cross_branch_coordinator_conflict
     unfold validateSnapshotSM1Record
     have hRepoEq : (sm1Rec.source.repo != snap.state.ledger.repo) = false := by simp [sm1Rec, src, snap]
     have hActorRepoEq : (aliceCoord.repo != ownership.repo) = false := by simp [aliceCoord, ownership]
-    simp only [sm1Rec, hRepoEq, Bool.false_eq_true, ↓reduceIte]
+    have hOcc1Seen :
+        validateOccurrenceInLedgerAuthors snap.state.ledger occ1 "sm1.seenOccurrences" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, snap]
+    have hOcc2Seen :
+        validateOccurrenceInLedgerAuthors snap.state.ledger occ2 "sm1.seenOccurrences" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, snap]
+    have hSeenAll :
+        allExcept (fun occ => validateOccurrenceInLedgerAuthors snap.state.ledger occ "sm1.seenOccurrences")
+          sm1Rec.seenOccurrences.toList = .ok () := by
+      have hList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
+      rw [hList]
+      simp only [allExcept, hOcc1Seen, hOcc2Seen]
+    simp only [hRepoEq, Bool.false_eq_true, ↓reduceIte, hSeenAll]
     change
       (match validateSnapshotAuthority ownership aliceCoord true
           (defectsAuthorsForSource snap snap.state.ledger src (fun d =>
@@ -1037,7 +1102,23 @@ theorem validatePersistedSnapshot_rejects_cross_branch_watermark_conflict
     have hWmCntOk : ¬ (wm.acknowledgedCount > sm1Rec.totalDistinctOccurrences) := by
       simp [wm, sm1Rec, SM1Record.totalDistinctOccurrences, NonEmptyList.length]
     have hActorRepoEq : (aliceCoord.repo != ownership.repo) = false := by simp [aliceCoord, ownership]
-    simp only [sm1Rec, hRepoEq, hWmSrcEq, hWmCntOk, Bool.false_eq_true, ↓reduceIte]
+    have hOcc1Seen :
+        validateOccurrenceInLedgerAuthors snap.state.ledger occ1 "sm1.seenOccurrences" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, snap]
+    have hOcc2Seen :
+        validateOccurrenceInLedgerAuthors snap.state.ledger occ2 "sm1.seenOccurrences" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, snap]
+    have hSeenAll :
+        allExcept (fun occ => validateOccurrenceInLedgerAuthors snap.state.ledger occ "sm1.seenOccurrences")
+          sm1Rec.seenOccurrences.toList = .ok () := by
+      have hList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
+      rw [hList]
+      simp only [allExcept, hOcc1Seen, hOcc2Seen]
+    simp only [hRepoEq, hSeenAll, sm1Rec, hWmSrcEq, hWmCntOk, Bool.false_eq_true, ↓reduceIte]
     have hOwnEq : snap.state.ledger.ownership = ownership := rfl
     rw [hOwnEq]
     unfold validateSnapshotAuthority
@@ -1100,6 +1181,300 @@ theorem validatePersistedSnapshot_rejects_cross_branch_watermark_conflict
     hNonTermOne, runState2, List.flatMap_cons, List.flatMap_nil, List.append_nil,
     List.map_cons, List.map_nil, hCh2One, hMapAuth, hAuthorKeys, hMapSm1, hSm1One, hAllSm1,
     Bool.false_eq_true, ↓reduceIte]
+
+theorem requiresClosedDefectsForPhase_covers_parked_publish_ci_cleanup
+    (rs : NonEmptyList ParkingReason) (head : CommitSha) (pr : PullRequestRef)
+    (prOpt : Option PullRequestRef) (ov : Bool) (reason : String) :
+    requiresClosedDefectsForPhase (.parkedForOwner rs (.resumePublish head)) = true ∧
+    requiresClosedDefectsForPhase (.parkedForOwner rs (.resumeCI head pr)) = true ∧
+    requiresClosedDefectsForPhase (.parkedForOwner rs (.resumeCleanup (.cleanPass head prOpt))) = true ∧
+    requiresClosedDefectsForPhase (.parkedForOwner rs (.resumeCleanup (.passedWithClosure head prOpt ov))) = true ∧
+    requiresClosedDefectsForPhase (.parkedForOwner rs (.resumeCleanup (.aborted reason head))) = false :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+theorem validateSnapshotPhaseConsistency_rejects_parked_cleanPass_with_defects
+    (ledger : RepoLedger) (br : BranchRunState) (rs : NonEmptyList ParkingReason)
+    (head : CommitSha) (prOpt : Option PullRequestRef) (d : ChangeDefect)
+    (hPhase : br.phase = .parkedForOwner rs (.resumeCleanup (.cleanPass head prOpt)))
+    (hStagedEmpty : br.stagedClosures = [])
+    (hDefects : br.defects = [d])
+    (hClosed : d.isClosed = true)
+    (hHasSm1 : ledger.sm1.any (fun r => r.source == d.source) = true) :
+    validateSnapshotPhaseConsistency ledger br false =
+      .error (.invalidSnapshotState "cleanPass phase inconsistent with active defects/override in snapshot") := by
+  unfold validateSnapshotPhaseConsistency
+  simp only [hPhase, requiresClosedDefectsForPhase, hStagedEmpty, hDefects, allExcept,
+    hClosed, hHasSm1, List.isEmpty_nil, List.isEmpty_cons, Bool.not_true, Bool.not_false,
+    Bool.false_eq_true, Bool.or_false, ↓reduceIte]
+
+theorem validateSnapshotStagedProposal_rejects_nonOwner_for_owner_actions
+    (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
+    (brAllChanges : List ChangeRecord) (d : ChangeDefect)
+    (checker : ActorId) (rat : NonVacuousRationale)
+    (hDef : br.defects.find? (fun x => x.defectId == d.defectId) = some d) :
+    let checkerRec : PersistedAuthorityRecord :=
+      { repo := ledger.ownership.repo
+        actor := checker
+        principal := .independentChecker
+        origin := .unattendedAutomation
+        wasOwnerAuthority := false }
+    let propExc : PersistedClosureProposal :=
+      { defectId := d.defectId
+        instanceAction := .requestScopedShippedException rat
+        systemicAction := .keepStanding
+        certifierRecord := checkerRec }
+    let propRisk : PersistedClosureProposal :=
+      { defectId := d.defectId
+        instanceAction := .fixedBeforeLanding
+        systemicAction := .requestOwnerAcceptedRisk rat
+        certifierRecord := checkerRec }
+    validateSnapshotStagedProposal snap ledger br brAllChanges propExc =
+      .error (.persistedAuthorityInvalid "stagedClosures.certifierRecord: explicit owner provenance required") ∧
+    validateSnapshotStagedProposal snap ledger br brAllChanges propRisk =
+      .error (.persistedAuthorityInvalid "stagedClosures.certifierRecord: explicit owner provenance required") := by
+  intro checkerRec propExc propRisk
+  constructor
+  · unfold validateSnapshotStagedProposal
+    rw [hDef]
+    unfold validateSnapshotAuthority
+    simp only [propExc, checkerRec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Bool.or_false]
+    rfl
+  · unfold validateSnapshotStagedProposal
+    rw [hDef]
+    unfold validateSnapshotAuthority
+    simp only [propRisk, checkerRec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+    rfl
+
+private theorem validateOccurrenceInLedgerAuthors_rejects_missing
+    (ledger : RepoLedger) (occ : OccurrenceKey) (context : String) (cid : ChangeId)
+    (hMem : cid ∈ occ.changes.toList)
+    (hMissing : ledger.changeAuthors.any (fun p => p.1 == cid) = false) :
+    ∃ err, validateOccurrenceInLedgerAuthors ledger occ context = .error err := by
+  unfold validateOccurrenceInLedgerAuthors
+  have hFail :
+      ∀ xs : List ChangeId, cid ∈ xs →
+        ∃ err, allExcept
+          (fun c =>
+            if ledger.changeAuthors.any (fun p => p.1 == c) then .ok ()
+            else .error (RehydrationError.invalidSnapshotState
+              s!"{context}: missing ledger.changeAuthors entry for {c.value} in snapshot"))
+          xs = .error err := by
+    intro xs hIn
+    induction xs with
+    | nil => cases hIn
+    | cons x rest ih =>
+      simp only [allExcept]
+      cases hIn with
+      | head =>
+        simp only [hMissing, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨_, rfl⟩
+      | tail _ hTail =>
+        cases hCur : ledger.changeAuthors.any (fun p => p.1 == x) with
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          exact ⟨_, rfl⟩
+        | true =>
+          simp only [↓reduceIte]
+          exact ih hTail
+  exact hFail occ.changes.toList hMem
+
+theorem validateSnapshotDefect_rejects_missing_ledger_changeAuthors
+    (ledger : RepoLedger) (extraChanges : List ChangeRecord)
+    (d : ChangeDefect) (cid : ChangeId)
+    (hRepo : d.source.repo = ledger.repo)
+    (hSm1 : ledger.sm1.any (fun r => r.source == d.source) = true)
+    (hMem : cid ∈ d.attributedChanges.changes.toList)
+    (hMissing : ledger.changeAuthors.any (fun p => p.1 == cid) = false) :
+    ∃ err, validateSnapshotDefect ledger extraChanges d = .error err := by
+  unfold validateSnapshotDefect
+  simp only [hRepo, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hSm1, Bool.not_true]
+  obtain ⟨err, hErr⟩ :=
+    validateOccurrenceInLedgerAuthors_rejects_missing ledger d.attributedChanges
+      "defect.attributedChanges" cid hMem hMissing
+  rw [hErr]
+  exact ⟨err, rfl⟩
+
+theorem validateSnapshotSM1Record_rejects_missing_ledger_changeAuthors
+    (snap : Snapshot) (ledger : RepoLedger) (r : SM1Record) (occ : OccurrenceKey) (cid : ChangeId)
+    (hRepo : r.source.repo = ledger.repo)
+    (hOcc : occ ∈ r.seenOccurrences.toList)
+    (hCid : cid ∈ occ.changes.toList)
+    (hMissing : ledger.changeAuthors.any (fun p => p.1 == cid) = false) :
+    ∃ err, validateSnapshotSM1Record snap ledger r = .error err := by
+  unfold validateSnapshotSM1Record
+  simp only [hRepo, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  have hOccErr :=
+    validateOccurrenceInLedgerAuthors_rejects_missing ledger occ "sm1.seenOccurrences" cid hCid hMissing
+  have hAllErr :
+      ∀ occs : List OccurrenceKey, occ ∈ occs →
+        ∃ err, allExcept (fun o => validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences") occs =
+          .error err := by
+    intro occs hIn
+    induction occs with
+    | nil => cases hIn
+    | cons o rest ih =>
+      simp only [allExcept]
+      cases hIn with
+      | head =>
+        obtain ⟨err, hErr⟩ := hOccErr
+        rw [hErr]
+        exact ⟨err, rfl⟩
+      | tail _ hTail =>
+        cases hCur : validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences" with
+        | error e => exact ⟨e, rfl⟩
+        | ok _ => exact ih hTail
+  obtain ⟨err, hErr⟩ := hAllErr r.seenOccurrences.toList hOcc
+  rw [hErr]
+  exact ⟨err, rfl⟩
+
+theorem validateSnapshotBranchRun_rejects_afterVerifyUpstreamCommit_seen_author
+    (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
+    (cs2 : ChangeSetId) (run2 : RunId) (br2 : BranchRef)
+    (head2 landedSha : CommitSha) (intent2 : NonVacuousIntent)
+    (hCh1NeCh2 : ch1 ≠ ch2) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let aliceHuman : PersistedAuthorityRecord :=
+      { repo := repo, actor := alice, principal := .humanOwner, origin := .explicitInteractive, wasOwnerAuthority := true }
+    let sm1Rec : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let key : IdempotencyKey := IdempotencyKey.derive repo run2 5 .verifyUpstreamCommit
+    let pend : PendingEffect :=
+      { idempotencyKey := key
+        command := .verifyUpstreamCommit run2 repo src landedSha head2 }
+    let tgt : EffectResumeTarget :=
+      .afterVerifyUpstreamCommit src (NonEmptyList.singleton .formalProof) landedSha aliceHuman none head2 []
+    let brState : BranchRunState :=
+      { branch := br2
+        runId := run2
+        changeSetId := cs2
+        submittedHead := head2
+        closingRefs := []
+        policy := none
+        changes := [{ changeId := ch2, repo := repo, intent := intent2, authorsAndFixers := NonEmptyList.singleton bob }]
+        ejectedChanges := []
+        sweptChanges := [ch2]
+        lastObservedChangedPaths := []
+        custody := none
+        phase := .awaitingEffect pend tgt
+        defects := []
+        stagedClosures := []
+        verifiedUpstreamCommits := []
+        settledEffects := []
+        reviewRepairRounds := 0
+        verifyRepairRounds := 0
+        autoFixUsed := defaultAutoFixBudgets
+        reconcileAttempts := 0
+        stepResumeAttempts := 0
+        ciPollAttempts := 0
+        sweepsCompleted := 0
+        passedWithOverride := false
+        ciOverrideRationale := none
+        stepStartedAtMs := 0
+        roundStartedAtMs := 0
+        lastActivityAtMs := 0 }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := [sm1Rec]
+        changeAuthors := [(ch1, NonEmptyList.singleton alice), (ch2, NonEmptyList.singleton bob)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 5
+        state := { ledger := ledger, seqNo := 5, lastTimestampMs := 500, branchRuns := [brState] } }
+    validateSnapshotBranchRun snap ledger brState =
+      .error (.persistedAuthorityInvalid
+        "afterVerifyUpstreamCommit.certRec: authoring human owner cannot self-certify upstream elimination") := by
+  intro ownership src occ1 aliceHuman sm1Rec key pend tgt brState ledger snap
+  have hOcc1ContainsCh1 : occ1.contains ch1 = true := by
+    unfold OccurrenceKey.contains
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.contains, NonEmptyList.singleton]
+  have hCh2InAuthors :
+      validateSnapshotChangeRecord ledger
+        { changeId := ch2, repo := repo, intent := intent2, authorsAndFixers := NonEmptyList.singleton bob } = .ok () := by
+    unfold validateSnapshotChangeRecord
+    have hNe : (ch1 == ch2) = false := beq_false_of_ne hCh1NeCh2
+    simp [ledger, hNe, NonEmptyList.toList, NonEmptyList.singleton, allExcept, NonEmptyList.contains]
+  have hAliceOwner : ownership.hasOwner alice = true := by
+    simp [ownership, RepoOwnership.hasOwner, NonEmptyList.contains]
+  have hAliceInElim :
+      (eliminationAuthorsForSourceInSnapshot snap ledger src).contains alice = true := by
+    apply List.contains_iff_mem.mpr
+    unfold eliminationAuthorsForSourceInSnapshot
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inr
+    have hFindSm1 : ledger.sm1.find? (fun r => r.source == src) = some sm1Rec := by
+      simp [ledger, sm1Rec]
+    rw [hFindSm1]
+    apply List.mem_flatMap.mpr
+    refine ⟨occ1, List.mem_cons_self .., ?_⟩
+    unfold lookupLedgerAuthors
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inl
+    apply List.mem_flatMap.mpr
+    refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
+    rw [List.mem_filter]
+    exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
+  have hAuthErr :
+      validateSnapshotAuthority ledger.ownership aliceHuman false
+        (eliminationAuthorsForSourceInSnapshot snap ledger src) true
+        "afterVerifyUpstreamCommit.certRec" =
+        .error (.persistedAuthorityInvalid
+          "afterVerifyUpstreamCommit.certRec: authoring human owner cannot self-certify upstream elimination") := by
+    have hOwnEq : ledger.ownership = ownership := rfl
+    rw [hOwnEq]
+    unfold validateSnapshotAuthority
+    simp only [aliceHuman, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hAliceOwner, Bool.not_true, hAliceInElim, Bool.true_and]
+    rfl
+  have hRepoNe : (repo != ledger.repo) = false := by simp [ledger]
+  unfold validateSnapshotBranchRun
+  simp only [brState, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+    allExcept, hCh2InAuthors, pend, key, IdempotencyKey.derive, hRepoNe, bne_self_eq_false, tgt, hAuthErr]
+
+theorem validateSnapshotBranchRun_rejects_empty_changes
+    (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
+    (hEmpty : br.changes = []) :
+    validateSnapshotBranchRun snap ledger br =
+      .error (.invalidSnapshotState "branchRun must contain at least one ChangeRecord in snapshot") := by
+  unfold validateSnapshotBranchRun
+  simp [hEmpty]
+
+theorem verifyOutput_rejects_inconclusive_control_chars
+    (policy : TrustedPolicySnapshot) (headShaRaw : String) (sha : CommitSha)
+    (hSha : CommitSha.parse headShaRaw = .ok sha) :
+    decodeVerifyOutput policy
+      { readable := true
+        headSha := headShaRaw
+        verdict := "inconclusive"
+        inconclusiveReason := some ("bad" ++ String.ofList [Char.ofNat 0])
+        claims := []
+        findings := []
+        unexpectedTestsDetected := false } =
+      .error (.controlCharacters "verify.inconclusive_reason") := by
+  unfold decodeVerifyOutput
+  rw [hSha]
+  rfl
 
 end
 
