@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -223,6 +224,64 @@ static void test_pragmas_params_rollback_and_modes(const char *base) {
   umask(orig);
 }
 
+static void test_concurrent_wal_multiprocess(const char *base) {
+  char dirp[PATH_MAX], dbp[PATH_MAX], walp[PATH_MAX], eb[256];
+  sqlite3 *db = NULL;
+  int sq = 0, os_e = 0, st = 0;
+  pid_t pid;
+
+  join2(dirp, sizeof(dirp), base, "store-mp-wal");
+  CHECK(mkdir(dirp, 0700) == 0);
+  join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
+  snprintf(walp, sizeof(walp), "%s-wal", dbp);
+
+  CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_OK && db != NULL);
+  CHECK(vv_sql_exec_params(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+  CHECK(vv_sql_exec_params(db, "INSERT INTO events (v) VALUES (0)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+
+  /* Post-open overly permissive mode fails closed without calling open()+close(). */
+  CHECK(chmod(walp, 0644) == 0);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_ERR_MODE_MISMATCH);
+  CHECK(chmod(walp, 0600) == 0);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_OK);
+  CHECK(vv_sql_close(db, &sq) == VV_SQL_OK);
+
+  pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    for (int i = 0; i < 200; i++) {
+      sqlite3 *ro = NULL;
+      row_acc_t acc;
+      memset(&acc, 0, sizeof(acc));
+      int rrc = vv_sql_open_ro(dbp, &ro, &sq, eb, sizeof(eb));
+      if (rrc != VV_SQL_OK || !ro) _exit(10);
+      rrc = vv_sql_query_params(ro, "SELECT COUNT(*) FROM events", NULL, 0, single_int_cb, &acc, &sq, eb, sizeof(eb));
+      if (rrc != VV_SQL_OK || acc.count != 1 || acc.last_i64 < 1) {
+        vv_sql_close(ro, &sq);
+        _exit(11);
+      }
+      if (vv_sql_close(ro, &sq) != VV_SQL_OK) _exit(12);
+    }
+    _exit(0);
+  }
+
+  for (int i = 0; i < 200; i++) {
+    sqlite3 *rw = NULL;
+    vv_sql_val_t vparam[1] = { { VV_SQL_VAL_INT, (int64_t)(i + 1), NULL, 0 } };
+    CHECK(vv_sql_open_rw(dbp, &rw, &sq, eb, sizeof(eb)) == VV_SQL_OK && rw != NULL);
+    CHECK(vv_sql_exec_params(rw, "BEGIN IMMEDIATE", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+    CHECK(vv_sql_exec_params(rw, "INSERT INTO events (v) VALUES (?1)", vparam, 1, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+    CHECK(vv_sql_exec_params(rw, "COMMIT", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+    CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_OK);
+    CHECK(vv_sql_exec_params(rw, "BEGIN IMMEDIATE", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+    CHECK(vv_sql_exec_params(rw, "COMMIT", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+    CHECK(vv_sql_close(rw, &sq) == VV_SQL_OK);
+  }
+
+  CHECK(waitpid(pid, &st, 0) == pid);
+  CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2 || !argv[1] || !argv[1][0]) {
     fprintf(stderr, "usage: %s <temp-dir>\n", argv[0]);
@@ -231,6 +290,7 @@ int main(int argc, char **argv) {
   test_compile_options();
   test_cold_ro_and_symlinks(argv[1]);
   test_pragmas_params_rollback_and_modes(argv[1]);
+  test_concurrent_wal_multiprocess(argv[1]);
   printf("test_sqlite (C/ASan+UBSan): all SQLite FFI checks passed\n");
   return 0;
 }

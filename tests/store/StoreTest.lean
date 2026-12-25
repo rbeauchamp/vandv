@@ -359,14 +359,23 @@ def testRollbackReplayIdempotencyAndRecovery (base : String) : IO Unit := do
   requireTrue "persisted FV lifetime matches" (fvSum.lifetime == projectFVMetrics s19)
   requireTrue "persisted FV rolling matches" (fvSum.rolling == some rolling)
 
+  let k2Enter ← getPendingKey "k2Enter" s19 e2.runId
+  let (s20, _) ← stepAndCommit "e2-pol-clears-stale-rolling" store s19 5010 (.effectCompleted k2Enter (.policyLoaded pol))
+  let fvAfterNewSeq ← expectOk "probeFVMetricsReadOnly after new seq" (← probeFVMetricsReadOnly home e1.repo)
+  let fvSum2 ← match fvAfterNewSeq with
+    | some s => pure s
+    | none => throw (IO.userError "expected persisted FV summary after new seq")
+  requireTrue "updated_seq_no advanced to 20" (fvSum2.updatedSeqNo == 20 && fvSum2.lifetime == projectFVMetrics s20)
+  requireTrue "stale rolling summary cleared on newer lifetime commit" fvSum2.rolling.isNone
+
   let repoStatuses ← expectOk "probeRepoStatusReadOnly" (← probeRepoStatusReadOnly home e1.repo)
   requireTrue "repoStatuses has 2 branches" (repoStatuses.length == 2)
   let br1Status ← expectOk "probeBranchStatusReadOnly feat/store-1" (← probeBranchStatusReadOnly home e1.repo "feat/store-1")
-  requireTrue "feat/store-1 status matches projection" (br1Status == some (projectBranchStatus s19 "feat/store-1"))
+  requireTrue "feat/store-1 status matches projection" (br1Status == some (projectBranchStatus s20 "feat/store-1"))
   let br2Status ← expectOk "probeBranchStatusReadOnly feat/store-2" (← probeBranchStatusReadOnly home e1.repo "feat/store-2")
-  requireTrue "feat/store-2 status matches projection" (br2Status == some (projectBranchStatus s19 "feat/store-2"))
+  requireTrue "feat/store-2 status matches projection" (br2Status == some (projectBranchStatus s20 "feat/store-2"))
   let r2Status ← expectOk "probeRunStatusReadOnly run-2" (← probeRunStatusReadOnly home e1.repo e2.runId)
-  requireTrue "run-2 status matches projection" (r2Status == some (projectRunStatus s19 e2.runId))
+  requireTrue "run-2 status matches projection" (r2Status == some (projectRunStatus s20 e2.runId))
 
   let snapRt ← expectOk "snapshot codec roundtrip" (decodeSnapshotJson (encodeSnapshotJson latestSnap))
   requireTrue "snapshot codec exact equality" (snapRt == latestSnap)

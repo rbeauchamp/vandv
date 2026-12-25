@@ -35,7 +35,17 @@ static int vv_map_sq(int sq) {
 }
 static int vv_valid_db_path(const char *p) { size_t n; return p && p[0] && (n = strlen(p)) + 5u < (size_t)PATH_MAX && p[n - 1] != '/'; }
 static int vv_open_r(const char *p, int fl, mode_t m) { int fd; do { fd = open(p, fl, m); } while (fd < 0 && errno == EINTR); return fd; }
-static int vv_harden_file(const char *p, int create, int *oe) {
+static int vv_harden_preopen_file(const char *p, int create, int *oe) {
+  struct stat lst;
+  if (lstat(p, &lst) == 0) {
+    if (S_ISLNK(lst.st_mode)) { if (oe) *oe = ELOOP; return VV_SQL_ERR_SYMLINK; }
+    if (!S_ISREG(lst.st_mode) || lst.st_uid != geteuid()) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
+    if ((lst.st_mode & 07777) == 0600) return VV_SQL_OK;
+  } else {
+    int e = errno;
+    if (e != ENOENT) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+    if (!create) return VV_SQL_OK;
+  }
   int fd = vv_open_r(p, (create ? (O_RDWR | O_CREAT) : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, create ? 0600 : 0);
   struct stat st;
   if (fd < 0) { int e = errno; if (oe) *oe = e; return (!create && e == ENOENT) ? VV_SQL_OK : e == ENOENT ? VV_SQL_ERR_NOT_FOUND : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
@@ -46,28 +56,40 @@ static int vv_harden_file(const char *p, int create, int *oe) {
   if ((st.st_mode & 07777) != 0600) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
   return VV_SQL_OK;
 }
+static int vv_harden_live_file(const char *p, int *oe) {
+  struct stat st, st2;
+  if (lstat(p, &st) != 0) { int e = errno; if (oe) *oe = e; return e == ENOENT ? VV_SQL_OK : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+  if (S_ISLNK(st.st_mode)) { if (oe) *oe = ELOOP; return VV_SQL_ERR_SYMLINK; }
+  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
+  if ((st.st_mode & 07777) == 0600) return VV_SQL_OK;
+  if ((st.st_mode & 07177) != 0) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
+  if (fchmodat(AT_FDCWD, p, 0600, AT_SYMLINK_NOFOLLOW) != 0) {
+    int e = errno;
+    if (e != ENOTSUP && e != EINVAL) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+    if (chmod(p, 0600) != 0) { e = errno; if (oe) *oe = e; return VV_SQL_ERR_OS; }
+  }
+  if (lstat(p, &st2) != 0) { int e = errno; if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+  if (!S_ISREG(st2.st_mode) || st2.st_uid != geteuid() || st2.st_dev != st.st_dev || st2.st_ino != st.st_ino || (st2.st_mode & 07777) != 0600) {
+    if (oe) *oe = EPERM;
+    return VV_SQL_ERR_MODE_MISMATCH;
+  }
+  return VV_SQL_OK;
+}
 int vv_sql_harden_sidecars(const char *path, int *out_os_err) {
   char wal[PATH_MAX], shm[PATH_MAX];
   int rc;
   if (!vv_valid_db_path(path)) return VV_SQL_ERR_INVALID;
   snprintf(wal, sizeof(wal), "%s-wal", path);
   snprintf(shm, sizeof(shm), "%s-shm", path);
-  if ((rc = vv_harden_file(path, 0, out_os_err)) != VV_SQL_OK) return rc;
-  if ((rc = vv_harden_file(wal, 0, out_os_err)) != VV_SQL_OK) return rc;
-  return vv_harden_file(shm, 0, out_os_err);
+  if ((rc = vv_harden_live_file(path, out_os_err)) != VV_SQL_OK) return rc;
+  if ((rc = vv_harden_live_file(wal, out_os_err)) != VV_SQL_OK) return rc;
+  return vv_harden_live_file(shm, out_os_err);
 }
 static int vv_check_ro_file(const char *p, int req, int *oe) {
   struct stat st;
   if (lstat(p, &st) != 0) { int e = errno; if (oe) *oe = e; return (e == ENOENT || e == ENOTDIR) ? (req ? VV_SQL_ERR_NOT_FOUND : VV_SQL_OK) : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
   if (S_ISLNK(st.st_mode)) { if (oe) *oe = ELOOP; return VV_SQL_ERR_SYMLINK; }
   if (!S_ISREG(st.st_mode)) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  if (req) {
-    int fd = vv_open_r(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0);
-    if (fd < 0) { int e = errno; if (oe) *oe = e; return e == ENOENT ? VV_SQL_ERR_NOT_FOUND : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
-    if (fstat(fd, &st) != 0) { int e = errno; close(fd); if (oe) *oe = e; return VV_SQL_ERR_OS; }
-    close(fd);
-    if (!S_ISREG(st.st_mode)) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  }
   return VV_SQL_OK;
 }
 static int vv_pragma_i64(sqlite3 *db, const char *sql, int64_t want, int *orc, char *eb, size_t ecap) {
@@ -102,9 +124,9 @@ int vv_sql_open_rw(const char *path, sqlite3 **out_db, int *out_rc, char *eb, si
   *out_db = NULL;
   snprintf(wal, sizeof(wal), "%s-wal", path);
   snprintf(shm, sizeof(shm), "%s-shm", path);
-  if ((rc = vv_harden_file(path, 1, &os_e)) != VV_SQL_OK ||
-      (rc = vv_harden_file(wal, 0, &os_e)) != VV_SQL_OK ||
-      (rc = vv_harden_file(shm, 0, &os_e)) != VV_SQL_OK) return vv_fail(rc, os_e, "db/sidecar pre-check failed", out_rc, eb, ecap);
+  if ((rc = vv_harden_preopen_file(path, 1, &os_e)) != VV_SQL_OK ||
+      (rc = vv_harden_preopen_file(wal, 0, &os_e)) != VV_SQL_OK ||
+      (rc = vv_harden_preopen_file(shm, 0, &os_e)) != VV_SQL_OK) return vv_fail(rc, os_e, "db/sidecar pre-check failed", out_rc, eb, ecap);
   rc = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
   if (rc != SQLITE_OK || !db) {
     int mapped = rc == SQLITE_OK ? VV_SQL_ERR_SQLITE : vv_map_sq(rc);
