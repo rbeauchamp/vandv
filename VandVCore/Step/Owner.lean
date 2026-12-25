@@ -348,6 +348,7 @@ def handleRetryParkedStep
         | some rs =>
           .ok (finalizeTransition s s.ledger
             { br with
+              custody := restorePipelineCustodyFromPush br.custody br.submittedHead headSha
               phase := .parkedForOwner rs (.resumeTwoPartClosure headSha [])
               stepStartedAtMs := nowMs } nowMs [])
         | none =>
@@ -407,19 +408,12 @@ def handleOverrideBlockingCI
       if !reasons.toList.any (fun | .forgeCIBlocking _ => true | _ => false) then
         .error (.invalidPhase "parkedForOwner(forgeCIBlocking)" (reprStr reasons.toList))
       else
-        match requireActiveWorktreeId br with
-        | .error err => .error err
-        | .ok wtId =>
-          let termOutcome := TerminalOutcomeKind.passedWithClosure headSha (some prRef) true
-          let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
-            (.cleanupWorktree br.runId wtId)
-          .ok (finalizeTransition s s.ledger
-            { br with
-              ciOverrideRationale := some rat
-              passedWithOverride := true
-              phase := .awaitingEffect pend (.afterCleanup termOutcome)
-              reconcileAttempts := 0
-              stepStartedAtMs := nowMs } nowMs [pend.command])
+        let brOv :=
+          { br with
+            ciOverrideRationale := some rat
+            passedWithOverride := true }
+        let termOutcome := TerminalOutcomeKind.passedWithClosure headSha (some prRef) true
+        scheduleCleanupOrParkForSafety s nowMs nextSeq brOv headSha termOutcome
     | other => .error (.invalidPhase "parkedForOwner(resumeCI)" (reprStr other))
 
 def handleApproveProtectedPathModification

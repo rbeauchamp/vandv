@@ -350,6 +350,7 @@ def applyPublishFactsReady
         | some rs =>
           .ok (finalizeTransition s s.ledger
             { brSettled with
+              custody := restorePipelineCustodyFromPush brSettled.custody brSettled.submittedHead headSha
               phase := .parkedForOwner rs (.resumeTwoPartClosure headSha [])
               stepStartedAtMs := nowMs } nowMs [])
         | none =>
@@ -402,6 +403,7 @@ def applyPrePushAttestationWritten
       | some rs =>
         .ok (finalizeTransition s s.ledger
           { brSettled with
+            custody := restorePipelineCustodyFromPush brSettled.custody brSettled.submittedHead plan.proposedHead
             phase := .parkedForOwner rs (.resumeTwoPartClosure plan.proposedHead [])
             stepStartedAtMs := nowMs } nowMs [])
       | none =>
@@ -454,6 +456,61 @@ def applyPushCasConflict
         phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumePublish proposedHead)
         stepStartedAtMs := nowMs } nowMs [])
 
+def scheduleCleanupOrParkForSafety
+    (s : KernelState)
+    (nowMs nextSeq : Nat)
+    (br : BranchRunState)
+    (headSha : CommitSha)
+    (termOutcome : TerminalOutcomeKind) : Except DomainRejection StepJournalDisposition :=
+  match br.custody with
+  | some (.pipelineOwned wtId _ curHead cl) =>
+    match validateWorktreeId wtId with
+    | .error err => .error err
+    | .ok cleanWtId =>
+      if cl != .clean || curHead != headSha then
+        let reason := ParkingReason.pushSafetyBlocked
+          s!"refusing automatic worktree cleanup on unsafe worktree state (clean={cl == .clean}, headMatch={curHead == headSha})"
+        .ok (finalizeTransition s s.ledger
+          { br with
+            phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeCleanup termOutcome)
+            ciPollAttempts := 0
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs } nowMs [])
+      else
+        let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
+          (.cleanupWorktree br.runId cleanWtId)
+        .ok (finalizeTransition s s.ledger
+          { br with
+            phase := .awaitingEffect pend (.afterCleanup termOutcome)
+            ciPollAttempts := 0
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs } nowMs [pend.command])
+  | some (.pushInProgress wtId curHead _ _)
+  | some (.strandedRecoverable wtId curHead _ _) =>
+    match validateWorktreeId wtId with
+    | .error err => .error err
+    | .ok cleanWtId =>
+      if curHead != headSha then
+        let reason := ParkingReason.pushSafetyBlocked
+          s!"refusing automatic worktree cleanup on head-mismatched worktree state (expected={headSha.value}, observed={curHead.value})"
+        .ok (finalizeTransition s s.ledger
+          { br with
+            phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeCleanup termOutcome)
+            ciPollAttempts := 0
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs } nowMs [])
+      else
+        let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
+          (.cleanupWorktree br.runId cleanWtId)
+        .ok (finalizeTransition s s.ledger
+          { br with
+            phase := .awaitingEffect pend (.afterCleanup termOutcome)
+            ciPollAttempts := 0
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs } nowMs [pend.command])
+  | some (.userOwned _) | some (.custodyReturned _ _) | none =>
+    .error (.internalInvariantViolation "missing active pipeline worktreeId in custody state")
+
 def applyPullRequestPublished
     (s : KernelState)
     (nowMs nextSeq : Nat)
@@ -473,21 +530,13 @@ def applyPullRequestPublished
     | none => .error .policyNotLoaded
     | some pol =>
       if pol.noCi then
-        match requireActiveWorktreeId brSettled with
-        | .error err => .error err
-        | .ok wtId =>
-          let withOverride := hasBranchRunOverride brSettled
-          let termOutcome : TerminalOutcomeKind :=
-            if brSettled.defects.isEmpty && !withOverride then
-              .cleanPass headSha (some prRef)
-            else
-              .passedWithClosure headSha (some prRef) withOverride
-          let nextPend := mkPendingEffectAtSeq s.ledger.repo brSettled.runId nextSeq .cleanupWorktree
-            (.cleanupWorktree brSettled.runId wtId)
-          .ok (finalizeTransition s s.ledger
-            { brSettled with
-              phase := .awaitingEffect nextPend (.afterCleanup termOutcome)
-              stepStartedAtMs := nowMs } nowMs [nextPend.command])
+        let withOverride := hasBranchRunOverride brSettled
+        let termOutcome : TerminalOutcomeKind :=
+          if brSettled.defects.isEmpty && !withOverride then
+            .cleanPass headSha (some prRef)
+          else
+            .passedWithClosure headSha (some prRef) withOverride
+        scheduleCleanupOrParkForSafety s nowMs nextSeq brSettled headSha termOutcome
       else
         .ok (finalizeTransition s s.ledger
           { brSettled with
@@ -683,23 +732,13 @@ def handleForgeCIReported
       else
         match ci with
         | .checksPassed _ | .noCiConfigured _ =>
-          match requireActiveWorktreeId br with
-          | .error err => .error err
-          | .ok wtId =>
-            let withOverride := hasBranchRunOverride br
-            let termOutcome : TerminalOutcomeKind :=
-              if br.defects.isEmpty && !withOverride then
-                .cleanPass headSha (some prRef)
-              else
-                .passedWithClosure headSha (some prRef) withOverride
-            let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .cleanupWorktree
-              (.cleanupWorktree br.runId wtId)
-            .ok (finalizeTransition s s.ledger
-              { br with
-                phase := .awaitingEffect pend (.afterCleanup termOutcome)
-                ciPollAttempts := 0
-                reconcileAttempts := 0
-                stepStartedAtMs := nowMs } nowMs [pend.command])
+          let withOverride := hasBranchRunOverride br
+          let termOutcome : TerminalOutcomeKind :=
+            if br.defects.isEmpty && !withOverride then
+              .cleanPass headSha (some prRef)
+            else
+              .passedWithClosure headSha (some prRef) withOverride
+          scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome
         | .checksPending _ =>
           if br.ciPollAttempts + 1 >= defaultMaxCIPollAttempts then
             let pr := ParkingReason.forgeCIBlocking "CI polling attempt limit exceeded"

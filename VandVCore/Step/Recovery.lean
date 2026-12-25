@@ -57,11 +57,13 @@ def retryOrParkPendingEffect
     | _ => none
   match landingBlock? with
   | some rs =>
+    let headSha := currentHeadOfRun br
     let brParked :=
       { br with
         settledEffects := br.settledEffects ++ [key]
         reconcileAttempts := 0
-        phase := .parkedForOwner rs (.resumeTwoPartClosure (currentHeadOfRun br) [])
+        custody := restorePipelineCustodyFromPush br.custody br.submittedHead headSha
+        phase := .parkedForOwner rs (.resumeTwoPartClosure headSha [])
         stepStartedAtMs := nowMs
         lastActivityAtMs := nowMs }
     finalizeTransition s s.ledger brParked nowMs []

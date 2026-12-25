@@ -89,6 +89,18 @@ def updateCustodyHead
   | some (.custodyReturned _ arch) => some (.custodyReturned newHead arch)
   | none => none
 
+def restorePipelineCustodyFromPush
+    (custody : Option WorktreeCustodyState)
+    (submittedHead : CommitSha)
+    (headSha : CommitSha) : Option WorktreeCustodyState :=
+  match custody with
+  | some (.pushInProgress w _ _ _) => some (.pipelineOwned w submittedHead headSha .clean)
+  | some (.strandedRecoverable w _ _ _) => some (.pipelineOwned w submittedHead headSha .clean)
+  | some (.pipelineOwned w sub cur cl) => some (.pipelineOwned w sub cur cl)
+  | some (.userOwned h) => some (.userOwned h)
+  | some (.custodyReturned h arch) => some (.custodyReturned h arch)
+  | none => none
+
 def resolveStepNeutralization
     (pol : TrustedPolicySnapshot)
     (turnKind : AgentTurnKind)
@@ -778,12 +790,6 @@ def handleVerifyGo
     .error .verifyGoMissingPrimaryEvidence
   else if forbidTests && report.unexpectedTestsDetected then
     .error .verifyUnexpectedTestsUnderForbid
-  else if pol.openClaims == .park && claims.toList.any VerifyClaimStatus.isUntrackedOpen then
-    let pr := ParkingReason.verifyUntrackedOpenClaim "open verify claim lacks verified tracked_by blob path"
-    .ok (finalizeTransition s ledObs
-      { br with
-        phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeSweepStep .verify report.headSha pendingRecheck)
-        stepStartedAtMs := nowMs } nowMs [])
   else
     let ingRes :=
       if !confirmed.isEmpty then ingestConfirmedDefects s ledObs br report.headSha confirmed
@@ -797,22 +803,56 @@ def handleVerifyGo
         | .error err => .error err
         | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
       | none =>
-        match flakes.head? with
-        | some fsrc =>
-          let pr := ParkingReason.unresolvedInfrastructureFlake .verify fsrc
+        if pol.openClaims == .park && claims.toList.any VerifyClaimStatus.isUntrackedOpen then
+          let pr := ParkingReason.verifyUntrackedOpenClaim "open verify claim lacks verified tracked_by blob path"
           .ok (finalizeTransition sIng sIng.ledger
             { br1 with
               phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeSweepStep .verify report.headSha pendingRecheck)
               stepStartedAtMs := nowMs } nowMs [])
-        | none =>
-          let lintCovered :=
-            pol.lintCoveredByVerify &&
-            pol.commands.verify.isSome &&
-            pol.commands.lint.isNone &&
-            pol.commands.format.isNone
-          match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 .verify pendingRecheck report.headSha nowMs lintCovered with
-          | .error err => .error err
-          | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+        else
+          match flakes.head? with
+          | some fsrc =>
+            let pr := ParkingReason.unresolvedInfrastructureFlake .verify fsrc
+            .ok (finalizeTransition sIng sIng.ledger
+              { br1 with
+                phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeSweepStep .verify report.headSha pendingRecheck)
+                stepStartedAtMs := nowMs } nowMs [])
+          | none =>
+            let lintCovered :=
+              pol.lintCoveredByVerify &&
+              pol.commands.verify.isSome &&
+              pol.commands.lint.isNone &&
+              pol.commands.format.isNone
+            match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 .verify pendingRecheck report.headSha nowMs lintCovered with
+            | .error err => .error err
+            | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+
+def handleVerifyInconclusive
+    (s : KernelState)
+    (ledObs : RepoLedger)
+    (br : BranchRunState)
+    (report : VerifyStepReport)
+    (reason : String)
+    (confirmed : List ConfirmedDefectFinding)
+    (pendingRecheck : List CheckStep)
+    (nowMs : Nat) : Except DomainRejection StepJournalDisposition :=
+  let ingRes :=
+    if !confirmed.isEmpty then ingestConfirmedDefects s ledObs br report.headSha confirmed
+    else .ok ({ s with ledger := ledObs }, br, [])
+  match ingRes with
+  | .error err => .error err
+  | .ok (sIng, br1, openIds) =>
+    match NonEmptyList.ofList? openIds with
+    | some nel =>
+      match enterFirstPrinciplesRCA br1 nel pendingRecheck report.headSha nowMs with
+      | .error err => .error err
+      | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
+    | none =>
+      let pr := ParkingReason.verifyInconclusive reason
+      .ok (finalizeTransition sIng sIng.ledger
+        { br1 with
+          phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeSweepStep .verify report.headSha pendingRecheck)
+          stepStartedAtMs := nowMs } nowMs [])
 
 def handleVerifyStepReported
     (s : KernelState)
@@ -838,11 +878,7 @@ def handleVerifyStepReported
           | .noGo _ =>
             handleVerifyNoGo s ledObs br report confirmed pendingRecheck nowMs
           | .inconclusive reason =>
-            let pr := ParkingReason.verifyInconclusive reason
-            .ok (finalizeTransition s ledObs
-              { br with
-                phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeSweepStep .verify report.headSha pendingRecheck)
-                stepStartedAtMs := nowMs } nowMs [])
+            handleVerifyInconclusive s ledObs br report reason confirmed pendingRecheck nowMs
           | .noSurface claims =>
             handleVerifyNoSurface s ledObs pol br report claims confirmed flakes pendingRecheck nextSeq nowMs
           | .go claims _ =>
