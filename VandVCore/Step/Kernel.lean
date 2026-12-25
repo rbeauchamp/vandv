@@ -50,20 +50,21 @@ def validateLiveProposalAuthority
     (allAuthors : List ActorId)
     (prop : ClosureProposal) : Except DomainRejection Unit :=
   let defect? := br.defects.find? (fun d => d.defectId == prop.defectId)
+  let persisted := eraseClosureProposal prop
+  let authorsForCheck :=
+    match defect? with
+    | none => allAuthors
+    | some d =>
+      let occAuthors := activeAuthorsForOccurrence s.ledger br d.attributedChanges
+      if proposalIsSourceWide persisted then
+        (activeAuthorsForSourceAcrossRuns s.branchRuns s.ledger br br.defects d.source ++ occAuthors).eraseDups
+      else
+        occAuthors
   let checkRes :=
-    match prop.systemicAction with
-    | .proposeEliminatedUpstream _ _ =>
-      let elimAuthors :=
-        match defect? with
-        | some d => activeAuthorsForSourceAcrossRuns s.branchRuns s.ledger br br.defects d.source
-        | none => allAuthors
-      prop.certifier.validateForEliminationCertification s.ledger.repo elimAuthors
-    | _ =>
-      let authors :=
-        match defect? with
-        | some d => activeAuthorsForOccurrence s.ledger br d.attributedChanges
-        | none => allAuthors
-      prop.certifier.validateForChangeAuthors s.ledger.repo authors
+    if proposalIsElimination persisted then
+      prop.certifier.validateForEliminationCertification s.ledger.repo authorsForCheck
+    else
+      prop.certifier.validateForChangeAuthors s.ledger.repo authorsForCheck
   match checkRes with
   | .ok () => .ok ()
   | .error e => .error (.authorityRejected e)
@@ -107,7 +108,9 @@ def validateLiveOwnerDecisionAuthority
             match requireActiveAuthorsForSource s.ledger br src with
             | .error err => .error err
             | .ok authors =>
-              match o.validateForChangeAuthors s.ledger.repo authors with
+              let sourceAuthors :=
+                (activeAuthorsForSourceAcrossRuns s.branchRuns s.ledger br br.defects src ++ authors).eraseDups
+              match o.validateForChangeAuthors s.ledger.repo sourceAuthors with
               | .ok () => .ok ()
               | .error e => .error (.authorityRejected e)
           | .approveCleanNoSurface o

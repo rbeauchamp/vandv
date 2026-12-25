@@ -2488,7 +2488,7 @@ def validateSnapshotStagedProposal (snap : Snapshot) (ledger : RepoLedger) (br :
       forElim ||
       p.churnAck.isSome ||
       (match p.systemicAction with
-        | .requestOwnerAcceptedRisk _ => true
+        | .requestOwnerAcceptedRisk _ | .proposeDeferredWithinBounds _ => true
         | _ => false)
     let baseAuthors :=
       if sourceWide then

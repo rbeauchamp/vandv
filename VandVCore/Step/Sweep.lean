@@ -860,12 +860,16 @@ def applyImmediateOwnerProposals
     match evaluateSingleProposal (upsertBranchRun baseBranchRuns br) ledger br sweptHead br.defects ledger.sm1 ledger.sm1 imm with
     | .error err => .error err
     | .ok res =>
-      let l' := { ledger with sm1 := res.sm1s }
-      let b' :=
-        { br with
-          defects := res.defects
-          passedWithOverride := hasActiveShippedException res.defects || br.ciOverrideRationale.isSome }
-      applyImmediateOwnerProposals baseBranchRuns l' b' sweptHead rest
+      if !res.parkReasons.isEmpty || res.needsRepairCommit || res.unverifiedCommit?.isSome then
+        .error (.internalInvariantViolation
+          s!"immediate owner proposal for {imm.defectId.value} did not close cleanly against committed state")
+      else
+        let l' := { ledger with sm1 := res.sm1s }
+        let b' :=
+          { br with
+            defects := res.defects
+            passedWithOverride := hasActiveShippedException res.defects || br.ciOverrideRationale.isSome }
+        applyImmediateOwnerProposals baseBranchRuns l' b' sweptHead rest
 
 def dispatchSubmitRepair
     (s : KernelState)

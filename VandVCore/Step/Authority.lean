@@ -251,7 +251,7 @@ def proposalIsSourceWide (p : PersistedClosureProposal) : Bool :=
   proposalIsElimination p ||
   p.churnAck.isSome ||
   match p.systemicAction with
-  | .requestOwnerAcceptedRisk _ => true
+  | .requestOwnerAcceptedRisk _ | .proposeDeferredWithinBounds _ => true
   | _ => false
 
 def checkDefectCertifiersCompatibility

@@ -2608,6 +2608,92 @@ theorem validateSnapshotCustody_rejects_empty_or_control_worktreeId
     validateSnapshotCustody (some (.strandedRecoverable "wt-real-42" h1 pendingArchiveRef .diverged)) = .ok () :=
   ⟨rfl, rfl, rfl, rfl⟩
 
+theorem validateSnapshotStagedProposal_rejects_case108_split_deferral_sibling_author
+    (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
+    (def1 : DefectId) (head1 : CommitSha) (rc : RootCause)
+    (snap : Snapshot) (br : BranchRunState) (brAllChanges : List ChangeRecord) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let occ12 := OccurrenceKey.normalize ⟨ch1, [ch2]⟩
+    let bobChecker : PersistedAuthorityRecord :=
+      { repo := repo
+        actor := bob
+        principal := .independentChecker
+        origin := .unattendedAutomation
+        wasOwnerAuthority := false }
+    let sm1Rec : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ12
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := [sm1Rec]
+        changeAuthors := [(ch1, NonEmptyList.singleton alice), (ch2, NonEmptyList.singleton bob)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalFixReworkRounds := 0
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let d : ChangeDefect :=
+      { defectId := def1
+        source := src
+        attributedChanges := occ1
+        rootCauses := NonEmptyList.singleton rc
+        contentKey := "k1"
+        description := "split defect"
+        repairIntroduced := false
+        detectedAtHead := head1
+        instanceClosure := none
+        systemicClosure := none }
+    let prop : PersistedClosureProposal :=
+      { defectId := def1
+        instanceAction := .fixedBeforeLanding
+        systemicAction := .proposeDeferredWithinBounds (NonEmptyList.singleton .proportionality)
+        certifierRecord := bobChecker }
+    br.defects.find? (fun x => x.defectId == def1) = some d →
+    validateSnapshotStagedProposal snap ledger br brAllChanges prop =
+      .error (.persistedAuthorityInvalid "stagedClosures.certifierRecord: checker author/fixer conflict") := by
+  intro ownership src occ1 occ12 bobChecker sm1Rec ledger d prop hDef
+  have hCh2InOcc12 : occ12.contains ch2 = true :=
+    nonEmptyList_contains_of_mem
+      ((OccurrenceKey.normalize_mem_iff ⟨ch1, [ch2]⟩ ch2).mpr (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+  have hBobInOcc12 : bob ∈ lookupLedgerAuthors ledger occ12 [] := by
+    unfold lookupLedgerAuthors
+    apply List.mem_eraseDups.mpr
+    apply List.mem_append_left
+    rw [List.mem_flatMap]
+    refine ⟨(ch2, NonEmptyList.singleton bob), ?_, List.mem_cons_self ..⟩
+    rw [List.mem_filter]
+    exact ⟨List.mem_cons_of_mem _ (List.mem_cons_self ..), hCh2InOcc12⟩
+  have hBobInElim : bob ∈ eliminationAuthorsForSourceInSnapshot snap ledger src := by
+    unfold eliminationAuthorsForSourceInSnapshot
+    simp only [ledger, sm1Rec, List.find?, beq_self_eq_true]
+    apply List.mem_eraseDups.mpr
+    apply List.mem_append_right
+    rw [List.mem_flatMap]
+    exact ⟨occ12, List.mem_cons_self .., hBobInOcc12⟩
+  have hBobContains :
+      ((eliminationAuthorsForSourceInSnapshot snap ledger src ++
+        lookupLedgerAuthors ledger occ1 brAllChanges).eraseDups).contains bob = true :=
+    List.contains_iff_mem.mpr (List.mem_eraseDups.mpr (List.mem_append_left _ hBobInElim))
+  unfold validateSnapshotStagedProposal
+  simp only [prop, hDef]
+  unfold validateSnapshotAuthority
+  simp only [d, bobChecker, ledger, ownership, bne_self_eq_false, Bool.false_eq_true,
+    Bool.false_or, Bool.or_false, Option.isSome_none, ↓reduceIte, hBobContains]
+  rfl
+
 end
 
 end VandVCore

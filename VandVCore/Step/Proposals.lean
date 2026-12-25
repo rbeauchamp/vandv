@@ -148,23 +148,23 @@ def isStagedSystemicExcused
     | .deferredActive _ _ originOcc =>
       !existing.repairIntroduced && occurrenceCoveredBy originOcc f.attributedChanges && !sm.hasRecurred
     | _ => false
-  let propValid (p : PersistedClosureProposal) : Bool :=
+  let propValid (targetDef : ChangeDefect) (p : PersistedClosureProposal) : Bool :=
     let isExplicitOwner :=
       p.certifierRecord.wasOwnerAuthority && p.certifierRecord.origin == .explicitInteractive
     match p.systemicAction with
     | .proposeDeferredWithinBounds _ =>
-      !existing.repairIntroduced && !sm.isChronicChurnActive && !sm.hasRecurred &&
+      !sm.isChronicChurnActive && !sm.hasRecurred &&
       match sm.state with
       | .defectDetected =>
-        sm.seenOccurrences.tail.isEmpty && occurrenceCoveredBy sm.seenOccurrences.head f.attributedChanges
+        sm.seenOccurrences.tail.isEmpty && occurrenceCoveredBy sm.seenOccurrences.head targetDef.attributedChanges
       | .deferredActive _ _ originOcc =>
-        occurrenceCoveredBy originOcc f.attributedChanges
+        !targetDef.repairIntroduced && occurrenceCoveredBy originOcc targetDef.attributedChanges
       | _ => false
     | .proposeEliminatedUpstream _ landedSha =>
       match sm.state with
       | .ownerAcceptedRisk _ _ => false
       | .eliminatedUpstream _ _ existingSha =>
-        (!existing.repairIntroduced && !sm.isChronicChurnActive && sm1CoversOccurrence sm f.attributedChanges) ||
+        (!targetDef.repairIntroduced && !sm.isChronicChurnActive && sm1CoversOccurrence sm targetDef.attributedChanges) ||
         (existingSha == landedSha && isExplicitOwner)
       | _ =>
         (!sm.requiresOwnerResolution || isExplicitOwner) &&
@@ -182,11 +182,22 @@ def isStagedSystemicExcused
       standingValid ||
       staged.any fun q =>
         q.defectId != existing.defectId &&
-        (defects.any fun d2 => d2.defectId == q.defectId && d2.source == existing.source) &&
-        (match q.systemicAction with
-         | .requestOwnerAcceptedRisk _ => propValid q
-         | _ => !existing.repairIntroduced && propValid q)
-    | _ => propValid p
+        match defects.find? (fun d2 => d2.defectId == q.defectId && d2.source == existing.source) with
+        | none => false
+        | some d2 =>
+          propValid d2 q &&
+          match q.systemicAction with
+          | .requestOwnerAcceptedRisk _ => true
+          | .proposeEliminatedUpstream _ _ =>
+            !existing.repairIntroduced && sm1CoversOccurrence sm f.attributedChanges
+          | .proposeDeferredWithinBounds _ =>
+            let originOcc :=
+              match sm.state with
+              | .deferredActive _ _ orig => orig
+              | _ => sm.seenOccurrences.head
+            !existing.repairIntroduced && !sm.hasRecurred && occurrenceCoveredBy originOcc f.attributedChanges
+          | .keepStanding => false
+    | _ => propValid existing p
   | none =>
     existing.systemicClosure.isSome && standingValid
 
@@ -471,18 +482,19 @@ def evalKeepStandingSystemic
     (sm : SM1Record)
     (authors elimAuthors : List ActorId)
     (sm1s expirySm1s : List SM1Record) : SystemicEvalResult :=
+  let sourceAuthors := (elimAuthors ++ authors).eraseDups
   match sm.state with
   | .ownerAcceptedRisk acc rat =>
     let wmOk : Except DomainRejection Unit :=
       match sm.watermark with
       | some wm =>
         if wm.acknowledgedBy.actor == acc.actor then
-          validatePersistedAuthorityRecord ledger.ownership wm.acknowledgedBy true authors false
+          validatePersistedAuthorityRecord ledger.ownership wm.acknowledgedBy true sourceAuthors false
         else
           .ok ()
       | none => .ok ()
     let accCheck : Except DomainRejection Unit :=
-      match validatePersistedAuthorityRecord ledger.ownership acc true authors false with
+      match validatePersistedAuthorityRecord ledger.ownership acc true sourceAuthors false with
       | .error err => .error err
       | .ok () => wmOk
     match accCheck with
@@ -530,7 +542,7 @@ def evalKeepStandingSystemic
           parkReasons := [.chronicChurn d.source], unverifiedCommit? := none }
   | .deferredActive bounds cert originOcc =>
     if !d.repairIntroduced && occurrenceCoveredBy originOcc d.attributedChanges && !sm.hasRecurred && !sm.isChronicChurnActive then
-      match validatePersistedAuthorityRecord ledger.ownership cert false authors false with
+      match validatePersistedAuthorityRecord ledger.ownership cert false sourceAuthors false with
       | .ok () =>
         { sm1s := sm1s, expirySm1s := expirySm1s, sysClosure? := some (.deferredWithinBounds d.source bounds cert),
           parkReasons := [], unverifiedCommit? := none }
@@ -615,7 +627,7 @@ def evalProposeDeferredSystemic
     (ledger : RepoLedger)
     (d : ChangeDefect)
     (sm : SM1Record)
-    (authors : List ActorId)
+    (sourceAuthors : List ActorId)
     (sm1s expirySm1s : List SM1Record)
     (prop : PersistedClosureProposal)
     (bounds : NonEmptyList DeferralBound) : Except DomainRejection SystemicEvalResult :=
@@ -624,7 +636,7 @@ def evalProposeDeferredSystemic
     let finalCertCheck : Except DomainRejection Unit :=
       match sc with
       | .deferredWithinBounds _ _ finalCert =>
-        validatePersistedAuthorityRecord ledger.ownership finalCert false authors false
+        validatePersistedAuthorityRecord ledger.ownership finalCert false sourceAuthors false
       | _ => .ok ()
     match finalCertCheck with
     | .error err => .error err
@@ -674,7 +686,7 @@ def evalSystemicProposal
     | .proposeEliminatedUpstream forms landedSha =>
       evalProposeEliminatedSystemic ledger br sweptHead d sm elimAuthors sm1s expirySm1s prop isExplicitOwner forms landedSha
     | .proposeDeferredWithinBounds bounds =>
-      evalProposeDeferredSystemic ledger d sm authors sm1s expirySm1s prop bounds
+      evalProposeDeferredSystemic ledger d sm (elimAuthors ++ authors).eraseDups sm1s expirySm1s prop bounds
     | .requestOwnerAcceptedRisk rat =>
       if isExplicitOwner then
         match validatePersistedAuthorityRecord ledger.ownership prop.certifierRecord true authors false with
@@ -738,6 +750,11 @@ def evaluateSingleProposal
             let isImmediateOwnerOnly :=
               isExplicitOwner &&
               !instRes.needsRepair &&
+              instRes.parkReasons.isEmpty &&
+              sysRes.parkReasons.isEmpty &&
+              sysRes.unverifiedCommit?.isNone &&
+              instRes.instClosure?.isSome &&
+              sysRes.sysClosure?.isSome &&
               (match prop.instanceAction with | .requestScopedShippedException _ => true | _ => false) &&
               (match prop.systemicAction with | .requestOwnerAcceptedRisk _ | .keepStanding => true | _ => false)
             .ok
@@ -770,10 +787,21 @@ def stagedEvalStaleReason? : DomainRejection → Option ParkingReason
     some (.checkerProtocolViolation .verify s!"staged closure now requires explicit owner resolution: {msg}")
   | _ => none
 
+def stagedMutatesSource
+    (defects : List ChangeDefect)
+    (staged : List PersistedClosureProposal)
+    (src : DefectSource) : Bool :=
+  staged.any fun p =>
+    (match p.systemicAction with | .keepStanding => false | _ => true) &&
+    match defects.find? (fun d => d.defectId == p.defectId) with
+    | some d => d.source == src
+    | none => false
+
 structure StagedFoldAcc where
   defs : List ChangeDefect
   sm1s : List SM1Record
   expSm1s : List SM1Record
+  immediateSm1s : List SM1Record
   parkReasons : List ParkingReason
   repairDefectIds : List DefectId
   conflictingIds : List DefectId
@@ -789,6 +817,7 @@ def initStagedFoldAcc (ledger : RepoLedger) (br : BranchRunState) : StagedFoldAc
   { defs := br.defects
     sm1s := ledger.sm1
     expSm1s := ledger.sm1
+    immediateSm1s := ledger.sm1
     parkReasons := []
     repairDefectIds := []
     conflictingIds := []
@@ -812,10 +841,36 @@ def foldStagedProposals
     match evaluateSingleProposal allBranchRuns ledger br sweptHead acc.defs acc.sm1s acc.expSm1s prop with
     | .ok res =>
       let isNew := newPropIds.contains prop.defectId
+      let canApplyImmediate : Bool :=
+        res.isImmediateOwnerOnly &&
+        match prop.systemicAction with
+        | .keepStanding =>
+          match acc.defs.find? (fun x => x.defectId == prop.defectId) with
+          | none => false
+          | some d =>
+            !stagedMutatesSource acc.defs acc.stagedProps d.source &&
+            match evaluateSingleProposal allBranchRuns { ledger with sm1 := acc.immediateSm1s } br sweptHead
+              acc.defs acc.immediateSm1s acc.immediateSm1s prop with
+            | .ok immRes =>
+              immRes.parkReasons.isEmpty && !immRes.needsRepairCommit &&
+              immRes.unverifiedCommit?.isNone && immRes.isImmediateOwnerOnly
+            | .error _ => false
+        | _ => true
+      let immediateSm1s' :=
+        if canApplyImmediate then
+          match res.defects.find? (fun x => x.defectId == prop.defectId) with
+          | some d =>
+            match findSM1? res.sm1s d.source with
+            | some smUpd => upsertSM1 acc.immediateSm1s smUpd
+            | none => acc.immediateSm1s
+          | none => acc.immediateSm1s
+        else
+          acc.immediateSm1s
       let acc' : StagedFoldAcc :=
         { defs := res.defects
           sm1s := res.sm1s
           expSm1s := res.expirySm1s
+          immediateSm1s := immediateSm1s'
           parkReasons := acc.parkReasons ++ res.parkReasons
           repairDefectIds := if res.needsRepairCommit then acc.repairDefectIds ++ [prop.defectId] else acc.repairDefectIds
           conflictingIds := acc.conflictingIds
@@ -823,8 +878,8 @@ def foldStagedProposals
           anyNonOwnerRepair := acc.anyNonOwnerRepair || (res.needsRepairCommit && res.isNonOwner)
           anyNewNonOwner := acc.anyNewNonOwner || (isNew && res.isNonOwner)
           firstUnverified? := if acc.firstUnverified?.isNone && res.unverifiedCommit?.isSome then res.unverifiedCommit? else acc.firstUnverified?
-          immediateOwnerProps := if res.isImmediateOwnerOnly then acc.immediateOwnerProps ++ [prop] else acc.immediateOwnerProps
-          stagedProps := if res.isImmediateOwnerOnly then acc.stagedProps else acc.stagedProps ++ [prop] }
+          immediateOwnerProps := if canApplyImmediate then acc.immediateOwnerProps ++ [prop] else acc.immediateOwnerProps
+          stagedProps := if canApplyImmediate then acc.stagedProps else acc.stagedProps ++ [prop] }
       foldStagedProposals allBranchRuns ledger br sweptHead allowStaleAsPark newPropIds acc' rest
     | .error e =>
       if allowStaleAsPark then
