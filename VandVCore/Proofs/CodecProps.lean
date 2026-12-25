@@ -1485,14 +1485,16 @@ private theorem parseYamlInlineScalar_scalar (cs : List Char) (lineNum col : Nat
       split at h
       · cases h
       · split at h
-        · cases h; exact ⟨trivial, rfl⟩
+        · cases h
         · split at h
           · cases h; exact ⟨trivial, rfl⟩
           · split at h
             · cases h; exact ⟨trivial, rfl⟩
             · split at h
               · cases h; exact ⟨trivial, rfl⟩
-              · cases h; exact ⟨trivial, rfl⟩
+              · split at h
+                · cases h; exact ⟨trivial, rfl⟩
+                · cases h; exact ⟨trivial, rfl⟩
 
 private theorem parseYamlBlockScalar_scalar (hdr : YamlBlockHeader) (parentIndent : Option Nat)
     (lines : List YamlLine) (v : YamlValue) (rest : List YamlLine)
@@ -2146,6 +2148,55 @@ theorem yaml_parses_indentless_sequence :
         (.map
           [ ("items", .seq [.str "alpha", .str "beta"]),
             ("next", .int 1) ]) := rfl
+
+theorem decodeYamlPlainScalar_rejects_seqMarker (cs : List Char) (lineNum col : Nat)
+    (hSeq : isYamlSeqMarker cs = true) :
+    decodeYamlPlainScalar cs lineNum col =
+      .error { pos := { line := lineNum, column := col }, reason := .unexpectedSequenceIndicator } := by
+  have hHead : ∃ rest, cs = '-' :: rest := by
+    unfold isYamlSeqMarker at hSeq
+    split at hSeq
+    · cases hSeq
+    · split at hSeq
+      · exact ⟨[], rfl⟩
+      · exact ⟨_ :: _, rfl⟩
+      · cases hSeq
+  obtain ⟨rest, rfl⟩ := hHead
+  have hInd : checkLeadingYamlIndicator ('-' :: rest) lineNum col = .ok () := rfl
+  simp [decodeYamlPlainScalar, hInd, hSeq]
+
+theorem yaml_rejects_plain_seq_marker_value :
+    yamlErrorReason? (parseYaml "a: - item") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_rejects_plain_seq_marker_bare :
+    yamlErrorReason? (parseYaml "a: -") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_rejects_plain_seq_marker_tab :
+    yamlErrorReason? (parseYaml "a: -\titem") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_rejects_plain_seq_marker_comment :
+    yamlErrorReason? (parseYaml "a: - # comment") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_rejects_plain_seq_marker_doc_start :
+    yamlErrorReason? (parseYaml "--- - item") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_rejects_plain_seq_marker_doc_start_bare :
+    yamlErrorReason? (parseYaml "--- -") = some .unexpectedSequenceIndicator := rfl
+
+theorem yaml_parses_plain_leading_dash_non_seq :
+    parseYaml "neg: -7\nflag: --flag\nsep: ---\nquoted: \"- item\"\nsingle: '-'\n" =
+      .ok
+        (.map
+          [ ("neg", .int (-7)),
+            ("flag", .str "--flag"),
+            ("sep", .str "---"),
+            ("quoted", .str "- item"),
+            ("single", .str "-") ]) := rfl
+
+theorem yaml_parses_doc_start_inline_leading_dash_non_seq :
+    parseYaml "--- --flag" = .ok (.str "--flag") ∧
+    parseYaml "--- ---" = .ok (.str "---") ∧
+    parseYaml "--- -7" = .ok (.int (-7)) := ⟨rfl, rfl, rfl⟩
 
 theorem yaml_accessors_witness :
     let doc : YamlValue :=

@@ -327,21 +327,22 @@ def pushUsedConstants
     (callerIsNonStdlib : Bool)
     (visited : NameSet)
     (directChecked : NameSet)
-    (stack : List (Name × Name × Bool))
-    (exemptGetObjTagNat : Bool := false) : NameSet × NameSet × List (Name × Name × Bool) := Id.run do
+    (stack : List (Name × Name × Bool × Bool))
+    (directFromVerifiedCtorImpl : Bool := false) :
+    NameSet × NameSet × List (Name × Name × Bool × Bool) := Id.run do
   let mut vis := visited
   let mut dchk := directChecked
   let mut stk := stack
-  let addName := fun (n : Name) (st : NameSet × NameSet × List (Name × Name × Bool)) =>
+  let addName := fun (n : Name) (st : NameSet × NameSet × List (Name × Name × Bool × Bool)) =>
     let (v, d, s) := st
     if callerIsNonStdlib then
-      if exemptGetObjTagNat && n == `getObjTagNat then
-        (v, d, (owner, n, true) :: s)
+      if directFromVerifiedCtorImpl && n == `getObjTagNat then
+        (v, d, (owner, n, true, true) :: s)
       else if d.contains n then (v, d, s)
-      else (v.insert n, d.insert n, (owner, n, true) :: s)
+      else (v.insert n, d.insert n, (owner, n, true, false) :: s)
     else
       if v.contains n then (v, d, s)
-      else (v.insert n, d, (owner, n, false) :: s)
+      else (v.insert n, d, (owner, n, false, false) :: s)
   for c in ci.type.getUsedConstants do
     (vis, dchk, stk) := addName c (vis, dchk, stk)
   if let some v := ci.value? (allowOpaque := true) then
@@ -373,7 +374,7 @@ def auditRootsCore
   let mut visited : NameSet := {}
   let mut directChecked : NameSet := {}
   let mut expanded : NameSet := {}
-  let mut stack : List (Name × Name × Bool) := []
+  let mut stack : List (Name × Name × Bool × Bool) := []
   for rootName in roots do
     match find? rootName with
     | none =>
@@ -392,15 +393,15 @@ def auditRootsCore
         expanded := expanded.insert rootName
         (visited, directChecked, stack) :=
           pushUsedConstants rootInfo rootName true visited directChecked stack
-            (isVerifiedCtorImpl rootName)
+            (!isStdlib rootName && isVerifiedCtorImpl rootName)
   let mut fuel : Nat := maxFuel
   while !stack.isEmpty && fuel > 0 do
     fuel := fuel - 1
     match stack with
     | [] => pure ()
-    | (owner, cur, fromNonStdlib) :: rest =>
+    | (owner, cur, fromNonStdlib, directFromVerifiedCtorImpl) :: rest =>
       stack := rest
-      let exemptTag := fromNonStdlib && cur == `getObjTagNat && isVerifiedCtorImpl owner && isStdlib cur
+      let exemptTag := fromNonStdlib && directFromVerifiedCtorImpl && cur == `getObjTagNat && isStdlib cur
       match find? cur with
       | none =>
         if globallyForbiddenConstNames.contains cur || (fromNonStdlib && isPanicHelperName cur) then
@@ -420,8 +421,7 @@ def auditRootsCore
                 (hasInit cur) (isVerifiedRec cur) (isVerifiedCtorDef cur)
                 (isVerifiedCtorImpl cur)
             (visited, directChecked, stack) :=
-              pushUsedConstants ci owner curIsNonStdlib visited directChecked stack
-                (curIsNonStdlib && isVerifiedCtorImpl owner)
+              pushUsedConstants ci owner curIsNonStdlib visited directChecked stack false
   if !stack.isEmpty then
     errs := errs ++ [s!"audit traversal fuel exhausted ({stack.length} constants remaining)"]
   errs
@@ -744,13 +744,24 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       throw "self-test failed: unsafe inductive ctorIdx._impl was falsely accepted"
   | _, _, _ =>
     throw "self-test witness stale: expected real Init Except/Except.ctorIdx/Except.ctorIdx._impl"
+  let opaqueBaseInfo : ConstantInfo :=
+    .opaqueInfo
+      { name := `VandVCore.OpaqueBase
+        levelParams := []
+        type := dummyType
+        value := dummyVal
+        isUnsafe := false
+        all := [`VandVCore.OpaqueBase] }
   let recTable : List (Name × ConstantInfo × Name) :=
     [ (`VandVCore.GoodFn, mkDef `VandVCore.GoodFn .safe, `VandVCore.ModA),
       (`VandVCore.GoodFn._unsafe_rec, mkDef `VandVCore.GoodFn._unsafe_rec .partial, `VandVCore.ModA),
+      (`VandVCore.UnsafeRec, mkDef `VandVCore.UnsafeRec .safe, `VandVCore.ModA),
       (`VandVCore.UnsafeRec._unsafe_rec, mkDef `VandVCore.UnsafeRec._unsafe_rec .unsafe, `VandVCore.ModA),
       (`VandVCore.MissingBase._unsafe_rec, mkDef `VandVCore.MissingBase._unsafe_rec .partial, `VandVCore.ModA),
       (`VandVCore.PartialBase, mkDef `VandVCore.PartialBase .partial, `VandVCore.ModA),
       (`VandVCore.PartialBase._unsafe_rec, mkDef `VandVCore.PartialBase._unsafe_rec .partial, `VandVCore.ModA),
+      (`VandVCore.OpaqueBase, opaqueBaseInfo, `VandVCore.ModA),
+      (`VandVCore.OpaqueBase._unsafe_rec, mkDef `VandVCore.OpaqueBase._unsafe_rec .partial, `VandVCore.ModA),
       (`VandVCore.CrossModBase, mkDef `VandVCore.CrossModBase .safe, `VandVCore.ModB),
       (`VandVCore.CrossModBase._unsafe_rec, mkDef `VandVCore.CrossModBase._unsafe_rec .partial, `VandVCore.ModA),
       (`VandVCore.ImplBase, mkDef `VandVCore.ImplBase .safe, `VandVCore.ModA),
@@ -758,16 +769,22 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
       (`VandVCore.ExtBase, mkDef `VandVCore.ExtBase .safe, `VandVCore.ModA),
       (`VandVCore.ExtBase._unsafe_rec, mkDef `VandVCore.ExtBase._unsafe_rec .partial, `VandVCore.ModA),
       (`VandVCore.InitBase, mkDef `VandVCore.InitBase .safe, `VandVCore.ModA),
-      (`VandVCore.InitBase._unsafe_rec, mkDef `VandVCore.InitBase._unsafe_rec .partial, `VandVCore.ModA) ]
+      (`VandVCore.InitBase._unsafe_rec, mkDef `VandVCore.InitBase._unsafe_rec .partial, `VandVCore.ModA),
+      (`VandVCore.ImplRec, mkDef `VandVCore.ImplRec .safe, `VandVCore.ModA),
+      (`VandVCore.ImplRec._unsafe_rec, mkDef `VandVCore.ImplRec._unsafe_rec .partial, `VandVCore.ModA),
+      (`VandVCore.ExtRec, mkDef `VandVCore.ExtRec .safe, `VandVCore.ModA),
+      (`VandVCore.ExtRec._unsafe_rec, mkDef `VandVCore.ExtRec._unsafe_rec .partial, `VandVCore.ModA),
+      (`VandVCore.InitRec, mkDef `VandVCore.InitRec .safe, `VandVCore.ModA),
+      (`VandVCore.InitRec._unsafe_rec, mkDef `VandVCore.InitRec._unsafe_rec .partial, `VandVCore.ModA) ]
   let recFind (n : Name) : Option ConstantInfo :=
     (recTable.find? (fun p => p.1 == n)).map (·.2.1)
   let recMod (n : Name) : Option Name :=
     (recTable.find? (fun p => p.1 == n)).map (·.2.2)
   let recCheck (n : Name) : Bool :=
     isVerifiedUnsafeRecCore recFind recMod
-      (fun m => m == `VandVCore.ImplBase)
-      (fun m => m == `VandVCore.ExtBase)
-      (fun m => m == `VandVCore.InitBase)
+      (fun m => m == `VandVCore.ImplBase || m == `VandVCore.ImplRec._unsafe_rec)
+      (fun m => m == `VandVCore.ExtBase || m == `VandVCore.ExtRec._unsafe_rec)
+      (fun m => m == `VandVCore.InitBase || m == `VandVCore.InitRec._unsafe_rec)
       n
   if !recCheck `VandVCore.GoodFn._unsafe_rec then
     throw "self-test failed: valid same-module safe-base _unsafe_rec was falsely rejected"
@@ -775,17 +792,41 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
     [ `VandVCore.UnsafeRec._unsafe_rec,
       `VandVCore.MissingBase._unsafe_rec,
       `VandVCore.PartialBase._unsafe_rec,
+      `VandVCore.OpaqueBase._unsafe_rec,
       `VandVCore.CrossModBase._unsafe_rec,
       `VandVCore.ImplBase._unsafe_rec,
       `VandVCore.ExtBase._unsafe_rec,
-      `VandVCore.InitBase._unsafe_rec ] do
+      `VandVCore.InitBase._unsafe_rec,
+      `VandVCore.ImplRec._unsafe_rec,
+      `VandVCore.ExtRec._unsafe_rec,
+      `VandVCore.InitRec._unsafe_rec ] do
     if recCheck forgedRec then
       throw s!"self-test failed: forged _unsafe_rec `{forgedRec}` was falsely accepted"
+  let implWithSneakyDep : ConstantInfo :=
+    .defnInfo
+      { name := `VandVCore.TWithDep.ctorIdx._impl
+        levelParams := []
+        type := Expr.const `VandVCore.SneakyDep []
+        value := Expr.const `getObjTagNat []
+        hints := .abbrev
+        safety := .unsafe }
+  let implWithSneakyStdDep : ConstantInfo :=
+    .defnInfo
+      { name := `VandVCore.TWithStdDep.ctorIdx._impl
+        levelParams := []
+        type := Expr.const `VandVCore.SneakyDepViaStd []
+        value := Expr.const `getObjTagNat []
+        hints := .abbrev
+        safety := .unsafe }
   let tagTable : List (Name × ConstantInfo) :=
     [ (`Unit, mkInduct `Unit false),
       (`getObjTagNat, mkDef `getObjTagNat .unsafe dummyVal),
       (`Stdlib.wrapsTag, mkDef `Stdlib.wrapsTag .safe (Expr.const `getObjTagNat [])),
       (`VandVCore.T.ctorIdx._impl, mkDef `VandVCore.T.ctorIdx._impl .unsafe (Expr.const `getObjTagNat [])),
+      (`VandVCore.TWithDep.ctorIdx._impl, implWithSneakyDep),
+      (`VandVCore.SneakyDep, mkDef `VandVCore.SneakyDep .safe (Expr.const `getObjTagNat [])),
+      (`VandVCore.TWithStdDep.ctorIdx._impl, implWithSneakyStdDep),
+      (`VandVCore.SneakyDepViaStd, mkDef `VandVCore.SneakyDepViaStd .safe (Expr.const `Stdlib.wrapsTag [])),
       (`VandVCore.SneakyDirectTag, mkDef `VandVCore.SneakyDirectTag .safe (Expr.const `getObjTagNat [])),
       (`VandVCore.SneakyTransitiveTag, mkDef `VandVCore.SneakyTransitiveTag .safe (Expr.const `Stdlib.wrapsTag [])),
       (`VandVCore.SneakyCallsImpl, mkDef `VandVCore.SneakyCallsImpl .safe (Expr.const `VandVCore.T.ctorIdx._impl [])) ]
@@ -793,12 +834,27 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
     (tagTable.find? (fun p => p.1 == n)).map (·.2)
   let tagIsStdlib (n : Name) : Bool :=
     n == `Unit || n == `getObjTagNat || n == `Stdlib.wrapsTag
-  let tagIsImpl (n : Name) : Bool := n == `VandVCore.T.ctorIdx._impl
+  let tagIsImpl (n : Name) : Bool :=
+    n == `VandVCore.T.ctorIdx._impl ||
+      n == `VandVCore.TWithDep.ctorIdx._impl ||
+      n == `VandVCore.TWithStdDep.ctorIdx._impl
   let tagCleanErrs :=
     auditRootsCore tagFind (fun _ => false) (fun _ => false) tagIsStdlib
       [`VandVCore.T.ctorIdx._impl] 1000 (fun _ => false) (fun _ => false) (fun _ => false) tagIsImpl
   if !tagCleanErrs.isEmpty then
     throw s!"self-test failed: verified ctorIdx._impl calling stdlib getObjTagNat was falsely rejected (got {reprStr tagCleanErrs})"
+  let tagTransitiveDepErrs :=
+    auditRootsCore tagFind (fun _ => false) (fun _ => false) tagIsStdlib
+      [`VandVCore.TWithDep.ctorIdx._impl] 1000
+      (fun _ => false) (fun _ => false) (fun _ => false) tagIsImpl
+  if !tagTransitiveDepErrs.any (fun e => (e.splitOn "forbidden unsafe reference").length > 1 && (e.splitOn "getObjTagNat").length > 1) then
+    throw s!"self-test failed: transitive non-stdlib dependency of verified ctorIdx._impl calling getObjTagNat was not rejected (got {reprStr tagTransitiveDepErrs})"
+  let tagTransitiveStdDepErrs :=
+    auditRootsCore tagFind (fun _ => false) (fun _ => false) tagIsStdlib
+      [`VandVCore.TWithStdDep.ctorIdx._impl] 1000
+      (fun _ => false) (fun _ => false) (fun _ => false) tagIsImpl
+  if !tagTransitiveStdDepErrs.any (fun e => (e.splitOn "forbidden unsafe reference").length > 1 && (e.splitOn "getObjTagNat").length > 1) then
+    throw s!"self-test failed: transitive stdlib-wrapped getObjTagNat from dependency of verified ctorIdx._impl was not rejected (got {reprStr tagTransitiveStdDepErrs})"
   let tagDirectSneakyErrs :=
     auditRootsCore tagFind (fun _ => false) (fun _ => false) tagIsStdlib
       [`VandVCore.T.ctorIdx._impl, `VandVCore.SneakyDirectTag] 1000

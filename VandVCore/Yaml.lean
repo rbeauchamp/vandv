@@ -29,6 +29,7 @@ inductive YamlParseErrorReason where
   | invalidBlockScalarHeader
   | unexpectedTrailingContent
   | unexpectedColon
+  | unexpectedSequenceIndicator
   | expectedMappingEntry
   | expectedSequenceItem
   | maxDepthExceeded
@@ -59,6 +60,7 @@ def YamlParseErrorReason.describe : YamlParseErrorReason → String
   | .invalidBlockScalarHeader => "invalid YAML block scalar header"
   | .unexpectedTrailingContent => "unexpected trailing content on YAML line"
   | .unexpectedColon => "unexpected ': ' inside unquoted YAML plain scalar"
+  | .unexpectedSequenceIndicator => "unexpected YAML sequence indicator ('-') in unquoted plain scalar"
   | .expectedMappingEntry => "expected YAML mapping entry ('key: value')"
   | .expectedSequenceItem => "expected YAML sequence item ('- ...')"
   | .maxDepthExceeded => "maximum YAML nesting depth exceeded"
@@ -549,20 +551,23 @@ def decodeYamlPlainScalar (cs : List Char) (lineNum col : Nat) : Except YamlPars
   | .error e => .error e
   | .ok () =>
       let uncommented := trimRightSpacesAndTabs (stripInlineYamlComment cs)
-      match scanUnquotedPlain uncommented lineNum col with
-      | .error e => .error e
-      | .ok () =>
-          let text := String.ofList uncommented
-          if text == "" || text == "null" || text == "~" then
-            .ok .null
-          else if text == "true" then
-            .ok (.bool true)
-          else if text == "false" then
-            .ok (.bool false)
-          else
-            match parseYamlPlainInt? uncommented with
-            | some n => .ok (.int n)
-            | none => .ok (.str text)
+      if isYamlSeqMarker cs || isYamlSeqMarker uncommented then
+        .error { pos := { line := lineNum, column := col }, reason := .unexpectedSequenceIndicator }
+      else
+        match scanUnquotedPlain uncommented lineNum col with
+        | .error e => .error e
+        | .ok () =>
+            let text := String.ofList uncommented
+            if text == "" || text == "null" || text == "~" then
+              .ok .null
+            else if text == "true" then
+              .ok (.bool true)
+            else if text == "false" then
+              .ok (.bool false)
+            else
+              match parseYamlPlainInt? uncommented with
+              | some n => .ok (.int n)
+              | none => .ok (.str text)
 
 def parseYamlInlineScalar (cs : List Char) (lineNum col : Nat) : Except YamlParseError YamlValue :=
   match cs with
