@@ -28,7 +28,7 @@ make audit           # build all targets + vandv-audit, then run --self-test & f
 make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB size check
 make check-comments  # SHA-256-verified no-comments check + 0-comment inventory
 make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check           # runs all checks above plus test-ffi and conditional check-spec
+make check           # runs all checks above plus test-ffi, test-core-smoke, and conditional check-spec
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene

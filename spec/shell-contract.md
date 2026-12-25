@@ -1,6 +1,6 @@
 # Hostile-Repo Thin Imperative Shell Contract
 
-Non-optional effect-interpreter invariants for the thin imperative shell (`VandVShell` / `VandVCLI` and `csrc/`, M3–M4) wrapping the pure Lean 4 functional core (`VandVCore`; domain types and codecs landed in M2 Wave 1, event and decoder interfaces landed in M2 Wave 2, step/replay and projection interfaces planned next in M2). Grounded in [INTENT.md](../INTENT.md) (**Correct by construction (pure core, dumb shell)** and **Independent checking, bounded convergence, and untrusted input**), [Conceptual Domain Model](../docs/concepts/domain-model.md), and [SECURITY.md](../SECURITY.md); concurrency, locking, write-ahead push/reconciliation, SM1/SM2 sibling and verdict isolation, rebase-sequencer recovery, and cold-start status-probe invariants are model-checked by [tla/ShellProtocol.tla](tla/ShellProtocol.tla), [tla/RebaseRecovery.tla](tla/RebaseRecovery.tla), and [tla/StatusProbe.tla](tla/StatusProbe.tla) via [check.sh](check.sh).
+Non-optional effect-interpreter invariants for the thin imperative shell (`VandVShell` / `VandVCLI` and `csrc/`, M3–M4) wrapping the pure Lean 4 functional core (`VandVCore`; domain types and codecs landed in M2 Wave 1, event and decoder interfaces landed in M2 Wave 2, and step/replay and projection interfaces landed in M2 Wave 3). Grounded in [INTENT.md](../INTENT.md) (**Correct by construction (pure core, dumb shell)** and **Independent checking, bounded convergence, and untrusted input**), [Conceptual Domain Model](../docs/concepts/domain-model.md), and [SECURITY.md](../SECURITY.md); concurrency, locking, write-ahead push/reconciliation, SM1/SM2 sibling and verdict isolation, rebase-sequencer recovery, and cold-start status-probe invariants are model-checked by [tla/ShellProtocol.tla](tla/ShellProtocol.tla), [tla/RebaseRecovery.tla](tla/RebaseRecovery.tla), and [tla/StatusProbe.tla](tla/StatusProbe.tla) via [check.sh](check.sh).
 
 ## 1. Explicit Anti-Logic Prohibitions
 
@@ -11,7 +11,7 @@ The shell is strictly a mechanical driver that performs five operations:
 4. Invoke pure `step state nowMs event`, match on `StepJournalDisposition`:
    - on `.appended s' cmds`: **fsync the resulting `JournalEntry` (including `timestampMs`) and materialized `PendingEffect` before executing any external side effect**, execute the exact `EffectCommand`s returned, and feed raw decoded results back to `step`;
    - on `.idempotentNoOp s`: **never append a journal row** and never advance `seqNo` (settled duplicate `effectCompleted` / `reconcilePendingEffect` delivery).
-5. Render pure core read-only projections (`projectRunStatus`, `projectBranchStatus`, `projectPendingObligations`, `projectPendingRecovery`, `projectFVMetrics`, `projectAuditReceipt`) without mutating state.
+5. Render pure core read-only projections (`projectRunStatus`, `projectBranchStatus`, `projectPendingObligations`, `projectPendingRecovery`, `projectFVMetrics`, `projectWindowFVMetrics`, `projectRollingFVMetrics`, `projectAuditReceipt`) without mutating state.
 
 **Hard shell prohibitions (enforceable by static lint and code review):**
 
