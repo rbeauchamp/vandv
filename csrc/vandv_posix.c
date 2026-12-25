@@ -31,7 +31,7 @@
 #define PATH_MAX 4096
 #endif
 extern char **environ;
-static int vv_err(int code, int e, int *oe) { if (oe) *oe = e; return code; }
+static int vv_err(int code, int e, int *oe) { if (oe) { *oe = e; } return code; }
 static int vv_ec(int e) { return e == ENOENT ? VV_ERR_NOT_FOUND : e == ELOOP ? VV_ERR_SYMLINK : VV_ERR_OS; }
 static int vv_is_sym(const char *p) { struct stat st; return lstat(p, &st) == 0 && S_ISLNK(st.st_mode); }
 static uint64_t vv_mono_ms(void) { struct timespec ts; return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L) : 0u; }
@@ -139,7 +139,7 @@ int vv_is_local_linux_magic(uint64_t m) {
 int vv_check_local_fs(const char *path, int *oe) {
   struct statfs sfs; int fd = -1, rc, e = 0;
   if ((rc = vv_open_nofollow(path, VV_OPEN_RO, &fd, oe)) != VV_OK) return rc;
-  rc = fstatfs(fd, &sfs); if (rc != 0) e = errno; close(fd);
+  rc = fstatfs(fd, &sfs); if (rc != 0) { e = errno; } close(fd);
   if (rc != 0) return vv_err(VV_ERR_OS, e, oe);
 #if defined(__APPLE__)
   { static const char *const deny[] = {"nfs", "smbfs", "afpfs", "webdav", "macfuse", "osxfuse", "fusefs"};
@@ -169,17 +169,17 @@ int vv_raise_nofile(uint64_t requested, uint64_t *out_limit, int *oe) {
         return vv_err(VV_ERR_OS, errno, oe);
     }
   }
-  if (out_limit) *out_limit = (uint64_t)rl.rlim_cur; return vv_err(VV_OK, 0, oe);
+  if (out_limit) { *out_limit = (uint64_t)rl.rlim_cur; } return vv_err(VV_OK, 0, oe);
 }
 static void vv_reap_pgid(pid_t pid, uint64_t grace_ms, int *exited, int *st, int *werr) {
   uint64_t t0 = vv_mono_ms(); (void)killpg(pid, SIGTERM);
   for (;; vv_sleep_ms(5)) {
-    if (!*exited && !*werr) { pid_t w = waitpid(pid, st, WNOHANG); if (w == pid) *exited = 1; else if (w < 0 && errno != EINTR) { *werr = errno; break; } }
+    if (!*exited && !*werr) { pid_t w = waitpid(pid, st, WNOHANG); if (w == pid) { *exited = 1; } else if (w < 0 && errno != EINTR) { *werr = errno; break; } }
     if (((*exited || *werr) && killpg(pid, 0) < 0 && errno == ESRCH) || vv_mono_ms() - t0 >= grace_ms) break;
   }
   if ((*exited || *werr) && killpg(pid, 0) < 0 && errno == ESRCH) return;
   (void)killpg(pid, SIGKILL);
-  while (!*exited && !*werr) { pid_t w = waitpid(pid, st, 0); if (w == pid) *exited = 1; else if (w < 0 && errno != EINTR) { *werr = errno; break; } }
+  while (!*exited && !*werr) { pid_t w = waitpid(pid, st, 0); if (w == pid) { *exited = 1; } else if (w < 0 && errno != EINTR) { *werr = errno; break; } }
   for (t0 = vv_mono_ms(); killpg(pid, 0) == 0 && vv_mono_ms() - t0 < 200u;) vv_sleep_ms(5);
 }
 static int vv_lift_fd(int fd) { return (fd >= 0 && fd < 3) ? fcntl(fd, F_DUPFD_CLOEXEC, 3) : fd; }
@@ -192,7 +192,7 @@ int vv_run_pgid(const char *exe, char *const argv[], char *const envp[], const c
     int dn = vv_lift_fd(open("/dev/null", O_RDWR | O_CLOEXEC)), ofd = vv_lift_fd(out_fd), efd = vv_lift_fd(err_fd); char *empty_env[] = { NULL };
     if ((setpgid(0, 0) != 0 && getpgrp() != getpid()) || dn < 0 || (out_fd >= 0 && ofd < 0) || (err_fd >= 0 && efd < 0)) _exit(126);
     if (dup2(dn, STDIN_FILENO) < 0 || dup2(ofd >= 0 ? ofd : dn, STDOUT_FILENO) < 0 || dup2(efd >= 0 ? efd : dn, STDERR_FILENO) < 0) _exit(126);
-    close(dn); if (ofd > 2 && ofd != efd) close(ofd); if (efd > 2) close(efd);
+    close(dn); if (ofd > 2 && ofd != efd) { close(ofd); } if (efd > 2) { close(efd); }
     (void)signal(SIGPIPE, SIG_DFL);
     if (cwd && cwd[0] && chdir(cwd) != 0) _exit(126);
     execve(exe, argv, envp ? envp : (environ ? environ : empty_env));
@@ -201,7 +201,7 @@ int vv_run_pgid(const char *exe, char *const argv[], char *const envp[], const c
   (void)setpgid(pid, pid);
   for (t0 = vv_mono_ms();; vv_sleep_ms(5)) {
     pid_t w = waitpid(pid, &st, WNOHANG);
-    if (w == pid) { exited = 1; if (killpg(pid, 0) == 0) vv_reap_pgid(pid, grace_ms, &exited, &st, &werr); break; }
+    if (w == pid) { exited = 1; if (killpg(pid, 0) == 0) { vv_reap_pgid(pid, grace_ms, &exited, &st, &werr); } break; }
     if (w < 0 && errno != EINTR) { werr = errno; vv_reap_pgid(pid, grace_ms, &exited, &st, &werr); break; }
     if (vv_mono_ms() - t0 >= timeout_ms) { timed_out = 1; vv_reap_pgid(pid, grace_ms, &exited, &st, &werr); break; }
   }
@@ -214,7 +214,7 @@ void vv_caller_ids(uint32_t *out_pid, uint32_t *out_ppid, uint32_t *out_tty) {
   uint32_t fl = isatty(STDIN_FILENO) == 1 ? VV_TTY_STDIN : 0u;
   int fd = vv_open_r("/dev/tty", O_RDONLY | O_NOCTTY | O_CLOEXEC, 0);
   if (fd >= 0) { fl |= (isatty(fd) == 1 ? VV_TTY_CTRL : 0u); close(fd); }
-  if (out_pid) *out_pid = (uint32_t)getpid(); if (out_ppid) *out_ppid = (uint32_t)getppid(); if (out_tty) *out_tty = fl;
+  if (out_pid) { *out_pid = (uint32_t)getpid(); } if (out_ppid) { *out_ppid = (uint32_t)getppid(); } if (out_tty) { *out_tty = fl; }
 }
 #if defined(__linux__)
 static ssize_t vv_read_proc(uint32_t pid, int is_cmd, char *buf, size_t cap, int *oe) {
@@ -222,8 +222,8 @@ static ssize_t vv_read_proc(uint32_t pid, int is_cmd, char *buf, size_t cap, int
   snprintf(p, sizeof(p), is_cmd ? "/proc/%u/cmdline" : "/proc/%u/stat", pid);
   if ((fd = vv_open_r(p, O_RDONLY | O_CLOEXEC, 0)) < 0) { vv_err(0, errno, oe); return -1; }
   do { n = read(fd, buf, cap - 1); } while (n < 0 && errno == EINTR);
-  if (n < 0) e = errno; close(fd);
-  if (n >= 0) buf[n] = '\0'; else vv_err(0, e, oe); return n;
+  if (n < 0) { e = errno; } close(fd);
+  if (n >= 0) { buf[n] = '\0'; } else { vv_err(0, e, oe); } return n;
 }
 #endif
 int vv_proc_info(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t cap, int *oe) {
@@ -246,7 +246,7 @@ int vv_proc_info(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t cap, i
       for (ssize_t i = 0; i < cn; i++) if (!comm_buf[i]) comm_buf[i] = ' ';
       comm_buf[cn] = '\0';
     }
-    if (!comm_buf[0]) { size_t cl = (size_t)(rp - lp - 1); if (cl >= cap) cl = cap - 1; memcpy(comm_buf, lp + 1, cl); comm_buf[cl] = '\0'; } }
+    if (!comm_buf[0]) { size_t cl = (size_t)(rp - lp - 1); if (cl >= cap) { cl = cap - 1; } memcpy(comm_buf, lp + 1, cl); comm_buf[cl] = '\0'; } }
 #else
   return vv_err(VV_ERR_OS, ENOTSUP, oe);
 #endif
@@ -277,7 +277,7 @@ LEAN_EXPORT lean_obj_res lean_vandv_lstat_path(b_lean_obj_arg p) {
   const char *s; vv_stat_t st = {0}; int e = 0; lean_object *a = lean_alloc_array(6, 6);
   int rc = vv_lstr(p, &s) ? vv_lstat_path(s, &st, &e) : vv_err(VV_ERR_INVALID, EINVAL, &e);
   uint64_t v[6] = { st.dev, st.ino, st.size, st.mode, st.uid, st.kind };
-  for (size_t i = 0; i < 6; i++) lean_array_set_core(a, i, lean_box_uint64(v[i])); return vv_ok_p(rc, e, a);
+  for (size_t i = 0; i < 6; i++) { lean_array_set_core(a, i, lean_box_uint64(v[i])); } return vv_ok_p(rc, e, a);
 }
 LEAN_EXPORT lean_obj_res lean_vandv_resolve_confined(b_lean_obj_arg r, b_lean_obj_arg c) { const char *rs, *cs; char out[PATH_MAX] = ""; int e = 0; int rc = (vv_lstr(r, &rs) && vv_lstr(c, &cs)) ? vv_resolve_confined(rs, cs, out, sizeof(out), &e) : vv_err(VV_ERR_INVALID, EINVAL, &e); return vv_ok_p(rc, e, lean_mk_string(out)); }
 LEAN_EXPORT lean_obj_res lean_vandv_fsync_fd(uint32_t fd) { int e = 0; int rc = vv_fsync_fd(vv_u32_fd(fd), &e); return vv_ok_c(rc, e); }
