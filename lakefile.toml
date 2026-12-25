@@ -60,3 +60,8 @@ root = "VandVCoreSmoke.Main"
 name = "vandv-admit-test"
 srcDir = "tests/admit"
 root = "AdmitTest"
+
+[[lean_exe]]
+name = "vandv-agent-test"
+srcDir = "tests/agent"
+root = "AgentTest"

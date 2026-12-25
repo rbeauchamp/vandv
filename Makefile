@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit check-comments check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent check-comments check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -37,6 +37,9 @@ test-core-smoke:
 
 test-admit:
 	./tests/admit/run-admit-tests.sh
+
+test-agent:
+	./tests/agent/run-agent-tests.sh
 
 check-comments:
 	@set -eu; \
@@ -146,4 +149,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit check-comments check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent check-comments check-spec check-hygiene

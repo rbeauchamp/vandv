@@ -46,6 +46,7 @@ make smoke           # vandv --version, --help, capabilities --json, and <= 10 M
 make test-ffi        # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
 make test-core-smoke # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
 make test-admit      # multi-process OS flock resource admission integration tests
+make test-agent      # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
 make check-comments  # SHA-256-verified no-comments check and 0-comment inventory
 make check-spec      # run spec/check.sh TLA+/TLC suite (requires java JDK 17+) and isolated specification/ checks when present
 make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
