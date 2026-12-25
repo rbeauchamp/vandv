@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "allow": [
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Version",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Version for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Runtime",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Runtime for downstream Lean importers."
+    }
+  ]
+}
