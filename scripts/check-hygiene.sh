@@ -3,6 +3,79 @@
 # Runnable locally (make check-hygiene) and in CI (.github/workflows/ci.yml).
 set -eu
 
+verify_sha256_file() {
+  vs_sha="$1"
+  vs_path="$2"
+  [ -f "$vs_path" ] && [ ! -L "$vs_path" ] || return 1
+  if [ "$(uname -s)" = "Linux" ]; then
+    printf '%s  %s\n' "$vs_sha" "$vs_path" | sha256sum --check --strict >/dev/null 2>&1
+  else
+    printf '%s  %s\n' "$vs_sha" "$vs_path" | shasum -a 256 -c - >/dev/null 2>&1
+  fi
+}
+
+check_sqlite_pin() {
+  repo_root="$(git rev-parse --show-toplevel)"
+  cd "$repo_root"
+  pin_file="csrc/sqlite3/sqlite3.pin"
+  c_file="csrc/sqlite3/sqlite3.c"
+  h_file="csrc/sqlite3/sqlite3.h"
+  for req_sq in "$pin_file" "$c_file" "$h_file"; do
+    if [ -L "$req_sq" ]; then
+      echo "check-hygiene: refusing symlink vendored sqlite3 file: ${req_sq}" >&2
+      exit 1
+    fi
+    if [ ! -e "$req_sq" ] || [ ! -f "$req_sq" ]; then
+      echo "check-hygiene: missing or non-regular vendored sqlite3 file: ${req_sq}" >&2
+      exit 1
+    fi
+  done
+  sq_ver=""
+  sq_url=""
+  sq_arch_sha3=""
+  sq_arch_sha256=""
+  sq_c_sha256=""
+  sq_h_sha256=""
+  while IFS= read -r sq_line || [ -n "$sq_line" ]; do
+    case "$sq_line" in
+      VERSION=*)
+        [ -z "$sq_ver" ] || { echo "check-hygiene: duplicate VERSION in ${pin_file}" >&2; exit 1; }
+        sq_ver="${sq_line#VERSION=}" ;;
+      URL=*)
+        [ -z "$sq_url" ] || { echo "check-hygiene: duplicate URL in ${pin_file}" >&2; exit 1; }
+        sq_url="${sq_line#URL=}" ;;
+      ARCHIVE_SHA3_256=*)
+        [ -z "$sq_arch_sha3" ] || { echo "check-hygiene: duplicate ARCHIVE_SHA3_256 in ${pin_file}" >&2; exit 1; }
+        sq_arch_sha3="${sq_line#ARCHIVE_SHA3_256=}" ;;
+      ARCHIVE_SHA256=*)
+        [ -z "$sq_arch_sha256" ] || { echo "check-hygiene: duplicate ARCHIVE_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_arch_sha256="${sq_line#ARCHIVE_SHA256=}" ;;
+      SQLITE3_C_SHA256=*)
+        [ -z "$sq_c_sha256" ] || { echo "check-hygiene: duplicate SQLITE3_C_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_c_sha256="${sq_line#SQLITE3_C_SHA256=}" ;;
+      SQLITE3_H_SHA256=*)
+        [ -z "$sq_h_sha256" ] || { echo "check-hygiene: duplicate SQLITE3_H_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_h_sha256="${sq_line#SQLITE3_H_SHA256=}" ;;
+      *)
+        echo "check-hygiene: unexpected line in ${pin_file}: ${sq_line}" >&2
+        exit 1 ;;
+    esac
+  done < "$pin_file"
+  printf '%s\n' "$sq_ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "check-hygiene: invalid VERSION in ${pin_file}" >&2; exit 1; }
+  printf '%s\n' "$sq_url" | grep -Eq '^https://www\.sqlite\.org/[0-9]{4}/sqlite-amalgamation-[0-9]+\.zip$' || { echo "check-hygiene: invalid URL in ${pin_file}" >&2; exit 1; }
+  for sq_hash in "$sq_arch_sha3" "$sq_arch_sha256" "$sq_c_sha256" "$sq_h_sha256"; do
+    printf '%s\n' "$sq_hash" | grep -Eq '^[0-9a-f]{64}$' || { echo "check-hygiene: invalid 64-hex hash in ${pin_file}" >&2; exit 1; }
+  done
+  if ! verify_sha256_file "$sq_c_sha256" "$c_file"; then
+    echo "check-hygiene: SHA-256 verification failed for ${c_file} (expected ${sq_c_sha256})" >&2
+    exit 1
+  fi
+  if ! verify_sha256_file "$sq_h_sha256" "$h_file"; then
+    echo "check-hygiene: SHA-256 verification failed for ${h_file} (expected ${sq_h_sha256})" >&2
+    exit 1
+  fi
+}
+
 run_hygiene_checks() {
   repo_root="$(git rev-parse --show-toplevel)"
   cd "$repo_root"
@@ -141,14 +214,15 @@ run_hygiene_checks() {
     label="$1"
     case_mode="$2"
     pattern="$3"
+    shift 3
     rc=0
     out=""
     case "$case_mode" in
       insensitive)
-        out="$(git grep -I -n -i -E -- "$pattern")" || rc=$?
+        out="$(git grep -I -n -i -E -- "$pattern" "$@")" || rc=$?
         ;;
       sensitive)
-        out="$(git grep -I -n -E -- "$pattern")" || rc=$?
+        out="$(git grep -I -n -E -- "$pattern" "$@")" || rc=$?
         ;;
       *)
         echo "check-hygiene: internal error: invalid case mode: ${case_mode}" >&2
@@ -167,12 +241,18 @@ run_hygiene_checks() {
     return 0
   }
 
+  # 4b. Verify vendored SQLite amalgamation SHA-256 pin before scanning paths.
+  check_sqlite_pin
+
   # 5. Enforce zero hardcoded local home directory paths across tracked files.
+  # Upstream SHA-256-verified sqlite3.{c,h} contain example doc comments with
+  # sample Unix file paths; exclude only those two verified files here.
   p_users="Users"
   p_home="home"
   p_root="root"
   home_path_re="/(${p_users}|${p_home}|${p_root})/"
-  fail_if_tracked_matches "hardcoded local home path" sensitive "$home_path_re"
+  fail_if_tracked_matches "hardcoded local home path" sensitive "$home_path_re" \
+    -- . ':(exclude)csrc/sqlite3/sqlite3.c' ':(exclude)csrc/sqlite3/sqlite3.h'
 
   # 6. Enforce zero AI co-author trailers in commit history and tracked files.
   p_co="Co-Authored"
@@ -228,7 +308,7 @@ run_self_tests() {
 
   make_fixture_repo() {
     mfr_dir="$1"
-    mkdir -p "${mfr_dir}/scripts" "${mfr_dir}/.github/workflows"
+    mkdir -p "${mfr_dir}/scripts" "${mfr_dir}/.github/workflows" "${mfr_dir}/csrc/sqlite3"
     git init -q "$mfr_dir"
     git -C "$mfr_dir" config user.name "Test Fixture"
     git -C "$mfr_dir" config user.email "fixture@example.invalid"
@@ -250,6 +330,23 @@ on:
   workflow_dispatch:
 EOF
     printf '{"ok":true}\n' > "${mfr_dir}/sample.json"
+    printf 'int sqlite3_stub(void) { return 0; }\n' > "${mfr_dir}/csrc/sqlite3/sqlite3.c"
+    printf 'int sqlite3_stub(void);\n' > "${mfr_dir}/csrc/sqlite3/sqlite3.h"
+    if [ "$(uname -s)" = "Linux" ]; then
+      mfr_c_sha="$(sha256sum "${mfr_dir}/csrc/sqlite3/sqlite3.c" | cut -d' ' -f1)"
+      mfr_h_sha="$(sha256sum "${mfr_dir}/csrc/sqlite3/sqlite3.h" | cut -d' ' -f1)"
+    else
+      mfr_c_sha="$(shasum -a 256 "${mfr_dir}/csrc/sqlite3/sqlite3.c" | cut -d' ' -f1)"
+      mfr_h_sha="$(shasum -a 256 "${mfr_dir}/csrc/sqlite3/sqlite3.h" | cut -d' ' -f1)"
+    fi
+    cat <<EOF > "${mfr_dir}/csrc/sqlite3/sqlite3.pin"
+VERSION=3.55.0
+URL=https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+ARCHIVE_SHA3_256=0000000000000000000000000000000000000000000000000000000000000000
+ARCHIVE_SHA256=0000000000000000000000000000000000000000000000000000000000000000
+SQLITE3_C_SHA256=${mfr_c_sha}
+SQLITE3_H_SHA256=${mfr_h_sha}
+EOF
     git -C "$mfr_dir" add -A
     git -C "$mfr_dir" commit -q -m "chore: baseline fixture"
   }
@@ -411,6 +508,38 @@ EOF
   expect_fail_in_repo "credential-token" "$st_case" "forbidden credential token pattern" \
     "$self_script"
 
+  st_case="${st_root}/case-sqlite-tamper-c"
+  make_fixture_repo "$st_case"
+  printf '/* tampered */\n' >> "${st_case}/csrc/sqlite3/sqlite3.c"
+  expect_fail_in_repo "sqlite-tamper-c" "$st_case" "SHA-256 verification failed for csrc/sqlite3/sqlite3.c" \
+    "$self_script" --check-sqlite-pin
+
+  st_case="${st_root}/case-sqlite-tamper-h"
+  make_fixture_repo "$st_case"
+  printf '/* tampered */\n' >> "${st_case}/csrc/sqlite3/sqlite3.h"
+  expect_fail_in_repo "sqlite-tamper-h" "$st_case" "SHA-256 verification failed for csrc/sqlite3/sqlite3.h" \
+    "$self_script"
+
+  st_case="${st_root}/case-sqlite-symlink"
+  make_fixture_repo "$st_case"
+  rm -f "${st_case}/csrc/sqlite3/sqlite3.c"
+  ln -s /nonexistent-sqlite "${st_case}/csrc/sqlite3/sqlite3.c"
+  expect_fail_in_repo "sqlite-symlink" "$st_case" "refusing symlink vendored sqlite3 file" \
+    "$self_script" --check-sqlite-pin
+
+  st_case="${st_root}/case-sqlite-missing-pin"
+  make_fixture_repo "$st_case"
+  rm -f "${st_case}/csrc/sqlite3/sqlite3.pin"
+  expect_fail_in_repo "sqlite-missing-pin" "$st_case" "missing or non-regular vendored sqlite3 file" \
+    "$self_script" --check-sqlite-pin
+
+  st_case="${st_root}/case-sqlite-extra-home-path"
+  make_fixture_repo "$st_case"
+  printf 'path=/%s/alice/leak\n' "$st_p_users" > "${st_case}/csrc/sqlite3/extra.txt"
+  git -C "$st_case" add csrc/sqlite3/extra.txt
+  expect_fail_in_repo "sqlite-extra-home-path" "$st_case" "forbidden hardcoded local home path" \
+    "$self_script"
+
   echo "check-hygiene --self-test: OK"
 }
 
@@ -423,14 +552,18 @@ case "$#" in
       --self-test)
         run_self_tests "$0"
         ;;
+      --check-sqlite-pin)
+        check_sqlite_pin
+        echo "check-sqlite-pin: OK"
+        ;;
       *)
-        echo "usage: $0 [--self-test]" >&2
+        echo "usage: $0 [--self-test|--check-sqlite-pin]" >&2
         exit 2
         ;;
     esac
     ;;
   *)
-    echo "usage: $0 [--self-test]" >&2
+    echo "usage: $0 [--self-test|--check-sqlite-pin]" >&2
     exit 2
     ;;
 esac
