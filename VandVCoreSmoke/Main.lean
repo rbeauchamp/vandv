@@ -1858,6 +1858,54 @@ def checkRegR4AbortHeadMismatchGuard : Except String Unit := do
   let (sAwaitCI, log5, _) ← stepRecorded "r4ab-prpub" sPrW log4 122
     (.effectCompleted kPr (.pullRequestPublished prRef "main" headB true true))
   let aliceH ← expectOk "r4ab-aliceH" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1])
+  let (_, cmdsCleanPipeAbort) ← stepAppended "r4ab-clean-pipe-abort" sRev 108
+    (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort clean pipelineOwned at submittedHead"))
+  assertTrue "r4ab-clean-pipe-at-subhead-emits-cleanup" (cmdsCleanPipeAbort == [.cleanupWorktree entry1.runId "wt-1"])
+  let (sSwHeadPark, logSwP1, _) ← stepRecorded "r4ab-sw-head-mismatch" sRev log1 108
+    (.resumeInterruptedStep entry1.runId headC .clean)
+  let (sSwAb, logSwP2, cmdsSwAb) ← stepRecorded "r4ab-sw-head-abort" sSwHeadPark logSwP1 109
+    (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort interrupted sweeping unexpected commit"))
+  assertTrue "r4ab-sw-unexpected-commit-no-cleanup" cmdsSwAb.isEmpty
+  let brSwAb ← getBr "r4ab-br-swab" sSwAb entry1.runId
+  assertTrue "r4ab-sw-aborted-preserves-custody" <|
+    brSwAb.phase == .aborted "abort interrupted sweeping unexpected commit" headC &&
+    brSwAb.custody == some (.pipelineOwned "wt-1" headB headC .clean)
+  let _ ← expectOk "r4ab-sw-snap" (validatePersistedSnapshot entry1.ownership (takeSnapshot sSwAb))
+  let repSwAb ← expectOk "r4ab-sw-replay" (replayFull entry1.ownership logSwP2)
+  assertTrue "r4ab-sw-replay-eq" (repSwAb == sSwAb)
+  let checker1 ← expectOk "r4ab-ch1" (ActorId.parse "checker-1")
+  let fixer1 ← expectOk "r4ab-fx1" (ActorId.parse "fixer-1")
+  let fRep ← expectOk "r4ab-frep" <|
+    decodeGateFinding entry1.repo (mkConfirmedFindingRaw "f-r4ab-rep" "run-r4ab-1" ["chg-r4ab-1"]
+      (some "unvalidated-boundary-input") "src/r4ab.lean" "r4ab-1" false)
+  let repDef ← expectOk "r4ab-repdef" (ReviewStepReport.construct pol headB ["src/r4ab.lean"] ["src/r4ab.lean"] [fRep])
+  let (sRcaAb, logR1, _) ← stepRecorded "r4ab-rca" sRev log1 108 (.reviewStepReported entry1.runId repDef)
+  let defAb ← match (← getBr "r4ab-br-rca" sRcaAb entry1.runId).defects.head? with | some d => pure d | none => throw "[r4ab] missing defAb"
+  let cpAb ← expectOk "r4ab-cp" (AuthorityProof.mintIndependentChecker entry1.repo checker1 .independentChecker .unattendedAutomation [author1])
+  let pDefAb : ClosureProposal :=
+    { defectId := defAb.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .proposeDeferredWithinBounds (NonEmptyList.singleton .proportionality)
+      certifier := .independentChecker cpAb
+      fixerActor := some fixer1 }
+  let (sRepWAb, logR2, _) ← stepRecorded "r4ab-sub" sRcaAb logR1 109 (.submitClosureProposals entry1.runId (NonEmptyList.singleton pDefAb))
+  let kRepAb ← getPendingKey "r4ab-krep" sRepWAb entry1.runId
+  let (sRebWAb, logR3, _) ← stepRecorded "r4ab-fixland" sRepWAb logR2 110
+    (.effectCompleted kRepAb (.repairCommitLanded headC .clean fixer1 ["src/r4ab.lean"]))
+  let kRebAb ← getPendingKey "r4ab-kreb" sRebWAb entry1.runId
+  let (sRepSwAb, logR4, _) ← stepRecorded "r4ab-reb-rep" sRebWAb logR3 111
+    (.effectCompleted kRebAb (.rebaseCompleted headC .clean true true []))
+  let aliceHFix ← expectOk "r4ab-aliceHFix" (AuthorityProof.mintOwner entry1.ownership alice .humanOwner .explicitInteractive [author1, fixer1])
+  let (sUnarchAb, logR5, cmdsUnarchAb) ← stepRecorded "r4ab-abort-unarch-repair" sRepSwAb logR4 112
+    (.ownerDecided (some entry1.runId) (.abortRun aliceHFix "abort unarchived gate repair commit"))
+  assertTrue "r4ab-unarch-repair-no-cleanup" cmdsUnarchAb.isEmpty
+  let brUnarchAb ← getBr "r4ab-br-unarch" sUnarchAb entry1.runId
+  assertTrue "r4ab-unarch-repair-preserves-custody" <|
+    brUnarchAb.phase == .aborted "abort unarchived gate repair commit" headC &&
+    brUnarchAb.custody == some (.pipelineOwned "wt-1" headB headC .clean)
+  let _ ← expectOk "r4ab-unarch-snap" (validatePersistedSnapshot entry1.ownership (takeSnapshot sUnarchAb))
+  let repUnarch ← expectOk "r4ab-unarch-replay" (replayFull entry1.ownership logR5)
+  assertTrue "r4ab-unarch-replay-eq" (repUnarch == sUnarchAb)
   let (_, cmdsNormalAbort) ← stepAppended "r4ab-normal-abort" sAwaitCI 125
     (.ownerDecided (some entry1.runId) (.abortRun aliceH "abort clean head-matched run"))
   assertTrue "r4ab-normal-abort-emits-cleanup" (cmdsNormalAbort == [.cleanupWorktree entry1.runId "wt-1"])

@@ -466,24 +466,32 @@ def handleAbortRun
     | .ok () =>
       let heldHead := currentHeadOfRun br
       let br1 := { br with stagedClosures := [] }
+      let abortWithoutCleanup : Except DomainRejection StepJournalDisposition :=
+        .ok (finalizeTransition s s.ledger
+          { br1 with phase := .aborted reason heldHead, stepStartedAtMs := nowMs } nowMs [])
+      let abortWithCleanup (wtId : String) : Except DomainRejection StepJournalDisposition :=
+        match validateWorktreeId wtId with
+        | .error err => .error err
+        | .ok cleanWtId =>
+          let pend := mkPendingEffectAtSeq s.ledger.repo br1.runId nextSeq .cleanupWorktree
+            (.cleanupWorktree br1.runId cleanWtId)
+          .ok (finalizeTransition s s.ledger
+            { br1 with
+              phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead))
+              reconcileAttempts := 0
+              stepStartedAtMs := nowMs } nowMs [pend.command])
       match br1.custody with
-      | some (.pipelineOwned wtId _ curHead .clean)
+      | some (.pipelineOwned wtId subHead curHead .clean) =>
+        if curHead == heldHead && curHead == subHead && curHead == br1.submittedHead then
+          abortWithCleanup wtId
+        else
+          abortWithoutCleanup
       | some (.pushInProgress wtId curHead _ _)
       | some (.strandedRecoverable wtId curHead _ _) =>
-        if curHead != heldHead then
-          .ok (finalizeTransition s s.ledger
-            { br1 with phase := .aborted reason heldHead, stepStartedAtMs := nowMs } nowMs [])
+        if curHead == heldHead then
+          abortWithCleanup wtId
         else
-          match validateWorktreeId wtId with
-          | .error err => .error err
-          | .ok cleanWtId =>
-            let pend := mkPendingEffectAtSeq s.ledger.repo br1.runId nextSeq .cleanupWorktree
-              (.cleanupWorktree br1.runId cleanWtId)
-            .ok (finalizeTransition s s.ledger
-              { br1 with
-                phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead))
-                reconcileAttempts := 0
-                stepStartedAtMs := nowMs } nowMs [pend.command])
+          abortWithoutCleanup
       | some (.pipelineOwned _ _ _ .dirtyUncommitted)
       | some (.pipelineOwned _ _ _ .untrackedFiles)
       | some (.pipelineOwned _ _ _ .inProgressGitOp)
@@ -493,8 +501,7 @@ def handleAbortRun
       | some (.userOwned _)
       | some (.custodyReturned _ _)
       | none =>
-        .ok (finalizeTransition s s.ledger
-          { br1 with phase := .aborted reason heldHead, stepStartedAtMs := nowMs } nowMs [])
+        abortWithoutCleanup
 
 def handleOwnerDecided
     (s : KernelState)
