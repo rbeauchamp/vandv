@@ -137,6 +137,9 @@ case "$cmd1" in
           exit 2
         fi
         body_text="$(cat "$body_file")"
+        if [ -f "${state_dir}/pr_create_crlf_body" ]; then
+          body_text="$(jq -Rs 'gsub("\r\n"; "\n") | gsub("\n"; "\r\n")' "$body_file" | jq -r '.')"
+        fi
         if [ -f "${state_dir}/pr_create_fail_${n}" ]; then
           cat "${state_dir}/pr_create_fail_${n}" >&2
           exit 1

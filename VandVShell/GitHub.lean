@@ -25,6 +25,7 @@ structure GitHubConfig where
 
 @[expose] def githubMaxPRBodyCodePoints : Nat := 65536
 @[expose] def maxGraphQLCheckPages : Nat := 20
+@[expose] def maxGhOutputBytes : UInt64 := 16777216
 
 def knownReviewBotAppSlugs : List String :=
   ["greptile-apps"]
@@ -661,20 +662,38 @@ def decodeGitHubPrEntry (cfg : GitHubConfig) (v : VandVCore.JsonValue) :
               match jsonReqStrHost entries "headRefName" "gh_pr_list.headRefName" with
               | .error err => .error err
               | .ok headRef =>
-                let ownerMatchesRes : Except HostError Bool :=
+                let expectedOwnerRes : Except HostError String :=
                   match cfg.forkOwner with
-                  | none => .ok true
-                  | some wantOwner =>
+                  | some rawForkOwner =>
+                    let fo := VandVCore.trimStr rawForkOwner
+                    if !fo.isEmpty then .ok fo
+                    else
+                      match splitOwnerRepo cfg.repoSlug with
+                      | .ok (repoOwner, _) => .ok repoOwner
+                      | .error err => .error err
+                  | none =>
+                    match splitOwnerRepo cfg.repoSlug with
+                    | .ok (repoOwner, _) => .ok repoOwner
+                    | .error err => .error err
+                let ownerMatchesRes : Except HostError Bool :=
+                  match expectedOwnerRes with
+                  | .error err => .error err
+                  | .ok wantOwner =>
                     match VandVCore.jsonFindEntry entries "headRepositoryOwner" with
                     | some (.obj ownerEntries) =>
                       match jsonReqStrHost ownerEntries "login" "gh_pr_list.headRepositoryOwner.login" with
                       | .error err => .error err
                       | .ok login =>
-                        .ok (VandVCore.asciiLower (VandVCore.trimStr login) ==
-                          VandVCore.asciiLower (VandVCore.trimStr wantOwner))
+                        let trimmedLogin := VandVCore.trimStr login
+                        if trimmedLogin.isEmpty then
+                          .error (.decodeError (.schemaViolation "gh_pr_list.headRepositoryOwner.login"
+                            "empty headRepositoryOwner.login in PR list entry"))
+                        else
+                          .ok (VandVCore.asciiLower trimmedLogin ==
+                            VandVCore.asciiLower (VandVCore.trimStr wantOwner))
                     | _ =>
                       .error (.decodeError (.schemaViolation "gh_pr_list.headRepositoryOwner"
-                        "missing headRepositoryOwner.login for fork PR lookup"))
+                        "missing headRepositoryOwner.login for PR ownership verification"))
                 match ownerMatchesRes with
                 | .error err => .error err
                 | .ok false => .ok none
@@ -1049,8 +1068,10 @@ def isExecutableFile (path : String) : IO Bool := do
   if path.isEmpty || path.toList.contains (Char.ofNat 0) then
     return false
   try
-    let md ← (System.FilePath.mk path).metadata
-    return md.type == .file
+    let resolved ← IO.FS.realPath (System.FilePath.mk path)
+    match ← VandVShell.Posix.lstatPath resolved.toString with
+    | .ok st => return st.kind == .file && (st.mode &&& 0o111) != 0
+    | .error _ => return false
   catch _ =>
     return false
 
@@ -1077,7 +1098,13 @@ def resolveGhExecutable (configured : Option String) : IO (Except HostError Stri
       if ← isExecutableFile p then
         return .ok p
       else
-        return .error (.unavailable s!"configured gh executable not found: {p}")
+        return .error (.unavailable s!"configured gh executable not found or not executable: {p}")
+    else if p.toList.contains '/' then
+      let absPath := ((← IO.currentDir) / (System.FilePath.mk p)).normalize.toString
+      if ← isExecutableFile absPath then
+        return .ok absPath
+      else
+        return .error (.unavailable s!"configured relative gh executable not found or not executable: {p}")
     else
       let pathEnv := (← IO.getEnv "PATH").getD ""
       match ← searchPathForExe p pathEnv with
@@ -1143,6 +1170,21 @@ def writePrivateFile0600 (path content : String) : IO (Except HostError Unit) :=
         removeFileQuiet path
         return .error (.unavailable s!"failed to write private gh temp file: {e}")
 
+def readBoundedOutputFile (label path : String) : IO (Except HostError String) := do
+  match ← VandVShell.Posix.lstatPath path with
+  | .error err => return .error (.processError err)
+  | .ok st =>
+    if st.kind != .file then
+      return .error (.unavailable s!"gh {label} capture path is not a regular file")
+    else if st.size > maxGhOutputBytes then
+      return .error (.permanent none s!"gh {label} exceeded {maxGhOutputBytes} byte cap ({st.size} bytes)")
+    else
+      try
+        let data ← IO.FS.readFile (System.FilePath.mk path)
+        return .ok data
+      catch e =>
+        return .error (.unavailable s!"failed to read gh {label}: {e}")
+
 def runGhOnce
     (cfg : GitHubConfig)
     (ghExe : String)
@@ -1188,12 +1230,12 @@ def runGhOnce
     match runRes with
     | .error err => return .error (.processError err)
     | .ok procRes =>
-      let stdout ←
-        try IO.FS.readFile (System.FilePath.mk outPath)
-        catch _ => pure ""
-      let stderr ←
-        try IO.FS.readFile (System.FilePath.mk errPath)
-        catch _ => pure ""
+      let stdout ← match ← readBoundedOutputFile "stdout" outPath with
+        | .ok s => pure s
+        | .error err => return .error err
+      let stderr ← match ← readBoundedOutputFile "stderr" errPath with
+        | .ok s => pure s
+        | .error err => return .error err
       if procRes.timedOut || procRes.exitCode != 0 then
         return .error (classifyGhFailure procRes stderr)
       else
@@ -1336,9 +1378,10 @@ def createPullRequestLoop
               return .error (.transient
                 s!"{err.describe} (pre-replay PR verification failed: {readErr.describe})")
             | .ok live =>
-              if live.body != content.body then
+              if normalizeNewlines live.body != normalizeNewlines content.body ||
+                 VandVCore.trimStr live.title != VandVCore.trimStr content.title then
                 return .error (.permanent none
-                  s!"pre-replay lookup found open PR {found.prRef.value} with non-matching body; refusing to adopt")
+                  s!"pre-replay lookup found open PR {found.prRef.value} with non-matching title or body; refusing to adopt")
               else
                 return .ok found
 termination_by retriesLeft

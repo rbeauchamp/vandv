@@ -520,7 +520,7 @@ def parseStandaloneClosingLine (repoSlug rawLine : String) : Option String :=
       match stripSuffixOpt afterKw "." with
       | some s => s
       | none => afterKw
-    if candidate.isEmpty || candidate.toList.contains ',' ||
+    if candidate.isEmpty || !candidate.toList.contains '#' || candidate.toList.contains ',' ||
        candidate.toList.any VandVCore.isUnicodeWhitespace then
       none
     else

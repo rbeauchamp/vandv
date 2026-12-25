@@ -226,6 +226,80 @@ def testScenario1BranchLookupAndEnv (base fakeGh : String) : IO Unit := do
   | .decodeError (.schemaViolation "forge_pr_lookup" _) => pure ()
   | other => failTest s!"s1 expected forge_pr_lookup schemaViolation, got {reprStr other}"
 
+  let stateForeignFork ← mkStateDir base "s1-foreign-fork-ignored"
+  let foreignForkOnlyJson := VandVCore.renderJson (.arr [
+    .obj [
+      ("number", VandVCore.JsonValue.ofNat 65),
+      ("url", .str "https://github.com/example-org/example-repo/pull/65"),
+      ("baseRefName", .str "main"),
+      ("headRefName", .str "feat/alpha"),
+      ("headRepositoryOwner", .obj [("login", .str "external-attacker")])
+    ]
+  ])
+  writeText (stateForeignFork ++ "/pr_list.json") foreignForkOnlyJson
+  let sameRepoHost := mkHost (mkCfg fakeGh stateForeignFork) noSleep
+  let foreignOnlyFound? ← expectOk "s1 same-repo lookup ignores external fork PR"
+    (← sameRepoHost.findPullRequestByBranch branch)
+  requireTrue "s1 external fork PR ignored when forkOwner=none" foreignOnlyFound?.isNone
+
+  let mixedForkJson := VandVCore.renderJson (.arr [
+    .obj [
+      ("number", VandVCore.JsonValue.ofNat 65),
+      ("url", .str "https://github.com/example-org/example-repo/pull/65"),
+      ("baseRefName", .str "main"),
+      ("headRefName", .str "feat/alpha"),
+      ("headRepositoryOwner", .obj [("login", .str "external-attacker")])
+    ],
+    .obj [
+      ("number", VandVCore.JsonValue.ofNat 66),
+      ("url", .str "https://github.com/example-org/example-repo/pull/66"),
+      ("baseRefName", .str "release/v4"),
+      ("headRefName", .str "feat/alpha"),
+      ("headRepositoryOwner", .obj [("login", .str "example-org")])
+    ]
+  ])
+  writeText (stateForeignFork ++ "/pr_list.json") mixedForkJson
+  let ownFound? ← expectOk "s1 same-repo lookup picks own PR over external fork PR"
+    (← sameRepoHost.findPullRequestByBranch branch)
+  match ownFound? with
+  | some p =>
+    requireTrue "s1 selected own PR #66"
+      (p.prRef.value == "https://github.com/example-org/example-repo/pull/66" && p.liveBaseBranch == "release/v4")
+  | none => failTest "s1 expected own PR #66"
+
+  let missingOwnerJson := VandVCore.renderJson (.arr [
+    .obj [
+      ("number", VandVCore.JsonValue.ofNat 67),
+      ("url", .str "https://github.com/example-org/example-repo/pull/67"),
+      ("baseRefName", .str "main"),
+      ("headRefName", .str "feat/alpha")
+    ]
+  ])
+  writeText (stateForeignFork ++ "/pr_list.json") missingOwnerJson
+  let missingOwnerErr ← expectErr "s1 missing headRepositoryOwner fails closed"
+    (← sameRepoHost.findPullRequestByBranch branch)
+  match missingOwnerErr with
+  | .decodeError (.schemaViolation "gh_pr_list.headRepositoryOwner" _) => pure ()
+  | other => failTest s!"s1 expected headRepositoryOwner schemaViolation, got {reprStr other}"
+
+  let shadowDir1 ← mkStateDir base "s1-path-nonexec"
+  let shadowDir2 ← mkStateDir base "s1-path-exec"
+  let nonExecGh := shadowDir1 ++ "/gh"
+  let fdNonExec ← expectOk "s1 create non-exec gh" (← VandVShell.Posix.openFile0600 nonExecGh true false)
+  let _ ← expectOk "s1 close non-exec gh" (← VandVShell.Posix.closeFd fdNonExec)
+  writeText nonExecGh "#!/bin/sh\nexit 0\n"
+  let linkOut ← IO.Process.output { cmd := "ln", args := #["-s", fakeGh, shadowDir2 ++ "/gh"] }
+  requireTrue "s1 symlink real fake-gh" (linkOut.exitCode == 0)
+  let searched? ← searchPathForExe "gh" (shadowDir1 ++ ":" ++ shadowDir2)
+  requireTrue "s1 non-exec gh skipped in favor of exec symlink on PATH"
+    (searched? == some (shadowDir2 ++ "/gh"))
+  let nonExecRes ← resolveGhExecutable (some nonExecGh)
+  let _ ← expectErr "s1 configured non-exec gh refused" nonExecRes
+  let relResolved ← expectOk "s1 relative path with slash resolves against currentDir"
+    (← resolveGhExecutable (some "./tests/forge/fake-gh.sh"))
+  requireTrue "s1 relative resolved path ends with fake-gh.sh"
+    (relResolved.startsWith "/" && relResolved.endsWith "/tests/forge/fake-gh.sh")
+
 def writePrFixture (stateDir : String) (num : Nat) (headBranch baseBranch headOid title body : String) : IO Unit := do
   let prJson := VandVCore.renderJson (.obj [
     ("number", VandVCore.JsonValue.ofNat num),
@@ -392,6 +466,21 @@ def testScenario3Reconciliation (base fakeGh : String) : IO Unit := do
     requireTrue "s3e both #17 and #23 reported missing"
       (rep.missingClosingRefs == ["#17", "#23"])
   | other => failTest s!"s3e expected reconciliationMismatch, got {reprStr other}"
+
+  let noHashBody :=
+    "Summary.\n\n" ++
+    appendixStartMarker ++ "\n" ++
+    renderAttestationMarker shaB digest1 ++ "\n" ++
+    appendixEndMarker ++ "\n\n## Issues\n\nCloses 17.\n\nCloses #23."
+  writePrFixture stateDir 42 "feat/alpha" "release/v2" shaB.value "feat: alpha" noHashBody
+  let noHashErr ← expectErr "s3f Closes 17. without # rejected by reconciliation"
+    (← reconcilePullRequest host exp)
+  match noHashErr with
+  | .reconciliationMismatch rep =>
+    requireTrue "s3f closingRefsVerified false" (!rep.closingRefsVerified)
+    requireTrue "s3f #17 reported missing while #23 present"
+      (rep.missingClosingRefs == ["#17"])
+  | other => failTest s!"s3f expected reconciliationMismatch, got {reprStr other}"
 
 def mkGraphQLRollupJson (nodes : List VandVCore.JsonValue) (hasNext : Bool := false)
     (endCursor : String := "") : String :=
@@ -590,10 +679,11 @@ def testScenario5RetriesAndIdempotency (base fakeGh : String) : IO Unit := do
   let content : PRContent := { title := "feat: idempotent pr create", body := "Clean PR description.\n\nCloses #17." }
 
   let state502Adopt ← mkStateDir base "s5a-502-adopt"
+  writeText (state502Adopt ++ "/pr_create_crlf_body") "1"
   writeText (state502Adopt ++ "/pr_create_post_write_fail_1")
     "HTTP 502 Bad Gateway while creating pull request referencing #404"
   let host502Adopt := mkHost (mkCfg fakeGh state502Adopt) noSleep
-  let prAdopted ← expectOk "s5a transient 502 after create adopts without duplicate"
+  let prAdopted ← expectOk "s5a transient 502 after create adopts CRLF body without duplicate"
     (← host502Adopt.createPullRequest branch "main" content)
   requireTrue "s5a adopted PR #77"
     (prAdopted.prRef.value == "https://github.com/example-org/example-repo/pull/77")
@@ -663,6 +753,28 @@ def testScenario5RetriesAndIdempotency (base fakeGh : String) : IO Unit := do
   | .permanent none _ => pure ()
   | other => failTest s!"s5e expected permanent refusal on foreign PR, got {reprStr other}"
   requireTrue "s5e did not replay pr_create" ((← readCounter stateForeign "pr_create") == 1)
+
+  let stateForeignTitle ← mkStateDir base "s5f-foreign-title"
+  writeText (stateForeignTitle ++ "/pr_create_fail_1") "HTTP 502 Bad Gateway"
+  writePrFixture stateForeignTitle 89 "feat/retry-test" "main"
+    "1111111111111111111111111111111111111111" "different title" content.body
+  let foreignTitleList := VandVCore.renderJson (.arr [
+    .obj [
+      ("number", VandVCore.JsonValue.ofNat 89),
+      ("url", .str "https://github.com/example-org/example-repo/pull/89"),
+      ("baseRefName", .str "main"),
+      ("headRefName", .str "feat/retry-test"),
+      ("headRepositoryOwner", .obj [("login", .str "example-org")])
+    ]
+  ])
+  writeText (stateForeignTitle ++ "/pr_list.json") foreignTitleList
+  let hostForeignTitle := mkHost (mkCfg fakeGh stateForeignTitle) noSleep
+  let foreignTitleErr ← expectErr "s5f refuses to adopt PR with mismatched title even if body matches"
+    (← hostForeignTitle.createPullRequest branch "main" content)
+  match foreignTitleErr with
+  | .permanent none _ => pure ()
+  | other => failTest s!"s5f expected permanent refusal on mismatched title, got {reprStr other}"
+  requireTrue "s5f did not replay pr_create" ((← readCounter stateForeignTitle "pr_create") == 1)
 
 def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
   let runId ← expectOk "s6 runId" (VandVCore.RunId.parse "run-internal-998877")
