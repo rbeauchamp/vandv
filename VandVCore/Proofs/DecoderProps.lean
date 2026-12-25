@@ -635,6 +635,52 @@ private theorem eraseDups_pair_length_eq {α : Type} [BEq α] [LawfulBEq α] {a 
   unfold List.eraseDups List.eraseDupsBy
   simp [List.eraseDupsBy.loop, hNe]
 
+private theorem occurrenceKey_singleton_ne_of_ne {a b : ChangeId} (h : a ≠ b) :
+    OccurrenceKey.singleton a ≠ OccurrenceKey.singleton b := by
+  intro hEq
+  have hCh := congrArg OccurrenceKey.changes hEq
+  rw [OccurrenceKey.singleton_changes, OccurrenceKey.singleton_changes] at hCh
+  exact h (congrArg NonEmptyList.head hCh)
+
+private theorem find?_some_of_any {α : Type} {p : α → Bool} :
+    ∀ {xs : List α}, xs.any p = true → ∃ x, xs.find? p = some x
+  | [], h => by simp at h
+  | x :: xs, h => by
+    cases hpx : p x with
+    | true => exact ⟨x, by simp [List.find?, hpx]⟩
+    | false =>
+      simp only [List.any_cons, hpx, Bool.false_or] at h
+      obtain ⟨y, hy⟩ := find?_some_of_any h
+      exact ⟨y, by simp [List.find?, hpx, hy]⟩
+
+private theorem allExcept_error_of_mem {α ε : Type} {f : α → Except ε Unit} {x : α} {e : ε}
+    (hx : f x = .error e) : ∀ {xs : List α}, x ∈ xs → ∃ err, allExcept f xs = .error err
+  | [], h => by cases h
+  | y :: rest, h => by
+    simp only [allExcept]
+    cases h with
+    | head => rw [hx]; exact ⟨e, rfl⟩
+    | tail _ hTail =>
+      cases hfy : f y with
+      | error err => exact ⟨err, rfl⟩
+      | ok _ => exact allExcept_error_of_mem hx hTail
+
+private theorem allExcept_ne_ok_of_mem {α ε : Type} {f : α → Except ε Unit} {xs : List α}
+    (hOk : allExcept f xs = .ok ()) {x : α} (hMem : x ∈ xs) {e : ε} (hx : f x = .error e) : False := by
+  obtain ⟨_, hErr⟩ := allExcept_error_of_mem hx hMem
+  rw [hErr] at hOk
+  cases hOk
+
+private theorem nonEmptyList_contains_of_mem {α : Type} [BEq α] [LawfulBEq α]
+    {xs : NonEmptyList α} {a : α} (h : a ∈ xs.toList) : xs.contains a = true := by
+  cases xs with
+  | mk hd tl =>
+    simp only [NonEmptyList.toList, List.mem_cons] at h
+    unfold NonEmptyList.contains
+    rcases h with rfl | hTl
+    · simp
+    · simp [hTl]
+
 theorem validatePersistedSnapshot_rejects_cross_branch_coordinator_conflict
     (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
     (cs1 cs2 : ChangeSetId) (run1 run2 : RunId)
@@ -777,30 +823,32 @@ theorem validatePersistedSnapshot_rejects_cross_branch_coordinator_conflict
     eraseDups_pair_length_eq hCh1NeCh2
   have hAliceInOwners : ownership.hasOwner alice = true := by
     simp [ownership, RepoOwnership.hasOwner, NonEmptyList.contains]
+  have hOccPairNodup : ([occ1, occ2].eraseDups.length != [occ1, occ2].length) = false :=
+    eraseDups_pair_length_eq (occurrenceKey_singleton_ne_of_ne hCh1NeCh2)
   have hAliceInAcc :
-      (defectsAuthorsForSource snap snap.state.ledger src (fun d =>
-        match d.systemicClosure with
-        | some (.ownerAcceptedRisk _ acc _) => acc.actor == aliceCoord.actor
-        | _ => false)).contains alice = true := by
+      ((eliminationAuthorsForSourceInSnapshot snap snap.state.ledger src (some sm1Rec) ++
+        defectsAuthorsForSource snap snap.state.ledger src (fun d =>
+          match d.systemicClosure with
+          | some (.ownerAcceptedRisk _ acc _) => acc.actor == aliceCoord.actor
+          | _ => false)).eraseDups).contains alice = true := by
     apply List.contains_iff_mem.mpr
-    unfold defectsAuthorsForSource
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inl
+    unfold eliminationAuthorsForSourceInSnapshot
     rw [List.mem_eraseDups]
     apply List.mem_append.mpr
     apply Or.inr
     apply List.mem_flatMap.mpr
-    refine ⟨runState1, List.mem_cons_self .., ?_⟩
+    refine ⟨occ1, List.mem_cons_self .., ?_⟩
+    unfold lookupLedgerAuthors
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inl
     apply List.mem_flatMap.mpr
-    refine ⟨d1, ?_, ?_⟩
-    · rw [List.mem_filter]
-      exact ⟨List.mem_cons_self .., by simp [d1, aliceHuman, aliceCoord]⟩
-    · unfold lookupLedgerAuthors
-      rw [List.mem_eraseDups]
-      apply List.mem_append.mpr
-      apply Or.inl
-      apply List.mem_flatMap.mpr
-      refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
-      rw [List.mem_filter]
-      exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
+    refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
+    rw [List.mem_filter]
+    exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
   have hSM1Err :
       validateSnapshotSM1Record snap snap.state.ledger sm1Rec =
         .error (.persistedAuthorityInvalid "sm1.ownerAcceptedRisk.acceptedBy: coordinator author/fixer conflict") := by
@@ -823,13 +871,16 @@ theorem validatePersistedSnapshot_rejects_cross_branch_coordinator_conflict
       have hList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
       rw [hList]
       simp only [allExcept, hOcc1Seen, hOcc2Seen]
-    simp only [hRepoEq, Bool.false_eq_true, ↓reduceIte, hSeenAll]
+    have hSeenList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
+    simp only [hRepoEq, Bool.false_eq_true, ↓reduceIte, hSeenList, hOccPairNodup]
+    rw [show ([occ1, occ2] : List OccurrenceKey) = sm1Rec.seenOccurrences.toList from rfl, hSeenAll]
     change
       (match validateSnapshotAuthority ownership aliceCoord true
-          (defectsAuthorsForSource snap snap.state.ledger src (fun d =>
-            match d.systemicClosure with
-            | some (.ownerAcceptedRisk _ acc _) => acc.actor == aliceCoord.actor
-            | _ => false))
+          ((eliminationAuthorsForSourceInSnapshot snap snap.state.ledger src (some sm1Rec) ++
+            defectsAuthorsForSource snap snap.state.ledger src (fun d =>
+              match d.systemicClosure with
+              | some (.ownerAcceptedRisk _ acc _) => acc.actor == aliceCoord.actor
+              | _ => false)).eraseDups)
           false "sm1.ownerAcceptedRisk.acceptedBy" with
       | Except.error err => Except.error err
       | Except.ok () => Except.ok ()) = _
@@ -912,44 +963,10 @@ theorem validatePersistedSnapshot_rejects_unclosed_defect_in_publish_phase
   simp only [hReq, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   by_cases hStaged : br.stagedClosures.isEmpty = true
   · simp only [hStaged, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-    have hFail :
-        ∀ ds : List ChangeDefect, d ∈ ds →
-          ∃ err, allExcept
-            (fun x =>
-              if !x.isClosed then
-                .error (RehydrationError.invalidSnapshotState
-                  s!"unclosed defect {x.defectId.value} forbidden in publish/CI/terminal phase")
-              else if !ledger.sm1.any (fun r => r.source == x.source) then
-                .error (RehydrationError.invalidSnapshotState
-                  s!"missing SM1 record for {x.source.render} in publish/CI/terminal phase")
-              else
-                .ok ())
-            ds = .error err := by
-      intro ds hIn
-      induction ds with
-      | nil => cases hIn
-      | cons x rest ih =>
-        simp only [allExcept]
-        cases hIn with
-        | head =>
-          simp only [hOpen, Bool.not_false, ↓reduceIte]
-          exact ⟨_, rfl⟩
-        | tail _ hTail =>
-          cases hX : x.isClosed with
-          | false =>
-            simp only [Bool.not_false, ↓reduceIte]
-            exact ⟨_, rfl⟩
-          | true =>
-            cases hSm : ledger.sm1.any (fun r => r.source == x.source) with
-            | false =>
-              simp only [Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]
-              exact ⟨_, rfl⟩
-            | true =>
-              simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-              exact ih hTail
-    obtain ⟨err, hErr⟩ := hFail br.defects hMem
-    rw [hErr]
-    exact ⟨err, rfl⟩
+    split
+    · exact ⟨_, rfl⟩
+    · rename_i hOk
+      exact False.elim (allExcept_ne_ok_of_mem hOk hMem (by simp only [hOpen, Bool.not_false, ↓reduceIte]; rfl))
   · have hNotEmpty : (!br.stagedClosures.isEmpty) = true := by
       cases hE : br.stagedClosures.isEmpty
       · rfl
@@ -1112,13 +1129,18 @@ theorem validatePersistedSnapshot_rejects_cross_branch_watermark_conflict
       unfold validateOccurrenceInLedgerAuthors
       rw [OccurrenceKey.singleton_changes]
       simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, snap]
+    have hOccPairNodup : ([occ1, occ2].eraseDups.length != [occ1, occ2].length) = false :=
+      eraseDups_pair_length_eq (occurrenceKey_singleton_ne_of_ne hCh1NeCh2)
     have hSeenAll :
         allExcept (fun occ => validateOccurrenceInLedgerAuthors snap.state.ledger occ "sm1.seenOccurrences")
           sm1Rec.seenOccurrences.toList = .ok () := by
       have hList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
       rw [hList]
       simp only [allExcept, hOcc1Seen, hOcc2Seen]
-    simp only [hRepoEq, hSeenAll, sm1Rec, hWmSrcEq, hWmCntOk, Bool.false_eq_true, ↓reduceIte]
+    have hSeenList : sm1Rec.seenOccurrences.toList = [occ1, occ2] := rfl
+    simp only [hRepoEq, hSeenList, hOccPairNodup, Bool.false_eq_true, ↓reduceIte]
+    rw [show ([occ1, occ2] : List OccurrenceKey) = sm1Rec.seenOccurrences.toList from rfl, hSeenAll]
+    simp only [sm1Rec, hWmSrcEq, hWmCntOk, Bool.false_eq_true, ↓reduceIte]
     have hOwnEq : snap.state.ledger.ownership = ownership := rfl
     rw [hOwnEq]
     unfold validateSnapshotAuthority
@@ -1130,24 +1152,23 @@ theorem validatePersistedSnapshot_rejects_cross_branch_watermark_conflict
       exfalso
       apply hNot
       apply List.contains_iff_mem.mpr
-      unfold defectsAuthorsForSource
+      rw [List.mem_eraseDups]
+      apply List.mem_append.mpr
+      apply Or.inl
+      unfold eliminationAuthorsForSourceInSnapshot
       rw [List.mem_eraseDups]
       apply List.mem_append.mpr
       apply Or.inr
       apply List.mem_flatMap.mpr
-      refine ⟨runState1, List.mem_cons_self .., ?_⟩
+      refine ⟨occ1, List.mem_cons_self .., ?_⟩
+      unfold lookupLedgerAuthors
+      rw [List.mem_eraseDups]
+      apply List.mem_append.mpr
+      apply Or.inl
       apply List.mem_flatMap.mpr
-      refine ⟨d1, ?_, ?_⟩
-      · rw [List.mem_filter]
-        exact ⟨List.mem_cons_self .., by simp [d1, aliceHuman]⟩
-      · unfold lookupLedgerAuthors
-        rw [List.mem_eraseDups]
-        apply List.mem_append.mpr
-        apply Or.inl
-        apply List.mem_flatMap.mpr
-        refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
-        rw [List.mem_filter]
-        exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
+      refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
+      rw [List.mem_filter]
+      exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
   have hNonTermOne :
       (snap.state.branchRuns.filter fun br => !br.phase.isTerminal) = [runState2] := by
     simp [snap, runState1, runState2, SM2Phase.isTerminal]
@@ -1194,17 +1215,19 @@ theorem requiresClosedDefectsForPhase_covers_parked_publish_ci_cleanup
 
 theorem validateSnapshotPhaseConsistency_rejects_parked_cleanPass_with_defects
     (ledger : RepoLedger) (br : BranchRunState) (rs : NonEmptyList ParkingReason)
-    (head : CommitSha) (prOpt : Option PullRequestRef) (d : ChangeDefect)
+    (head : CommitSha) (prOpt : Option PullRequestRef) (d : ChangeDefect) (sm1Rec : SM1Record)
     (hPhase : br.phase = .parkedForOwner rs (.resumeCleanup (.cleanPass head prOpt)))
     (hStagedEmpty : br.stagedClosures = [])
     (hDefects : br.defects = [d])
     (hClosed : d.isClosed = true)
-    (hHasSm1 : ledger.sm1.any (fun r => r.source == d.source) = true) :
+    (hSm1 : ledger.sm1.find? (fun r => r.source == d.source) = some sm1Rec)
+    (hNotDet : sm1Rec.state ≠ .defectDetected) :
     validateSnapshotPhaseConsistency ledger br false =
       .error (.invalidSnapshotState "cleanPass phase inconsistent with active defects/override in snapshot") := by
+  have hDetFalse : (sm1Rec.state == .defectDetected) = false := beq_false_of_ne hNotDet
   unfold validateSnapshotPhaseConsistency
   simp only [hPhase, requiresClosedDefectsForPhase, hStagedEmpty, hDefects, allExcept,
-    hClosed, hHasSm1, List.isEmpty_nil, List.isEmpty_cons, Bool.not_true, Bool.not_false,
+    hClosed, hSm1, hDetFalse, List.isEmpty_nil, List.isEmpty_cons, Bool.not_true, Bool.not_false,
     Bool.false_eq_true, Bool.or_false, ↓reduceIte]
 
 theorem validateSnapshotStagedProposal_rejects_nonOwner_for_owner_actions
@@ -1286,8 +1309,9 @@ theorem validateSnapshotDefect_rejects_missing_ledger_changeAuthors
     (hMem : cid ∈ d.attributedChanges.changes.toList)
     (hMissing : ledger.changeAuthors.any (fun p => p.1 == cid) = false) :
     ∃ err, validateSnapshotDefect ledger extraChanges d = .error err := by
+  obtain ⟨sm1Rec, hFind⟩ := find?_some_of_any hSm1
   unfold validateSnapshotDefect
-  simp only [hRepo, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hSm1, Bool.not_true]
+  simp only [hRepo, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hFind]
   obtain ⟨err, hErr⟩ :=
     validateOccurrenceInLedgerAuthors_rejects_missing ledger d.attributedChanges
       "defect.attributedChanges" cid hMem hMissing
@@ -1303,29 +1327,33 @@ theorem validateSnapshotSM1Record_rejects_missing_ledger_changeAuthors
     ∃ err, validateSnapshotSM1Record snap ledger r = .error err := by
   unfold validateSnapshotSM1Record
   simp only [hRepo, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  have hOccErr :=
-    validateOccurrenceInLedgerAuthors_rejects_missing ledger occ "sm1.seenOccurrences" cid hCid hMissing
-  have hAllErr :
-      ∀ occs : List OccurrenceKey, occ ∈ occs →
-        ∃ err, allExcept (fun o => validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences") occs =
-          .error err := by
-    intro occs hIn
-    induction occs with
-    | nil => cases hIn
-    | cons o rest ih =>
-      simp only [allExcept]
-      cases hIn with
-      | head =>
-        obtain ⟨err, hErr⟩ := hOccErr
-        rw [hErr]
-        exact ⟨err, rfl⟩
-      | tail _ hTail =>
-        cases hCur : validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences" with
-        | error e => exact ⟨e, rfl⟩
-        | ok _ => exact ih hTail
-  obtain ⟨err, hErr⟩ := hAllErr r.seenOccurrences.toList hOcc
-  rw [hErr]
-  exact ⟨err, rfl⟩
+  by_cases hDup : (r.seenOccurrences.toList.eraseDups.length != r.seenOccurrences.toList.length) = true
+  · simp only [hDup, ↓reduceIte]
+    exact ⟨_, rfl⟩
+  · simp only [hDup]
+    have hOccErr :=
+      validateOccurrenceInLedgerAuthors_rejects_missing ledger occ "sm1.seenOccurrences" cid hCid hMissing
+    have hAllErr :
+        ∀ occs : List OccurrenceKey, occ ∈ occs →
+          ∃ err, allExcept (fun o => validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences") occs =
+            .error err := by
+      intro occs hIn
+      induction occs with
+      | nil => cases hIn
+      | cons o rest ih =>
+        simp only [allExcept]
+        cases hIn with
+        | head =>
+          obtain ⟨err, hErr⟩ := hOccErr
+          rw [hErr]
+          exact ⟨err, rfl⟩
+        | tail _ hTail =>
+          cases hCur : validateOccurrenceInLedgerAuthors ledger o "sm1.seenOccurrences" with
+          | error e => exact ⟨e, rfl⟩
+          | ok _ => exact ih hTail
+    obtain ⟨err, hErr⟩ := hAllErr r.seenOccurrences.toList hOcc
+    rw [hErr]
+    exact ⟨err, rfl⟩
 
 theorem validateSnapshotBranchRun_rejects_afterVerifyUpstreamCommit_seen_author
     (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
@@ -1448,9 +1476,18 @@ theorem validateSnapshotBranchRun_rejects_afterVerifyUpstreamCommit_seen_author
       hAliceOwner, Bool.not_true, hAliceInElim, Bool.true_and]
     rfl
   have hRepoNe : (repo != ledger.repo) = false := by simp [ledger]
+  have hSrcRepoNe : (src.repo != ledger.repo) = false := by simp [ledger, src]
+  have hSeqOk : ¬ (5 > snap.state.seqNo) := Nat.lt_irrefl 5
+  have hCh2One : ([ch2].eraseDups.length != [ch2].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hSm1Any : ledger.sm1.any (fun r => r.source == src) = true := by
+    simp [ledger, sm1Rec]
   unfold validateSnapshotBranchRun
   simp only [brState, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
-    allExcept, hCh2InAuthors, pend, key, IdempotencyKey.derive, hRepoNe, bne_self_eq_false, tgt, hAuthErr]
+    List.map_cons, List.map_nil, hCh2One, allExcept, hCh2InAuthors, pend, key, IdempotencyKey.derive,
+    hRepoNe, hSrcRepoNe, bne_self_eq_false, hSeqOk, List.contains_nil, validatePendingEffectCommand,
+    tgt, hSm1Any, Bool.not_true, Option.isSome_none, hAuthErr]
 
 theorem validateSnapshotBranchRun_rejects_empty_changes
     (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
@@ -1475,6 +1512,969 @@ theorem verifyOutput_rejects_inconclusive_control_chars
   unfold decodeVerifyOutput
   rw [hSha]
   rfl
+
+theorem repoConfigYaml_rejects_fastPath_fields_when_off_or_omitted
+    (ctx : RepoConfigTrustContext) (hTrusted : ctx.fromTrustedDefaultBranch = true) :
+    decodeRepoConfigYaml ctx
+      (.content "verify:\n  no_surface_fast_path:\n    mode: off\n    allow_paths: 123\n") =
+      .error (.schemaViolation "verify.no_surface_fast_path.allow_paths"
+        "allow_paths is only valid when mode is 'exhaustive-deterministic'") ∧
+    decodeRepoConfigYaml ctx
+      (.content "verify:\n  no_surface_fast_path:\n    mode: off\n    require_reason: 456\n") =
+      .error (.schemaViolation "verify.no_surface_fast_path.require_reason"
+        "require_reason is only valid when mode is 'exhaustive-deterministic'") ∧
+    decodeRepoConfigYaml ctx
+      (.content "verify:\n  no_surface_fast_path:\n    allow_paths:\n      - \"docs/**\"\n") =
+      .error (.schemaViolation "verify.no_surface_fast_path.allow_paths"
+        "allow_paths is only valid when mode is 'exhaustive-deterministic'") ∧
+    decodeYamlFastPathSection
+      [("no_surface_fast_path", .map [("mode", .str "off"), ("allow_paths", .null), ("require_reason", .null)])] =
+      .ok defaultNoSurfaceFastPath := by
+  refine ⟨?_, ?_, ?_, rfl⟩
+  · unfold decodeRepoConfigYaml
+    simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  · unfold decodeRepoConfigYaml
+    simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  · unfold decodeRepoConfigYaml
+    simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rfl
+
+theorem repoConfigYaml_rejects_duplicate_trimmed_heavy_steps
+    (ctx : RepoConfigTrustContext) (hTrusted : ctx.fromTrustedDefaultBranch = true) :
+    decodeRepoConfigYaml ctx
+      (.content "heavy_steps:\n  verify:\n    memory: 4GiB\n    limit: \"2\"\n  \" verify\":\n    memory: 4GiB\n    limit: \"2\"\n") =
+      .error (.duplicateIdentifier "heavy_steps" "duplicate heavy step name after trimming") ∧
+    decodeYamlHeavyStepsSection
+      [("heavy_steps", .map
+        [("verify", .map [("memory", .str "4GiB"), ("limit", .str "2")]),
+         (" verify ", .map [("memory", .str "2GiB"), ("limit", .str "1")])])] =
+      .error (.duplicateIdentifier "heavy_steps" "duplicate heavy step name after trimming") := by
+  refine ⟨?_, rfl⟩
+  unfold decodeRepoConfigYaml
+  simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
+theorem repoConfigYaml_rejects_open_claims_report_and_string_require_reason
+    (ctx : RepoConfigTrustContext) (hTrusted : ctx.fromTrustedDefaultBranch = true) :
+    decodeRepoConfigYaml ctx (.content "verify:\n  open_claims: report\n") =
+      .error (.schemaViolation "verify.open_claims" "unknown policy: report") ∧
+    decodeRepoConfigYaml ctx
+      (.content "verify:\n  no_surface_fast_path:\n    mode: exhaustive-deterministic\n    allow_paths:\n      - \"docs/**\"\n    require_reason: \"docs only\"\n") =
+      .error (.schemaViolation "verify.no_surface_fast_path.require_reason"
+        "expected boolean true for 'verify.no_surface_fast_path.require_reason'") ∧
+    decodeYamlFastPathSection
+      [("no_surface_fast_path", .map
+        [("mode", .str "exhaustive-deterministic"),
+         ("allow_paths", .seq [.str "docs/**"]),
+         ("require_reason", .bool true)])] =
+      .ok { enabled := true, allowPaths := ["docs/**"], requireReason := true } := by
+  refine ⟨?_, ?_, rfl⟩
+  · unfold decodeRepoConfigYaml
+    simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rfl
+  · unfold decodeRepoConfigYaml
+    simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rfl
+
+theorem verifyOutput_rejects_noSurface_unexpectedTests_and_confirmedDefect
+    (policy : TrustedPolicySnapshot) (headShaRaw : String) (sha : CommitSha)
+    (cmd? : Option String) (to? : Option Nat)
+    (hSha : CommitSha.parse headShaRaw = .ok sha)
+    (hForbid : policy.testsAsEvidence = .forbid cmd? to?) :
+    let confirmedRaw : RawGateFinding :=
+      { findingId := "F1"
+        runId := "run1"
+        category := "confirmed-defect"
+        description := "concrete defect in decoder"
+        defectClass := some "unvalidated-boundary-input"
+        scope := none
+        attributedChanges := ["ch1"]
+        rootCauses := [{ stage := "code", summary := "missing check" }]
+        contentKey := "k1"
+        repairIntroduced := false
+        ruleFixTargetRepo := none
+        flakeSource := ""
+        carriesRiskAccept := false
+        carriesClosure := false }
+    decodeVerifyOutput policy
+      { readable := true
+        headSha := headShaRaw
+        verdict := "no-surface"
+        inconclusiveReason := none
+        claims := []
+        findings := []
+        unexpectedTestsDetected := true } =
+      .error (.verifyVerdictClaimMismatch
+        "no-surface verdict refused when unexpected tests exist under tests_as_evidence: forbid") ∧
+    decodeVerifyOutput policy
+      { readable := true
+        headSha := headShaRaw
+        verdict := "go"
+        inconclusiveReason := none
+        claims :=
+          [{ status := "machine-checked"
+             live := false
+             evidenceOrReason := "kernel checked proof"
+             trackedBy := none
+             trackedByBlobExistsAtHead := false }]
+        findings := [confirmedRaw]
+        unexpectedTestsDetected := false } =
+      .error (.verifyVerdictClaimMismatch "confirmed-defect finding rejected under go verdict") ∧
+    decodeVerifyOutput policy
+      { readable := true
+        headSha := headShaRaw
+        verdict := "no-surface"
+        inconclusiveReason := none
+        claims := []
+        findings := [confirmedRaw]
+        unexpectedTestsDetected := false } =
+      .error (.verifyVerdictClaimMismatch "confirmed-defect finding rejected under no-surface verdict") := by
+  intro confirmedRaw
+  have hFindOk : ∃ cf, decodeGateFinding policy.repo confirmedRaw = .ok (.confirmedDefect cf) := by
+    obtain ⟨fid, hFid, _⟩ := FindingId.parse_ok_of_valid "F1" (by decide)
+    obtain ⟨rid, hRid, _⟩ := RunId.parse_ok_of_valid "run1" (by decide)
+    obtain ⟨cid, hCid, _⟩ := ChangeId.parse_ok_of_valid "ch1" (by decide)
+    obtain ⟨rc, hRcOk, _, _⟩ := RootCause.construct_ok_of_valid .code "missing check" (by decide)
+    have hRcEntry : decodeRootCauseEntry { stage := "code", summary := "missing check" } = .ok rc := by
+      unfold decodeRootCauseEntry
+      exact hRcOk
+    unfold decodeGateFinding
+    simp only [confirmedRaw, hFid, hRid, hCid, hRcEntry, mapExcept, DefectClass.parse,
+      DefectSource.construct, NonEmptyList.ofList?, asciiLower, trimStr, hasForbiddenControl]
+    exact ⟨_, rfl⟩
+  obtain ⟨cf, hCf⟩ := hFindOk
+  refine ⟨?_, ?_, ?_⟩
+  · unfold decodeVerifyOutput
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hForbid]
+    rfl
+  · unfold decodeVerifyOutput
+    have hClaim :
+        decodeVerifyClaim
+          { status := "machine-checked"
+            live := false
+            evidenceOrReason := "kernel checked proof"
+            trackedBy := none
+            trackedByBlobExistsAtHead := false } =
+        .ok (.machineChecked "kernel checked proof") := rfl
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hClaim, hCf]
+    rfl
+  · unfold decodeVerifyOutput
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hCf]
+    rfl
+
+theorem gateFinding_rejects_cross_variant_fields (repo : RepoId) :
+    let base : RawGateFinding :=
+      { findingId := "F1"
+        runId := "run1"
+        category := "confirmed-defect"
+        description := "valid description text"
+        defectClass := none
+        scope := none
+        attributedChanges := []
+        rootCauses := []
+        contentKey := ""
+        repairIntroduced := false
+        ruleFixTargetRepo := none
+        flakeSource := ""
+        carriesRiskAccept := false
+        carriesClosure := false }
+    decodeGateFinding repo { base with ruleFixTargetRepo := some "org/rules" } =
+      .error (.schemaViolation "finding.confirmed_defect"
+        "confirmed defect cannot carry risk acceptance, closure, rule_fix_target_repo, or flake_source") ∧
+    decodeGateFinding repo { base with flakeSource := "ci-runner" } =
+      .error (.schemaViolation "finding.confirmed_defect"
+        "confirmed defect cannot carry risk acceptance, closure, rule_fix_target_repo, or flake_source") ∧
+    decodeGateFinding repo { base with carriesRiskAccept := true } =
+      .error (.schemaViolation "finding.confirmed_defect"
+        "confirmed defect cannot carry risk acceptance, closure, rule_fix_target_repo, or flake_source") ∧
+    decodeGateFinding repo { base with carriesClosure := true } =
+      .error (.schemaViolation "finding.confirmed_defect"
+        "confirmed defect cannot carry risk acceptance, closure, rule_fix_target_repo, or flake_source") ∧
+    decodeGateFinding repo { base with category := "refuted-false-positive", attributedChanges := ["ch1"] } =
+      .error (.schemaViolation "finding.refuted_false_positive"
+        "false positive cannot carry target-code risk acceptance, defect metadata, or flake fields") ∧
+    decodeGateFinding repo { base with category := "refuted-false-positive", contentKey := "k1" } =
+      .error (.schemaViolation "finding.refuted_false_positive"
+        "false positive cannot carry target-code risk acceptance, defect metadata, or flake fields") ∧
+    decodeGateFinding repo { base with category := "non-blocking-observation", contentKey := "k1" } =
+      .error (.schemaViolation "finding.non_blocking_observation"
+        "non-blocking observation carries zero defect risk; accepted risks must be confirmed-defect") ∧
+    decodeGateFinding repo { base with category := "infrastructure-flake", attributedChanges := ["ch1"], flakeSource := "ci" } =
+      .error (.schemaViolation "finding.infrastructure_flake"
+        "infrastructure flake cannot carry defect source or closure") ∧
+    decodeGateFinding repo { base with category := "infrastructure-flake", contentKey := "k1", flakeSource := "ci" } =
+      .error (.schemaViolation "finding.infrastructure_flake"
+        "infrastructure flake cannot carry defect source or closure") := by
+  intro base
+  obtain ⟨fid, hFid, _⟩ := FindingId.parse_ok_of_valid "F1" (by decide)
+  obtain ⟨rid, hRid, _⟩ := RunId.parse_ok_of_valid "run1" (by decide)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    (unfold decodeGateFinding; simp only [base, hFid, hRid]; rfl)
+
+theorem validateSnapshotSM1Record_rejects_coordinator_on_seen_only_record
+    (repo : RepoId) (alice bob : ActorId) (ch1 : ChangeId) (rat : NonVacuousRationale) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let aliceCoord : PersistedAuthorityRecord :=
+      { repo := repo, actor := alice, principal := .authorizedOwnerCoordinator, origin := .explicitInteractive, wasOwnerAuthority := true }
+    let bobHuman : PersistedAuthorityRecord :=
+      { repo := repo, actor := bob, principal := .humanOwner, origin := .explicitInteractive, wasOwnerAuthority := true }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := []
+        changeAuthors := [(ch1, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 1
+        state := { ledger := ledger, seqNo := 1, lastTimestampMs := 100, branchRuns := [] } }
+    let recAcc : SM1Record :=
+      { source := src
+        state := .ownerAcceptedRisk aliceCoord rat
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let recReopen : SM1Record :=
+      { source := src
+        state := .reopenedByOwner bobHuman aliceCoord rat
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let recWm : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := some { source := src, acknowledgedCount := 1, acknowledgedBy := aliceCoord, rationale := rat }
+        churnThreshold := 3
+        thresholdValid := by decide }
+    validateSnapshotSM1Record snap ledger recAcc =
+      .error (.persistedAuthorityInvalid "sm1.ownerAcceptedRisk.acceptedBy: coordinator author/fixer conflict") ∧
+    validateSnapshotSM1Record snap ledger recReopen =
+      .error (.persistedAuthorityInvalid "sm1.reopenedByOwner.reopenedBy: coordinator author/fixer conflict") ∧
+    validateSnapshotSM1Record snap ledger recWm =
+      .error (.persistedAuthorityInvalid "sm1.watermark.acknowledgedBy: coordinator author/fixer conflict") := by
+  intro ownership src occ1 aliceCoord bobHuman ledger snap recAcc recReopen recWm
+  have hOcc1ContainsCh1 : occ1.contains ch1 = true := by
+    unfold OccurrenceKey.contains
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.contains, NonEmptyList.singleton]
+  have hOcc1Seen :
+      validateOccurrenceInLedgerAuthors ledger occ1 "sm1.seenOccurrences" = .ok () := by
+    unfold validateOccurrenceInLedgerAuthors
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledger]
+  have hSingleNodup : ([occ1].eraseDups.length != [occ1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hAliceOwner : ownership.hasOwner alice = true := by
+    simp [ownership, RepoOwnership.hasOwner, NonEmptyList.contains]
+  have hBobOwner : ownership.hasOwner bob = true := by
+    simp [ownership, RepoOwnership.hasOwner, NonEmptyList.contains]
+  have hAliceInSource :
+      ∀ r : SM1Record, r.seenOccurrences = NonEmptyList.singleton occ1 →
+        (eliminationAuthorsForSourceInSnapshot snap ledger r.source (some r)).contains alice = true := by
+    intro r hSeen
+    apply List.contains_iff_mem.mpr
+    unfold eliminationAuthorsForSourceInSnapshot
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inr
+    dsimp only
+    rw [hSeen]
+    apply List.mem_flatMap.mpr
+    refine ⟨occ1, List.mem_cons_self .., ?_⟩
+    unfold lookupLedgerAuthors
+    rw [List.mem_eraseDups]
+    apply List.mem_append.mpr
+    apply Or.inl
+    apply List.mem_flatMap.mpr
+    refine ⟨(ch1, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
+    rw [List.mem_filter]
+    exact ⟨List.mem_cons_self .., hOcc1ContainsCh1⟩
+  have hMemAppendErase :
+      ∀ (a : ActorId) (xs ys : List ActorId), xs.contains a = true → (xs ++ ys).eraseDups.contains a = true := by
+    intro a xs ys hIn
+    apply List.contains_iff_mem.mpr
+    rw [List.mem_eraseDups]
+    exact List.mem_append.mpr (Or.inl (List.contains_iff_mem.mp hIn))
+  have hOwnEq : ledger.ownership = ownership := rfl
+  have hSrcRepo : (src.repo != ledger.repo) = false := by simp [ledger, src]
+  refine ⟨?_, ?_, ?_⟩
+  · unfold validateSnapshotSM1Record
+    have hSeen : recAcc.seenOccurrences.toList = [occ1] := rfl
+    have hState : recAcc.state = .ownerAcceptedRisk aliceCoord rat := rfl
+    have hSrc : recAcc.source = src := rfl
+    dsimp only
+    simp only [hSrc, hSrcRepo, Bool.false_eq_true, ↓reduceIte, hSeen, hSingleNodup, allExcept,
+      hOcc1Seen, hState, hOwnEq]
+    unfold validateSnapshotAuthority
+    simp only [aliceCoord, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hAliceOwner, Bool.not_true]
+    rw [ite_eq_left (hMemAppendErase alice _ _ (hAliceInSource recAcc rfl))]
+    rfl
+  · unfold validateSnapshotSM1Record
+    have hSeen : recReopen.seenOccurrences.toList = [occ1] := rfl
+    have hState : recReopen.state = .reopenedByOwner bobHuman aliceCoord rat := rfl
+    have hSrc : recReopen.source = src := rfl
+    dsimp only
+    simp only [hSrc, hSrcRepo, Bool.false_eq_true, ↓reduceIte, hSeen, hSingleNodup, allExcept,
+      hOcc1Seen, hState, hOwnEq]
+    unfold validateSnapshotAuthority
+    simp only [bobHuman, aliceCoord, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hBobOwner, hAliceOwner, Bool.not_true, Bool.false_and]
+    rw [ite_eq_left (hMemAppendErase alice _ _ (hAliceInSource recReopen rfl))]
+    rfl
+  · unfold validateSnapshotSM1Record
+    have hSeen : recWm.seenOccurrences.toList = [occ1] := rfl
+    have hState : recWm.state = .defectDetected := rfl
+    have hSrc : recWm.source = src := rfl
+    have hWmField : recWm.watermark =
+        some { source := src, acknowledgedCount := 1, acknowledgedBy := aliceCoord, rationale := rat } := rfl
+    have hWmCnt : ¬ (1 > recWm.totalDistinctOccurrences) := by
+      simp [recWm, SM1Record.totalDistinctOccurrences, NonEmptyList.length]
+    dsimp only
+    simp only [hSrc, hSrcRepo, Bool.false_eq_true, ↓reduceIte, hSeen, hSingleNodup, allExcept,
+      hOcc1Seen, hState, hWmField, bne_self_eq_false, hWmCnt, hOwnEq]
+    unfold validateSnapshotAuthority
+    simp only [aliceCoord, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hAliceOwner, Bool.not_true]
+    split
+    · rfl
+    · rename_i hNot
+      exact absurd (hMemAppendErase alice _ _ (hAliceInSource recWm rfl)) hNot
+
+theorem validateSnapshotStagedProposal_rejects_fixer_self_cert_and_nonOwner_churnAck
+    (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
+    (brAllChanges : List ChangeRecord) (d : ChangeDefect)
+    (fx : ActorId) (rat : NonVacuousRationale)
+    (hDef : br.defects.find? (fun x => x.defectId == d.defectId) = some d) :
+    let checkerRec : PersistedAuthorityRecord :=
+      { repo := ledger.ownership.repo
+        actor := fx
+        principal := .independentChecker
+        origin := .unattendedAutomation
+        wasOwnerAuthority := false }
+    let propFixerSelf : PersistedClosureProposal :=
+      { defectId := d.defectId
+        instanceAction := .fixedBeforeLanding
+        systemicAction := .keepStanding
+        certifierRecord := checkerRec
+        fixerActor := some fx
+        churnAck := none }
+    let propChurnAck : PersistedClosureProposal :=
+      { defectId := d.defectId
+        instanceAction := .fixedBeforeLanding
+        systemicAction := .keepStanding
+        certifierRecord := checkerRec
+        fixerActor := none
+        churnAck := some rat }
+    validateSnapshotStagedProposal snap ledger br brAllChanges propFixerSelf =
+      .error (.persistedAuthorityInvalid "stagedClosures.certifierRecord: checker author/fixer conflict") ∧
+    validateSnapshotStagedProposal snap ledger br brAllChanges propChurnAck =
+      .error (.persistedAuthorityInvalid "stagedClosures.certifierRecord: explicit owner provenance required") := by
+  intro checkerRec propFixerSelf propChurnAck
+  constructor
+  · unfold validateSnapshotStagedProposal
+    rw [hDef]
+    have hContainsFx :
+        (fx :: lookupLedgerAuthors ledger d.attributedChanges brAllChanges).eraseDups.contains fx = true := by
+      apply List.contains_iff_mem.mpr
+      rw [List.mem_eraseDups]
+      exact List.mem_cons_self ..
+    unfold validateSnapshotAuthority
+    simp only [propFixerSelf, checkerRec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      Bool.false_or, Option.isSome_none, hContainsFx]
+    rfl
+  · unfold validateSnapshotStagedProposal
+    rw [hDef]
+    unfold validateSnapshotAuthority
+    simp only [propChurnAck, checkerRec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      Bool.false_or, Option.isSome_some]
+    rfl
+
+theorem validateSnapshotDefect_rejects_scopedShippedException_attrChanges_gaps
+    (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
+    (def1 : DefectId) (head1 : CommitSha) (rat : NonVacuousRationale) (rc : RootCause)
+    (hCh1NeCh2 : ch1 ≠ ch2) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let occ12 := OccurrenceKey.normalize ⟨ch1, [ch2]⟩
+    let aliceCoord : PersistedAuthorityRecord :=
+      { repo := repo, actor := alice, principal := .authorizedOwnerCoordinator, origin := .explicitInteractive, wasOwnerAuthority := true }
+    let sm1Rec : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let d : ChangeDefect :=
+      { defectId := def1
+        source := src
+        attributedChanges := occ1
+        rootCauses := NonEmptyList.singleton rc
+        contentKey := "k1"
+        description := "defect on ch1"
+        repairIntroduced := false
+        detectedAtHead := head1
+        instanceClosure := some (.scopedShippedException repo aliceCoord rat occ12)
+        systemicClosure := none }
+    let ledgerMissing : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := [sm1Rec]
+        changeAuthors := [(ch1, NonEmptyList.singleton bob)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let ledgerConflict : RepoLedger :=
+      { ledgerMissing with
+        changeAuthors := [(ch1, NonEmptyList.singleton bob), (ch2, NonEmptyList.singleton alice)] }
+    (∃ err, validateSnapshotDefect ledgerMissing [] d = .error err) ∧
+    validateSnapshotDefect ledgerConflict [] d =
+      .error (.persistedAuthorityInvalid "scopedShippedException.approvedBy: coordinator author/fixer conflict") := by
+  intro ownership src occ1 occ12 aliceCoord sm1Rec d ledgerMissing ledgerConflict
+  have hCh1InOcc12 : occ12.contains ch1 = true :=
+    nonEmptyList_contains_of_mem
+      ((OccurrenceKey.normalize_mem_iff ⟨ch1, [ch2]⟩ ch1).mpr (List.mem_cons_self ..))
+  have hCh2InOcc12 : occ12.contains ch2 = true :=
+    nonEmptyList_contains_of_mem
+      ((OccurrenceKey.normalize_mem_iff ⟨ch1, [ch2]⟩ ch2).mpr (List.mem_cons_of_mem _ (List.mem_cons_self ..)))
+  have hCovers : occ1.changes.all (fun c => occ12.contains c) = true := by
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.all, NonEmptyList.singleton, hCh1InOcc12]
+  have hCh2MemList : ch2 ∈ occ12.changes.toList :=
+    (OccurrenceKey.normalize_mem_iff ⟨ch1, [ch2]⟩ ch2).mpr (List.mem_cons_of_mem _ (List.mem_cons_self ..))
+  constructor
+  · unfold validateSnapshotDefect
+    have hOcc1Ok : validateOccurrenceInLedgerAuthors ledgerMissing occ1 "defect.attributedChanges" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledgerMissing]
+    have hCh2Missing : ledgerMissing.changeAuthors.any (fun p => p.1 == ch2) = false := by
+      have hNe : (ch1 == ch2) = false := beq_false_of_ne hCh1NeCh2
+      simp [ledgerMissing, hNe]
+    obtain ⟨err, hErr⟩ :=
+      validateOccurrenceInLedgerAuthors_rejects_missing ledgerMissing occ12
+        "scopedShippedException.attributedChanges" ch2 hCh2MemList hCh2Missing
+    simp only [d, ledgerMissing, src, sm1Rec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      List.find?, beq_self_eq_true, hOcc1Ok, hCovers, Bool.not_true, hErr]
+    exact ⟨err, rfl⟩
+  · unfold validateSnapshotDefect
+    have hOcc1Ok : validateOccurrenceInLedgerAuthors ledgerConflict occ1 "defect.attributedChanges" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      rw [OccurrenceKey.singleton_changes]
+      simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledgerConflict]
+    have hOcc12Ok :
+        validateOccurrenceInLedgerAuthors ledgerConflict occ12 "scopedShippedException.attributedChanges" = .ok () := by
+      unfold validateOccurrenceInLedgerAuthors
+      have hAll : ∀ xs : List ChangeId, (∀ c ∈ xs, c = ch1 ∨ c = ch2) →
+          allExcept (fun cid =>
+            if ledgerConflict.changeAuthors.any (fun p => p.1 == cid) then .ok ()
+            else .error (RehydrationError.invalidSnapshotState
+              s!"scopedShippedException.attributedChanges: missing ledger.changeAuthors entry for {cid.value} in snapshot"))
+            xs = .ok () := by
+        intro xs hSub
+        induction xs with
+        | nil => rfl
+        | cons x rest ih =>
+          simp only [allExcept]
+          have hAny : ledgerConflict.changeAuthors.any (fun p => p.1 == x) = true := by
+            rcases hSub x (List.mem_cons_self ..) with rfl | rfl <;>
+              simp [ledgerConflict]
+          simp only [hAny, ↓reduceIte]
+          exact ih (fun c hc => hSub c (List.mem_cons_of_mem _ hc))
+      apply hAll
+      intro c hc
+      have hIn := (OccurrenceKey.normalize_mem_iff ⟨ch1, [ch2]⟩ c).mp hc
+      simp only [NonEmptyList.toList, List.mem_cons, List.not_mem_nil, or_false] at hIn
+      exact hIn
+    have hAliceOwner : ownership.hasOwner alice = true := by
+      simp [ownership, RepoOwnership.hasOwner, NonEmptyList.contains]
+    have hAliceInExc :
+        ((lookupLedgerAuthors ledgerConflict occ1 [] ++
+          lookupLedgerAuthors ledgerConflict occ12 []).eraseDups).contains alice = true := by
+      apply List.contains_iff_mem.mpr
+      rw [List.mem_eraseDups]
+      apply List.mem_append.mpr
+      apply Or.inr
+      unfold lookupLedgerAuthors
+      rw [List.mem_eraseDups]
+      apply List.mem_append.mpr
+      apply Or.inl
+      apply List.mem_flatMap.mpr
+      refine ⟨(ch2, NonEmptyList.singleton alice), ?_, List.mem_cons_self ..⟩
+      rw [List.mem_filter]
+      exact ⟨List.mem_cons_of_mem _ (List.mem_cons_self ..), hCh2InOcc12⟩
+    have hSrcRepo : (d.source.repo != repo) = false := by simp [d, src]
+    have hFindSm1 : ledgerConflict.sm1.find? (fun r => r.source == d.source) = some sm1Rec := by
+      simp [ledgerConflict, ledgerMissing, d, sm1Rec]
+    have hAttr : d.attributedChanges = occ1 := rfl
+    have hInst : d.instanceClosure = some (.scopedShippedException repo aliceCoord rat occ12) := rfl
+    have hLedRepo : ledgerConflict.repo = repo := rfl
+    have hLedOwn : ledgerConflict.ownership = ownership := rfl
+    simp only [hLedRepo, hSrcRepo, Bool.false_eq_true, ↓reduceIte, hFindSm1, hAttr, hOcc1Ok, hInst,
+      bne_self_eq_false, hCovers, Bool.not_true, hOcc12Ok, hLedOwn]
+    unfold validateSnapshotAuthority
+    simp only [aliceCoord, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hAliceOwner, Bool.not_true, hAliceInExc]
+    rfl
+
+theorem validateSnapshot_rejects_deferredExpired_and_gateEscape_missing_authors
+    (repo : RepoId) (alice : ActorId) (ch1 ch2 : ChangeId)
+    (cs1 : ChangeSetId) (escId : DefectId)
+    (hCh1NeCh2 : ch1 ≠ ch2) :
+    let ownership : RepoOwnership := ⟨repo, NonEmptyList.singleton alice, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let occ2 := OccurrenceKey.singleton ch2
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := []
+        changeAuthors := [(ch1, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := [cs1]
+        gateEscapes := []
+        totalPassedChangeSets := 1
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 2
+        state := { ledger := ledger, seqNo := 2, lastTimestampMs := 200, branchRuns := [] } }
+    let recRec : SM1Record :=
+      { source := src
+        state := .deferredExpired (NonEmptyList.singleton .proportionality) (.recurrenceOnDistinctChange occ2)
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let recRep : SM1Record :=
+      { recRec with
+        state := .deferredExpired (NonEmptyList.singleton .proportionality) (.repairIntroducedDefect occ2) }
+    let esc : GateEscape :=
+      { escapeId := escId
+        repo := repo
+        originChangeSetId := cs1
+        attributedChanges := occ2
+        source := src
+        description := "escaped defect" }
+    (∃ err, validateSnapshotSM1Record snap ledger recRec = .error err) ∧
+    (∃ err, validateSnapshotSM1Record snap ledger recRep = .error err) ∧
+    (∃ err, validateSnapshotGateEscape ledger esc = .error err) := by
+  intro ownership src occ1 occ2 ledger snap recRec recRep esc
+  have hOcc1Seen :
+      validateOccurrenceInLedgerAuthors ledger occ1 "sm1.seenOccurrences" = .ok () := by
+    unfold validateOccurrenceInLedgerAuthors
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledger]
+  have hSingleNodup : ([occ1].eraseDups.length != [occ1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hCh2Missing : ledger.changeAuthors.any (fun p => p.1 == ch2) = false := by
+    have hNe : (ch1 == ch2) = false := beq_false_of_ne hCh1NeCh2
+    simp [ledger, hNe]
+  have hCh2InOcc2 : ch2 ∈ occ2.changes.toList := by
+    rw [OccurrenceKey.singleton_changes]
+    exact List.mem_cons_self ..
+  refine ⟨?_, ?_, ?_⟩
+  · unfold validateSnapshotSM1Record
+    have hSeen : recRec.seenOccurrences.toList = [occ1] := rfl
+    obtain ⟨err, hErr⟩ :=
+      validateOccurrenceInLedgerAuthors_rejects_missing ledger occ2
+        "sm1.deferredExpired.recurrenceOnDistinctChange" ch2 hCh2InOcc2 hCh2Missing
+    simp only [recRec, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hSeen, hSingleNodup, allExcept, hOcc1Seen, hErr]
+    exact ⟨err, rfl⟩
+  · unfold validateSnapshotSM1Record
+    have hSeen : recRep.seenOccurrences.toList = [occ1] := rfl
+    obtain ⟨err, hErr⟩ :=
+      validateOccurrenceInLedgerAuthors_rejects_missing ledger occ2
+        "sm1.deferredExpired.repairIntroducedDefect" ch2 hCh2InOcc2 hCh2Missing
+    simp only [recRep, recRec, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hSeen, hSingleNodup, allExcept, hOcc1Seen, hErr]
+    exact ⟨err, rfl⟩
+  · unfold validateSnapshotGateEscape
+    obtain ⟨err, hErr⟩ :=
+      validateOccurrenceInLedgerAuthors_rejects_missing ledger occ2
+        "gateEscape.attributedChanges" ch2 hCh2InOcc2 hCh2Missing
+    simp only [esc, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      List.contains_cons, beq_self_eq_true, Bool.true_or, Bool.not_true, hErr]
+    exact ⟨err, rfl⟩
+
+theorem validateSnapshotSM1Record_rejects_dup_seen_and_deferredActive_irreversibility
+    (repo : RepoId) (alice bob : ActorId) (ch1 ch2 : ChangeId)
+    (hCh1NeCh2 : ch1 ≠ ch2) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let occ2 := OccurrenceKey.singleton ch2
+    let bobRec : PersistedAuthorityRecord :=
+      { repo := repo, actor := bob, principal := .independentChecker, origin := .unattendedAutomation, wasOwnerAuthority := false }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := []
+        changeAuthors := [(ch1, NonEmptyList.singleton alice), (ch2, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 2
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 2
+        state := { ledger := ledger, seqNo := 2, lastTimestampMs := 200, branchRuns := [] } }
+    let recDup : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := ⟨occ1, [occ1]⟩
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let recDefTwo : SM1Record :=
+      { source := src
+        state := .deferredActive (NonEmptyList.singleton .proportionality) bobRec occ1
+        seenOccurrences := ⟨occ1, [occ2]⟩
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let recDefRep : SM1Record :=
+      { source := src
+        state := .deferredActive (NonEmptyList.singleton .proportionality) bobRec occ1
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 1
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    (∃ err, validateSnapshotSM1Record snap ledger recDup = .error err) ∧
+    (∃ err, validateSnapshotSM1Record snap ledger recDefTwo = .error err) ∧
+    (∃ err, validateSnapshotSM1Record snap ledger recDefRep = .error err) := by
+  intro ownership src occ1 occ2 bobRec ledger snap recDup recDefTwo recDefRep
+  have hOcc1Seen : validateOccurrenceInLedgerAuthors ledger occ1 "sm1.seenOccurrences" = .ok () := by
+    unfold validateOccurrenceInLedgerAuthors
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledger]
+  have hOcc2Seen : validateOccurrenceInLedgerAuthors ledger occ2 "sm1.seenOccurrences" = .ok () := by
+    unfold validateOccurrenceInLedgerAuthors
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledger]
+  have hSingleNodup : ([occ1].eraseDups.length != [occ1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hPairNodup : ([occ1, occ2].eraseDups.length != [occ1, occ2].length) = false :=
+    eraseDups_pair_length_eq (occurrenceKey_singleton_ne_of_ne hCh1NeCh2)
+  refine ⟨?_, ?_, ?_⟩
+  · unfold validateSnapshotSM1Record
+    have hDup : ([occ1, occ1].eraseDups.length != [occ1, occ1].length) = true := by
+      unfold List.eraseDups List.eraseDupsBy
+      simp [List.eraseDupsBy.loop]
+    have hSeen : recDup.seenOccurrences.toList = [occ1, occ1] := rfl
+    simp only [recDup, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hSeen, hDup]
+    exact ⟨_, rfl⟩
+  · unfold validateSnapshotSM1Record
+    have hSeen : recDefTwo.seenOccurrences.toList = [occ1, occ2] := rfl
+    have hNe : ([occ1, occ2] != [occ1]) = true := by simp
+    simp only [recDefTwo, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hSeen, hPairNodup, allExcept, hOcc1Seen, hOcc2Seen, hNe, Bool.true_or]
+    exact ⟨_, rfl⟩
+  · unfold validateSnapshotSM1Record
+    have hSeen : recDefRep.seenOccurrences.toList = [occ1] := rfl
+    simp only [recDefRep, ledger, src, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      hSeen, hSingleNodup, allExcept, hOcc1Seen]
+    exact ⟨_, rfl⟩
+
+theorem validateSnapshot_rejects_closed_defect_with_defectDetected_sm1
+    (repo : RepoId) (alice bob : ActorId) (ch1 : ChangeId) (def1 : DefectId)
+    (head1 : CommitSha) (rat : NonVacuousRationale) (rc : RootCause)
+    (br : BranchRunState) (hPhase : requiresClosedDefectsForPhase br.phase = true)
+    (hStaged : br.stagedClosures = []) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let aliceHuman : PersistedAuthorityRecord :=
+      { repo := repo, actor := alice, principal := .humanOwner, origin := .explicitInteractive, wasOwnerAuthority := true }
+    let sm1Rec : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let d : ChangeDefect :=
+      { defectId := def1
+        source := src
+        attributedChanges := occ1
+        rootCauses := NonEmptyList.singleton rc
+        contentKey := "k1"
+        description := "closed defect"
+        repairIntroduced := false
+        detectedAtHead := head1
+        instanceClosure := some .fixedBeforeLanding
+        systemicClosure := some (.ownerAcceptedRisk src aliceHuman rat) }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := [sm1Rec]
+        changeAuthors := [(ch1, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    (∃ err, validateSnapshotDefect ledger [] d = .error err) ∧
+    (∃ err, validateSnapshotPhaseConsistency ledger { br with defects := [d] } false = .error err) := by
+  intro ownership src occ1 aliceHuman sm1Rec d ledger
+  have hOcc1Ok : validateOccurrenceInLedgerAuthors ledger occ1 "defect.attributedChanges" = .ok () := by
+    unfold validateOccurrenceInLedgerAuthors
+    rw [OccurrenceKey.singleton_changes]
+    simp [NonEmptyList.toList, NonEmptyList.singleton, allExcept, ledger]
+  constructor
+  · unfold validateSnapshotDefect
+    simp only [d, ledger, src, sm1Rec, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+      List.find?, beq_self_eq_true, hOcc1Ok, SystemicClosure.source]
+    exact ⟨_, rfl⟩
+  · unfold validateSnapshotPhaseConsistency
+    simp only [hPhase, hStaged, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      List.isEmpty_nil, allExcept, d, ChangeDefect.isClosed, Option.isSome_some, Bool.and_self,
+      ledger, sm1Rec, src, List.find?, beq_self_eq_true]
+    exact ⟨_, rfl⟩
+
+theorem validateSnapshotBranchRun_rejects_dup_or_overlapping_changeIds
+    (snap : Snapshot) (ledger : RepoLedger) (br : BranchRunState)
+    (ch1 ch2 : ChangeId) (intent1 intent2 : NonVacuousIntent) (alice : ActorId)
+    (hPolicy : br.policy = none) :
+    let cr1 : ChangeRecord := { changeId := ch1, repo := ledger.repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice }
+    let cr2 : ChangeRecord := { changeId := ch2, repo := ledger.repo, intent := intent2, authorsAndFixers := NonEmptyList.singleton alice }
+    let brDupChanges : BranchRunState := { br with changes := [cr1, cr1], ejectedChanges := [] }
+    let brDupEjected : BranchRunState := { br with changes := [cr1], ejectedChanges := [cr2, cr2] }
+    let brOverlap : BranchRunState := { br with changes := [cr1], ejectedChanges := [cr1] }
+    validateSnapshotBranchRun snap ledger brDupChanges =
+      .error (.invalidSnapshotState
+        "duplicate or overlapping changeId across branchRun changes and ejectedChanges in snapshot") ∧
+    validateSnapshotBranchRun snap ledger brDupEjected =
+      .error (.invalidSnapshotState
+        "duplicate or overlapping changeId across branchRun changes and ejectedChanges in snapshot") ∧
+    validateSnapshotBranchRun snap ledger brOverlap =
+      .error (.invalidSnapshotState
+        "duplicate or overlapping changeId across branchRun changes and ejectedChanges in snapshot") := by
+  intro cr1 cr2 brDupChanges brDupEjected brOverlap
+  have hDupPair : ∀ c : ChangeId, ([c, c].eraseDups.length != [c, c].length) = true := by
+    intro c
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hDupTriple : ([ch1, ch2, ch2].eraseDups.length != [ch1, ch2, ch2].length) = true := by
+    by_cases hEq : ch1 = ch2
+    · subst hEq
+      unfold List.eraseDups List.eraseDupsBy
+      simp [List.eraseDupsBy.loop]
+    · have hNe : (ch2 == ch1) = false := beq_false_of_ne (Ne.symm hEq)
+      unfold List.eraseDups List.eraseDupsBy
+      simp [List.eraseDupsBy.loop, hNe]
+  refine ⟨?_, ?_, ?_⟩
+  · unfold validateSnapshotBranchRun
+    simp only [brDupChanges, hPolicy, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte,
+      List.append_nil, List.map_cons, List.map_nil, cr1, hDupPair ch1]
+  · unfold validateSnapshotBranchRun
+    simp only [brDupEjected, hPolicy, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, List.map_cons, List.map_nil, cr1, cr2, hDupTriple]
+  · unfold validateSnapshotBranchRun
+    simp only [brOverlap, hPolicy, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, List.map_cons, List.map_nil, cr1, hDupPair ch1]
+
+theorem validateSnapshotBranchRun_rejects_awaitingEffect_and_churnAck_invariants
+    (repo otherRepo : RepoId) (alice bob : ActorId) (ch1 : ChangeId)
+    (cs1 : ChangeSetId) (run1 run2 : RunId) (br1 : BranchRef)
+    (head1 landedSha : CommitSha) (intent1 : NonVacuousIntent) (rat : NonVacuousRationale)
+    (hRepoNe : otherRepo ≠ repo)
+    (hRunNe : run2 ≠ run1) :
+    let ownership : RepoOwnership := ⟨repo, ⟨alice, [bob]⟩, false⟩
+    let src : DefectSource := ⟨repo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let otherSrc : DefectSource := ⟨otherRepo, .classified .unvalidatedBoundaryInput .repoWide⟩
+    let occ1 := OccurrenceKey.singleton ch1
+    let bobChecker : PersistedAuthorityRecord :=
+      { repo := repo, actor := bob, principal := .independentChecker, origin := .unattendedAutomation, wasOwnerAuthority := false }
+    let sm1Rec : SM1Record :=
+      { source := src
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    let ledger : RepoLedger :=
+      { repo := repo
+        ownership := ownership
+        sm1 := [sm1Rec]
+        changeAuthors := [(ch1, NonEmptyList.singleton alice)]
+        ejectedDefects := []
+        passedChangeSets := []
+        gateEscapes := []
+        totalPassedChangeSets := 0
+        pass1CleanChangeSets := 0
+        totalConfirmedDefectsObserved := 1
+        totalRefutedFalsePositives := 0
+        totalNonBlockingObservations := 0
+        falsePositiveRuleTargets := [] }
+    let ledgerNoSm1 : RepoLedger := { ledger with sm1 := [] }
+    let baseBr : BranchRunState :=
+      { branch := br1
+        runId := run1
+        changeSetId := cs1
+        submittedHead := head1
+        closingRefs := []
+        policy := none
+        changes := [{ changeId := ch1, repo := repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice }]
+        ejectedChanges := []
+        sweptChanges := [ch1]
+        lastObservedChangedPaths := []
+        custody := none
+        phase := .sweeping .review [] head1
+        defects := []
+        stagedClosures := []
+        verifiedUpstreamCommits := []
+        settledEffects := []
+        reviewRepairRounds := 0
+        verifyRepairRounds := 0
+        autoFixUsed := defaultAutoFixBudgets
+        reconcileAttempts := 0
+        stepResumeAttempts := 0
+        ciPollAttempts := 0
+        sweepsCompleted := 0
+        passedWithOverride := false
+        ciOverrideRationale := none
+        stepStartedAtMs := 0
+        roundStartedAtMs := 0
+        lastActivityAtMs := 0 }
+    let snap : Snapshot :=
+      { schemaVersion := currentSchemaVersion
+        repo := repo
+        snapshotSeq := 5
+        state := { ledger := ledger, seqNo := 5, lastTimestampMs := 500, branchRuns := [] } }
+    let okKey := IdempotencyKey.derive repo run1 5 .verifyUpstreamCommit
+    let futureKey := IdempotencyKey.derive repo run1 6 .verifyUpstreamCommit
+    let okCmd : EffectCommand := .verifyUpstreamCommit run1 repo src landedSha head1
+    let badRunCmd : EffectCommand := .verifyUpstreamCommit run2 repo src landedSha head1
+    let tgtChurn : EffectResumeTarget :=
+      .afterVerifyUpstreamCommit src (NonEmptyList.singleton .formalProof) landedSha bobChecker (some rat) head1 []
+    let tgtCross : EffectResumeTarget :=
+      .afterVerifyUpstreamCommit otherSrc (NonEmptyList.singleton .formalProof) landedSha bobChecker none head1 []
+    let tgtNoSm1 : EffectResumeTarget :=
+      .afterVerifyUpstreamCommit src (NonEmptyList.singleton .formalProof) landedSha bobChecker none head1 []
+    validateSnapshotBranchRun snap ledger
+      { baseBr with phase := .awaitingEffect { idempotencyKey := futureKey, command := okCmd } .afterPolicyLoad } =
+      .error (.nonMonotonicSequence 5 6) ∧
+    validateSnapshotBranchRun snap ledger
+      { baseBr with settledEffects := [okKey], phase := .awaitingEffect { idempotencyKey := okKey, command := okCmd } .afterPolicyLoad } =
+      .error (.invalidSnapshotState "pendingEffect idempotencyKey already settled in snapshot") ∧
+    validateSnapshotBranchRun snap ledger
+      { baseBr with phase := .awaitingEffect { idempotencyKey := okKey, command := badRunCmd } .afterPolicyLoad } =
+      .error (.invalidSnapshotState "pendingEffect command runId mismatch in snapshot") ∧
+    validateSnapshotBranchRun snap ledger
+      { baseBr with phase := .awaitingEffect { idempotencyKey := okKey, command := okCmd } tgtCross } =
+      .error (.crossRepoEntry repo otherRepo) ∧
+    validateSnapshotBranchRun snap ledgerNoSm1
+      { baseBr with phase := .awaitingEffect { idempotencyKey := okKey, command := okCmd } tgtNoSm1 } =
+      .error (.invalidSnapshotState s!"missing SM1 record for {src.render} in afterVerifyUpstreamCommit") ∧
+    validateSnapshotBranchRun snap ledger
+      { baseBr with phase := .awaitingEffect { idempotencyKey := okKey, command := okCmd } tgtChurn } =
+      .error (.persistedAuthorityInvalid "afterVerifyUpstreamCommit.certRec: explicit owner provenance required") := by
+  intro ownership src otherSrc occ1 bobChecker sm1Rec ledger ledgerNoSm1 baseBr snap
+    okKey futureKey okCmd badRunCmd tgtChurn tgtCross tgtNoSm1
+  have hCh1Single : ([ch1].eraseDups.length != [ch1].length) = false := by
+    unfold List.eraseDups List.eraseDupsBy
+    simp [List.eraseDupsBy.loop]
+  have hCh1Ok :
+      validateSnapshotChangeRecord ledger
+        { changeId := ch1, repo := repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice } = .ok () := by
+    unfold validateSnapshotChangeRecord
+    simp [ledger, NonEmptyList.toList, NonEmptyList.singleton, allExcept, NonEmptyList.contains]
+  have hCh1OkNoSm1 :
+      validateSnapshotChangeRecord ledgerNoSm1
+        { changeId := ch1, repo := repo, intent := intent1, authorsAndFixers := NonEmptyList.singleton alice } = .ok () := by
+    unfold validateSnapshotChangeRecord
+    simp [ledgerNoSm1, ledger, NonEmptyList.toList, NonEmptyList.singleton, allExcept, NonEmptyList.contains]
+  have hBadRun : (run2 != run1) = true := bne_iff_ne.mpr hRunNe
+  have hCrossRepo : (otherRepo != repo) = true := bne_iff_ne.mpr hRepoNe
+  have hSm1Any : ledger.sm1.any (fun r => r.source == src) = true := by
+    simp [ledger, sm1Rec]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, futureKey, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap]
+    rfl
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_cons, beq_self_eq_true, Bool.true_or]
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
+      validatePendingEffectCommand, badRunCmd, src, hBadRun]
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
+      validatePendingEffectCommand, okCmd, src, tgtCross, otherSrc, hCrossRepo]
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1OkNoSm1, okKey, IdempotencyKey.derive,
+      ledgerNoSm1, ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
+      validatePendingEffectCommand, okCmd, src, tgtNoSm1, List.any_nil, Bool.not_false]
+  · unfold validateSnapshotBranchRun
+    simp only [baseBr, List.isEmpty_cons, Bool.false_eq_true, ↓reduceIte, List.append_nil,
+      List.map_cons, List.map_nil, hCh1Single, allExcept, hCh1Ok, okKey, IdempotencyKey.derive,
+      ledger, bne_self_eq_false, snap, Nat.lt_irrefl, List.contains_nil,
+      validatePendingEffectCommand, okCmd, src, tgtChurn, hSm1Any, Bool.not_true, Option.isSome_some]
+    unfold validateSnapshotAuthority
+    simp only [bobChecker, ownership, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    rfl
 
 end
 
