@@ -884,17 +884,20 @@ def runSelfTests (initEnv : Environment) : Except String Unit := do
     throw "self-test failed: non-stdlib getObjTagNat was falsely exempted for ctorIdx._impl"
   pure ()
 
-def resolveExtraSearchPaths : IO SearchPath := do
+def resolveExtraSearchPathsFrom (appDir cwd : System.FilePath) : IO SearchPath := do
+  let candidates : List System.FilePath :=
+    [ (appDir / ".." / "lib" / "lean").normalize,
+      (appDir / ".." / ".." / ".." / "csrc" / ".lake" / "build" / "lib" / "lean").normalize,
+      (cwd / ".lake" / "build" / "lib" / "lean").normalize,
+      (cwd / "csrc" / ".lake" / "build" / "lib" / "lean").normalize ]
   let mut paths : SearchPath := []
-  let appDir ← IO.appDir
-  let siblingLib := (appDir / ".." / "lib" / "lean").normalize
-  if ← siblingLib.pathExists then
-    paths := paths ++ [siblingLib]
-  let cwd ← IO.currentDir
-  let localLib := (cwd / ".lake" / "build" / "lib" / "lean").normalize
-  if (← localLib.pathExists) && !paths.contains localLib then
-    paths := paths ++ [localLib]
+  for p in candidates do
+    if (← p.isDir) && !paths.contains p then
+      paths := paths ++ [p]
   return paths
+
+def resolveExtraSearchPaths : IO SearchPath := do
+  resolveExtraSearchPathsFrom (← IO.appDir) (← IO.currentDir)
 
 def statNoFollow (p : System.FilePath) : IO (Option IO.FS.Metadata) := do
   try
@@ -986,6 +989,28 @@ def runIOSelfTests : IO (Except String Unit) := do
     | .error msg =>
       if (msg.splitOn "refusing symlink").length <= 1 then
         return .error s!"self-test failed: unexpected error for symlink under VandVCore/: {msg}"
+    let spRepo := tmpDir / "sp-repo"
+    let spEmpty := tmpDir / "sp-empty"
+    let spAppDir := spRepo / ".lake" / "build" / "bin"
+    let spRootLib := spRepo / ".lake" / "build" / "lib" / "lean"
+    let spFfiLib := spRepo / "csrc" / ".lake" / "build" / "lib" / "lean"
+    IO.FS.createDirAll spAppDir
+    IO.FS.createDirAll spRootLib
+    IO.FS.createDirAll spFfiLib
+    IO.FS.createDirAll spEmpty
+    let byApp ← resolveExtraSearchPathsFrom spAppDir spEmpty
+    let wantAppRoot := (spAppDir / ".." / "lib" / "lean").normalize
+    let wantAppFfi := (spAppDir / ".." / ".." / ".." / "csrc" / ".lake" / "build" / "lib" / "lean").normalize
+    if byApp != [wantAppRoot, wantAppFfi] then
+      return .error s!"self-test failed: appDir search path resolution mismatch (expected {reprStr [wantAppRoot, wantAppFfi]}, got {reprStr byApp})"
+    let byCwd ← resolveExtraSearchPathsFrom spEmpty spRepo
+    let wantCwdRoot := spRootLib.normalize
+    let wantCwdFfi := spFfiLib.normalize
+    if byCwd != [wantCwdRoot, wantCwdFfi] then
+      return .error s!"self-test failed: cwd search path resolution mismatch (expected {reprStr [wantCwdRoot, wantCwdFfi]}, got {reprStr byCwd})"
+    let byNone ← resolveExtraSearchPathsFrom spEmpty spEmpty
+    if !byNone.isEmpty then
+      return .error s!"self-test failed: empty search path resolution returned non-empty {reprStr byNone}"
     return .ok ()
   finally
     IO.FS.removeDirAll tmpDir
