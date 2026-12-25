@@ -51,4 +51,4 @@ UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   "$c_test_bin" "$c_test_dir"
 
 lake build --wfail vandv-posix-test
-./.lake/build/bin/vandv-posix-test "$lean_test_dir"
+GH_TOKEN="should-not-leak" ./.lake/build/bin/vandv-posix-test "$lean_test_dir"

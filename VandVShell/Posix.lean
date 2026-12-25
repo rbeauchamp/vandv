@@ -166,6 +166,14 @@ def raiseNofile (requested : UInt64 := 65536) : IO (Except PosixError UInt64) :=
   | .ok () => .ok lim
   | .error e => .error e
 
+@[expose] def encodeOptionalFd : Option Fd → Except PosixError Int32
+  | none => .ok (-1)
+  | some fd =>
+    if fd.raw > 0x7FFFFFFF then
+      .error .invalidArg
+    else
+      .ok (Int32.ofBitVec fd.raw.toBitVec)
+
 def runPgid
     (exe : String)
     (args : Array String)
@@ -176,8 +184,12 @@ def runPgid
     (stderrFd : Option Fd := none)
     (timeoutMs : UInt64 := 30000)
     (graceMs : UInt64 := 1000) : IO (Except PosixError ProcResult) := do
-  let outFd : Int32 := match stdoutFd with | some fd => Int32.ofBitVec fd.raw.toBitVec | none => -1
-  let errFd : Int32 := match stderrFd with | some fd => Int32.ofBitVec fd.raw.toBitVec | none => -1
+  let outFd ← match encodeOptionalFd stdoutFd with
+    | .ok v => pure v
+    | .error e => return .error e
+  let errFd ← match encodeOptionalFd stderrFd with
+    | .ok v => pure v
+    | .error e => return .error e
   let (packed, metaBits) ←
     VandVFFI.Posix.runPgid exe args inheritEnv env cwd outFd errFd timeoutMs graceMs
   let exitU32 : UInt32 := (metaBits >>> 32).toUInt32

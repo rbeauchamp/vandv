@@ -14,6 +14,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef PATH_MAX
@@ -84,7 +85,7 @@ static int child_flock_ex_ok(const char *path) {
 
 static int child_rlimit_test(const char *unused) {
   struct rlimit rl;
-  uint64_t raised = 0, kept = 0;
+  uint64_t raised = 0, again = 0, kept = 0;
   int e = 0;
   (void)unused;
   if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return 40;
@@ -99,9 +100,31 @@ static int child_rlimit_test(const char *unused) {
     if (raised <= (uint64_t)low) return 44;
   }
   if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (uint64_t)rl.rlim_cur != raised) return 45;
+  if (vv_raise_nofile(65536u, &again, &e) != VV_OK) return 49;
+  if (again != raised) return 50;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (uint64_t)rl.rlim_cur != raised) return 51;
   if (vv_raise_nofile(128u, &kept, &e) != VV_OK) return 46;
   if (kept != raised) return 47;
   if (getrlimit(RLIMIT_NOFILE, &rl) != 0 || (uint64_t)rl.rlim_cur != raised) return 48;
+  return 0;
+}
+
+static uint64_t mono_ms_now(void) {
+  struct timespec ts;
+  return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000L) : 0u;
+}
+
+static int child_waitpid_echild_test(const char *base) {
+  vv_proc_result_t res;
+  int e = 0;
+  char *argv_ok[] = { "/bin/sh", "-c", "exit 0", NULL };
+  if (signal(SIGCHLD, SIG_IGN) == SIG_ERR) return 60;
+  uint64_t t0 = mono_ms_now();
+  int rc = vv_run_pgid("/bin/sh", argv_ok, NULL, base, -1, -1, 5000u, 100u, &res, &e);
+  uint64_t dt = mono_ms_now() - t0;
+  if (rc != VV_ERR_OS || e != ECHILD) return 61;
+  if (res.timed_out != 0) return 62;
+  if (dt >= 2000u) return 63;
   return 0;
 }
 
@@ -136,6 +159,15 @@ static void test_modes_and_umask(const char *base) {
   join2(fifo_p, sizeof(fifo_p), dir1, "named.fifo");
   CHECK(mkfifo(fifo_p, 0600) == 0);
   CHECK(vv_open_nofollow(fifo_p, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &fd, &e) == VV_ERR_MODE_MISMATCH);
+  CHECK(vv_open_nofollow(fifo_p, VV_OPEN_RO, &fd, &e) == VV_ERR_MODE_MISMATCH);
+  CHECK(vv_check_local_fs(fifo_p, &e) == VV_ERR_MODE_MISMATCH);
+  CHECK(vv_fsync_dir(fifo_p, &e) == VV_ERR_MODE_MISMATCH);
+  CHECK(vv_open_nofollow(file1, VV_OPEN_RO, &fd, &e) == VV_OK && fd >= 0);
+  CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+  CHECK(vv_close_fd(fd, &e) == VV_OK);
+  CHECK(vv_open_nofollow(dir1, VV_OPEN_RO, &fd, &e) == VV_OK && fd >= 0);
+  CHECK((fcntl(fd, F_GETFL) & O_NONBLOCK) == 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
+  CHECK(vv_close_fd(fd, &e) == VV_OK);
 
   /* Hostile umask stripping owner write bit must still yield exact 0700/0600 without mutating umask. */
   umask(0277);
@@ -170,7 +202,7 @@ static void test_modes_and_umask(const char *base) {
 static void test_symlink_and_confinement(const char *base) {
   char root[PATH_MAX], outside[PATH_MAX], sibling[PATH_MAX], realdir[PATH_MAX];
   char okfile[PATH_MAX], secret[PATH_MAX], trap[PATH_MAX];
-  char linkf[PATH_MAX], linkd[PATH_MAX], linkd_slash[PATH_MAX + 16], realdir_slash[PATH_MAX + 16];
+  char linkf[PATH_MAX], linkd[PATH_MAX], dangling[PATH_MAX], linkd_slash[PATH_MAX + 16], realdir_slash[PATH_MAX + 16];
   char via_linkd[PATH_MAX], dotdot[PATH_MAX + 64], missing[PATH_MAX], resolved[PATH_MAX];
   vv_stat_t vst;
   int fd = -1, e = 0;
@@ -193,11 +225,19 @@ static void test_symlink_and_confinement(const char *base) {
 
   join2(linkf, sizeof(linkf), root, "link_file");
   join2(linkd, sizeof(linkd), root, "link_dir");
+  join2(dangling, sizeof(dangling), root, "link_dangling");
+  join2(missing, sizeof(missing), outside, "no_such_target");
   CHECK(symlink(secret, linkf) == 0);
   CHECK(symlink(outside, linkd) == 0);
+  CHECK(symlink(missing, dangling) == 0);
 
   CHECK(vv_open_nofollow(linkf, VV_OPEN_RO, &fd, &e) == VV_ERR_SYMLINK);
   CHECK(vv_open_nofollow(linkf, VV_OPEN_CREATE_0600, &fd, &e) == VV_ERR_SYMLINK);
+  CHECK(vv_open_nofollow(linkf, VV_OPEN_CREATE_0600 | VV_OPEN_EXCL, &fd, &e) == VV_ERR_SYMLINK && e == ELOOP);
+  CHECK(vv_open_nofollow(dangling, VV_OPEN_CREATE_0600 | VV_OPEN_EXCL, &fd, &e) == VV_ERR_SYMLINK && e == ELOOP);
+  CHECK(vv_mkdir_0700(linkf, 0, &e) == VV_ERR_SYMLINK && e == ELOOP);
+  CHECK(vv_mkdir_0700(linkd, 0, &e) == VV_ERR_SYMLINK && e == ELOOP);
+  CHECK(vv_mkdir_0700(dangling, 0, &e) == VV_ERR_SYMLINK && e == ELOOP);
   CHECK(vv_lstat_path(linkf, &vst, &e) == VV_OK && vst.kind == VV_KIND_SYMLINK);
   CHECK(vv_resolve_confined(root, linkf, resolved, sizeof(resolved), &e) == VV_ERR_SYMLINK);
 
@@ -205,6 +245,8 @@ static void test_symlink_and_confinement(const char *base) {
   append_suffix(linkd_slash, sizeof(linkd_slash), linkd, "/");
   CHECK(vv_lstat_path(linkd_slash, &vst, &e) == VV_OK && vst.kind == VV_KIND_SYMLINK);
   CHECK(vv_open_nofollow(linkd_slash, VV_OPEN_RO, &fd, &e) == VV_ERR_SYMLINK);
+  CHECK(vv_open_nofollow(linkd_slash, VV_OPEN_CREATE_0600 | VV_OPEN_EXCL, &fd, &e) == VV_ERR_SYMLINK && e == ELOOP);
+  CHECK(vv_mkdir_0700(linkd_slash, 0, &e) == VV_ERR_SYMLINK && e == ELOOP);
   CHECK(vv_mkdir_0700(linkd_slash, 1, &e) == VV_ERR_SYMLINK);
   CHECK(vv_resolve_confined(root, linkd_slash, resolved, sizeof(resolved), &e) == VV_ERR_SYMLINK);
 
@@ -321,6 +363,9 @@ static void test_pgid_reaping_and_env(const char *base) {
   char *argv1[] = { "/bin/sh", "-c", "printf '%s' \"${GH_TOKEN:-scrubbed}\"", NULL };
   char *env1[] = { "PATH=/usr/bin:/bin", NULL };
   CHECK(setenv("GH_TOKEN", "should-not-leak", 1) == 0);
+  CHECK(vv_run_pgid("/bin/sh", argv1, env1, base, -2, -1, 5000u, 200u, &res, &e) == VV_ERR_INVALID && e == EINVAL);
+  CHECK(vv_run_pgid("/bin/sh", argv1, env1, base, -1, -2, 5000u, 200u, &res, &e) == VV_ERR_INVALID && e == EINVAL);
+  CHECK(vv_run_pgid("/bin/sh", argv1, env1, base, INT_MIN, -1, 5000u, 200u, &res, &e) == VV_ERR_INVALID && e == EINVAL);
   CHECK(vv_run_pgid("/bin/sh", argv1, env1, base, fd, -1, 5000u, 200u, &res, &e) == VV_OK);
   CHECK(vv_close_fd(fd, &e) == VV_OK);
   CHECK(res.timed_out == 0 && res.exit_code == 0 && res.term_sig == 0);
@@ -332,6 +377,24 @@ static void test_pgid_reaping_and_env(const char *base) {
     close(rfd);
     CHECK(n == 8 && strcmp(buf, "scrubbed") == 0);
   }
+  CHECK(vv_open_nofollow(outp, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &fd, &e) == VV_OK);
+  CHECK(vv_run_pgid("/bin/sh", argv1, NULL, base, fd, -1, 5000u, 200u, &res, &e) == VV_OK);
+  CHECK(vv_close_fd(fd, &e) == VV_OK);
+  CHECK(res.timed_out == 0 && res.exit_code == 0 && res.term_sig == 0);
+  {
+    char buf[64] = "";
+    int rfd = open(outp, O_RDONLY);
+    CHECK(rfd >= 0);
+    ssize_t n = read(rfd, buf, sizeof(buf) - 1);
+    close(rfd);
+    CHECK(n == 15 && strcmp(buf, "should-not-leak") == 0);
+  }
+  {
+    char *argv_bare[] = { "sh", "-c", "exit 0", NULL };
+    CHECK(vv_run_pgid("sh", argv_bare, NULL, base, -1, -1, 5000u, 200u, &res, &e) == VV_OK);
+    CHECK(res.timed_out == 0 && res.exit_code == 127 && res.term_sig == 0);
+  }
+  CHECK(run_child_check(child_waitpid_echild_test, base) == 0);
 
   /* 2. Timeout + SIGTERM-ignoring child AND detached grandchild sleeper must BOTH be reaped. */
   join2(gc1p, sizeof(gc1p), base, "gc1.pid");

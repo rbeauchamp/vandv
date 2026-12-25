@@ -1,5 +1,6 @@
 module
 
+import VandVFFI.Posix
 import VandVShell.Posix
 
 open VandVShell.Posix
@@ -81,9 +82,16 @@ public def main (args : List String) : IO UInt32 := do
   let _ ← expectOk "close sfd" (← closeFd sfd)
   let symFile := workDir ++ "/sym_file"
   let symDir := workDir ++ "/sym_dir"
+  let symDangling := workDir ++ "/sym_dangling"
   runLnS secretFile symFile
   runLnS outsideDir symDir
+  runLnS (outsideDir ++ "/missing_target") symDangling
   expectErr "openRoNoFollow symlink" .symlinkRefused (← openReadOnlyNoFollow symFile)
+  expectErr "openFile0600 excl symlink" .symlinkRefused (← openFile0600 symFile true false)
+  expectErr "openFile0600 excl dangling symlink" .symlinkRefused (← openFile0600 symDangling true false)
+  expectErr "mkdir0700 !existOk symlink dir" .symlinkRefused (← mkdir0700 symDir false)
+  expectErr "mkdir0700 !existOk trailing slash symlink dir" .symlinkRefused (← mkdir0700 (symDir ++ "/") false)
+  expectErr "mkdir0700 !existOk dangling symlink" .symlinkRefused (← mkdir0700 symDangling false)
   let symDirStat ← expectOk "lstat trailing slash symlink dir" (← lstatPath (symDir ++ "/"))
   requireTrue "trailing slash symlink dir kind" (symDirStat.kind == .symlink)
   expectErr "resolveConfined trailing slash symlink dir" .symlinkRefused (← resolveConfined workDir (symDir ++ "/"))
@@ -93,6 +101,23 @@ public def main (args : List String) : IO UInt32 := do
   requireTrue "resolved ends with state.lock" (resolved.endsWith "/state.lock")
   expectErr "embedded NUL rejected" .invalidArg (← openReadOnlyNoFollow (workDir ++ "/bad" ++ String.singleton (Char.ofNat 0) ++ "x"))
   expectErr "cold missing openRoNoFollow" .notFound (← openReadOnlyNoFollow (workDir ++ "/missing.lock"))
+
+  requireTrue "parent GH_TOKEN witness" ((← IO.getEnv "GH_TOKEN") == some "should-not-leak")
+  expectErr "runPgid invalid stdoutFd 0xFFFFFFFF" .invalidArg
+    (← runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir (some ⟨0xFFFFFFFF⟩) none 5000 200)
+  expectErr "runPgid invalid stdoutFd 0x80000000" .invalidArg
+    (← runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir (some ⟨0x80000000⟩) none 5000 200)
+  expectErr "runPgid invalid stderrFd 0xFFFFFFFF" .invalidArg
+    (← runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir none (some ⟨0xFFFFFFFF⟩) 5000 200)
+  expectErr "runPgid invalid stderrFd 0x80000000" .invalidArg
+    (← runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir none (some ⟨0x80000000⟩) 5000 200)
+  let (ffiOutNeg2, _) ← VandVFFI.Posix.runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir (-2) (-1) 5000 200
+  expectErr "ffi runPgid outFd -2" .invalidArg (decodeStatus ffiOutNeg2)
+  let (ffiErrNeg2, _) ← VandVFFI.Posix.runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir (-1) (-2) 5000 200
+  expectErr "ffi runPgid errFd -2" .invalidArg (decodeStatus ffiErrNeg2)
+  let minI32 : Int32 := Int32.ofBitVec (0x80000000 : UInt32).toBitVec
+  let (ffiOutMin, _) ← VandVFFI.Posix.runPgid "/bin/sh" #["-c", "exit 0"] true #[] workDir minI32 (-1) 5000 200
+  expectErr "ffi runPgid outFd INT32_MIN" .invalidArg (decodeStatus ffiOutMin)
 
   let envFile := workDir ++ "/env.txt"
   let envFd ← expectOk "open env.txt" (← openFile0600 envFile false true)
@@ -104,6 +129,20 @@ public def main (args : List String) : IO UInt32 := do
   requireTrue "envRes ok" (!envRes.timedOut && envRes.exitCode == 0 && envRes.termSignal == 0)
   let envOut ← IO.FS.readFile (System.FilePath.mk envFile)
   requireTrue "envRes output scrubbed" (envOut == "clean:ok")
+
+  let inhFd ← expectOk "open env.txt inherit" (← openFile0600 envFile false true)
+  let inhRes ← expectOk "runPgid inherited env"
+    (← runPgid "/bin/sh"
+      #["-c", "printf '%s' \"${GH_TOKEN:-clean}\""]
+      true #[] workDir (some inhFd) none 5000 200)
+  let _ ← expectOk "close inhFd" (← closeFd inhFd)
+  requireTrue "inhRes ok" (!inhRes.timedOut && inhRes.exitCode == 0 && inhRes.termSignal == 0)
+  let inhOut ← IO.FS.readFile (System.FilePath.mk envFile)
+  requireTrue "inhRes output inherited" (inhOut == "should-not-leak")
+
+  let bareRes ← expectOk "runPgid bare exe rejected"
+    (← runPgid "sh" #["-c", "exit 0"] true #[] workDir none none 5000 200)
+  requireTrue "bareRes exit 127" (!bareRes.timedOut && bareRes.exitCode == 127 && bareRes.termSignal == 0)
 
   let gcPidFile := workDir ++ "/gc.pid"
   let outFd ← expectOk "open gc.pid" (← openFile0600 gcPidFile false true)
