@@ -126,17 +126,17 @@ private theorem parseJsonStringChars_escapeJsonChars (cs tail acc : List Char) (
       simpa [List.reverse_cons, List.append_assoc] using hrest
 
 private def NoLeadingDigit (cs : List Char) : Prop :=
-  ∀ c r, cs = c :: r → isAsciiDigit c = false
+  ∀ c r, cs = c :: r → isJsonDigit c = false
 
 private def NoNumberCont (cs : List Char) : Prop :=
-  ∀ c r, cs = c :: r → isAsciiDigit c = false ∧ c ≠ '.' ∧ c ≠ 'e' ∧ c ≠ 'E'
+  ∀ c r, cs = c :: r → isJsonDigit c = false ∧ c ≠ '.' ∧ c ≠ 'e' ∧ c ≠ 'E'
 
 private theorem noLeadingDigit_of_noNumberCont {cs : List Char} (h : NoNumberCont cs) :
     NoLeadingDigit cs :=
   fun c r hcs => (h c r hcs).1
 
-private theorem isAsciiDigit_decDigitChar (d : Nat) (h : d < 10) :
-    isAsciiDigit (decDigitChar d) = true := by
+private theorem isJsonDigit_decDigitChar (d : Nat) (h : d < 10) :
+    isJsonDigit (decDigitChar d) = true := by
   match d with
   | 0 => rfl
   | 1 => rfl
@@ -223,7 +223,7 @@ private theorem natToDecChars_unfold (n : Nat) :
     rfl
 
 private theorem parseDecDigitsLoop_append (ds tail : List Char) (pos : JsonPos) (acc count : Nat)
-    (hds : ∀ c ∈ ds, isAsciiDigit c = true) (htail : NoLeadingDigit tail) :
+    (hds : ∀ c ∈ ds, isJsonDigit c = true) (htail : NoLeadingDigit tail) :
     ∃ pos', parseDecDigitsLoop (ds ++ tail) pos acc count =
       (ds.foldl (fun a c => a * 10 + asciiDigitVal c) acc, count + ds.length, tail, pos') := by
   induction ds generalizing pos acc count with
@@ -235,8 +235,8 @@ private theorem parseDecDigitsLoop_append (ds tail : List Char) (pos : JsonPos) 
           have hnd := htail c r rfl
           simp [parseDecDigitsLoop, hnd]
   | cons c rest ih =>
-      have hc : isAsciiDigit c = true := hds c (List.mem_cons_self ..)
-      have hrest : ∀ x ∈ rest, isAsciiDigit x = true :=
+      have hc : isJsonDigit c = true := hds c (List.mem_cons_self ..)
+      have hrest : ∀ x ∈ rest, isJsonDigit x = true :=
         fun x hx => hds x (List.mem_cons_of_mem c hx)
       obtain ⟨pos', hrec⟩ :=
         ih (advanceJsonCols pos 1) (acc * 10 + asciiDigitVal c) (count + 1) hrest
@@ -248,7 +248,7 @@ private theorem parseDecDigitsLoop_append (ds tail : List Char) (pos : JsonPos) 
 
 private theorem natToDecChars_props :
     ∀ (fuel n : Nat), n < fuel →
-      (∀ c ∈ natToDecChars n, isAsciiDigit c = true) ∧
+      (∀ c ∈ natToDecChars n, isJsonDigit c = true) ∧
       (natToDecChars n).foldl (fun a c => a * 10 + asciiDigitVal c) 0 = n ∧
       (0 < n → ∃ d r, natToDecChars n = d :: r ∧ ('1' ≤ d && d ≤ '9') = true)
   | 0, _, h => by omega
@@ -260,7 +260,7 @@ private theorem natToDecChars_props :
         · intro c hc
           simp only [List.mem_singleton] at hc
           rw [hc]
-          exact isAsciiDigit_decDigitChar n hlt
+          exact isJsonDigit_decDigitChar n hlt
         · simp [asciiDigitVal_decDigitChar n hlt]
         · intro hpos
           exact ⟨decDigitChar n, [], rfl, decDigitChar_pos_bounds n hpos hlt⟩
@@ -276,7 +276,7 @@ private theorem natToDecChars_props :
           rcases hc with hc1 | hc2
           · exact hDigits c hc1
           · rw [hc2]
-            exact isAsciiDigit_decDigitChar (n % 10) hmodLt
+            exact isJsonDigit_decDigitChar (n % 10) hmodLt
         · rw [List.foldl_append, hFold]
           simp only [List.foldl_cons, List.foldl_nil, asciiDigitVal_decDigitChar (n % 10) hmodLt]
           omega
@@ -299,7 +299,7 @@ private theorem parseJsonExponent_noCont (tail : List Char) (pos : JsonPos)
       · rfl
 
 private theorem parseJsonExponent_unsigned_digit (d : Char) (rest : List Char) (pos : JsonPos)
-    (hd : isAsciiDigit d = true) (hneM : d ≠ '-') (hneP : d ≠ '+') :
+    (hd : isJsonDigit d = true) (hneM : d ≠ '-') (hneP : d ≠ '+') :
     parseJsonExponent ('e' :: d :: rest) pos =
       let (expMag, _, cs2, pos3) :=
         parseDecDigitsLoop rest (advanceJsonCols (advanceJsonCols pos 1) 1) (asciiDigitVal d) 1
@@ -324,7 +324,7 @@ private theorem parseJsonExponent_unsigned_digit (d : Char) (rest : List Char) (
         | r => (false, r, advanceJsonCols pos 1)
       match cs1 with
       | d1 :: r =>
-          if isAsciiDigit d1 then
+          if isJsonDigit d1 then
             let (expMag, _, cs2, pos3) :=
               parseDecDigitsLoop r (advanceJsonCols pos2 1) (asciiDigitVal d1) 1
             let expVal : Int := if expNeg then -(Int.ofNat expMag) else Int.ofNat expMag
@@ -357,8 +357,8 @@ private theorem parseJsonExponent_int (e : Int) (tail : List Char) (pos : JsonPo
           rw [hloop]
       | succ k =>
           obtain ⟨d, r, hEq, hBound⟩ := hHead (by omega)
-          have hd : isAsciiDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
-          have hr : ∀ c ∈ r, isAsciiDigit c = true :=
+          have hd : isJsonDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
+          have hr : ∀ c ∈ r, isJsonDigit c = true :=
             fun c hc => hDigits c (by rw [hEq]; exact List.mem_cons_of_mem d hc)
           have hdNotSign1 : d ≠ '-' := by
             intro heq; rw [heq] at hBound; contradiction
@@ -375,8 +375,8 @@ private theorem parseJsonExponent_int (e : Int) (tail : List Char) (pos : JsonPo
   | negSucc k =>
       obtain ⟨hDigits, hFold, hHead⟩ := natToDecChars_props (k + 2) (k + 1) (by omega)
       obtain ⟨d, r, hEq, _⟩ := hHead (by omega)
-      have hd : isAsciiDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
-      have hr : ∀ c ∈ r, isAsciiDigit c = true :=
+      have hd : isJsonDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
+      have hr : ∀ c ∈ r, isJsonDigit c = true :=
         fun c hc => hDigits c (by rw [hEq]; exact List.mem_cons_of_mem d hc)
       obtain ⟨pos', hloop⟩ :=
         parseDecDigitsLoop_append r tail
@@ -397,9 +397,9 @@ private theorem parseJsonNumber_zero_nonDigit_nonDot (tail : List Char) (pos : J
   cases tail with
   | nil => rfl
   | cons c r =>
-      have hcd : isAsciiDigit c = false := hnd c r rfl
+      have hcd : isJsonDigit c = false := hnd c r rfl
       change
-        ((if isAsciiDigit c then
+        ((if isJsonDigit c then
           .error { pos := advanceJsonCols pos 1, reason := .invalidNumber }
         else
           let pos2 := advanceJsonCols pos 1
@@ -408,7 +408,7 @@ private theorem parseJsonNumber_zero_nonDigit_nonDot (tail : List Char) (pos : J
               let posDot := advanceJsonCols pos2 1
               match fr with
               | fd :: fr2 =>
-                  if isAsciiDigit fd then
+                  if isJsonDigit fd then
                     let (mag, fracCount, csAfterFrac, posAfterFrac) :=
                       parseDecDigitsLoop fr2 (advanceJsonCols posDot 1) (asciiDigitVal fd) 1
                     match parseJsonExponent csAfterFrac posAfterFrac with
@@ -457,7 +457,7 @@ private theorem parseJsonNumber_pos_step (d : Char) (rest : List Char) (pos : Js
       | '0' :: r =>
           match r with
           | d0 :: _ =>
-              if isAsciiDigit d0 then
+              if isJsonDigit d0 then
                 .error { pos := advanceJsonCols pos1 1, reason := .invalidNumber }
               else
                 let pos2 := advanceJsonCols pos1 1
@@ -466,7 +466,7 @@ private theorem parseJsonNumber_pos_step (d : Char) (rest : List Char) (pos : Js
                     let posDot := advanceJsonCols pos2 1
                     match fr with
                     | fd :: fr2 =>
-                        if isAsciiDigit fd then
+                        if isJsonDigit fd then
                           let (mag, fracCount, csAfterFrac, posAfterFrac) :=
                             parseDecDigitsLoop fr2 (advanceJsonCols posDot 1) (asciiDigitVal fd) 1
                           match parseJsonExponent csAfterFrac posAfterFrac with
@@ -492,7 +492,7 @@ private theorem parseJsonNumber_pos_step (d : Char) (rest : List Char) (pos : Js
                 let posDot := advanceJsonCols posAfterInt0 1
                 match fr with
                 | fd :: fr2 =>
-                    if isAsciiDigit fd then
+                    if isJsonDigit fd then
                       let (mag, fracCount, csAfterFrac, posAfterFrac) :=
                         parseDecDigitsLoop fr2 (advanceJsonCols posDot 1) (intMag0 * 10 + asciiDigitVal fd) 1
                       match parseJsonExponent csAfterFrac posAfterFrac with
@@ -627,7 +627,7 @@ private theorem parseJsonNumber_render (n : JsonNumber) (tail : List Char) (pos 
       | succ k =>
           obtain ⟨hDigits, hFold, hHead⟩ := natToDecChars_props (k + 2) (k + 1) (by omega)
           obtain ⟨d, r, hEq, hBound⟩ := hHead (by omega)
-          have hr : ∀ c ∈ r, isAsciiDigit c = true :=
+          have hr : ∀ c ∈ r, isJsonDigit c = true :=
             fun c hc => hDigits c (by rw [hEq]; exact List.mem_cons_of_mem d hc)
           obtain ⟨pos1, hloop⟩ :=
             parseDecDigitsLoop_append r expTail (advanceJsonCols pos 1) (asciiDigitVal d) 1 hr hExpNoDig
@@ -644,7 +644,7 @@ private theorem parseJsonNumber_render (n : JsonNumber) (tail : List Char) (pos 
   | negSucc k =>
       obtain ⟨hDigits, hFold, hHead⟩ := natToDecChars_props (k + 2) (k + 1) (by omega)
       obtain ⟨d, r, hEq, hBound⟩ := hHead (by omega)
-      have hr : ∀ c ∈ r, isAsciiDigit c = true :=
+      have hr : ∀ c ∈ r, isJsonDigit c = true :=
         fun c hc => hDigits c (by rw [hEq]; exact List.mem_cons_of_mem d hc)
       obtain ⟨pos1, hloop⟩ :=
         parseDecDigitsLoop_append r expTail
@@ -684,7 +684,7 @@ mutual
 end
 
 private theorem renderJsonNumberChars_nonempty (n : JsonNumber) :
-    ∃ c r, renderJsonNumberChars n = c :: r ∧ (c == '-' || isAsciiDigit c) = true := by
+    ∃ c r, renderJsonNumberChars n = c :: r ∧ (c == '-' || isJsonDigit c) = true := by
   unfold renderJsonNumberChars
   cases hm : n.mantissa with
   | ofNat m =>
@@ -698,7 +698,7 @@ private theorem renderJsonNumberChars_nonempty (n : JsonNumber) :
       | succ k =>
           obtain ⟨hDigits, _, hHead⟩ := natToDecChars_props (k + 2) (k + 1) (by omega)
           obtain ⟨d, r, hEq, _⟩ := hHead (by omega)
-          have hd : isAsciiDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
+          have hd : isJsonDigit d = true := hDigits d (by rw [hEq]; exact List.mem_cons_self ..)
           by_cases hze : n.exponent == 0
           · refine ⟨d, r, ?_, by simp [hd]⟩
             simp [hze, intToDecChars, hEq]
@@ -711,11 +711,11 @@ private theorem renderJsonNumberChars_nonempty (n : JsonNumber) :
       · refine ⟨'-', natToDecChars (k + 1) ++ ('e' :: intToDecChars n.exponent), ?_, rfl⟩
         simp [hze, intToDecChars]
 
-private theorem isJsonWs_false_of_numStart (c : Char) (h : (c == '-' || isAsciiDigit c) = true) :
+private theorem isJsonWs_false_of_numStart (c : Char) (h : (c == '-' || isJsonDigit c) = true) :
     isJsonWs c = false := by
   cases hm : c == '-'
   · simp [hm] at h
-    unfold isAsciiDigit at h
+    unfold isJsonDigit at h
     unfold isJsonWs
     have h1 : '0'.val ≤ c.val := (Bool.and_eq_true _ _ ▸ h).1 |> of_decide_eq_true
     have h2 : c.val ≤ '9'.val := (Bool.and_eq_true _ _ ▸ h).2 |> of_decide_eq_true
@@ -747,7 +747,7 @@ private theorem isJsonWs_comma : isJsonWs ',' = false := rfl
 private theorem isJsonWs_colon : isJsonWs ':' = false := rfl
 
 private theorem parseJsonValue_numStart (c : Char) (rest : List Char) (pos : JsonPos)
-    (remDepth fuel : Nat) (hStart : (c == '-' || isAsciiDigit c) = true) :
+    (remDepth fuel : Nat) (hStart : (c == '-' || isJsonDigit c) = true) :
     parseJsonValue (c :: rest) pos remDepth (fuel + 1) =
       match parseJsonNumber (c :: rest) pos with
       | .error e => .error e

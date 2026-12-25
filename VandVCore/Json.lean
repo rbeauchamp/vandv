@@ -275,7 +275,7 @@ end
 def isJsonWs (c : Char) : Bool :=
   c == ' ' || c == '\t' || c == '\n' || c == '\r'
 
-def isAsciiDigit (c : Char) : Bool :=
+def isJsonDigit (c : Char) : Bool :=
   '0' ≤ c && c ≤ '9'
 
 def asciiDigitVal (c : Char) : Nat :=
@@ -462,7 +462,7 @@ def parseJsonStringChars :
 def parseDecDigitsLoop : List Char → JsonPos → Nat → Nat → Nat × Nat × List Char × JsonPos
   | [], pos, acc, count => (acc, count, [], pos)
   | c :: cs, pos, acc, count =>
-      if isAsciiDigit c then
+      if isJsonDigit c then
         parseDecDigitsLoop cs (advanceJsonCols pos 1) (acc * 10 + asciiDigitVal c) (count + 1)
       else
         (acc, count, c :: cs, pos)
@@ -479,7 +479,7 @@ def parseJsonExponent (cs : List Char) (pos : JsonPos) :
         | r => (false, r, pos1)
       match cs1 with
       | d :: r =>
-          if isAsciiDigit d then
+          if isJsonDigit d then
             let (expMag, _, cs2, pos3) :=
               parseDecDigitsLoop r (advanceJsonCols pos2 1) (asciiDigitVal d) 1
             let expVal : Int := if expNeg then -(Int.ofNat expMag) else Int.ofNat expMag
@@ -499,7 +499,7 @@ def parseJsonNumber (cs : List Char) (pos : JsonPos) :
   | '0' :: r =>
       match r with
       | d :: _ =>
-          if isAsciiDigit d then
+          if isJsonDigit d then
             .error { pos := advanceJsonCols pos1 1, reason := .invalidNumber }
           else
             let pos2 := advanceJsonCols pos1 1
@@ -508,7 +508,7 @@ def parseJsonNumber (cs : List Char) (pos : JsonPos) :
                 let posDot := advanceJsonCols pos2 1
                 match fr with
                 | fd :: fr2 =>
-                    if isAsciiDigit fd then
+                    if isJsonDigit fd then
                       let (mag, fracCount, csAfterFrac, posAfterFrac) :=
                         parseDecDigitsLoop fr2 (advanceJsonCols posDot 1) (asciiDigitVal fd) 1
                       match parseJsonExponent csAfterFrac posAfterFrac with
@@ -534,7 +534,7 @@ def parseJsonNumber (cs : List Char) (pos : JsonPos) :
             let posDot := advanceJsonCols posAfterInt 1
             match fr with
             | fd :: fr2 =>
-                if isAsciiDigit fd then
+                if isJsonDigit fd then
                   let (mag, fracCount, csAfterFrac, posAfterFrac) :=
                     parseDecDigitsLoop fr2 (advanceJsonCols posDot 1) (intMag * 10 + asciiDigitVal fd) 1
                   match parseJsonExponent csAfterFrac posAfterFrac with
@@ -593,7 +593,7 @@ mutual
                 | '}' :: r => .ok (.obj [], r, advanceJsonCols pos2 1)
                 | _ => parseJsonObjectLoop cs2 pos2 d [] fuel
         | c :: _ =>
-            if c == '-' || isAsciiDigit c then
+            if c == '-' || isJsonDigit c then
               match parseJsonNumber cs1 pos1 with
               | .error e => .error e
               | .ok (n, cs2, pos2) => .ok (.num n, cs2, pos2)

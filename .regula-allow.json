@@ -9,6 +9,36 @@
     },
     {
       "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Types",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Types for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Domain",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Domain for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Json",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Json for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Yaml",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Yaml for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Proofs.CodecProps",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.CodecProps for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
       "module": "VandVShell",
       "imported": "VandVShell.Runtime",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Runtime for downstream Lean importers."

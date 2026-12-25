@@ -53,7 +53,7 @@ run_hygiene_checks() {
     fi
     IFS= read -r first_line < "$script" || first_line=""
     case "$first_line" in
-      '#!/usr/bin/env bash'|'#!/bin/bash'|'#!/bin/bash '*)
+      '#!/usr/bin/env bash'|'#!/usr/bin/env bash '*|'#!/bin/bash'|'#!/bin/bash '*)
         bash -n "$script"
         shellcheck "$script"
         checked_scripts=$((checked_scripts + 1))
@@ -312,6 +312,17 @@ EOF
   printf '#!/bin/sh\nif [\n' > "${st_case}/scripts/sub/bad.sh"
   git -C "$st_case" add scripts/sub/bad.sh
   expect_fail_in_repo "nested-script-syntax" "$st_case" "" \
+    "$self_script"
+
+  st_case="${st_root}/case-env-bash-args-script"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/scripts/env-bash-args"
+#!/usr/bin/env bash -e
+foo=$1
+printf '%s\n' $foo
+EOF
+  git -C "$st_case" add scripts/env-bash-args
+  expect_fail_in_repo "env-bash-args-shellcheck" "$st_case" "SC2086" \
     "$self_script"
 
   st_case="${st_root}/case-outside-script-shellcheck"
