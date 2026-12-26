@@ -2,6 +2,7 @@ name = "vandv"
 defaultTargets = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]
 lintDriver = "regula/lint"
 lintDriverArgs = ["standard-logical"]
+moreLeancArgs = ["-Oz"]
 
 [[require]]
 name = "regula"
@@ -90,3 +91,8 @@ root = "ForgeTest"
 name = "vandv-driver-test"
 srcDir = "tests/driver"
 root = "DriverTest"
+
+[[lean_exe]]
+name = "vandv-cli-test"
+srcDir = "tests/cli"
+root = "CliTest"

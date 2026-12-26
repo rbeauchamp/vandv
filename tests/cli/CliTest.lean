@@ -1,0 +1,770 @@
+module
+
+import VandVCore
+import VandVShell.Posix
+
+open VandVCore
+open VandVShell.Posix
+
+def failTest {α : Type} (msg : String) : IO α :=
+  throw (IO.userError s!"CliTest FAILED: {msg}")
+
+def requireTrue (label : String) (cond : Bool) : IO Unit := do
+  if !cond then
+    failTest label
+
+def expectJson (label raw : String) : IO JsonValue :=
+  match parseJson raw with
+  | .ok v => pure v
+  | .error e => failTest s!"{label}: invalid JSON ({e.format}): {raw}"
+
+def expectObj (label : String) (v : JsonValue) : IO (List (String × JsonValue)) :=
+  match v.asObject? with
+  | some es => pure es
+  | none => failTest s!"{label}: expected JSON object, got {renderJson v}"
+
+def expectField (label : String) (es : List (String × JsonValue)) (k : String) : IO JsonValue :=
+  match jsonFindEntry es k with
+  | some v => pure v
+  | none => failTest s!"{label}: missing field '{k}'"
+
+def expectStrField (label : String) (es : List (String × JsonValue)) (k : String) : IO String := do
+  match ← expectField label es k with
+  | .str s => pure s
+  | other => failTest s!"{label}.{k}: expected string, got {renderJson other}"
+
+def expectBoolField (label : String) (es : List (String × JsonValue)) (k : String) : IO Bool := do
+  match ← expectField label es k with
+  | .bool b => pure b
+  | other => failTest s!"{label}.{k}: expected bool, got {renderJson other}"
+
+def expectArrField (label : String) (es : List (String × JsonValue)) (k : String) : IO (List JsonValue) := do
+  match ← expectField label es k with
+  | .arr xs => pure xs
+  | other => failTest s!"{label}.{k}: expected array, got {renderJson other}"
+
+def expectNatField (label : String) (es : List (String × JsonValue)) (k : String) : IO Nat := do
+  match ← expectField label es k with
+  | .num n =>
+    if n.exponent == 0 && n.mantissa >= 0 then pure n.mantissa.toNat
+    else failTest s!"{label}.{k}: expected nat, got {renderJson (.num n)}"
+  | other => failTest s!"{label}.{k}: expected number, got {renderJson other}"
+
+def hasSubstring (haystack needle : String) : Bool :=
+  needle.isEmpty || (haystack.splitOn needle).length > 1
+
+def pathExists (p : String) : IO Bool :=
+  System.FilePath.pathExists (System.FilePath.mk p)
+
+def writeFile0600 (path content : String) : IO Unit := do
+  let fp := System.FilePath.mk path
+  if let some parent := fp.parent then
+    IO.FS.createDirAll parent
+  if ← pathExists path then
+    IO.FS.removeFile fp
+  match ← openFile0600 path true true with
+  | .error e => failTest s!"openFile0600 {path}: {reprStr e}"
+  | .ok fd =>
+    let _ ← closeFd fd
+  IO.FS.writeFile fp content
+  IO.setAccessRights fp { user := { read := true, write := true }, group := {}, other := {} }
+
+def writeExecutable (path content : String) : IO Unit := do
+  let fp := System.FilePath.mk path
+  if let some parent := fp.parent then
+    IO.FS.createDirAll parent
+  IO.FS.writeFile fp content
+  IO.setAccessRights fp
+    { user := { read := true, write := true, execution := true }
+      group := { read := true, execution := true }
+      other := { read := true, execution := true } }
+
+def writeText (path content : String) : IO Unit := do
+  let fp := System.FilePath.mk path
+  if let some parent := fp.parent then
+    IO.FS.createDirAll parent
+  IO.FS.writeFile fp content
+
+structure CliEnv where
+  vandvBin : String
+  ptyRunner : String
+  workDir : String
+  cleanDir : String
+  hostileTmp : String
+  fakeCliAgy : String
+  fakeDriverGh : String
+  fakeBaseGh : String
+
+def runProc
+    (cmd : String)
+    (args : Array String)
+    (cwd? : Option String := none)
+    (env : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  IO.Process.output
+    { cmd := cmd
+      args := args
+      cwd := cwd?.map System.FilePath.mk
+      env := env }
+
+def runVandv
+    (ce : CliEnv)
+    (args : Array String)
+    (vandvHome : String)
+    (cwd? : Option String := none)
+    (extraEnv : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  runProc ce.vandvBin args cwd?
+    (#[("VANDV_HOME", some vandvHome)] ++ extraEnv)
+
+def runVandvPty
+    (ce : CliEnv)
+    (args : Array String)
+    (vandvHome : String)
+    (cwd? : Option String := none)
+    (extraEnv : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  runProc ce.ptyRunner (#[ce.vandvBin] ++ args) cwd?
+    (#[("VANDV_HOME", some vandvHome)] ++ extraEnv)
+
+def runGitRaw
+    (dir : String)
+    (args : Array String)
+    (extraEnv : Array (String × Option String) := #[]) : IO IO.Process.Output :=
+  runProc "git" (#["-C", dir] ++ args) none
+    (#[ ("GIT_CONFIG_NOSYSTEM", some "1")
+      , ("GIT_CONFIG_GLOBAL", some "/dev/null")
+      , ("GIT_TERMINAL_PROMPT", some "0")
+      , ("GIT_DIR", none)
+      , ("GIT_WORK_TREE", none)
+      , ("GIT_OBJECT_DIRECTORY", none)
+      , ("GIT_ALTERNATE_OBJECT_DIRECTORIES", none) ] ++ extraEnv)
+
+def runGitChecked (dir : String) (args : Array String) : IO String := do
+  let out ← runGitRaw dir args
+  if out.exitCode != 0 then
+    failTest s!"git {args} in {dir} exited {out.exitCode}: {out.stderr}"
+  return trimStr out.stdout
+
+def defaultRepoYaml : String :=
+  "allow_repo_commands: true\n" ++
+  "disable_project_settings: true\n" ++
+  "no_ci: false\n" ++
+  "commands:\n" ++
+  "  verify: \"sh -c 'test -f src/app.txt && echo CLI_VERIFY_OK'\"\n" ++
+  "  lint: \"true\"\n"
+
+def initTestRepoPair (base label yamlContent : String) : IO (String × String × String) := do
+  let root := base ++ "/" ++ label
+  let remoteDir := root ++ "/origin.git"
+  let srcDir := root ++ "/src"
+  IO.FS.createDirAll (System.FilePath.mk remoteDir)
+  IO.FS.createDirAll (System.FilePath.mk srcDir)
+  let r1 ← runProc "git" #["init", "-q", "--bare", "-b", "main", remoteDir] none
+    #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")]
+  requireTrue s!"{label} bare init" (r1.exitCode == 0)
+  let r2 ← runProc "git" #["init", "-q", "-b", "main", srcDir] none
+    #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")]
+  requireTrue s!"{label} src init" (r2.exitCode == 0)
+  let _ ← runGitChecked srcDir #["config", "user.name", "Test Owner"]
+  let _ ← runGitChecked srcDir #["config", "user.email", "owner@example.invalid"]
+  let _ ← runGitChecked srcDir #["config", "commit.gpgsign", "false"]
+  let _ ← runGitChecked srcDir #["remote", "add", "origin", remoteDir]
+  writeText (srcDir ++ "/.vandv.yaml") yamlContent
+  writeText (srcDir ++ "/src/app.txt") "initial=true\n"
+  writeText (srcDir ++ "/docs/guide.md") "# Guide\n"
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "-q", "-m", "chore: initial repo setup"]
+  let _ ← runGitChecked srcDir #["push", "-q", "-u", "origin", "main"]
+  let mainSha ← runGitChecked srcDir #["rev-parse", "HEAD"]
+  return (remoteDir, srcDir, mainSha)
+
+def checkoutFeatureBranch (srcDir branchName fileRel fileContent msg : String) : IO String := do
+  let _ ← runGitChecked srcDir #["checkout", "-q", "main"]
+  let _ ← runGitChecked srcDir #["checkout", "-q", "-b", branchName]
+  writeText (srcDir ++ "/" ++ fileRel) fileContent
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "-q", "-m", msg]
+  runGitChecked srcDir #["rev-parse", "HEAD"]
+
+def mkPassingGraphQLJson : String :=
+  renderJson (.obj [
+    ("data", .obj [
+      ("repository", .obj [
+        ("object", .obj [
+          ("statusCheckRollup", .obj [
+            ("contexts", .obj [
+              ("nodes", .arr [
+                .obj [
+                  ("__typename", .str "CheckRun"),
+                  ("name", .str "verify"),
+                  ("status", .str "COMPLETED"),
+                  ("conclusion", .str "SUCCESS"),
+                  ("checkSuite", .obj [("app", .obj [("slug", .str "github-actions")])])
+                ]
+              ]),
+              ("pageInfo", .obj [
+                ("hasNextPage", .bool false),
+                ("endCursor", .str "")
+              ])
+            ])
+          ])
+        ])
+      ])
+    ])
+  ])
+
+def setupFakeHarnessForHome
+    (ce : CliEnv)
+    (vandvHome fakeAgyDir ghStateDir remoteDir binDir scenario : String) : IO String := do
+  IO.FS.createDirAll (System.FilePath.mk fakeAgyDir)
+  IO.FS.createDirAll (System.FilePath.mk ghStateDir)
+  IO.FS.createDirAll (System.FilePath.mk binDir)
+  writeText (fakeAgyDir ++ "/scenario") scenario
+  writeText (ghStateDir ++ "/graphql.json") mkPassingGraphQLJson
+  let agyWrapper := binDir ++ "/fake-agy-wrapped"
+  writeExecutable agyWrapper
+    ("#!/bin/sh\nset -eu\n" ++
+     "export VANDV_DRIVER_FAKE_DIR='" ++ fakeAgyDir ++ "'\n" ++
+     "export VANDV_FAKE_AGY_MODEL='gemini-4-neon-xhigh'\n" ++
+     "exec '" ++ ce.fakeCliAgy ++ "' \"$@\"\n")
+  let ghShim := binDir ++ "/gh"
+  writeExecutable ghShim
+    ("#!/bin/sh\nset -eu\n" ++
+     "export FAKE_GH_STATE_DIR='" ++ ghStateDir ++ "'\n" ++
+     "export FAKE_DRIVER_REMOTE_REPO='" ++ remoteDir ++ "'\n" ++
+     "export FAKE_DRIVER_BASE_GH='" ++ ce.fakeBaseGh ++ "'\n" ++
+     "exec '" ++ ce.fakeDriverGh ++ "' \"$@\"\n")
+  let cfgYaml :=
+    "agent_config:\n" ++
+    "  antigravity:\n" ++
+    "    model: gemini-4-neon-xhigh\n" ++
+    "    effort: xhigh\n" ++
+    "agent_path_override:\n" ++
+    "  antigravity: \"" ++ agyWrapper ++ "\"\n"
+  writeFile0600 (vandvHome ++ "/config.yaml") cfgYaml
+  let curPath := (← IO.getEnv "PATH").getD "/usr/bin:/bin"
+  return binDir ++ ":" ++ curPath
+
+def assertWatchdogRunShape (label : String) (runEs : List (String × JsonValue)) : IO Unit := do
+  let _ ← expectField label runEs "id"
+  let _ ← expectField label runEs "branch"
+  let _ ← expectStrField label runEs "status"
+  let _ ← expectStrField label runEs "liveness"
+  let _ ← expectBoolField label runEs "parked"
+  let _ ← expectBoolField label runEs "awaiting_agent"
+  let _ ← expectBoolField label runEs "has_gate"
+  let steps ← expectArrField label runEs "active_steps"
+  for st in steps do
+    let ses ← expectObj s!"{label}.active_steps[]" st
+    let _ ← expectStrField s!"{label}.step" ses "step"
+    let _ ← expectStrField s!"{label}.step" ses "status"
+    let _ ← expectNatField s!"{label}.step" ses "active_seconds"
+    let _ ← expectNatField s!"{label}.step" ses "round_active_seconds"
+    let _ ← expectNatField s!"{label}.step" ses "round"
+    let _ ← expectNatField s!"{label}.step" ses "fix_round"
+    let _ ← expectNatField s!"{label}.step" ses "fix_budget"
+    let _ ← expectField s!"{label}.step" ses "last_activity"
+
+def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
+  match ← lstatPath ce.vandvBin with
+  | .error e => failTest s!"lstat vandv binary failed: {reprStr e}"
+  | .ok st =>
+    requireTrue "vandv binary is regular file" (st.kind == .file)
+    requireTrue s!"vandv binary size {st.size} <= 10485760" (st.size <= 10485760)
+    IO.println s!"vandv-cli-test: binary size = {st.size} bytes (limit 10485760)"
+
+  let coldHome := ce.workDir ++ "/suite1-absent-home"
+  let vOut ← runVandv ce #["--version"] coldHome (some ce.cleanDir)
+  requireTrue "--version exit 0" (vOut.exitCode == 0)
+  requireTrue "--version exact text" (trimStr vOut.stdout == VandVCore.versionLine)
+  let vShort ← runVandv ce #["-V"] coldHome (some ce.cleanDir)
+  requireTrue "-V exit 0" (vShort.exitCode == 0 && trimStr vShort.stdout == VandVCore.versionLine)
+
+  let hOut ← runVandv ce #["--help"] coldHome (some ce.cleanDir)
+  requireTrue "--help exit 0" (hOut.exitCode == 0 && hasSubstring hOut.stdout "vandv run")
+  let hShort ← runVandv ce #["-h"] coldHome (some ce.cleanDir)
+  requireTrue "-h exit 0" (hShort.exitCode == 0)
+
+  let capsJsonOut ← runVandv ce #["capabilities", "--json"] coldHome (some ce.cleanDir)
+  requireTrue "capabilities --json exit 0" (capsJsonOut.exitCode == 0)
+  let capsVal ← expectJson "capabilities" capsJsonOut.stdout
+  let capsEs ← expectObj "capabilities" capsVal
+  requireTrue "capabilities no_daemon true" (← expectBoolField "caps" capsEs "no_daemon")
+  requireTrue "capabilities stage_and_prompt_hook true" (← expectBoolField "caps" capsEs "stage_and_prompt_hook")
+  requireTrue "capabilities concurrency_mode fail-fast" ((← expectStrField "caps" capsEs "concurrency_mode") == "fail-fast")
+  let cmds ← expectArrField "caps" capsEs "commands"
+  requireTrue "capabilities exposes >= 15 commands" (cmds.length >= 15)
+
+  let capsToon ← runVandv ce #["capabilities"] coldHome (some ce.cleanDir)
+  requireTrue "capabilities TOON exit 0" (capsToon.exitCode == 0 && hasSubstring capsToon.stdout "no_daemon: true")
+
+  let badInvocations : List (String × Array String) :=
+    [ ("no-args", #[])
+    , ("wait-flag", #["run", "--wait", "--intent", "valid intent"])
+    , ("axi-tree", #["axi", "status"])
+    , ("daemon-cmd", #["daemon", "start"])
+    , ("update-cmd", #["update"])
+    , ("tui-cmd", #["tui"])
+    , ("wizard-cmd", #["wizard"])
+    , ("abort-empty-reason", #["abort", "--reason", "   "])
+    , ("stats-missing-fv", #["stats"]) ]
+  for (label, args) in badInvocations do
+    let out ← runVandv ce args coldHome (some ce.cleanDir)
+    requireTrue s!"{label} exits 2 (got {out.exitCode})" (out.exitCode == 2)
+  requireTrue "suite1 did not materialize absent VANDV_HOME" (!(← pathExists coldHome))
+  IO.println "CliTest Suite 1 (binary size, usage surface, forbidden flags): OK"
+
+def measureWarmLatencyMs (ce : CliEnv) (args : Array String) (vandvHome cwd : String) (iters : Nat) :
+    IO (Nat × Nat × Nat) := do
+  let _ ← runVandv ce args vandvHome (some cwd)
+  let mut samples : List Nat := []
+  for _ in List.range iters do
+    let t0 ← IO.monoMsNow
+    let out ← runVandv ce args vandvHome (some cwd)
+    let t1 ← IO.monoMsNow
+    requireTrue s!"latency probe {args} exit 0" (out.exitCode == 0)
+    samples := samples ++ [t1 - t0]
+  let sorted := samples.mergeSort (· <= ·)
+  let minMs := sorted.head?.getD 0
+  let maxMs := sorted.reverse.head?.getD 0
+  let medMs := sorted[sorted.length / 2]?.getD 0
+  return (minMs, medMs, maxMs)
+
+def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
+  let (_, coldRepoDir, _) ← initTestRepoPair ce.workDir "suite2-cold-repo" defaultRepoYaml
+  let coldHome := ce.workDir ++ "/never-created-vandv-home"
+  requireTrue "coldHome absent initially" (!(← pathExists coldHome))
+
+  let roCommands : List (String × Array String) :=
+    [ ("--version", #["--version"])
+    , ("-V", #["-V"])
+    , ("--help", #["--help"])
+    , ("-h", #["-h"])
+    , ("capabilities", #["capabilities"])
+    , ("capabilities --json", #["capabilities", "--json"])
+    , ("status", #["status"])
+    , ("status --json", #["status", "--json"])
+    , ("logs", #["logs"])
+    , ("logs --json", #["logs", "--json"])
+    , ("stats --fv", #["stats", "--fv"])
+    , ("stats --fv --json", #["stats", "--fv", "--json"])
+    , ("doctor", #["doctor"])
+    , ("doctor --json", #["doctor", "--json"])
+    , ("admit status", #["admit", "status"])
+    , ("admit status --json", #["admit", "status", "--json"])
+    , ("gc --json", #["gc", "--json"]) ]
+
+  for cwd in [ce.cleanDir, coldRepoDir] do
+    for (label, args) in roCommands do
+      let out ← runVandv ce args coldHome (some cwd)
+      requireTrue s!"cold-RO '{label}' in {cwd} exit 0 (stderr={out.stderr})" (out.exitCode == 0)
+      requireTrue s!"cold-RO '{label}' in {cwd} created 0 files in absent VANDV_HOME" (!(← pathExists coldHome))
+
+  let stOut ← runVandv ce #["status", "--json"] coldHome (some coldRepoDir)
+  let stVal ← expectJson "cold status" stOut.stdout
+  let stEs ← expectObj "cold status" stVal
+  let runVal ← expectField "cold status" stEs "run"
+  let runEs ← expectObj "cold status.run" runVal
+  assertWatchdogRunShape "cold-status" runEs
+  requireTrue "cold status liveness=idle" ((← expectStrField "cold-status" runEs "liveness") == "idle")
+  requireTrue "cold status has_gate=false" (!(← expectBoolField "cold-status" runEs "has_gate"))
+  requireTrue "cold status parked=false" (!(← expectBoolField "cold-status" runEs "parked"))
+  requireTrue "cold status awaiting_agent=false" (!(← expectBoolField "cold-status" runEs "awaiting_agent"))
+  requireTrue "cold status active_steps empty" ((← expectArrField "cold-status" runEs "active_steps").isEmpty)
+
+  let docOut ← runVandv ce #["doctor", "--json"] coldHome (some coldRepoDir)
+  let docVal ← expectJson "cold doctor" docOut.stdout
+  let docEs ← expectObj "cold doctor" docVal
+  let checks ← expectArrField "cold doctor" docEs "checks"
+  requireTrue "cold doctor returned checks" (!checks.isEmpty)
+  requireTrue "coldHome still absent after checks" (!(← pathExists coldHome))
+
+  let gcOut ← runVandv ce #["gc", "--json"] coldHome (some coldRepoDir)
+  let gcEs ← expectObj "cold gc" (← expectJson "cold gc" gcOut.stdout)
+  requireTrue "cold gc reports cold_missing_home=true" (← expectBoolField "cold gc" gcEs "cold_missing_home")
+  requireTrue "coldHome still absent after cold gc" (!(← pathExists coldHome))
+
+  let (vMin, vMed, vMax) ← measureWarmLatencyMs ce #["--version"] coldHome coldRepoDir 5
+  let (sMin, sMed, sMax) ← measureWarmLatencyMs ce #["status", "--json"] coldHome coldRepoDir 5
+  IO.println s!"vandv-cli-test latency (diagnostic): --version min/med/max={vMin}/{vMed}/{vMax}ms, status --json min/med/max={sMin}/{sMed}/{sMax}ms"
+  requireTrue "coldHome still absent after latency probes" (!(← pathExists coldHome))
+  IO.println "CliTest Suite 2 (cold zero-file creation & warm latency diagnostics): OK"
+
+def testSuite3InitAndStageAndPromptHook (ce : CliEnv) : IO Unit := do
+  let (_, srcDir, _) ← initTestRepoPair ce.workDir "suite3-hook-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite3-home"
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"vandv init exit 0 (stdout={initOut.stdout}, stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let initEs ← expectObj "init" (← expectJson "init" initOut.stdout)
+  requireTrue "init ok=true" (← expectBoolField "init" initEs "ok")
+  requireTrue "init gate_remote=gate" ((← expectStrField "init" initEs "gate_remote") == "gate")
+  let gateRepo ← expectStrField "init" initEs "gate_repo"
+  let wtRepo ← expectStrField "init" initEs "worktree_repo"
+  let hookPath ← expectStrField "init" initEs "hook_path"
+
+  match ← lstatPath vandvHome with
+  | .ok st => requireTrue "VANDV_HOME mode 0700" (st.kind == .dir && st.mode == 0o700)
+  | .error e => failTest s!"lstat VANDV_HOME: {reprStr e}"
+  match ← lstatPath hookPath with
+  | .ok st => requireTrue "pre-receive hook mode 0700" (st.kind == .file && st.mode == 0o700)
+  | .error e => failTest s!"lstat hook: {reprStr e}"
+  requireTrue "bare worktree repo exists" (← pathExists wtRepo)
+  let gateRemoteUrl ← runGitChecked srcDir #["remote", "get-url", "gate"]
+  requireTrue "gate remote points to gate_repo" (gateRemoteUrl == gateRepo)
+
+  let initAgain ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "vandv init is idempotent" (initAgain.exitCode == 0)
+  let clobberOrigin ← runVandv ce #["init", "--repo", srcDir, "--remote", "origin", "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "vandv init refuses clobbering existing origin remote" (clobberOrigin.exitCode != 0)
+
+  let docOut ← runVandv ce #["doctor", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  let docEs ← expectObj "post-init doctor" (← expectJson "post-init doctor" docOut.stdout)
+  requireTrue "post-init doctor healthy=true" (← expectBoolField "post-init doctor" docEs "healthy")
+  let checks ← expectArrField "post-init doctor" docEs "checks"
+  let hookCheckOk := checks.any fun c =>
+    match c.asObject? with
+    | some ces => jsonFindEntry ces "name" == some (.str "gate_hook") && jsonFindEntry ces "status" == some (.str "ok")
+    | none => false
+  requireTrue "doctor reports gate_hook=ok after init" hookCheckOk
+
+  let pushMain ← runGitRaw srcDir #["push", "gate", "main"] #[("VANDV_HOME", some vandvHome)]
+  requireTrue "pre-receive rejects default branch push" (pushMain.exitCode != 0)
+  requireTrue "default branch push error mentions main"
+    (hasSubstring (pushMain.stderr ++ pushMain.stdout) "default branch")
+
+  let featSha ← checkoutFeatureBranch srcDir "feat/hook-stage" "src/app.txt" "hook=1\n" "feat: stage hook test"
+  let nestedPush ← runGitRaw srcDir #["push", "gate", "feat/hook-stage"]
+    #[("VANDV_HOME", some vandvHome), ("VANDV_AGENT_TURN", some "1")]
+  requireTrue "pre-receive rejects nested VANDV_AGENT_TURN push" (nestedPush.exitCode != 0)
+
+  let pushFeat ← runGitRaw srcDir #["push", "gate", "feat/hook-stage"] #[("VANDV_HOME", some vandvHome)]
+  requireTrue s!"pre-receive stages feature branch (stderr={pushFeat.stderr})" (pushFeat.exitCode == 0)
+  requireTrue "pre-receive prints stage-and-prompt message"
+    (hasSubstring (pushFeat.stderr ++ pushFeat.stdout) "Run 'vandv run'")
+  let stagedOid ← runGitChecked gateRepo #["rev-parse", "refs/heads/feat/hook-stage"]
+  requireTrue "staged ref matches pushed commit" (stagedOid == featSha)
+  requireTrue "stage-and-prompt hook did not spawn background run DB"
+    (!(← pathExists (vandvHome ++ "/state.sqlite3")))
+
+  writeText (srcDir ++ "/src/app.txt") "hook=rewritten\n"
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "--amend", "-q", "-m", "feat: rewritten history"]
+  let forcePush ← runGitRaw srcDir #["push", "--force", "gate", "feat/hook-stage"]
+    #[("VANDV_HOME", some vandvHome)]
+  requireTrue "pre-receive rejects non-fast-forward ancestry push" (forcePush.exitCode != 0)
+  requireTrue "non-fast-forward error mentions ancestry"
+    (hasSubstring (forcePush.stderr ++ forcePush.stdout) "ancestry")
+  IO.println "CliTest Suite 3 (vandv init & stage-and-prompt pre-receive hook): OK"
+
+def waitForFile (path : String) (maxAttempts : Nat) : IO Bool := do
+  for _ in List.range maxAttempts do
+    if ← pathExists path then
+      return true
+    IO.sleep 25
+  return false
+
+def testSuite4RunStatusLogsStatsEscapeGc (ce : CliEnv) : IO Unit := do
+  let (remoteDir, srcDir, _) ← initTestRepoPair ce.workDir "suite4-clean-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite4-home"
+  let fakeAgyDir := ce.workDir ++ "/suite4-agy"
+  let ghStateDir := ce.workDir ++ "/suite4-gh"
+  let binDir := ce.workDir ++ "/suite4-bin"
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite4 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "clean-pass"
+
+  let _ ← checkoutFeatureBranch srcDir "feat/hostile-tmp" "src/app.txt" "hostile=true\n" "feat: hostile tmpdir check"
+  let hostileRun ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/hostile-tmp", "--intent", "Attempt run under hostile TMPDIR", "--json"]
+    vandvHome (some ce.cleanDir)
+    #[("TMPDIR", some ce.hostileTmp), ("PATH", some pathWithGh)]
+  requireTrue "vandv run fails closed under contaminated hostile TMPDIR" (hostileRun.exitCode != 0)
+  requireTrue "contaminated TMPDIR never launched fake agy" (!(← pathExists (fakeAgyDir ++ "/count_review")))
+
+  let featSha ← checkoutFeatureBranch srcDir "feat/clean-flow" "src/app.txt" "clean=true\n" "feat: clean flow"
+
+  let runBaseEnv : Array (String × Option String) :=
+    #[ ("VANDV_HOME", some vandvHome)
+     , ("TMPDIR", some ce.cleanDir)
+     , ("PATH", some pathWithGh) ]
+
+  writeText (fakeAgyDir ++ "/pause_on_review") "1"
+  let child ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcDir, "--branch", "feat/clean-flow",
+                "--intent", "Implement clean feature with full gate verification",
+                "--closes", "#42", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := runBaseEnv
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let entered ← waitForFile (fakeAgyDir ++ "/review_entered") 400
+  if !entered then
+    try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+    let o ← child.stdout.readToEnd
+    let e ← child.stderr.readToEnd
+    let rc ← child.wait
+    failTest s!"background vandv run never reached paused review turn (rc={rc}, stdout={o}, stderr={e})"
+
+  let liveStOut ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/clean-flow", "--json"]
+    vandvHome (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir)]
+  let liveContend ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/clean-flow", "--intent", "Live contending run", "--json"]
+    vandvHome (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+  let primaryStdout ← child.stdout.readToEnd
+  let primaryStderr ← child.stderr.readToEnd
+  let primaryExit ← child.wait
+
+  requireTrue s!"live status exit 0 (stderr={liveStOut.stderr})" (liveStOut.exitCode == 0)
+  let liveStEs ← expectObj "live status" (← expectJson "live status" liveStOut.stdout)
+  requireTrue "live status lock_state=held" ((← expectStrField "live status" liveStEs "lock_state") == "held")
+  let liveRunEs ← expectObj "live status.run" (← expectField "live status" liveStEs "run")
+  assertWatchdogRunShape "live-working" liveRunEs
+  requireTrue "live status liveness=working" ((← expectStrField "live-working" liveRunEs "liveness") == "working")
+  requireTrue "live status awaiting_agent=true" (← expectBoolField "live-working" liveRunEs "awaiting_agent")
+  requireTrue "live status has_gate=true" (← expectBoolField "live-working" liveRunEs "has_gate")
+  let liveSteps ← expectArrField "live-working" liveRunEs "active_steps"
+  requireTrue "live status has 1 active step" (liveSteps.length == 1)
+  let firstStepEs ← expectObj "live-step" (liveSteps.head?.getD .null)
+  requireTrue "live active_steps[0].step=review" ((← expectStrField "live-step" firstStepEs "step") == "review")
+
+  requireTrue s!"live contention exits 11 (got {liveContend.exitCode})" (liveContend.exitCode == 11)
+
+  requireTrue s!"primary vandv run exits 0 (got {primaryExit}, stderr={primaryStderr}, stdout={primaryStdout})"
+    (primaryExit == 0)
+  let runResEs ← expectObj "primary run" (← expectJson "primary run" primaryStdout)
+  requireTrue "primary run outcome=checks-passed" ((← expectStrField "primary run" runResEs "outcome") == "checks-passed")
+  let rcptEs ← expectObj "primary receipt" (← expectField "primary run" runResEs "receipt")
+  requireTrue "primary receipt passed=true" (← expectBoolField "primary receipt" rcptEs "passed")
+
+  let termStOut ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/clean-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "terminal status --json exit 0" (termStOut.exitCode == 0)
+  let termRunEs ← expectObj "term status.run"
+    (← expectField "term status" (← expectObj "term status" (← expectJson "term status" termStOut.stdout)) "run")
+  assertWatchdogRunShape "terminal-status" termRunEs
+  requireTrue "terminal status liveness=terminal" ((← expectStrField "terminal-status" termRunEs "liveness") == "terminal")
+  requireTrue "terminal status active_steps empty" ((← expectArrField "terminal-status" termRunEs "active_steps").isEmpty)
+
+  let toonOut ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/clean-flow"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "terminal status TOON exit 0" (toonOut.exitCode == 0)
+  requireTrue "terminal status TOON not JSON object" (!(trimStr toonOut.stdout).startsWith "{")
+  requireTrue "terminal status TOON has liveness: terminal" (hasSubstring toonOut.stdout "liveness: terminal")
+
+  let logsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/clean-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"logs --json exit 0 (stderr={logsOut.stderr})" (logsOut.exitCode == 0)
+  let logsEs ← expectObj "logs" (← expectJson "logs" logsOut.stdout)
+  let entries ← expectArrField "logs" logsEs "entries"
+  requireTrue "logs returned non-empty journal entries" (!entries.isEmpty)
+
+  let statsOut ← runVandv ce #["stats", "--fv", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"stats --fv --json exit 0 (stderr={statsOut.stderr})" (statsOut.exitCode == 0)
+  let statsEs ← expectObj "stats" (← expectJson "stats" statsOut.stdout)
+  let lifeEs ← expectObj "stats.lifetime" (← expectField "stats" statsEs "lifetime")
+  let _ ← expectObj "stats.window_7d" (← expectField "stats" statsEs "window_7d")
+  let _ ← expectObj "stats.window_30d" (← expectField "stats" statsEs "window_30d")
+  requireTrue "stats lifetime total_passed_changesets >= 1" ((← expectNatField "life" lifeEs "total_passed_changesets") >= 1)
+  requireTrue "stats lifetime pass1_clean_changesets >= 1" ((← expectNatField "life" lifeEs "pass1_clean_changesets") >= 1)
+  requireTrue "stats lifetime gate_escape_count == 0" ((← expectNatField "life" lifeEs "gate_escape_count") == 0)
+
+  let escOut ← runVandv ce
+    #["gate-escape", "--repo", srcDir, "--defect", "esc-cli-1", "--commit", featSha,
+      "--reason", "Post-merge boundary condition escaped initial review", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"gate-escape exit 0 (stderr={escOut.stderr}, stdout={escOut.stdout})" (escOut.exitCode == 0)
+  let escEs ← expectObj "gate-escape" (← expectJson "gate-escape" escOut.stdout)
+  requireTrue "gate-escape count=1" ((← expectNatField "gate-escape" escEs "gate_escape_count") == 1)
+
+  let statsAfter ← runVandv ce #["stats", "--fv", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  let lifeAfter ← expectObj "stats2.lifetime"
+    (← expectField "stats2" (← expectObj "stats2" (← expectJson "stats2" statsAfter.stdout)) "lifetime")
+  requireTrue "stats reflects gate_escape_count=1" ((← expectNatField "life2" lifeAfter "gate_escape_count") == 1)
+
+  let gcOut ← runVandv ce #["gc", "--retention-ms", "0", "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"gc exit 0 (stderr={gcOut.stderr})" (gcOut.exitCode == 0)
+  let gcEs ← expectObj "gc" (← expectJson "gc" gcOut.stdout)
+  let reaped ← expectArrField "gc" gcEs "reaped_lock_files"
+  requireTrue "gc reaped terminal run lock" (!reaped.isEmpty)
+  IO.println "CliTest Suite 4 (hostile TMPDIR refusal, live working status/contention, clean pass, logs, stats, gate-escape, gc): OK"
+
+def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
+  let (remoteDir, srcDir, _) ← initTestRepoPair ce.workDir "suite5-parked-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite5-home"
+  let fakeAgyDir := ce.workDir ++ "/suite5-agy"
+  let ghStateDir := ce.workDir ++ "/suite5-gh"
+  let binDir := ce.workDir ++ "/suite5-bin"
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite5 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "review-defect-then-clean"
+  let cleanEnv : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+
+  let _ ← checkoutFeatureBranch srcDir "feat/parked-flow" "src/app.txt" "needs_validation=1\n" "feat: parked flow"
+  let parkOut ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--intent", "Add input handler requiring boundary validation",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"parked run exits 10 (got {parkOut.exitCode}, stdout={parkOut.stdout}, stderr={parkOut.stderr})"
+    (parkOut.exitCode == 10)
+  let parkEs ← expectObj "parked run" (← expectJson "parked run" parkOut.stdout)
+  requireTrue "parked outcome=parked" ((← expectStrField "parked" parkEs "outcome") == "parked")
+  let wtDir ← expectStrField "parked" parkEs "worktree_dir"
+
+  let parkedStOut ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  let parkedRunEs ← expectObj "parked status.run"
+    (← expectField "parked status" (← expectObj "parked status" (← expectJson "parked status" parkedStOut.stdout)) "run")
+  assertWatchdogRunShape "parked-status" parkedRunEs
+  requireTrue "parked status liveness=parked" ((← expectStrField "parked-status" parkedRunEs "liveness") == "parked")
+  requireTrue "parked status parked=true" (← expectBoolField "parked-status" parkedRunEs "parked")
+
+  let contendParked ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--intent", "Overlapping run on parked branch",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"contending run on parked branch exits 11 (got {contendParked.exitCode})"
+    (contendParked.exitCode == 11)
+
+  let blockedPush ← runGitRaw srcDir #["push", "gate", "feat/parked-flow"] #[("VANDV_HOME", some vandvHome)]
+  requireTrue "admit-push blocks push to branch with parked run" (blockedPush.exitCode != 0)
+
+  let nonTtyResp ← runVandv ce
+    #["respond", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--action", "fix", "--actor", "owner-alice", "--owner", "owner-alice",
+      "--fixer", "owner-alice", "--reason", "Applied external boundary check", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue "non-TTY respond fails closed under Fork 4" (nonTtyResp.exitCode != 0)
+  requireTrue "non-TTY respond mentions nonInteractiveTtyRequired"
+    (hasSubstring (nonTtyResp.stdout ++ nonTtyResp.stderr) "nonInteractiveTtyRequired")
+
+  writeText (wtDir ++ "/src/app.txt") "needs_validation=1\nvalidated_boundary=true\n"
+  let _ ← runGitChecked wtDir #["add", "-A"]
+  let _ ← runGitChecked wtDir
+    #["-c", "user.name=Test Owner", "-c", "user.email=owner@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fix: apply external boundary check"]
+
+  let ptyResp ← runVandvPty ce
+    #["respond", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--action", "fix", "--external", "--actor", "owner-alice", "--owner", "owner-alice",
+      "--fixer", "owner-alice", "--reason", "Applied external boundary validation in gate worktree", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"PTY respond --action fix --external sweeps clean and parks on two-part closure (got {ptyResp.exitCode}, stdout={ptyResp.stdout}, stderr={ptyResp.stderr})"
+    (ptyResp.exitCode == 10)
+  requireTrue "PTY respond fix-external requires missingTwoPartClosure"
+    (hasSubstring ptyResp.stdout "missingTwoPartClosure")
+
+  let closureProposalJson :=
+    "{\"defect_id\":\"def-f-rev-1\",\"instance_action\":\"fixed-before-landing\"," ++
+    "\"systemic_action\":\"deferred-within-bounds\",\"bounds\":[{\"kind\":\"proportionality\"}]," ++
+    "\"fixer_actor\":\"owner-alice\"}"
+  let ptyClose ← runVandvPty ce
+    #["respond", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--two-part-proposal", closureProposalJson,
+      "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"PTY respond --two-part-proposal drives to exit 0 (got {ptyClose.exitCode}, stdout={ptyClose.stdout}, stderr={ptyClose.stderr})"
+    (ptyClose.exitCode == 0)
+  let respEs ← expectObj "pty close" (← expectJson "pty close" ptyClose.stdout)
+  requireTrue "PTY respond outcome=checks-passed" ((← expectStrField "pty close" respEs "outcome") == "checks-passed")
+
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcDir "feat/abort-flow" "src/app.txt" "abort_case=1\n" "feat: abort flow"
+  let parkAbort ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/abort-flow",
+      "--intent", "Experiment to be aborted by owner",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"abort fixture parks with exit 10 (got {parkAbort.exitCode})" (parkAbort.exitCode == 10)
+
+  let abortOut ← runVandvPty ce
+    #["abort", "--repo", srcDir, "--branch", "feat/abort-flow",
+      "--actor", "owner-alice", "--owner", "owner-alice",
+      "--reason", "Owner aborting superseded experiment", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"PTY abort exits 0 (got {abortOut.exitCode}, stdout={abortOut.stdout}, stderr={abortOut.stderr})"
+    (abortOut.exitCode == 0)
+  let abortEs ← expectObj "abort" (← expectJson "abort" abortOut.stdout)
+  requireTrue "abort ok=true" (← expectBoolField "abort" abortEs "ok")
+
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcDir "feat/eject-flow" "src/app.txt" "eject_case=1\n" "feat: eject flow"
+  let parkEject ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/eject-flow",
+      "--change", "chg-keep=Primary change to keep in gate",
+      "--change", "chg-drop=Secondary change to eject externally",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"eject fixture parks with exit 10 (got {parkEject.exitCode})" (parkEject.exitCode == 10)
+
+  let ejectOut ← runVandvPty ce
+    #["eject-change", "--repo", srcDir, "--branch", "feat/eject-flow",
+      "--change", "chg-drop", "--actor", "owner-alice", "--owner", "owner-alice",
+      "--reason", "Moving secondary change out of this gate run", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"PTY eject-change exits 0 (got {ejectOut.exitCode}, stdout={ejectOut.stdout}, stderr={ejectOut.stderr})"
+    (ejectOut.exitCode == 0)
+  let ejectEs ← expectObj "eject" (← expectJson "eject" ejectOut.stdout)
+  requireTrue "eject ok=true" (← expectBoolField "eject" ejectEs "ok")
+  requireTrue "eject id=chg-drop" ((← expectStrField "eject" ejectEs "ejected_change_id") == "chg-drop")
+  IO.println "CliTest Suite 5 (parked exit 10, contention 11, Fork 4 non-TTY refusal, PTY respond/abort/eject-change): OK"
+
+def testSuite6SyncAndAdmit (ce : CliEnv) : IO Unit := do
+  let (_, srcDir, _) ← initTestRepoPair ce.workDir "suite6-sync-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite6-home"
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite6 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let _ ← checkoutFeatureBranch srcDir "feat/sync-flow" "src/app.txt" "sync=1\n" "feat: sync test"
+
+  let unpubAdopt ← runVandv ce #["sync", "--adopt-published", "--repo", srcDir, "--branch", "feat/sync-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "sync --adopt-published fails closed when branch is unpublished" (unpubAdopt.exitCode != 0)
+  requireTrue "sync --adopt-published refusal mentions unpublishedHeadRefused"
+    (hasSubstring (unpubAdopt.stdout ++ unpubAdopt.stderr) "unpublishedHeadRefused")
+
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "feat/sync-flow"]
+  for (flag, expectedMode) in [("--recover", "recover"), ("--keep-local", "keep-local"), ("--adopt-published", "adopt-published")] do
+    let sOut ← runVandv ce #["sync", flag, "--repo", srcDir, "--branch", "feat/sync-flow", "--json"]
+      vandvHome (some ce.cleanDir)
+    requireTrue s!"sync {flag} exit 0 (stderr={sOut.stderr}, stdout={sOut.stdout})" (sOut.exitCode == 0)
+    let sEs ← expectObj s!"sync {flag}" (← expectJson s!"sync {flag}" sOut.stdout)
+    requireTrue s!"sync mode={expectedMode}" ((← expectStrField "sync" sEs "mode") == expectedMode)
+
+  let admOk ← runVandv ce
+    #["admit", "--memory", "1MiB", "--limit", "1", "--timeout-ms", "5000", "--", "/bin/sh", "-c", "echo admitted-ok"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"admit ok exits 0 (got {admOk.exitCode}, stderr={admOk.stderr})" (admOk.exitCode == 0)
+  requireTrue "admit ok stdout" (trimStr admOk.stdout == "admitted-ok")
+
+  let adm42 ← runVandv ce
+    #["admit", "--memory", "1MiB", "--limit", "1", "--timeout-ms", "5000", "--", "/bin/sh", "-c", "exit 42"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"admit preserves child exit 42 (got {adm42.exitCode})" (adm42.exitCode == 42)
+
+  let admSt ← runVandv ce #["admit", "status", "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "admit status --json exits 0" (admSt.exitCode == 0)
+  let _ ← expectObj "admit status" (← expectJson "admit status" admSt.stdout)
+  IO.println "CliTest Suite 6 (sync recovery modes & standalone admit wrapper): OK"
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
+    let ce : CliEnv :=
+      { vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh }
+    testSuite1BinaryAndUsageSurface ce
+    testSuite2ColdZeroFileCreationAndLatency ce
+    testSuite3InitAndStageAndPromptHook ce
+    testSuite4RunStatusLogsStatsEscapeGc ce
+    testSuite5ParkedRespondAbortEject ce
+    testSuite6SyncAndAdmit ce
+    IO.println "vandv-cli-test: all 6 black-box CLI suites passed"
+    return 0
+  | _ =>
+    IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"
+    return 2

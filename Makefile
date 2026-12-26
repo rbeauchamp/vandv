@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -55,6 +55,9 @@ test-locks:
 
 test-driver:
 	./tests/driver/run-driver-tests.sh
+
+test-cli:
+	./tests/cli/run-cli-tests.sh
 
 check-sqlite-pin:
 	./scripts/check-hygiene.sh --check-sqlite-pin
@@ -172,4 +175,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene
