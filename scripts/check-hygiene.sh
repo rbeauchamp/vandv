@@ -30,6 +30,12 @@ check_sqlite_pin() {
       exit 1
     fi
   done
+  sq_seen_ver=0
+  sq_seen_url=0
+  sq_seen_arch_sha3=0
+  sq_seen_arch_sha256=0
+  sq_seen_c_sha256=0
+  sq_seen_h_sha256=0
   sq_ver=""
   sq_url=""
   sq_arch_sha3=""
@@ -39,22 +45,28 @@ check_sqlite_pin() {
   while IFS= read -r sq_line || [ -n "$sq_line" ]; do
     case "$sq_line" in
       VERSION=*)
-        [ -z "$sq_ver" ] || { echo "check-hygiene: duplicate VERSION in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_ver" -eq 0 ] || { echo "check-hygiene: duplicate VERSION in ${pin_file}" >&2; exit 1; }
+        sq_seen_ver=1
         sq_ver="${sq_line#VERSION=}" ;;
       URL=*)
-        [ -z "$sq_url" ] || { echo "check-hygiene: duplicate URL in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_url" -eq 0 ] || { echo "check-hygiene: duplicate URL in ${pin_file}" >&2; exit 1; }
+        sq_seen_url=1
         sq_url="${sq_line#URL=}" ;;
       ARCHIVE_SHA3_256=*)
-        [ -z "$sq_arch_sha3" ] || { echo "check-hygiene: duplicate ARCHIVE_SHA3_256 in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_arch_sha3" -eq 0 ] || { echo "check-hygiene: duplicate ARCHIVE_SHA3_256 in ${pin_file}" >&2; exit 1; }
+        sq_seen_arch_sha3=1
         sq_arch_sha3="${sq_line#ARCHIVE_SHA3_256=}" ;;
       ARCHIVE_SHA256=*)
-        [ -z "$sq_arch_sha256" ] || { echo "check-hygiene: duplicate ARCHIVE_SHA256 in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_arch_sha256" -eq 0 ] || { echo "check-hygiene: duplicate ARCHIVE_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_seen_arch_sha256=1
         sq_arch_sha256="${sq_line#ARCHIVE_SHA256=}" ;;
       SQLITE3_C_SHA256=*)
-        [ -z "$sq_c_sha256" ] || { echo "check-hygiene: duplicate SQLITE3_C_SHA256 in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_c_sha256" -eq 0 ] || { echo "check-hygiene: duplicate SQLITE3_C_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_seen_c_sha256=1
         sq_c_sha256="${sq_line#SQLITE3_C_SHA256=}" ;;
       SQLITE3_H_SHA256=*)
-        [ -z "$sq_h_sha256" ] || { echo "check-hygiene: duplicate SQLITE3_H_SHA256 in ${pin_file}" >&2; exit 1; }
+        [ "$sq_seen_h_sha256" -eq 0 ] || { echo "check-hygiene: duplicate SQLITE3_H_SHA256 in ${pin_file}" >&2; exit 1; }
+        sq_seen_h_sha256=1
         sq_h_sha256="${sq_line#SQLITE3_H_SHA256=}" ;;
       *)
         echo "check-hygiene: unexpected line in ${pin_file}: ${sq_line}" >&2
@@ -539,6 +551,53 @@ EOF
   git -C "$st_case" add csrc/sqlite3/extra.txt
   expect_fail_in_repo "sqlite-extra-home-path" "$st_case" "forbidden hardcoded local home path" \
     "$self_script"
+
+  for dup_key in VERSION URL ARCHIVE_SHA3_256 ARCHIVE_SHA256 SQLITE3_C_SHA256 SQLITE3_H_SHA256; do
+    st_case="${st_root}/case-sqlite-dup-${dup_key}"
+    make_fixture_repo "$st_case"
+    printf '%s=duplicate\n' "$dup_key" >> "${st_case}/csrc/sqlite3/sqlite3.pin"
+    expect_fail_in_repo "sqlite-dup-${dup_key}" "$st_case" "duplicate ${dup_key} in csrc/sqlite3/sqlite3.pin" \
+      "$self_script" --check-sqlite-pin
+  done
+
+  st_case="${st_root}/case-sqlite-unexpected-line"
+  make_fixture_repo "$st_case"
+  printf 'UNEXPECTED_KEY=1\n' >> "${st_case}/csrc/sqlite3/sqlite3.pin"
+  expect_fail_in_repo "sqlite-unexpected-line" "$st_case" "unexpected line in csrc/sqlite3/sqlite3.pin: UNEXPECTED_KEY=1" \
+    "$self_script" --check-sqlite-pin
+
+  st_case="${st_root}/case-sqlite-invalid-version"
+  make_fixture_repo "$st_case"
+  grep -v '^VERSION=' "${st_case}/csrc/sqlite3/sqlite3.pin" > "${st_case}/pin.tmp"
+  printf 'VERSION=v3.55\n' >> "${st_case}/pin.tmp"
+  mv "${st_case}/pin.tmp" "${st_case}/csrc/sqlite3/sqlite3.pin"
+  expect_fail_in_repo "sqlite-invalid-version" "$st_case" "invalid VERSION in csrc/sqlite3/sqlite3.pin" \
+    "$self_script" --check-sqlite-pin
+
+  st_case="${st_root}/case-sqlite-invalid-url"
+  make_fixture_repo "$st_case"
+  grep -v '^URL=' "${st_case}/csrc/sqlite3/sqlite3.pin" > "${st_case}/pin.tmp"
+  printf 'URL=https://example.invalid/sqlite.zip\n' >> "${st_case}/pin.tmp"
+  mv "${st_case}/pin.tmp" "${st_case}/csrc/sqlite3/sqlite3.pin"
+  expect_fail_in_repo "sqlite-invalid-url" "$st_case" "invalid URL in csrc/sqlite3/sqlite3.pin" \
+    "$self_script" --check-sqlite-pin
+
+  for hash_key in ARCHIVE_SHA3_256 ARCHIVE_SHA256 SQLITE3_C_SHA256 SQLITE3_H_SHA256; do
+    st_case="${st_root}/case-sqlite-bad-hash-${hash_key}"
+    make_fixture_repo "$st_case"
+    grep -v "^${hash_key}=" "${st_case}/csrc/sqlite3/sqlite3.pin" > "${st_case}/pin.tmp"
+    printf '%s=NOT_A_VALID_64_HEX_HASH\n' "$hash_key" >> "${st_case}/pin.tmp"
+    mv "${st_case}/pin.tmp" "${st_case}/csrc/sqlite3/sqlite3.pin"
+    expect_fail_in_repo "sqlite-bad-hash-${hash_key}" "$st_case" "invalid 64-hex hash in csrc/sqlite3/sqlite3.pin" \
+      "$self_script" --check-sqlite-pin
+
+    st_case="${st_root}/case-sqlite-missing-hash-${hash_key}"
+    make_fixture_repo "$st_case"
+    grep -v "^${hash_key}=" "${st_case}/csrc/sqlite3/sqlite3.pin" > "${st_case}/pin.tmp"
+    mv "${st_case}/pin.tmp" "${st_case}/csrc/sqlite3/sqlite3.pin"
+    expect_fail_in_repo "sqlite-missing-hash-${hash_key}" "$st_case" "invalid 64-hex hash in csrc/sqlite3/sqlite3.pin" \
+      "$self_script" --check-sqlite-pin
+  done
 
   echo "check-hygiene --self-test: OK"
 }

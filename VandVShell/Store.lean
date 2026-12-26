@@ -558,7 +558,7 @@ def upsertLifetimeFVInTx (db : VandVFFI.Sqlite.DbHandle) (s : KernelState) (nowM
   let m := projectFVMetrics s
   let lifetimeJson := encodeFVMetricsViewJson m
   execSql db
-    "INSERT INTO fv_metrics_summary (repo, updated_seq_no, computed_at_ms, total_passed_changesets, pass1_clean_changesets, total_changes_observed, total_confirmed_defects, total_fix_rework_rounds, total_refuted_false_positives, total_non_blocking_observations, standing_eliminated, standing_deferred_active, standing_deferred_expired, standing_falsified, standing_accepted_risk, gate_escape_count, confirmed_defects_per_1000, fix_rework_per_1000, gate_escapes_per_1000, lifetime_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT(repo) DO UPDATE SET updated_seq_no=excluded.updated_seq_no, computed_at_ms=excluded.computed_at_ms, total_passed_changesets=excluded.total_passed_changesets, pass1_clean_changesets=excluded.pass1_clean_changesets, total_changes_observed=excluded.total_changes_observed, total_confirmed_defects=excluded.total_confirmed_defects, total_fix_rework_rounds=excluded.total_fix_rework_rounds, total_refuted_false_positives=excluded.total_refuted_false_positives, total_non_blocking_observations=excluded.total_non_blocking_observations, standing_eliminated=excluded.standing_eliminated, standing_deferred_active=excluded.standing_deferred_active, standing_deferred_expired=excluded.standing_deferred_expired, standing_falsified=excluded.standing_falsified, standing_accepted_risk=excluded.standing_accepted_risk, gate_escape_count=excluded.gate_escape_count, confirmed_defects_per_1000=excluded.confirmed_defects_per_1000, fix_rework_per_1000=excluded.fix_rework_per_1000, gate_escapes_per_1000=excluded.gate_escapes_per_1000, window7d_changes=NULL, window7d_defects=NULL, window7d_rework=NULL, window7d_escapes=NULL, window7d_defects_per_1000=NULL, window7d_rework_per_1000=NULL, window7d_escapes_per_1000=NULL, window30d_changes=NULL, window30d_defects=NULL, window30d_rework=NULL, window30d_escapes=NULL, window30d_defects_per_1000=NULL, window30d_rework_per_1000=NULL, window30d_escapes_per_1000=NULL, lifetime_json=excluded.lifetime_json, rolling_json=NULL"
+    "INSERT INTO fv_metrics_summary (repo, updated_seq_no, computed_at_ms, total_passed_changesets, pass1_clean_changesets, total_changes_observed, total_confirmed_defects, total_fix_rework_rounds, total_refuted_false_positives, total_non_blocking_observations, standing_eliminated, standing_deferred_active, standing_deferred_expired, standing_falsified, standing_accepted_risk, gate_escape_count, confirmed_defects_per_1000, fix_rework_per_1000, gate_escapes_per_1000, lifetime_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20) ON CONFLICT(repo) DO UPDATE SET updated_seq_no=excluded.updated_seq_no, computed_at_ms=excluded.computed_at_ms, total_passed_changesets=excluded.total_passed_changesets, pass1_clean_changesets=excluded.pass1_clean_changesets, total_changes_observed=excluded.total_changes_observed, total_confirmed_defects=excluded.total_confirmed_defects, total_fix_rework_rounds=excluded.total_fix_rework_rounds, total_refuted_false_positives=excluded.total_refuted_false_positives, total_non_blocking_observations=excluded.total_non_blocking_observations, standing_eliminated=excluded.standing_eliminated, standing_deferred_active=excluded.standing_deferred_active, standing_deferred_expired=excluded.standing_deferred_expired, standing_falsified=excluded.standing_falsified, standing_accepted_risk=excluded.standing_accepted_risk, gate_escape_count=excluded.gate_escape_count, confirmed_defects_per_1000=excluded.confirmed_defects_per_1000, fix_rework_per_1000=excluded.fix_rework_per_1000, gate_escapes_per_1000=excluded.gate_escapes_per_1000, window7d_changes=NULL, window7d_defects=NULL, window7d_rework=NULL, window7d_escapes=NULL, window7d_defects_per_1000=NULL, window7d_rework_per_1000=NULL, window7d_escapes_per_1000=NULL, window30d_changes=NULL, window30d_defects=NULL, window30d_rework=NULL, window30d_escapes=NULL, window30d_defects_per_1000=NULL, window30d_rework_per_1000=NULL, window30d_escapes_per_1000=NULL, lifetime_json=excluded.lifetime_json, rolling_json=NULL WHERE excluded.updated_seq_no >= fv_metrics_summary.updated_seq_no"
     #[ .text m.repo.value
      , sqlNat s.seqNo
      , sqlNat nowMs
@@ -586,7 +586,7 @@ def upsertRollingFVInTx (db : VandVFFI.Sqlite.DbHandle) (s : KernelState) (r : R
   let w7 := r.window7d
   let w30 := r.window30d
   execSql db
-    "INSERT OR REPLACE INTO fv_metrics_summary (repo, updated_seq_no, computed_at_ms, total_passed_changesets, pass1_clean_changesets, total_changes_observed, total_confirmed_defects, total_fix_rework_rounds, total_refuted_false_positives, total_non_blocking_observations, standing_eliminated, standing_deferred_active, standing_deferred_expired, standing_falsified, standing_accepted_risk, gate_escape_count, confirmed_defects_per_1000, fix_rework_per_1000, gate_escapes_per_1000, window7d_changes, window7d_defects, window7d_rework, window7d_escapes, window7d_defects_per_1000, window7d_rework_per_1000, window7d_escapes_per_1000, window30d_changes, window30d_defects, window30d_rework, window30d_escapes, window30d_defects_per_1000, window30d_rework_per_1000, window30d_escapes_per_1000, lifetime_json, rolling_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35)"
+    "INSERT INTO fv_metrics_summary (repo, updated_seq_no, computed_at_ms, total_passed_changesets, pass1_clean_changesets, total_changes_observed, total_confirmed_defects, total_fix_rework_rounds, total_refuted_false_positives, total_non_blocking_observations, standing_eliminated, standing_deferred_active, standing_deferred_expired, standing_falsified, standing_accepted_risk, gate_escape_count, confirmed_defects_per_1000, fix_rework_per_1000, gate_escapes_per_1000, window7d_changes, window7d_defects, window7d_rework, window7d_escapes, window7d_defects_per_1000, window7d_rework_per_1000, window7d_escapes_per_1000, window30d_changes, window30d_defects, window30d_rework, window30d_escapes, window30d_defects_per_1000, window30d_rework_per_1000, window30d_escapes_per_1000, lifetime_json, rolling_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35) ON CONFLICT(repo) DO UPDATE SET updated_seq_no=excluded.updated_seq_no, computed_at_ms=excluded.computed_at_ms, total_passed_changesets=excluded.total_passed_changesets, pass1_clean_changesets=excluded.pass1_clean_changesets, total_changes_observed=excluded.total_changes_observed, total_confirmed_defects=excluded.total_confirmed_defects, total_fix_rework_rounds=excluded.total_fix_rework_rounds, total_refuted_false_positives=excluded.total_refuted_false_positives, total_non_blocking_observations=excluded.total_non_blocking_observations, standing_eliminated=excluded.standing_eliminated, standing_deferred_active=excluded.standing_deferred_active, standing_deferred_expired=excluded.standing_deferred_expired, standing_falsified=excluded.standing_falsified, standing_accepted_risk=excluded.standing_accepted_risk, gate_escape_count=excluded.gate_escape_count, confirmed_defects_per_1000=excluded.confirmed_defects_per_1000, fix_rework_per_1000=excluded.fix_rework_per_1000, gate_escapes_per_1000=excluded.gate_escapes_per_1000, window7d_changes=excluded.window7d_changes, window7d_defects=excluded.window7d_defects, window7d_rework=excluded.window7d_rework, window7d_escapes=excluded.window7d_escapes, window7d_defects_per_1000=excluded.window7d_defects_per_1000, window7d_rework_per_1000=excluded.window7d_rework_per_1000, window7d_escapes_per_1000=excluded.window7d_escapes_per_1000, window30d_changes=excluded.window30d_changes, window30d_defects=excluded.window30d_defects, window30d_rework=excluded.window30d_rework, window30d_escapes=excluded.window30d_escapes, window30d_defects_per_1000=excluded.window30d_defects_per_1000, window30d_rework_per_1000=excluded.window30d_rework_per_1000, window30d_escapes_per_1000=excluded.window30d_escapes_per_1000, lifetime_json=excluded.lifetime_json, rolling_json=excluded.rolling_json WHERE excluded.updated_seq_no >= fv_metrics_summary.updated_seq_no"
     #[ .text m.repo.value
      , sqlNat s.seqNo
      , sqlNat nowMs
@@ -828,14 +828,29 @@ def recoverAllPendingEffects (store : StoreHandle) (expectedOwnership : RepoOwne
     return .ok (state, plans)
 
 def refreshRollingFVMetrics (store : StoreHandle) (state : KernelState) (nowMs : Nat) :
-    IO (Except StoreError RollingFVMetricsView) := do
-  match ← loadAllJournalEntries store state.ledger.repo with
-  | .error e => return .error e
-  | .ok entries =>
-    let rolling := projectRollingFVMetrics state entries nowMs
-    match ← withImmediateTx store.db (upsertRollingFVInTx store.db state rolling nowMs) with
-    | .error e => return .error e
-    | .ok () => return .ok rolling
+    IO (Except StoreError RollingFVMetricsView) :=
+  withImmediateTx store.db do
+    let maxRows ← match ← querySql store.db
+        "SELECT COALESCE(MAX(seq_no), 0) FROM journal_entries WHERE repo = ?1"
+        #[.text state.ledger.repo.value] with
+      | .ok rs => pure rs
+      | .error e => return .error e
+    let maxSeq ← match maxRows[0]? with
+      | none => pure 0
+      | some row =>
+        match cellNat "journal_entries.max_seq_no" row 0 with
+        | .ok n => pure n
+        | .error e => return .error e
+    if maxSeq != state.seqNo then
+      return .error (.schemaMismatch s!"KernelState seqNo {state.seqNo} does not match committed journal max seq_no {maxSeq}")
+    else
+      let entries ← match ← loadJournalEntriesFromDb store.db state.ledger.repo 0 with
+        | .ok es => pure es
+        | .error e => return .error e
+      let rolling := projectRollingFVMetrics state entries nowMs
+      match ← upsertRollingFVInTx store.db state rolling nowMs with
+      | .error e => return .error e
+      | .ok () => return .ok rolling
 
 def probeBranchStatusOnDb (db : VandVFFI.Sqlite.DbHandle) (repo : RepoId) (branchName : String) :
     IO (Except StoreError (Option RunStatusView)) := do

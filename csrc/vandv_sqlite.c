@@ -35,27 +35,6 @@ static int vv_map_sq(int sq) {
 }
 static int vv_valid_db_path(const char *p) { size_t n; return p && p[0] && (n = strlen(p)) + 5u < (size_t)PATH_MAX && p[n - 1] != '/'; }
 static int vv_open_r(const char *p, int fl, mode_t m) { int fd; do { fd = open(p, fl, m); } while (fd < 0 && errno == EINTR); return fd; }
-static int vv_harden_preopen_file(const char *p, int create, int *oe) {
-  struct stat lst;
-  if (lstat(p, &lst) == 0) {
-    if (S_ISLNK(lst.st_mode)) { if (oe) *oe = ELOOP; return VV_SQL_ERR_SYMLINK; }
-    if (!S_ISREG(lst.st_mode) || lst.st_uid != geteuid()) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-    if ((lst.st_mode & 07777) == 0600) return VV_SQL_OK;
-  } else {
-    int e = errno;
-    if (e != ENOENT) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
-    if (!create) return VV_SQL_OK;
-  }
-  int fd = vv_open_r(p, (create ? (O_RDWR | O_CREAT) : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, create ? 0600 : 0);
-  struct stat st;
-  if (fd < 0) { int e = errno; if (oe) *oe = e; return (!create && e == ENOENT) ? VV_SQL_OK : e == ENOENT ? VV_SQL_ERR_NOT_FOUND : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
-  if (fstat(fd, &st) != 0) { int e = errno; close(fd); if (oe) *oe = e; return VV_SQL_ERR_OS; }
-  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) { close(fd); if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  if ((st.st_mode & 07777) != 0600 && (fchmod(fd, 0600) != 0 || fstat(fd, &st) != 0)) { int e = errno; close(fd); if (oe) *oe = e; return VV_SQL_ERR_OS; }
-  close(fd);
-  if ((st.st_mode & 07777) != 0600) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  return VV_SQL_OK;
-}
 static int vv_harden_live_file(const char *p, int *oe) {
   struct stat st, st2;
   if (lstat(p, &st) != 0) { int e = errno; if (oe) *oe = e; return e == ENOENT ? VV_SQL_OK : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
@@ -65,7 +44,11 @@ static int vv_harden_live_file(const char *p, int *oe) {
   if ((st.st_mode & 07177) != 0) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
   if (fchmodat(AT_FDCWD, p, 0600, AT_SYMLINK_NOFOLLOW) != 0) {
     int e = errno;
-    if (e != ENOTSUP && e != EINVAL) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+    int notsup = (e == ENOTSUP || e == EINVAL);
+#if defined(EOPNOTSUPP) && (EOPNOTSUPP != ENOTSUP)
+    notsup = notsup || (e == EOPNOTSUPP);
+#endif
+    if (!notsup) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
     if (chmod(p, 0600) != 0) { e = errno; if (oe) *oe = e; return VV_SQL_ERR_OS; }
   }
   if (lstat(p, &st2) != 0) { int e = errno; if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
@@ -73,6 +56,29 @@ static int vv_harden_live_file(const char *p, int *oe) {
     if (oe) *oe = EPERM;
     return VV_SQL_ERR_MODE_MISMATCH;
   }
+  return VV_SQL_OK;
+}
+static int vv_harden_preopen_file(const char *p, int create, int *oe) {
+  struct stat lst;
+  if (!create) return vv_harden_live_file(p, oe);
+  if (lstat(p, &lst) == 0) return vv_harden_live_file(p, oe);
+  {
+    int e = errno;
+    if (e != ENOENT) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
+  }
+  int fd = vv_open_r(p, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+  if (fd < 0) {
+    int e = errno;
+    if (e == EEXIST) return vv_harden_live_file(p, oe);
+    if (oe) *oe = e;
+    return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0) { int e = errno; close(fd); if (oe) *oe = e; return VV_SQL_ERR_OS; }
+  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) { close(fd); if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
+  if ((st.st_mode & 07777) != 0600 && (fchmod(fd, 0600) != 0 || fstat(fd, &st) != 0)) { int e = errno; close(fd); if (oe) *oe = e; return VV_SQL_ERR_OS; }
+  close(fd);
+  if ((st.st_mode & 07777) != 0600) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
   return VV_SQL_OK;
 }
 int vv_sql_harden_sidecars(const char *path, int *out_os_err) {

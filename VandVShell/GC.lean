@@ -1,6 +1,7 @@
 module
 
 public import VandVShell.Locks
+import Std.Data.HashMap
 
 open VandVCore
 open VandVShell.Posix
@@ -161,17 +162,21 @@ def collectCandidates
   let sorted := cands.mergeSort (fun a b => a.runKey <= b.runKey)
   return .ok (sorted, unsafeEntries)
 
-def evaluateCandidateInDb
-    (ro : ReadOnlyStore)
-    (runKey : String)
-    (nowMs : Nat)
-    (retentionMs : Nat) : IO (Except GCError CandidateDbDecision) := do
+private inductive CandidateStepOutcome where
+  | skippedLive
+  | skippedNonTerminal
+  | skippedWithinRetention
+  | skippedUnknown
+  | reaped (lockFile? : Option String) (artifacts : List String)
+
+private def buildRunKeyIndex (ro : ReadOnlyStore) :
+    IO (Except GCError (Std.HashMap String (List (RepoId × RunId)))) := do
   let rows ← match ← querySql ro.db
-      "SELECT repo, run_id, liveness, last_activity_at_ms, status_json FROM run_status_index"
+      "SELECT repo, run_id FROM run_status_index"
       #[] with
     | .ok rs => pure rs
     | .error e => return .error (.store e)
-  let mut matchedRows : List (RepoId × RunId × String × Option Nat × String) := []
+  let mut idx : Std.HashMap String (List (RepoId × RunId)) := {}
   for row in rows do
     let repoStr ← match cellText "run_status_index.repo" row 0 with
       | .ok s => pure s
@@ -179,72 +184,88 @@ def evaluateCandidateInDb
     let runIdStr ← match cellText "run_status_index.run_id" row 1 with
       | .ok s => pure s
       | .error e => return .error (.store e)
-    let liveStr ← match cellText "run_status_index.liveness" row 2 with
-      | .ok s => pure s
-      | .error e => return .error (.store e)
-    let lastAct? ← match cellOptNat "run_status_index.last_activity_at_ms" row 3 with
-      | .ok v => pure v
-      | .error e => return .error (.store e)
-    let statusJson ← match cellText "run_status_index.status_json" row 4 with
-      | .ok s => pure s
-      | .error e => return .error (.store e)
     match RepoId.parse repoStr, RunId.parse runIdStr with
     | .ok repo, .ok rid =>
       match runLockKey repo rid with
       | .ok k =>
-        if k == runKey then
-          matchedRows := matchedRows ++ [(repo, rid, liveStr, lastAct?, statusJson)]
+        let existing := idx.getD k []
+        idx := idx.insert k (existing ++ [(repo, rid)])
       | .error _ => pure ()
     | _, _ => pure ()
-  match matchedRows with
-  | [(repo, rid, liveStr, lastAct?, statusJson)] =>
-    let view ← match decodeRunStatusViewJson statusJson with
-      | .ok v => pure v
-      | .error e => return .error (.store (.codec e))
-    let pendRows ← match ← querySql ro.db
-        "SELECT COUNT(*) FROM pending_effects WHERE repo = ?1 AND run_id = ?2"
+  return .ok idx
+
+private def evaluateCandidateInDb
+    (ro : ReadOnlyStore)
+    (runKeyIndex : Std.HashMap String (List (RepoId × RunId)))
+    (runKey : String)
+    (nowMs : Nat)
+    (retentionMs : Nat) : IO (Except GCError CandidateDbDecision) := do
+  match runKeyIndex.getD runKey [] with
+  | [(repo, rid)] =>
+    let rows ← match ← querySql ro.db
+        "SELECT liveness, last_activity_at_ms, status_json FROM run_status_index WHERE repo = ?1 AND run_id = ?2"
         #[.text repo.value, .text rid.value] with
       | .ok rs => pure rs
       | .error e => return .error (.store e)
-    let pendCount ← match pendRows[0]? with
-      | none => pure 0
-      | some prow =>
-        match cellNat "pending_effects.count" prow 0 with
-        | .ok n => pure n
-        | .error e => return .error (.store e)
-    let brRows ← match ← querySql ro.db
-        "SELECT liveness FROM branch_status_index WHERE repo = ?1 AND run_id = ?2"
-        #[.text repo.value, .text rid.value] with
-      | .ok rs => pure rs
-      | .error e => return .error (.store e)
-    let mut branchConsistentTerminal := true
-    for brow in brRows do
-      let bLive ← match cellText "branch_status_index.liveness" brow 0 with
+    match rows[0]? with
+    | none => return .ok .unknown
+    | some row =>
+      let liveStr ← match cellText "run_status_index.liveness" row 0 with
         | .ok s => pure s
         | .error e => return .error (.store e)
-      if bLive != "terminal" then
-        branchConsistentTerminal := false
-    let isTerminal :=
-      liveStr == "terminal" &&
-      view.liveness == .terminal &&
-      !view.parked &&
-      pendCount == 0 &&
-      branchConsistentTerminal
-    if !isTerminal then
-      return .ok .nonTerminal
-    else
-      let effectiveTs? :=
-        match view.lastActivityAtMs, lastAct? with
-        | some a, _ => some a
-        | none, some b => some b
-        | none, none => none
-      match effectiveTs? with
-      | none => return .ok .withinRetention
-      | some termMs =>
-        if nowMs >= termMs && (nowMs - termMs) >= retentionMs then
-          return .ok (.eligible repo rid)
-        else
-          return .ok .withinRetention
+      let lastAct? ← match cellOptNat "run_status_index.last_activity_at_ms" row 1 with
+        | .ok v => pure v
+        | .error e => return .error (.store e)
+      let statusJson ← match cellText "run_status_index.status_json" row 2 with
+        | .ok s => pure s
+        | .error e => return .error (.store e)
+      let view ← match decodeRunStatusViewJson statusJson with
+        | .ok v => pure v
+        | .error e => return .error (.store (.codec e))
+      let pendRows ← match ← querySql ro.db
+          "SELECT COUNT(*) FROM pending_effects WHERE repo = ?1 AND run_id = ?2"
+          #[.text repo.value, .text rid.value] with
+        | .ok rs => pure rs
+        | .error e => return .error (.store e)
+      let pendCount ← match pendRows[0]? with
+        | none => pure 0
+        | some prow =>
+          match cellNat "pending_effects.count" prow 0 with
+          | .ok n => pure n
+          | .error e => return .error (.store e)
+      let brRows ← match ← querySql ro.db
+          "SELECT liveness FROM branch_status_index WHERE repo = ?1 AND run_id = ?2"
+          #[.text repo.value, .text rid.value] with
+        | .ok rs => pure rs
+        | .error e => return .error (.store e)
+      let mut branchConsistentTerminal := true
+      for brow in brRows do
+        let bLive ← match cellText "branch_status_index.liveness" brow 0 with
+          | .ok s => pure s
+          | .error e => return .error (.store e)
+        if bLive != "terminal" then
+          branchConsistentTerminal := false
+      let isTerminal :=
+        liveStr == "terminal" &&
+        view.liveness == .terminal &&
+        !view.parked &&
+        pendCount == 0 &&
+        branchConsistentTerminal
+      if !isTerminal then
+        return .ok .nonTerminal
+      else
+        let effectiveTs? :=
+          match view.lastActivityAtMs, lastAct? with
+          | some a, _ => some a
+          | none, some b => some b
+          | none, none => none
+        match effectiveTs? with
+        | none => return .ok .withinRetention
+        | some termMs =>
+          if nowMs >= termMs && (nowMs - termMs) >= retentionMs then
+            return .ok (.eligible repo rid)
+          else
+            return .ok .withinRetention
   | _ =>
     return .ok .unknown
 
@@ -285,29 +306,78 @@ def removeConfinedTreeAux (rootDir : String) (targetPath : String) : Nat → IO 
           else
             return .error (.posix .modeMismatch)
 
-def unlinkConfinedLockFile (locksDir : String) (lockFileName : String) : IO (Except GCError Bool) := do
+private def unlinkVerifiedLockFile (lockFileName : String) (fd : Fd) (confinedPath : String) :
+    IO (Except GCError Unit) := do
   match parseRunLockKeyFromFileName? lockFileName with
-  | none => return .error (.lock (.invalidKey "lock_file" s!"refusing to unlink non-run lock file: {lockFileName}"))
+  | none =>
+    return .error (.lock (.invalidKey "lock_file" s!"refusing to unlink non-run lock file: {lockFileName}"))
   | some _ =>
-    let rawPath := joinPath locksDir lockFileName
-    match ← lstatPath rawPath with
-    | .error .notFound => return .ok false
+    match ← verifyRegularFileInode fd confinedPath with
+    | .error e => return .error (.lock e)
+    | .ok () =>
+      try
+        IO.FS.removeFile (System.FilePath.mk confinedPath)
+        return .ok ()
+      catch ex =>
+        return .error (.ioError s!"failed to unlink run lock {confinedPath}: {ex}")
+
+private def removeCandidateArtifacts
+    (resolvedArtifactsDir? : Option String)
+    (artifactNames : List String) : IO (Except GCError (List String)) := do
+  match resolvedArtifactsDir? with
+  | none => return .ok []
+  | some artDir =>
+    let mut reaped : List String := []
+    for artName in artifactNames do
+      let artPath := joinPath artDir artName
+      match ← removeConfinedTreeAux artDir artPath 64 with
+      | .error e => return .error e
+      | .ok () => reaped := reaped ++ [artName]
+    return .ok reaped
+
+private def processAcquiredCandidate
+    (ro? : Option ReadOnlyStore)
+    (runKeyIndex : Std.HashMap String (List (RepoId × RunId)))
+    (resolvedArtifactsDir? : Option String)
+    (cand : CandidateRun)
+    (lockName : String)
+    (fd : Fd)
+    (confinedPath : String)
+    (nowMs : Nat)
+    (retentionMs : Nat) : IO (Except GCError CandidateStepOutcome) := do
+  let decisionRes ←
+    match ro? with
+    | none => pure (.ok CandidateDbDecision.unknown)
+    | some ro => evaluateCandidateInDb ro runKeyIndex cand.runKey nowMs retentionMs
+  match decisionRes with
+  | .error e => return .error e
+  | .ok .nonTerminal => return .ok .skippedNonTerminal
+  | .ok .withinRetention => return .ok .skippedWithinRetention
+  | .ok .unknown => return .ok .skippedUnknown
+  | .ok (.eligible _ _) =>
+    match ← flockFd fd .exclusive true with
+    | .error .wouldBlock => return .ok .skippedLive
     | .error e => return .error (.posix e)
-    | .ok st =>
-      if st.kind == .symlink then
-        return .error (.posix .symlinkRefused)
-      else if st.kind != .file then
-        return .error (.posix .modeMismatch)
-      else
-        match ← resolveConfined locksDir rawPath with
-        | .error .notFound => return .ok false
-        | .error e => return .error (.posix e)
-        | .ok confined =>
-          try
-            IO.FS.removeFile (System.FilePath.mk confined)
-            return .ok true
-          catch ex =>
-            return .error (.ioError s!"failed to unlink run lock {confined}: {ex}")
+    | .ok () =>
+      match ← verifyRegularFileInode fd confinedPath with
+      | .error e => return .error (.lock e)
+      | .ok () =>
+        let recheckRes ←
+          match ro? with
+          | none => pure (.ok CandidateDbDecision.unknown)
+          | some ro => evaluateCandidateInDb ro runKeyIndex cand.runKey nowMs retentionMs
+        match recheckRes with
+        | .error e => return .error e
+        | .ok .nonTerminal => return .ok .skippedNonTerminal
+        | .ok .withinRetention => return .ok .skippedWithinRetention
+        | .ok .unknown => return .ok .skippedUnknown
+        | .ok (.eligible _ _) =>
+          match ← unlinkVerifiedLockFile lockName fd confinedPath with
+          | .error e => return .error e
+          | .ok () =>
+            match ← removeCandidateArtifacts resolvedArtifactsDir? cand.artifactNames with
+            | .error e => return .error e
+            | .ok arts => return .ok (.reaped (some lockName) arts)
 
 def processCandidatesUnderGcLease
     (resolvedHome : String)
@@ -325,6 +395,13 @@ def processCandidatesUnderGcLease
     | .error .notFound => pure none
     | .error e => return .error (.store e)
   try
+    let runKeyIndex ←
+      match ro? with
+      | none => pure ({} : Std.HashMap String (List (RepoId × RunId)))
+      | some ro =>
+        match ← buildRunKeyIndex ro with
+        | .ok idx => pure idx
+        | .error e => return .error e
     let mut reapedLocks : List String := []
     let mut reapedArts : List String := []
     let mut skippedLive : List String := []
@@ -338,43 +415,32 @@ def processCandidatesUnderGcLease
       | .error e => return .error (.lock e)
       | .ok .wouldBlock =>
         skippedLive := skippedLive ++ [cand.runKey]
-      | .ok (.acquiredSh fd _) =>
-        let decisionRes ←
+      | .ok (.acquiredSh fd confinedPath) =>
+        let stepRes ←
           try
-            match ro? with
-            | none => pure (.ok CandidateDbDecision.unknown)
-            | some ro => evaluateCandidateInDb ro cand.runKey nowMs config.retentionMs
+            processAcquiredCandidate ro? runKeyIndex resolvedArtifactsDir? cand lockName fd confinedPath nowMs config.retentionMs
           finally
             releaseLockFd fd
-        match decisionRes with
+        match stepRes with
         | .error e => return .error e
-        | .ok .nonTerminal =>
+        | .ok .skippedLive =>
+          skippedLive := skippedLive ++ [cand.runKey]
+        | .ok .skippedNonTerminal =>
           skippedNonTerm := skippedNonTerm ++ [cand.runKey]
-        | .ok .withinRetention =>
+        | .ok .skippedWithinRetention =>
           skippedRet := skippedRet ++ [cand.runKey]
-        | .ok .unknown =>
+        | .ok .skippedUnknown =>
           skippedUnk := skippedUnk ++ [cand.runKey]
-        | .ok (.eligible _ _) =>
-          match cand.lockFileName with
+        | .ok (.reaped lf? arts) =>
+          match lf? with
+          | some lf => reapedLocks := reapedLocks ++ [lf]
           | none => pure ()
-          | some lf =>
-            match ← unlinkConfinedLockFile resolvedLocksDir lf with
-            | .error e => return .error e
-            | .ok true => reapedLocks := reapedLocks ++ [lf]
-            | .ok false => pure ()
-          match resolvedArtifactsDir? with
-          | none => pure ()
-          | some artDir =>
-            for artName in cand.artifactNames do
-              let artPath := joinPath artDir artName
-              match ← removeConfinedTreeAux artDir artPath 64 with
-              | .error e => return .error e
-              | .ok () => reapedArts := reapedArts ++ [artName]
+          reapedArts := reapedArts ++ arts
       | .ok .notFound =>
         let decisionRes ←
           match ro? with
           | none => pure (.ok CandidateDbDecision.unknown)
-          | some ro => evaluateCandidateInDb ro cand.runKey nowMs config.retentionMs
+          | some ro => evaluateCandidateInDb ro runKeyIndex cand.runKey nowMs config.retentionMs
         match decisionRes with
         | .error e => return .error e
         | .ok .nonTerminal =>
@@ -384,14 +450,9 @@ def processCandidatesUnderGcLease
         | .ok .unknown =>
           skippedUnk := skippedUnk ++ [cand.runKey]
         | .ok (.eligible _ _) =>
-          match resolvedArtifactsDir? with
-          | none => pure ()
-          | some artDir =>
-            for artName in cand.artifactNames do
-              let artPath := joinPath artDir artName
-              match ← removeConfinedTreeAux artDir artPath 64 with
-              | .error e => return .error e
-              | .ok () => reapedArts := reapedArts ++ [artName]
+          match ← removeCandidateArtifacts resolvedArtifactsDir? cand.artifactNames with
+          | .error e => return .error e
+          | .ok arts => reapedArts := reapedArts ++ arts
     return .ok
       { skippedContended := false
         coldMissingHome := false
@@ -436,11 +497,5 @@ def runGC
     | .error e => return .error (.lock e)
     | .ok none => return .ok (emptyReceipt true false)
     | .ok (some ()) => innerRef.get
-
-def postRunGC
-    (vandvHome : String)
-    (nowMs : Nat)
-    (config : GCConfig := {}) : IO (Except GCError GCReceipt) :=
-  runGC vandvHome nowMs config
 
 end VandVShell.GC

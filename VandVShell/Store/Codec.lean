@@ -1202,10 +1202,28 @@ def decForgeCIOutcome (v : JsonValue) : Except DecodeError ForgeCIOutcome := do
     .ok (.reviewBotParked sha (← reqStr "forge_ci_outcome" es "bot_app_name"))
   | other => .error (errMsg "forge_ci_outcome" s!"unknown forge CI outcome kind: {other}")
 
+def escapeGlobLiteralChar (c : Char) : String :=
+  match c with
+  | '[' => "[[]"
+  | ']' => "[]]"
+  | '{' => "[{]"
+  | '}' => "[}]"
+  | '*' => "[*]"
+  | '?' => "[?]"
+  | _ => String.singleton c
+
+def escapeGlobLiteralPath (path : String) : String :=
+  let segs := (path.splitOn "/").filter (fun s => !s.isEmpty && s != ".")
+  let escapedSegs := segs.map fun seg =>
+    String.intercalate "" (seg.toList.map escapeGlobLiteralChar)
+  String.intercalate "/" escapedSegs
+
 def encReviewStepReport (r : ReviewStepReport) (policyIgnorePatterns : List String := []) : JsonValue :=
   let hints :=
     if !policyIgnorePatterns.isEmpty then policyIgnorePatterns
-    else r.allChangedPaths.toList.filter fun p => !r.trustedReviewablePaths.contains p
+    else
+      ((r.allChangedPaths.toList.filter fun p => !r.trustedReviewablePaths.contains p).map
+        escapeGlobLiteralPath).filter (fun p => !p.isEmpty)
   .obj
     [ ("head_sha", .str r.headSha.value)
     , ("reviewed_paths", encList JsonValue.str r.reviewedPaths)

@@ -431,7 +431,7 @@ def withBranchAndRunLease {α : Type}
   withBranchLease vandvHome repo branchName mode fun bLease =>
     withRunLease bLease runId action
 
-def withRepoCommitLeaseOnRoot {α : Type}
+private def withRepoCommitLeaseOnRoot {α : Type}
     (root : LockRoot)
     (repo : RepoId)
     (action : RepoCommitLease → IO (Except LockError α)) : IO (Except LockError α) := do
@@ -451,11 +451,6 @@ def withRepoCommitLease {α : Type}
     (runLease : RunLease)
     (action : RepoCommitLease → IO (Except LockError α)) : IO (Except LockError α) :=
   withRepoCommitLeaseOnRoot runLease.branchLease.root runLease.branchLease.repo action
-
-def withBranchRepoCommitLease {α : Type}
-    (branchLease : BranchLease)
-    (action : RepoCommitLease → IO (Except LockError α)) : IO (Except LockError α) :=
-  withRepoCommitLeaseOnRoot branchLease.root branchLease.repo action
 
 def withRepoCommitLeaseStandalone {α : Type}
     (vandvHome : String)

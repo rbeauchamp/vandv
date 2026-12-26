@@ -282,6 +282,96 @@ static void test_concurrent_wal_multiprocess(const char *base) {
   CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 
+static void set_fcntl_wrlck(int fd, off_t start) {
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = start;
+  fl.l_len = 1;
+  CHECK(fcntl(fd, F_SETLK, &fl) == 0);
+}
+
+static int check_fcntl_held_by(const char *path, off_t start, pid_t expected_pid) {
+  int fd = open(path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return 0;
+  struct flock fl;
+  memset(&fl, 0, sizeof(fl));
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = start;
+  fl.l_len = 1;
+  int ok = (fcntl(fd, F_GETLK, &fl) == 0 && fl.l_type == F_WRLCK && fl.l_pid == expected_pid);
+  close(fd);
+  return ok;
+}
+
+static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
+  char dirp[PATH_MAX], dbp[PATH_MAX], walp[PATH_MAX], shmp[PATH_MAX], eb[256];
+  sqlite3 *db = NULL, *rw2 = NULL;
+  struct stat st;
+  int sq = 0, wst = 0;
+
+  join2(dirp, sizeof(dirp), base, "store-preopen-fcntl");
+  CHECK(mkdir(dirp, 0700) == 0);
+  join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
+  snprintf(walp, sizeof(walp), "%s-wal", dbp);
+  snprintf(shmp, sizeof(shmp), "%s-shm", dbp);
+
+  CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_OK && db != NULL);
+  CHECK(vv_sql_exec_params(db, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+  CHECK(vv_sql_exec_params(db, "INSERT INTO t (id) VALUES (1)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+
+  CHECK(chmod(dbp, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(lstat(dbp, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(chmod(dbp, 0600) == 0);
+
+  CHECK(chmod(walp, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(lstat(walp, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(chmod(walp, 0600) == 0);
+
+  CHECK(chmod(shmp, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(lstat(shmp, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(chmod(shmp, 0600) == 0);
+
+  int fd_db = open(dbp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  int fd_wal = open(walp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  int fd_shm = open(shmp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+  CHECK(fd_db >= 0 && fd_wal >= 0 && fd_shm >= 0);
+  set_fcntl_wrlck(fd_db, (off_t)0x20000000);
+  set_fcntl_wrlck(fd_wal, (off_t)4096);
+  set_fcntl_wrlck(fd_shm, (off_t)4096);
+
+  CHECK(chmod(dbp, 0400) == 0);
+  CHECK(chmod(walp, 0400) == 0);
+  CHECK(chmod(shmp, 0400) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_OK && rw2 != NULL);
+  CHECK(lstat(dbp, &st) == 0 && (st.st_mode & 07777) == 0600);
+  CHECK(lstat(walp, &st) == 0 && (st.st_mode & 07777) == 0600);
+  CHECK(lstat(shmp, &st) == 0 && (st.st_mode & 07777) == 0600);
+
+  pid_t parent_pid = getpid();
+  pid_t pid = fork();
+  CHECK(pid >= 0);
+  if (pid == 0) {
+    if (!check_fcntl_held_by(dbp, (off_t)0x20000000, parent_pid)) _exit(21);
+    if (!check_fcntl_held_by(walp, (off_t)4096, parent_pid)) _exit(22);
+    if (!check_fcntl_held_by(shmp, (off_t)4096, parent_pid)) _exit(23);
+    _exit(0);
+  }
+  CHECK(waitpid(pid, &wst, 0) == pid);
+  CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+
+  CHECK(vv_sql_close(rw2, &sq) == VV_SQL_OK);
+  CHECK(vv_sql_close(db, &sq) == VV_SQL_OK);
+  close(fd_shm);
+  close(fd_wal);
+  close(fd_db);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2 || !argv[1] || !argv[1][0]) {
     fprintf(stderr, "usage: %s <temp-dir>\n", argv[0]);
@@ -290,6 +380,7 @@ int main(int argc, char **argv) {
   test_compile_options();
   test_cold_ro_and_symlinks(argv[1]);
   test_pragmas_params_rollback_and_modes(argv[1]);
+  test_preopen_permissive_and_fcntl_preservation(argv[1]);
   test_concurrent_wal_multiprocess(argv[1]);
   printf("test_sqlite (C/ASan+UBSan): all SQLite FFI checks passed\n");
   return 0;

@@ -345,6 +345,26 @@ def runWorker (args : List String) : IO UInt32 := do
     let held ← expectOk "w-hold-gc" res
     requireTrue "w-hold-gc acquired" held.isSome
     return 0
+  | ["hold-run-shared", home, repoStr, runIdStr, readyFile, releaseFile] =>
+    let repo ← expectOk "hrs-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "hrs-rid" (RunId.parse runIdStr)
+    let lockName ← expectOk "hrs-lockname" (runLockFileName repo rid)
+    let resolvedHome? ← expectOk "hrs-home" (← inspectReadOnlyHome home)
+    let resolvedHome ← match resolvedHome? with
+      | some h => pure h
+      | none => throw (IO.userError "hrs-home missing")
+    match ← probeLockFileReadOnly resolvedHome lockName with
+    | .ok (.acquiredSh fd confinedPath) =>
+      try
+        touchMarker readyFile "sh-held"
+        waitForFile "hrs-release" releaseFile 2000
+        let _ ← expectOk "hrs-inode-still-intact" (← verifyRegularFileInode fd confinedPath)
+      finally
+        releaseLockFd fd
+      return 0
+    | other =>
+      IO.eprintln s!"expected acquiredSh on {lockName}, got {reprStr other}"
+      return 1
   | _ =>
     IO.eprintln s!"unknown worker args: {reprStr args}"
     return 2
@@ -568,8 +588,6 @@ def testColdProbeAndColdGc (base : String) : IO Unit := do
   let gc1 ← expectOk "t5-cold-gc" (← runGC missingHome 10000)
   requireTrue "cold runGC empty receipt"
     (gc1.coldMissingHome && !gc1.skippedContended && gc1.scannedKeys == 0 && gc1.reapedLockFiles.isEmpty && gc1.reapedArtifacts.isEmpty)
-  let gc2 ← expectOk "t5-cold-postgc" (← postRunGC missingHome 10000)
-  requireTrue "cold postRunGC empty receipt" (gc2.coldMissingHome && !gc2.skippedContended)
   expectErrEq "cold missingHome was NEVER created" PosixError.notFound (← lstatPath missingHome)
 
   let emptyHome := base ++ "/t5-empty-home"
@@ -614,6 +632,7 @@ def testGcReapingAndSafety (base : String) : IO Unit := do
   let ridFresh ← expectOk "rid-fresh" (RunId.parse "run-gc-term-fresh")
   let ridClean ← expectOk "rid-clean" (RunId.parse "run-gc-term-clean")
   let ridAborted ← expectOk "rid-aborted" (RunId.parse "run-gc-term-aborted")
+  let ridShHeld ← expectOk "rid-sh-held" (RunId.parse "run-gc-sh-held")
 
   let (kParked, bParked, rParked) ← createRunArtifactsAndLock home repo "feat/gc-parked" ridParked
   commitParkedRun home repoStr "feat/gc-parked" "run-gc-parked" "cs-gc-parked" 2000
@@ -628,6 +647,9 @@ def testGcReapingAndSafety (base : String) : IO Unit := do
 
   let (kAborted, bAborted, rAborted) ← createRunArtifactsAndLock home repo "feat/gc-aborted" ridAborted
   commitAbortedTerminalRun home repoStr "feat/gc-aborted" "run-gc-term-aborted" "cs-gc-aborted" 2300
+
+  let (kShHeld, bShHeld, rShHeld) ← createRunArtifactsAndLock home repo "feat/gc-sh-held" ridShHeld
+  commitAbortedTerminalRun home repoStr "feat/gc-sh-held" "run-gc-sh-held" "cs-gc-sh-held" 2350
 
   let (kFresh, bFresh, rFresh) ← createRunArtifactsAndLock home repo "feat/gc-fresh" ridFresh
   commitAbortedTerminalRun home repoStr "feat/gc-fresh" "run-gc-term-fresh" "cs-gc-fresh" 5000
@@ -658,15 +680,22 @@ def testGcReapingAndSafety (base : String) : IO Unit := do
   let gcHoldExit ← gcHolder.wait
   requireTrue s!"gc holder exited 0 (got {gcHoldExit})" (gcHoldExit == 0)
 
-  let rec ← expectOk "t6-gc-run" (← postRunGC home 5500 { retentionMs := 1000 })
-  requireTrue "GC ran uncontended" (!rec.skippedContended && !rec.coldMissingHome && rec.scannedKeys == 7)
+  let shReady := base ++ "/t6-sh-ready"
+  let shRel := base ++ "/t6-sh-rel"
+  let shChild ← spawnSelf #["worker", "hold-run-shared", home, repoStr, "run-gc-sh-held", shReady, shRel]
+  waitForFile "t6-sh-ready" shReady
+
+  let rec ← expectOk "t6-gc-run" (← runGC home 5500 { retentionMs := 1000 })
+  requireTrue "GC ran uncontended" (!rec.skippedContended && !rec.coldMissingHome && rec.scannedKeys == 8)
   requireTrue "live held skipped" (rec.skippedLiveHeld.contains kLive)
+  requireTrue "shared-lock reader held skipped on LOCK_EX upgrade" (rec.skippedLiveHeld.contains kShHeld)
   requireTrue "parked skipped as non-terminal" (rec.skippedNonTerminal.contains kParked)
   requireTrue "crashed skipped as non-terminal" (rec.skippedNonTerminal.contains kCrashed)
   requireTrue "unknown skipped as unknown" (rec.skippedUnknown.contains kUnknown)
   requireTrue "fresh terminal skipped within retention" (rec.skippedWithinRetention.contains kFresh)
   requireTrue "expired cleanPass lock reaped" (rec.reapedLockFiles.contains rClean)
   requireTrue "expired aborted lock reaped" (rec.reapedLockFiles.contains rAborted)
+  requireTrue "shared-lock held terminal lock NOT reaped" (!rec.reapedLockFiles.contains rShHeld)
   requireTrue "expired cleanPass artifacts reaped"
     (rec.reapedArtifacts.contains ("run-" ++ kClean) && rec.reapedArtifacts.contains ("run-" ++ kClean ++ ".json"))
   requireTrue "expired aborted artifacts reaped"
@@ -676,6 +705,19 @@ def testGcReapingAndSafety (base : String) : IO Unit := do
   requireTrue "expired aborted lock removed from disk" (!(← pathExists (home ++ "/locks/" ++ rAborted)))
   requireTrue "expired cleanPass artifact dir removed" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kClean)))
   requireTrue "expired aborted artifact dir removed" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kAborted)))
+
+  requireTrue "shared-lock held run lock preserved on disk" (← pathExists (home ++ "/locks/" ++ rShHeld))
+  requireTrue "shared-lock held artifact preserved on disk" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kShHeld))
+  touchMarker shRel "done"
+  let shExit ← shChild.wait
+  requireTrue s!"shared-lock reader exited 0 with intact inode (got {shExit})" (shExit == 0)
+
+  let recAfterSh ← expectOk "t6-gc-after-sh" (← runGC home 5500 { retentionMs := 1000 })
+  requireTrue "expired run lock reaped once LOCK_SH released" (recAfterSh.reapedLockFiles.contains rShHeld)
+  requireTrue "expired run artifacts reaped once LOCK_SH released"
+    (recAfterSh.reapedArtifacts.contains ("run-" ++ kShHeld) && recAfterSh.reapedArtifacts.contains ("run-" ++ kShHeld ++ ".json"))
+  requireTrue "expired sh-held lock removed from disk after release" (!(← pathExists (home ++ "/locks/" ++ rShHeld)))
+  requireTrue "expired sh-held artifact removed from disk after release" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kShHeld)))
 
   requireTrue "live run lock preserved" (← pathExists (home ++ "/locks/" ++ rLive))
   requireTrue "live artifact preserved" (← pathExists artLiveDir)
@@ -688,7 +730,7 @@ def testGcReapingAndSafety (base : String) : IO Unit := do
   requireTrue "fresh terminal run lock preserved" (← pathExists (home ++ "/locks/" ++ rFresh))
   requireTrue "fresh terminal artifact preserved" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kFresh))
 
-  for bf in [bLive, bParked, bCrashed, bUnknown, bFresh, bClean, bAborted] do
+  for bf in [bLive, bParked, bCrashed, bUnknown, bFresh, bClean, bAborted, bShHeld] do
     requireTrue s!"branch lock NEVER unlinked: {bf}" (← pathExists (home ++ "/locks/" ++ bf))
   requireTrue "repo lock NEVER unlinked" (← pathExists (home ++ "/locks/" ++ repoLock))
   requireTrue "gc.lock NEVER unlinked" (← pathExists (home ++ "/locks/" ++ gcLockFileName))
