@@ -1070,18 +1070,22 @@ def testSuite6OwnerAuth
     { cleanTtyEv with
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/bin/sh -c cd /tmp/work/vandv/vandv && make test-agent" },
+          { pid := 400, ppid := 1, command := "/bin/sh -c /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  requireTrue "shellScriptTargetAndRest treats -c as inline command"
+    (shellScriptTargetAndRest "sh" ["-c", "/tmp/vandv", "--version"] == none)
   match evaluateOwnerAuth {} linuxCiShellEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
-  | .error err => failTest s!"Linux sh -c path containing vandv falsely rejected: {reprStr err}"
+  | .error err => failTest s!"Linux sh -c inline command with blocked leading token falsely rejected: {reprStr err}"
 
   let linuxEuoInlineEv : OwnerAuthEvidence :=
     { cleanTtyEv with
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/bin/sh -euo pipefail -c echo /tmp/vandv" },
+          { pid := 400, ppid := 1, command := "/bin/sh -euo pipefail -c /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  requireTrue "shellScriptTargetAndRest treats -euo pipefail -c as inline command"
+    (shellScriptTargetAndRest "sh" ["-euo", "pipefail", "-c", "/tmp/vandv", "--version"] == none)
   match evaluateOwnerAuth {} linuxEuoInlineEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -euo pipefail -c inline command falsely rejected: {reprStr err}"
@@ -1090,8 +1094,10 @@ def testSuite6OwnerAuth
     { cleanTtyEv with
       ancestry :=
         [ { pid := 500, ppid := 400, command := "/tmp/build/vandv-agent-test" },
-          { pid := 400, ppid := 1, command := "/bin/sh -oc pipefail echo /tmp/vandv" },
+          { pid := 400, ppid := 1, command := "/bin/sh -oc pipefail /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
+  requireTrue "shellScriptTargetAndRest treats -oc as inline command"
+    (shellScriptTargetAndRest "sh" ["-oc", "pipefail", "/tmp/vandv", "--version"] == none)
   match evaluateOwnerAuth {} linuxOcInlineEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -oc pipefail inline command falsely rejected: {reprStr err}"
@@ -1118,6 +1124,8 @@ def testSuite6OwnerAuth
       ("/bin/sh -oo pipefail errexit /tmp/agy", "agy"),
       ("/bin/sh +eou pipefail /tmp/agy", "agy"),
       ("/bin/sh +oo pipefail errexit /tmp/agy", "agy"),
+      ("/bin/sh +oc pipefail /tmp/agy", "agy"),
+      ("/bin/sh +c /tmp/agy", "agy"),
       ("/bin/sh -o pipefail /tmp/agy", "agy"),
       ("/bin/bash --norc /tmp/agy", "agy"),
       ("node --no-deprecation /usr/local/bin/claude", "claude"),
