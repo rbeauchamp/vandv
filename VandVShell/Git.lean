@@ -676,12 +676,11 @@ def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64)
     let line := stripSingleTrailingNewline raw
     if line.toList.contains '\n' || line.toList.contains '\r' then
       .error (.invalidGitDir dotGitPath "unexpected newline in .git pointer file")
-    else if !line.startsWith "gitdir:" then
-      .error (.invalidGitDir dotGitPath "missing 'gitdir:' prefix in .git file")
+    else if !line.startsWith "gitdir: " then
+      .error (.invalidGitDir dotGitPath "missing 'gitdir: ' prefix in .git file")
     else
-      let afterPrefix := (line.dropPrefix "gitdir:").toString
-      let target := String.ofList (afterPrefix.toList.dropWhile isHorizSpace)
-      if target.isEmpty || hasNulChar target || VandVCore.hasForbiddenControl target false || hasTrailingHorizSpace target then
+      let target := (line.dropPrefix "gitdir: ").toString
+      if target.isEmpty || hasNulChar target || VandVCore.hasForbiddenControl target false || hasLeadingOrTrailingHorizSpace target then
         .error (.invalidGitDir dotGitPath "invalid gitdir target in .git file")
       else
         .ok target
@@ -705,28 +704,29 @@ def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64)
     let segs := ref.splitOn "/"
     !segs.isEmpty && segs.all (fun s => !s.isEmpty && !s.startsWith "." && !s.endsWith ".lock")
 
-@[expose] def isAsciiHexChar (c : Char) : Bool :=
-  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+@[expose] def isLowerAsciiHexChar (c : Char) : Bool :=
+  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f')
 
 @[expose] def isValidHeadOid (s : String) : Bool :=
   let cs := s.toList
-  (cs.length == 40 || cs.length == 64) && cs.all isAsciiHexChar
+  (cs.length == 40 || cs.length == 64) && cs.all isLowerAsciiHexChar
 
 @[expose] def validateHeadContent (gitDir : String) (raw : String) : Except GitError Unit :=
-  if hasNulChar raw then
+  if raw.utf8ByteSize > 255 then
+    .error (.invalidGitDir gitDir "HEAD exceeds 255-byte limit")
+  else if hasNulChar raw then
     .error (.invalidGitDir gitDir "NUL byte in HEAD")
   else
     let line := stripSingleTrailingNewline raw
     if line.toList.contains '\n' || line.toList.contains '\r' then
       .error (.invalidGitDir gitDir "unexpected newline in HEAD")
-    else if line.startsWith "ref:" then
-      let afterPrefix := (line.dropPrefix "ref:").toString
-      let refTarget := String.ofList (afterPrefix.toList.dropWhile isHorizSpace)
+    else if line.startsWith "ref: " then
+      let refTarget := (line.dropPrefix "ref: ").toString
       if refTarget.isEmpty ||
          !refTarget.startsWith "refs/" ||
          hasNulChar refTarget ||
          VandVCore.hasForbiddenControl refTarget false ||
-         hasTrailingHorizSpace refTarget ||
+         hasLeadingOrTrailingHorizSpace refTarget ||
          !isValidRefName refTarget then
         .error (.invalidGitDir gitDir "invalid symref target in HEAD")
       else
@@ -746,7 +746,11 @@ def verifyRegularHead (gitDir : String) (maxBytes : UInt64) : IO (Except GitErro
       return .error (.symlinkOrTraversalRefused headPath "symlinked HEAD refused")
     if st.kind != .file then
       return .error (.invalidGitDir gitDir "HEAD is not a regular file")
-    match ← readUtf8FileNoFollowBounded headPath (min maxBytes 8192) with
+    if st.size > 255 then
+      return .error (.invalidGitDir gitDir "HEAD exceeds 255-byte limit")
+    match ← readUtf8FileNoFollowBounded headPath (min maxBytes 255) with
+    | .error (.outputTooLarge _ _) =>
+      return .error (.invalidGitDir gitDir "HEAD exceeds 255-byte limit")
     | .error e => return .error e
     | .ok raw => return validateHeadContent gitDir raw
 
@@ -761,11 +765,19 @@ def verifyReadableNonSymlinkDir (dirPath : String) (label : String) : IO (Except
       return .error (.symlinkOrTraversalRefused dirPath s!"symlinked {label} dir refused")
     if st.kind != .dir then
       return .error (.invalidGitDir dirPath s!"{label} entry is not a directory")
-    try
-      let _ ← (System.FilePath.mk dirPath).readDir
-      return .ok ()
-    catch e =>
-      return .error (.invalidGitDir dirPath s!"unreadable {label} dir: {e}")
+    if (st.mode &&& 0o111) == 0 then
+      return .error (.invalidGitDir dirPath s!"non-searchable {label} dir")
+    match ← Posix.lstatPath (joinPath dirPath ".") with
+    | .error e =>
+      return .error (.invalidGitDir dirPath s!"{label} dir searchability check failed: {reprStr e}")
+    | .ok dotSt =>
+      if dotSt.kind != .dir || dotSt.dev != st.dev || dotSt.ino != st.ino then
+        return .error (.invalidGitDir dirPath s!"{label} dir identity mismatch")
+      try
+        let _ ← (System.FilePath.mk dirPath).readDir
+        return .ok ()
+      catch e =>
+        return .error (.invalidGitDir dirPath s!"unreadable {label} dir: {e}")
 
 @[expose] def parseCommonDirContent (gitDir : String) (raw : String) : Except GitError String :=
   if hasNulChar raw then
@@ -851,6 +863,17 @@ def verifyAndScanGitDir
     (repoDir : String)
     (gitDir : String)
     (isBare : Bool) : IO (Except GitError GitLayout) := do
+  let nestedDotGit := joinPath gitDir ".git"
+  match ← Posix.lstatPath nestedDotGit with
+  | .error .notFound => pure ()
+  | .error .symlinkRefused =>
+    return .error (.symlinkOrTraversalRefused nestedDotGit "symlinked nested .git inside gitdir refused")
+  | .error e =>
+    return .error (.posixError e)
+  | .ok nst =>
+    if nst.kind == .symlink then
+      return .error (.symlinkOrTraversalRefused nestedDotGit "symlinked nested .git inside gitdir refused")
+    return .error (.invalidGitDir gitDir "nested .git entry inside gitdir refused")
   match ← verifyRegularHead gitDir cfg.maxConfigBytes with
   | .error e => return .error e
   | .ok () =>

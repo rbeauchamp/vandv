@@ -601,9 +601,17 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
     expectErr "trailing-whitespace or multiline .git pointer rejected fail-closed"
       (fun | .invalidGitDir _ _ => true | _ => false)
       (← probeWorktreeCleanliness cfg wsPtrWork)
-  let okPtr ← expectOk "valid gitdir pointer with leading tab and CRLF accepted"
-    (parseGitDirPointer "test-dotgit" "gitdir:\t../ws-gitdir-clean\r\n")
+  let okPtr ← expectOk "valid gitdir pointer with single space and CRLF accepted"
+    (parseGitDirPointer "test-dotgit" "gitdir: ../ws-gitdir-clean\r\n")
   requireTrue "valid gitdir pointer parsed cleanly" (okPtr == "../ws-gitdir-clean")
+  for badLeadPtr in
+      [ "gitdir:\t../ws-gitdir-clean\r\n",
+        "gitdir:  ../ws-gitdir-clean\n",
+        "gitdir:../ws-gitdir-clean\n",
+        "gitdir: \t../ws-gitdir-clean\n" ] do
+    expectErr "non-single-space gitdir pointer rejected fail-closed"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (parseGitDirPointer "test-dotgit" badLeadPtr)
   let okCommon ← expectOk "valid commondir with single CRLF accepted"
     (parseCommonDirContent "test-gitdir" "../..\r\n")
   requireTrue "valid commondir parsed cleanly" (okCommon == "../..")
@@ -611,21 +619,27 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
 
   let _ ← expectOk "validateHeadContent accepts standard symref"
     (validateHeadContent "test-head" "ref: refs/heads/main\n")
-  let _ ← expectOk "validateHeadContent accepts tab and CRLF symref"
-    (validateHeadContent "test-head" "ref:\trefs/heads/feat/x\r\n")
-  let _ ← expectOk "validateHeadContent accepts 40-char hex OID"
+  let _ ← expectOk "validateHeadContent accepts single-space CRLF symref"
+    (validateHeadContent "test-head" "ref: refs/heads/feat/x\r\n")
+  let _ ← expectOk "validateHeadContent accepts 40-char lowercase hex OID"
     (validateHeadContent "test-head" (String.ofList (List.replicate 40 'a') ++ "\n"))
-  let _ ← expectOk "validateHeadContent accepts 64-char hex OID"
+  let _ ← expectOk "validateHeadContent accepts 64-char lowercase hex OID"
     (validateHeadContent "test-head" (String.ofList (List.replicate 64 'b') ++ "\r\n"))
   for badHead in
       [ "invalid\n",
         "",
         "ref: HEAD\n",
         "ref: refs/\n",
+        "ref:\trefs/heads/feat/x\r\n",
+        "ref:  refs/heads/main\n",
+        "ref:refs/heads/main\n",
         "ref: refs/heads/main \n",
         "ref: refs/heads/main\n\n",
         "ref: refs/heads/a..b\n",
+        "ref: refs/heads/" ++ String.ofList (List.replicate 240 'a') ++ "\n",
         String.ofList (List.replicate 39 'a') ++ "\n",
+        String.ofList (List.replicate 40 'A') ++ "\n",
+        String.ofList (List.replicate 64 'B') ++ "\n",
         " " ++ String.ofList (List.replicate 40 'a') ++ "\n" ] do
     expectErr "validateHeadContent rejects malformed HEAD"
       (fun | .invalidGitDir _ _ => true | _ => false)
@@ -1271,6 +1285,141 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
     (fun | .gitError (.commandFailed _ _) => true | _ => false)
     (← executeGuardedPush cfg work "wt-1" "https://127.0.0.1:1/unreachable.git" branch nonCasWitness [.https])
 
+def testEnterRepoAndGitDirParity (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let sentinel := base ++ "/parity-sentinel"
+  let payloadScript := base ++ "/parity-payload.sh"
+  IO.FS.writeFile (System.FilePath.mk payloadScript)
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", payloadScript]
+
+  let probeWork := base ++ "/parity-probe-work"
+  initTestWorkRepo probeWork "main"
+  let probeHead ← commitFile probeWork "p.txt" "p\n" "parity init"
+  let cleanOrigin := base ++ "/parity-clean-origin.git"
+  initTestBareRepo cleanOrigin "main"
+  let _ ← setupGit probeWork #["remote", "add", "origin", cleanOrigin]
+  let branch ← expectOk "BranchRef parity" (VandVCore.BranchRef.parse "feat/parity" "main")
+  let arch ← expectOk "mkArchiveRef parity" (mkArchiveRef branch "parity-run" probeHead)
+  let plan ← expectOk "decodePrePushSafetyPlan parity"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := probeHead.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := arch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let witness := VandVCore.PushSafetyWitness.forNewBranch plan
+
+  let ptrDivWork := base ++ "/ptr-div-work"
+  IO.FS.createDirAll (System.FilePath.mk ptrDivWork)
+  let ptrDivClean := ptrDivWork ++ "/clean.git"
+  let ptrDivEvil := ptrDivWork ++ "/ clean.git"
+  initTestBareRepo ptrDivClean "main"
+  initTestBareRepo ptrDivEvil "main"
+  let ptrDivEvilCfg ← IO.FS.readFile (System.FilePath.mk (ptrDivEvil ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (ptrDivEvil ++ "/config"))
+    (ptrDivEvilCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  IO.FS.writeFile (System.FilePath.mk (ptrDivEvil ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", ptrDivEvil ++ "/hooks/pre-receive"]
+  for divPtr in ["gitdir:  clean.git\n", "gitdir:\tclean.git\n", "gitdir:  clean.git\r\n"] do
+    IO.FS.writeFile (System.FilePath.mk (ptrDivWork ++ "/.git")) divPtr
+    expectErr "divergent gitdir pointer rejected by worktree probe"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← probeWorktreeCleanliness cfg ptrDivWork)
+    expectErr "divergent gitdir pointer rejected by lsRemoteExact"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← lsRemoteExact cfg probeWork ptrDivWork "refs/heads/main" [.file])
+
+  let chmodHostileBare := base ++ "/chmod-decoy.git"
+  initTestBareRepo chmodHostileBare "main"
+  IO.FS.writeFile (System.FilePath.mk (chmodHostileBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", chmodHostileBare ++ "/hooks/pre-receive"]
+  let chmodDecoy := base ++ "/chmod-decoy"
+  IO.FS.createDirAll (System.FilePath.mk (chmodDecoy ++ "/objects"))
+  IO.FS.createDirAll (System.FilePath.mk (chmodDecoy ++ "/refs"))
+  IO.FS.writeFile (System.FilePath.mk (chmodDecoy ++ "/HEAD")) "ref: refs/heads/main\n"
+  IO.FS.writeFile (System.FilePath.mk (chmodDecoy ++ "/config")) "[core]\n\tbare = true\n"
+  let _ ← setupGit probeWork #["remote", "set-url", "--push", "origin", chmodDecoy]
+  try
+    let _ ← runSetupCmd "chmod" #["0400", chmodDecoy ++ "/objects"]
+    expectErr "chmod 0400 objects decoy rejected before push"
+      (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+      (← executeGuardedPush cfg probeWork "wt-1" "origin" branch witness [.file])
+    expectErr "chmod 0400 objects decoy rejected by lsRemoteExact"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← lsRemoteExact cfg probeWork chmodDecoy "refs/heads/main" [.file])
+    let _ ← runSetupCmd "chmod" #["0755", chmodDecoy ++ "/objects"]
+    let _ ← runSetupCmd "chmod" #["0400", chmodDecoy ++ "/refs"]
+    expectErr "chmod 0400 refs decoy rejected before push"
+      (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+      (← executeGuardedPush cfg probeWork "wt-1" "origin" branch witness [.file])
+    expectErr "chmod 0400 refs decoy rejected by lsRemoteExact"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← lsRemoteExact cfg probeWork chmodDecoy "refs/heads/main" [.file])
+  finally
+    let _ ← runSetupCmd "chmod" #["0755", chmodDecoy ++ "/objects"]
+    let _ ← runSetupCmd "chmod" #["0755", chmodDecoy ++ "/refs"]
+
+  let nestedEvilBare := base ++ "/nested-evil-bare.git"
+  initTestBareRepo nestedEvilBare "main"
+  let nestedEvilCfg ← IO.FS.readFile (System.FilePath.mk (nestedEvilBare ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (nestedEvilBare ++ "/config"))
+    (nestedEvilCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  IO.FS.writeFile (System.FilePath.mk (nestedEvilBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", nestedEvilBare ++ "/hooks/pre-receive"]
+  let nestedSrcWork := base ++ "/nested-src-work"
+  initTestWorkRepo nestedSrcWork "main"
+  let nestedSha ← commitFile nestedSrcWork "n.txt" "n\n" "nested init"
+  IO.FS.writeFile (System.FilePath.mk (nestedSrcWork ++ "/.git/.git"))
+    "gitdir: ../../nested-evil-bare.git\n"
+  let nestedDstBare := base ++ "/nested-dst-bare.git"
+  initTestBareRepo nestedDstBare "main"
+  expectErr "fetchCommitBetweenLocalRepos rejects nested <gitDir>/.git fail-closed"
+    (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+    (← fetchCommitBetweenLocalRepos cfg nestedDstBare nestedSrcWork nestedSha "refs/vandv/probe/nested")
+  expectErr "probeWorktreeCleanliness rejects nested <gitDir>/.git fail-closed"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg nestedSrcWork)
+  IO.FS.removeFile (System.FilePath.mk (nestedSrcWork ++ "/.git/.git"))
+  runLnS nestedEvilBare (nestedSrcWork ++ "/.git/.git")
+  expectErr "fetchCommitBetweenLocalRepos rejects symlinked nested <gitDir>/.git fail-closed"
+    (fun | .gitError (.symlinkOrTraversalRefused _ _) => true | _ => false)
+    (← fetchCommitBetweenLocalRepos cfg nestedDstBare nestedSrcWork nestedSha "refs/vandv/probe/nested-sym")
+
+  let headPadHostileBare := base ++ "/headpad-decoy.git"
+  initTestBareRepo headPadHostileBare "main"
+  IO.FS.writeFile (System.FilePath.mk (headPadHostileBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", headPadHostileBare ++ "/hooks/pre-receive"]
+  let headPadDecoy := base ++ "/headpad-decoy"
+  IO.FS.createDirAll (System.FilePath.mk (headPadDecoy ++ "/objects"))
+  IO.FS.createDirAll (System.FilePath.mk (headPadDecoy ++ "/refs"))
+  IO.FS.writeFile (System.FilePath.mk (headPadDecoy ++ "/config")) "[core]\n\tbare = true\n"
+  let _ ← setupGit probeWork #["remote", "set-url", "--push", "origin", headPadDecoy]
+  for badHeadFile in
+      [ "ref: " ++ String.ofList (List.replicate 252 ' ') ++ "refs/heads/main\n",
+        "ref: refs/heads/" ++ String.ofList (List.replicate 245 'a') ++ "\n",
+        String.ofList (List.replicate 40 'A') ++ "\n" ] do
+    IO.FS.writeFile (System.FilePath.mk (headPadDecoy ++ "/HEAD")) badHeadFile
+    expectErr "padded or uppercase HEAD decoy rejected before push"
+      (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+      (← executeGuardedPush cfg probeWork "wt-1" "origin" branch witness [.file])
+    expectErr "padded or uppercase HEAD decoy rejected by lsRemoteExact"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← lsRemoteExact cfg probeWork headPadDecoy "refs/heads/main" [.file])
+  requireTrue "enter_repo parity sentinel NEVER created" (!(← pathExists sentinel))
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -1279,6 +1428,7 @@ public def main (args : List String) : IO UInt32 := do
       return 2
   testNeutralizationAndEnv base
   testAll27DangerousConfigKeys base
+  testEnterRepoAndGitDirParity base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base
