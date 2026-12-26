@@ -483,7 +483,7 @@ case "$turn" in
             scope: {kind: "repo-file", value: "docs/guide.md"},
             attributed_changes: [$cid],
             root_causes: [{stage: "spec", summary: "guide omitted documented flag contract"}],
-            content_key: "reg-420-docs-key",
+            content_key: "docs-420",
             repair_introduced: false,
             rule_fix_target_repo: null,
             flake_source: null,

@@ -1,0 +1,2 @@
+# False positive on synthetic E2E fixture in PR #41 commit cb33128 (replaced in tests/e2e/fake-e2e-agy.sh).
+cb33128c0b0a019b674617feb26761f021ea7dea:tests/e2e/fake-e2e-agy.sh:generic-api-key:453
