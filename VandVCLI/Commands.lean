@@ -18,11 +18,7 @@ def splitChangeSpec (spec : String) : Option (String × Option String) :=
     match t.splitOn "=" with
     | idPart :: valFirst :: valRest =>
       some (trimStr idPart, some (trimStr (String.intercalate "=" (valFirst :: valRest))))
-    | _ =>
-      match t.splitOn ":" with
-      | idPart :: valFirst :: valRest =>
-        some (trimStr idPart, some (trimStr (String.intercalate ":" (valFirst :: valRest))))
-      | _ => some (t, none)
+    | _ => some (t, none)
 
 def buildRawChangeEntries
     (branchName : String)
@@ -94,12 +90,8 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
   let rawChanges ← match buildRawChangeEntries branchName headSha fallbackIntent? opts.changes authors with
     | .ok cs => pure cs
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
-  let runIdRaw ← match opts.runId with
-    | some r => pure r
-    | none => Context.generateRunId branchName
-  let csIdRaw ← match opts.changeSetId with
-    | some c => pure c
-    | none => Context.generateChangeSetId branchName headSha
+  let runIdRaw ← Context.generateRunId branchName
+  let csIdRaw ← Context.generateChangeSetId branchName headSha
   let nestedReason? ← Context.checkNestedGateContext
   let rawReq : RawGateEntryRequest :=
     { repoId := ctx.repoId.value
@@ -116,7 +108,7 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
   let gcfg ← match ← Context.loadGlobalConfigReadOnly vandvHome with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg opts.publishIntent opts.title opts.summary with
+  let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   match ← Driver.runGate drvCfg rawReq with
@@ -201,6 +193,12 @@ def readArtifactLogsReadOnly (resolvedHome : String) (repo : RepoId) (runId? : O
         return logs
       | .error _ => return []
 
+inductive LogsTarget where
+  | all
+  | forRun (rid : RunId)
+  | empty
+  deriving @[expose] DecidableEq
+
 def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
   let vandvHome ← match ← Context.resolveVandvHomeCli with
     | .ok h => pure h
@@ -244,20 +242,30 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
           | .ok r => pure (some r)
           | .error e => return ← Format.emitError opts.json nofileLimit? exitUsage s!"invalid --run: {reprStr e}"
       let dbRead ← Store.withReadOnlyStore resolvedHome Store.defaultDbFileName fun ro => do
-        let targetRun? ←
-          if opts.showAll then pure none
+        let targetRes : Except Store.StoreError LogsTarget ←
+          if opts.showAll then pure (.ok .all)
           else match explicitRunId? with
-            | some r => pure (some r)
+            | some r => pure (.ok (.forRun r))
             | none =>
               match fallbackBr? with
-              | none => pure none
+              | none => pure (.ok .empty)
               | some b =>
                 match ← ro.probeBranchStatus repoId b with
-                | .ok (some v) => pure v.runId
-                | _ => pure none
-        match ← Store.loadJournalEntriesFromDb ro.db repoId 0 with
+                | .error e => pure (.error e)
+                | .ok none => pure (.ok .empty)
+                | .ok (some v) =>
+                  match v.runId with
+                  | some rid => pure (.ok (.forRun rid))
+                  | none => pure (.ok .empty)
+        match targetRes with
         | .error e => return .error e
-        | .ok allEntries => return .ok (targetRun?, allEntries)
+        | .ok target =>
+          match target with
+          | .empty => return .ok (.empty, [])
+          | .all | .forRun _ =>
+            match ← Store.loadJournalEntriesFromDb ro.db repoId 0 with
+            | .error e => return .error e
+            | .ok allEntries => return .ok (target, allEntries)
       match dbRead with
       | .error .notFound =>
         Format.emitView opts.json (.obj
@@ -268,15 +276,16 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
           , ("step_logs", .arr []) ])
         return exitOk
       | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"logs read failed: {reprStr e}"
-      | .ok (targetRun?, allEntries) =>
-        let filtered :=
-          match targetRun? with
-          | none => allEntries
-          | some rid => allEntries.filter fun e => Store.eventRunId? e.event == some rid
-        let stepLogs ← readArtifactLogsReadOnly resolvedHome repoId targetRun?
+      | .ok (target, allEntries) =>
+        let (filtered, runIdOpt?) :=
+          match target with
+          | .all => (allEntries, none)
+          | .forRun rid => (allEntries.filter (fun e => Store.eventRunId? e.event == some rid), some rid)
+          | .empty => ([], none)
+        let stepLogs ← readArtifactLogsReadOnly resolvedHome repoId runIdOpt?
         Format.emitView opts.json (.obj
           [ ("repo", .str repoId.value)
-          , ("run_id", match targetRun? with | some r => .str r.value | none => .null)
+          , ("run_id", match runIdOpt? with | some r => .str r.value | none => .null)
           , ("cold_missing_home", .bool false)
           , ("entries", .arr (filtered.map journalEntrySummaryJson))
           , ("step_logs", .arr stepLogs) ])
@@ -310,10 +319,22 @@ def runSyncCmd (opts : SyncOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   let outRef ← IO.mkRef (Except.error "uninitialized" : Except String Custody.SyncRecoveryOutcome)
   match ← Locks.withBranchLease vandvHome ctx.repoId branchRef.branch .failFastRun (fun _ => do
-    let localHead ← match ← Git.revParseCommit {} ctx.layout.repoDir "HEAD" with
+    let expectedFullRef := "refs/heads/" ++ branchRef.branch
+    match ← Git.currentBranchRef {} ctx.layout.repoDir with
+    | .error e =>
+      outRef.set (.error s!"cannot inspect checked-out branch: {reprStr e}")
+      return .ok ()
+    | .ok none =>
+      outRef.set (.error s!"detached HEAD; check out '{branchRef.branch}' before running sync")
+      return .ok ()
+    | .ok (some actualRef) =>
+      if actualRef != expectedFullRef then
+        outRef.set (.error s!"checked-out branch '{actualRef}' does not match requested '{expectedFullRef}'")
+        return .ok ()
+    let localHead ← match ← Git.revParseCommit {} ctx.layout.repoDir expectedFullRef with
       | .ok s => pure s
       | .error e =>
-        outRef.set (.error s!"cannot resolve local HEAD: {reprStr e}")
+        outRef.set (.error s!"local branch ref '{expectedFullRef}' does not exist: {reprStr e}")
         return .ok ()
     let custodyRes ←
       match ← Locks.inspectReadOnlyHome vandvHome with
@@ -330,14 +351,39 @@ def runSyncCmd (opts : SyncOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
       return .ok ()
     | .ok custodyFromDb =>
       let curCustody := custodyFromDb.getD (.userOwned localHead)
-      let gateDir? ←
-        match ← Posix.lstatPath paths.bareGateDir with
-        | .ok st => pure (if st.kind == .dir then some paths.bareGateDir else none)
-        | .error _ => pure none
-      match ← Custody.executeSyncRecovery {} ctx.layout.repoDir gateDir? ctx.remoteUrl branchRef curCustody opts.mode ctx.transports with
-      | .ok outcome => outRef.set (.ok outcome)
-      | .error e => outRef.set (.error s!"sync failed: {reprStr e}")
-      return .ok ()) with
+      let gateDirRes : Except String (Option String) ←
+        match ← Posix.lstatPath paths.reposDir with
+        | .error .notFound => pure (.ok none)
+        | .error e => pure (.error s!"failed inspecting repos dir '{paths.reposDir}': {reprStr e}")
+        | .ok rst =>
+          if rst.kind == .symlink then
+            pure (.error s!"refusing symlink at repos dir '{paths.reposDir}'")
+          else if rst.kind != .dir then
+            pure (.error s!"repos dir '{paths.reposDir}' is not a directory")
+          else
+            match ← Posix.resolveConfined paths.reposDir paths.bareGateDir with
+            | .error .notFound => pure (.ok none)
+            | .error e => pure (.error s!"failed inspecting bare gate repo '{paths.bareGateDir}': {reprStr e}")
+            | .ok confined =>
+              match ← Posix.lstatPath confined with
+              | .error .notFound => pure (.ok none)
+              | .error e => pure (.error s!"failed statting bare gate repo '{confined}': {reprStr e}")
+              | .ok st =>
+                if st.kind == .symlink then
+                  pure (.error s!"refusing symlink at bare gate repo '{confined}'")
+                else if st.kind != .dir then
+                  pure (.error s!"bare gate repo '{confined}' is not a directory")
+                else
+                  pure (.ok (some confined))
+      match gateDirRes with
+      | .error msg =>
+        outRef.set (.error msg)
+        return .ok ()
+      | .ok gateDir? =>
+        match ← Custody.executeSyncRecovery {} ctx.layout.repoDir gateDir? ctx.remoteUrl branchRef curCustody opts.mode ctx.transports with
+        | .ok outcome => outRef.set (.ok outcome)
+        | .error e => outRef.set (.error s!"sync failed: {reprStr e}")
+        return .ok ()) with
   | .error (.contentionRejected _ b) =>
     return ← Format.emitError opts.json nofileLimit? exitContention s!"branch '{b}' is currently locked by an active gate run"
   | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"lock error: {reprStr e}"
@@ -367,17 +413,20 @@ def deriveEscapeScope
     | none =>
       if cls?.isSome then pure none
       else
-        match ← Git.runGitOnRepoChecked {} repoDir #["diff-tree", "--no-commit-id", "--name-only", "-r", commitSha.value] with
+        match ← Git.runGitOnRepoChecked {} repoDir #["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", "-m", commitSha.value] with
+        | .error e =>
+          return .error s!"failed deriving scope from commit {commitSha.value} (pass --scope or --defect-class): {reprStr e}"
         | .ok out =>
           let files := (out.splitOn "\n").filter (fun s => !(trimStr s).isEmpty)
-          match files.head? with
-          | some f =>
-            let tf := trimStr f
+          let found? := files.findSome? fun rawF =>
+            let tf := trimStr rawF
             match SpecificScope.parseRepoFile tf (treeIdx.pathExists tf) with
-            | .ok sc => pure (some sc)
-            | .error _ => pure (some (.knownRule .hygieneBoundary))
-          | none => pure (some (.knownRule .hygieneBoundary))
-        | .error _ => pure (some (.knownRule .hygieneBoundary))
+            | .ok sc => some sc
+            | .error _ => none
+          match found? with
+          | some sc => pure (some sc)
+          | none =>
+            return .error s!"cannot derive existing repo file scope from commit {commitSha.value}; pass --scope <kind:value> or --defect-class <class>"
     | some raw =>
       match Respond.parseScopeString raw treeIdx.pathExists with
       | .ok sc => pure (some sc)
@@ -451,8 +500,11 @@ def runGateEscapeCmd (opts : GateEscapeOptions) (nofileLimit? : Option UInt64) :
           let fromRuns :=
             (state.branchRuns.filter fun br => br.changeSetId == originCs).flatMap fun br =>
               br.changes.map (·.changeId)
-          let fromLedger := state.ledger.changeAuthors.map Prod.fst
-          pure (if !fromRuns.isEmpty then fromRuns else fromLedger.take 1)
+          if fromRuns.isEmpty then
+            outRef.set (.error s!"cannot infer --change for changeset '{originCs.value}' (no matching branch run found); pass --change <id>")
+            return .ok ()
+          else
+            pure fromRuns
       let occ ← match NonEmptyList.ofList? changeIds with
         | some nel => pure (OccurrenceKey.normalize nel)
         | none =>
@@ -619,7 +671,7 @@ def dispatchCommand (cmd : Command) (nofileLimit? : Option UInt64) : IO UInt32 :
   | .version => do
     IO.println VandVCore.versionLine
     return exitOk
-  | .help _ => do
+  | .help => do
     IO.println cliUsageText
     return exitOk
   | .capabilities asJson => do

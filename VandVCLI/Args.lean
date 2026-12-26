@@ -43,7 +43,7 @@ def cliUsageText : String :=
   "  vandv respond [--run <id>] [--branch <b|current>] [--action fix|approve|abort|retry]\n" ++
   "                [--two-part-proposal <json>]... [--two-part-proposals-file <path>]\n" ++
   "                [--owner-resolution <json>]... [--owner-resolutions-file <path>]\n" ++
-  "                [--instructions <text>] [--reason <text>] [--repo <path>] [--json]\n" ++
+  "                [--reason <text>] [--repo <path>] [--json]\n" ++
   "  vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--json]\n" ++
   "  vandv logs [--run <id>] [--branch <b|current>] [--repo <path>] [--all] [--json]\n" ++
   "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>] [--json]\n" ++
@@ -87,14 +87,9 @@ structure RunOptions where
   repoPath : Option String := none
   remote : String := "origin"
   defaultBranch : Option String := none
-  runId : Option String := none
-  changeSetId : Option String := none
   authors : List String := []
   owners : List String := []
   humanOnly : Bool := false
-  title : Option String := none
-  summary : Option String := none
-  publishIntent : Bool := true
   json : Bool := false
   deriving @[expose] DecidableEq
 
@@ -116,12 +111,9 @@ structure RespondOptions where
   twoPartProposalsFile : Option String := none
   ownerResolutions : List String := []
   ownerResolutionsFile : Option String := none
-  instructions : Option String := none
   reason : Option String := none
   fixer : Option String := none
-  step : Option VandVCore.CheckStep := none
   externalFix : Bool := false
-  cleanupRetry : Bool := false
   actor : Option String := none
   owners : List String := []
   humanOnly : Bool := false
@@ -176,7 +168,6 @@ structure EjectChangeOptions where
   runId : Option String := none
   branch : Option String := none
   reason : String := ""
-  destinationChangeSetId : Option String := none
   repoPath : Option String := none
   remote : String := "origin"
   defaultBranch : Option String := none
@@ -224,7 +215,7 @@ structure GcOptions where
 
 inductive Command where
   | version
-  | help (topic : Option String)
+  | help
   | capabilities (json : Bool)
   | init (opts : InitOptions)
   | admitPush (opts : AdmitPushOptions)
@@ -242,6 +233,25 @@ inductive Command where
   | gc (opts : GcOptions)
   deriving @[expose] DecidableEq
 
+def Command.wantsJson : Command → Bool
+  | .version | .help => false
+  | .capabilities j => j
+  | .init o => o.json
+  | .admitPush o => o.json
+  | .run o => o.json
+  | .respond o => o.json
+  | .status o => o.json
+  | .logs o => o.json
+  | .sync o => o.json
+  | .abort o => o.json
+  | .ejectChange o => o.json
+  | .gateEscape o => o.json
+  | .stats o => o.json
+  | .doctor o => o.json
+  | .admit (.status j) => j
+  | .admit (.run _ _ _ _ _) => false
+  | .gc o => o.json
+
 def isHelpFlag (s : String) : Bool :=
   s == "--help" || s == "-h"
 
@@ -257,14 +267,6 @@ def splitFlagEq (arg : String) : Option (String × String) :=
     | some (k, v) => some (String.ofList ('-' :: '-' :: k), String.ofList v)
     | none => none
   | _ => none
-
-def expandEqFlags : List String → List String
-  | [] => []
-  | "--" :: rest => "--" :: rest
-  | arg :: rest =>
-    match splitFlagEq arg with
-    | some (k, v) => k :: v :: expandEqFlags rest
-    | none => arg :: expandEqFlags rest
 
 def isWaitFlag (arg : String) : Bool :=
   match arg.toList with
@@ -296,9 +298,9 @@ def parseRespondAction (raw : String) : Except String RespondAction :=
   | other => .error s!"unknown --action '{sanitizeTerminalText other}' (expected fix|approve|abort|retry)"
 
 def parseOwnerPrincipal (raw : String) : Except String VandVCore.Principal :=
-  match VandVCore.asciiLower (VandVCore.trimStr raw) with
-  | "human-owner" | "human" => .ok .humanOwner
-  | "authorized-owner-coordinator" | "coordinator" => .ok .authorizedOwnerCoordinator
+  match VandVCore.trimStr raw with
+  | "human-owner" => .ok .humanOwner
+  | "authorized-owner-coordinator" => .ok .authorizedOwnerCoordinator
   | other => .error s!"unsupported --principal '{sanitizeTerminalText other}' (expected human-owner|authorized-owner-coordinator)"
 
 def parseBranchFlag (raw : String) : Option String :=
@@ -311,413 +313,244 @@ def parseStrictNatArg (flagName raw : String) : Except String Nat :=
   | some n => .ok n
   | none => .error s!"{flagName} expects a non-negative integer, got '{sanitizeTerminalText raw}'"
 
-def parseCapabilitiesArgs : List String → Bool → Except String Command
-  | [], json => .ok (.capabilities json)
-  | "--json" :: rest, false => parseCapabilitiesArgs rest true
-  | "--json" :: _, true => .error "duplicate --json flag"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "capabilities"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for capabilities"
+inductive FlagKind (α : Type) where
+  | boolFlag (apply : α → Except String α)
+  | valueFlag (needMsg : String) (apply : α → String → Except String α)
 
-def parseInitArgsLoop : List String → InitOptions → Except String Command
-  | [], opts => .ok (.init opts)
-  | "--json" :: rest, opts => parseInitArgsLoop rest { opts with json := true }
-  | "--repo" :: val :: rest, opts => parseInitArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseInitArgsLoop rest { opts with gateRemote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--upstream" :: val :: rest, opts => parseInitArgsLoop rest { opts with upstreamRemote := val }
-  | ["--upstream"], _ => .error "--upstream requires a name"
-  | "--default-branch" :: val :: rest, opts => parseInitArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "init"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for init"
-
-def parseAdmitPushArgsLoop : List String → AdmitPushOptions → Except String Command
-  | [], opts => .ok (.admitPush opts)
-  | "--json" :: rest, opts => parseAdmitPushArgsLoop rest { opts with json := true }
-  | "--repo-id" :: val :: rest, opts => parseAdmitPushArgsLoop rest { opts with repoId := some val }
-  | ["--repo-id"], _ => .error "--repo-id requires a value"
-  | "--default-branch" :: val :: rest, opts => parseAdmitPushArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--gate-dir" :: val :: rest, opts => parseAdmitPushArgsLoop rest { opts with gateDir := some val }
-  | ["--gate-dir"], _ => .error "--gate-dir requires a path"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "admit-push"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for admit-push"
-
-def parseRunArgsLoop : List String → RunOptions → Except String Command
-  | [], opts =>
-    if opts.intent.isSome && opts.intentFile.isSome then
-      .error "--intent and --intent-file are mutually exclusive"
+def parseFlagLoop {α : Type}
+    (cmdName : String)
+    (classify : String → Option (FlagKind α))
+    (finalize : α → Except String Command) :
+    List String → α → Except String Command
+  | [], st => finalize st
+  | arg :: rest, st =>
+    if isHelpFlag arg then
+      .ok .help
     else
-      .ok (.run opts)
-  | "--json" :: rest, opts => parseRunArgsLoop rest { opts with json := true }
-  | "--human-only" :: rest, opts => parseRunArgsLoop rest { opts with humanOnly := true }
-  | "--no-publish-intent" :: rest, opts => parseRunArgsLoop rest { opts with publishIntent := false }
-  | "--intent" :: val :: rest, opts =>
-    if opts.intent.isSome then .error "duplicate --intent flag"
-    else parseRunArgsLoop rest { opts with intent := some val }
-  | ["--intent"], _ => .error "--intent requires text"
-  | "--intent-file" :: val :: rest, opts =>
-    if opts.intentFile.isSome then .error "duplicate --intent-file flag"
-    else parseRunArgsLoop rest { opts with intentFile := some val }
-  | ["--intent-file"], _ => .error "--intent-file requires a path"
-  | "--change" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with changes := opts.changes ++ [val] }
-  | ["--change"], _ => .error "--change requires a spec"
-  | "--closes" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with closes := opts.closes ++ [val] }
-  | ["--closes"], _ => .error "--closes requires an issue reference"
-  | "--branch" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--repo" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--run-id" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with runId := some val }
-  | ["--run-id"], _ => .error "--run-id requires a value"
-  | "--changeset-id" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with changeSetId := some val }
-  | ["--changeset-id"], _ => .error "--changeset-id requires a value"
-  | "--author" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with authors := opts.authors ++ [val] }
-  | ["--author"], _ => .error "--author requires an actor id"
-  | "--owner" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with owners := opts.owners ++ [val] }
-  | ["--owner"], _ => .error "--owner requires an actor id"
-  | "--title" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with title := some val }
-  | ["--title"], _ => .error "--title requires text"
-  | "--summary" :: val :: rest, opts =>
-    parseRunArgsLoop rest { opts with summary := some val }
-  | ["--summary"], _ => .error "--summary requires text"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "run"))
-    else match checkForbiddenFlag arg with
+      match checkForbiddenFlag arg with
       | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for run"
+      | .ok () =>
+        let (flagName, inlineVal?) :=
+          match splitFlagEq arg with
+          | some (k, v) => (k, some v)
+          | none => (arg, none)
+        match classify flagName with
+        | some (.boolFlag apply) =>
+          match inlineVal? with
+          | some _ => .error s!"flag '{sanitizeTerminalText flagName}' does not take a value"
+          | none =>
+            match apply st with
+            | .error e => .error e
+            | .ok st' => parseFlagLoop cmdName classify finalize rest st'
+        | some (.valueFlag needMsg apply) =>
+          match inlineVal? with
+          | some val =>
+            match apply st val with
+            | .error e => .error e
+            | .ok st' => parseFlagLoop cmdName classify finalize rest st'
+          | none =>
+            match rest with
+            | val :: tail =>
+              match apply st val with
+              | .error e => .error e
+              | .ok st' => parseFlagLoop cmdName classify finalize tail st'
+            | [] => .error s!"{flagName} requires {needMsg}"
+        | none =>
+          .error s!"unexpected argument '{sanitizeTerminalText arg}' for {cmdName}"
 
-def parseRespondArgsLoop : List String → RespondOptions → Except String Command
-  | [], opts =>
-    if opts.action.isNone && opts.twoPartProposals.isEmpty && opts.twoPartProposalsFile.isNone &&
-       opts.ownerResolutions.isEmpty && opts.ownerResolutionsFile.isNone then
-      .error "respond requires --action, --two-part-proposal(s), or --owner-resolution(s)"
-    else if opts.action.isSome && (!opts.ownerResolutions.isEmpty || opts.ownerResolutionsFile.isSome) then
-      .error "--action cannot be combined with --owner-resolution or --owner-resolutions-file"
+def scanJsonFlagWith {α : Type} (classify : String → Option (FlagKind α)) : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | arg :: rest =>
+    if arg == "--json" then
+      true
     else
-      .ok (.respond opts)
-  | "--json" :: rest, opts => parseRespondArgsLoop rest { opts with json := true }
-  | "--external" :: rest, opts => parseRespondArgsLoop rest { opts with externalFix := true }
-  | "--cleanup" :: rest, opts => parseRespondArgsLoop rest { opts with cleanupRetry := true }
-  | "--run" :: val :: rest, opts => parseRespondArgsLoop rest { opts with runId := some val }
-  | ["--run"], _ => .error "--run requires a run id"
-  | "--branch" :: val :: rest, opts => parseRespondArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--repo" :: val :: rest, opts => parseRespondArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseRespondArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts => parseRespondArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--action" :: val :: rest, opts =>
-    if opts.action.isSome then .error "duplicate --action flag"
-    else match parseRespondAction val with
+      match splitFlagEq arg with
+      | some _ => scanJsonFlagWith classify rest
+      | none =>
+        match classify arg with
+        | some (.valueFlag _ _) =>
+          match rest with
+          | _ :: tail => scanJsonFlagWith classify tail
+          | [] => false
+        | _ => scanJsonFlagWith classify rest
+
+def classifyCapabilitiesFlag : String → Option (FlagKind Bool)
+  | "--json" => some (.boolFlag fun j => if j then .error "duplicate --json flag" else .ok true)
+  | _ => none
+
+def classifyInitFlag : String → Option (FlagKind InitOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with gateRemote := v })
+  | "--upstream" => some (.valueFlag "a name" fun o v => .ok { o with upstreamRemote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | _ => none
+
+def classifyAdmitPushFlag : String → Option (FlagKind AdmitPushOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--repo-id" => some (.valueFlag "a value" fun o v => .ok { o with repoId := some v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--gate-dir" => some (.valueFlag "a path" fun o v => .ok { o with gateDir := some v })
+  | _ => none
+
+def classifyRunFlag : String → Option (FlagKind RunOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--human-only" => some (.boolFlag fun o => .ok { o with humanOnly := true })
+  | "--intent" => some (.valueFlag "text" fun o v =>
+      if o.intent.isSome then .error "duplicate --intent flag" else .ok { o with intent := some v })
+  | "--intent-file" => some (.valueFlag "a path" fun o v =>
+      if o.intentFile.isSome then .error "duplicate --intent-file flag" else .ok { o with intentFile := some v })
+  | "--change" => some (.valueFlag "a spec" fun o v => .ok { o with changes := o.changes ++ [v] })
+  | "--closes" => some (.valueFlag "an issue reference" fun o v => .ok { o with closes := o.closes ++ [v] })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--author" => some (.valueFlag "an actor id" fun o v => .ok { o with authors := o.authors ++ [v] })
+  | "--owner" => some (.valueFlag "an actor id" fun o v => .ok { o with owners := o.owners ++ [v] })
+  | _ => none
+
+def classifyRespondFlag : String → Option (FlagKind RespondOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--external" => some (.boolFlag fun o => .ok { o with externalFix := true })
+  | "--human-only" => some (.boolFlag fun o => .ok { o with humanOnly := true })
+  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--action" => some (.valueFlag "fix|approve|abort|retry" fun o v =>
+      if o.action.isSome then .error "duplicate --action flag"
+      else match parseRespondAction v with
+        | .error e => .error e
+        | .ok act => .ok { o with action := some act })
+  | "--two-part-proposal" => some (.valueFlag "JSON" fun o v =>
+      .ok { o with twoPartProposals := o.twoPartProposals ++ [v] })
+  | "--two-part-proposals-file" => some (.valueFlag "a path" fun o v =>
+      .ok { o with twoPartProposalsFile := some v })
+  | "--owner-resolution" => some (.valueFlag "JSON" fun o v =>
+      .ok { o with ownerResolutions := o.ownerResolutions ++ [v] })
+  | "--owner-resolutions-file" => some (.valueFlag "a path" fun o v =>
+      .ok { o with ownerResolutionsFile := some v })
+  | "--reason" => some (.valueFlag "text" fun o v => .ok { o with reason := some v })
+  | "--fixer" => some (.valueFlag "an actor id" fun o v => .ok { o with fixer := some v })
+  | "--actor" => some (.valueFlag "an actor id" fun o v => .ok { o with actor := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v => .ok { o with owners := o.owners ++ [v] })
+  | "--principal" => some (.valueFlag "human-owner|authorized-owner-coordinator" fun o v =>
+      match parseOwnerPrincipal v with
       | .error e => .error e
-      | .ok act => parseRespondArgsLoop rest { opts with action := some act }
-  | ["--action"], _ => .error "--action requires fix|approve|abort|retry"
-  | "--two-part-proposal" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with twoPartProposals := opts.twoPartProposals ++ [val] }
-  | ["--two-part-proposal"], _ => .error "--two-part-proposal requires JSON"
-  | "--two-part-proposals-file" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with twoPartProposalsFile := some val }
-  | ["--two-part-proposals-file"], _ => .error "--two-part-proposals-file requires a path"
-  | "--owner-resolution" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with ownerResolutions := opts.ownerResolutions ++ [val] }
-  | ["--owner-resolution"], _ => .error "--owner-resolution requires JSON"
-  | "--owner-resolutions-file" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with ownerResolutionsFile := some val }
-  | ["--owner-resolutions-file"], _ => .error "--owner-resolutions-file requires a path"
-  | "--instructions" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with instructions := some val }
-  | ["--instructions"], _ => .error "--instructions requires text"
-  | "--reason" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with reason := some val }
-  | ["--reason"], _ => .error "--reason requires text"
-  | "--fixer" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with fixer := some val }
-  | ["--fixer"], _ => .error "--fixer requires an actor id"
-  | "--step" :: val :: rest, opts =>
-    match parseCheckStepName val with
-    | .error e => .error e
-    | .ok st => parseRespondArgsLoop rest { opts with step := some st }
-  | ["--step"], _ => .error "--step requires rebase|review|document|verify|lint"
-  | "--actor" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with actor := some val }
-  | ["--actor"], _ => .error "--actor requires an actor id"
-  | "--owner" :: val :: rest, opts =>
-    parseRespondArgsLoop rest { opts with owners := opts.owners ++ [val] }
-  | ["--owner"], _ => .error "--owner requires an actor id"
-  | "--human-only" :: rest, opts =>
-    parseRespondArgsLoop rest { opts with humanOnly := true }
-  | "--principal" :: val :: rest, opts =>
-    match parseOwnerPrincipal val with
-    | .error e => .error e
-    | .ok p => parseRespondArgsLoop rest { opts with principal := some p }
-  | ["--principal"], _ => .error "--principal requires human-owner|authorized-owner-coordinator"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "respond"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for respond"
+      | .ok p => .ok { o with principal := some p })
+  | _ => none
 
-def parseStatusArgsLoop : List String → StatusOptions → Except String Command
-  | [], opts => .ok (.status opts)
-  | "--json" :: rest, opts => parseStatusArgsLoop rest { opts with json := true }
-  | "--branch" :: val :: rest, opts => parseStatusArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--run" :: val :: rest, opts => parseStatusArgsLoop rest { opts with runId := some val }
-  | ["--run"], _ => .error "--run requires a run id"
-  | "--repo" :: val :: rest, opts => parseStatusArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseStatusArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "status"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for status"
+def classifyStatusFlag : String → Option (FlagKind StatusOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | _ => none
 
-def parseLogsArgsLoop : List String → LogsOptions → Except String Command
-  | [], opts => .ok (.logs opts)
-  | "--json" :: rest, opts => parseLogsArgsLoop rest { opts with json := true }
-  | "--all" :: rest, opts => parseLogsArgsLoop rest { opts with showAll := true }
-  | "--run" :: val :: rest, opts => parseLogsArgsLoop rest { opts with runId := some val }
-  | ["--run"], _ => .error "--run requires a run id"
-  | "--branch" :: val :: rest, opts => parseLogsArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--repo" :: val :: rest, opts => parseLogsArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseLogsArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "logs"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for logs"
+def classifyLogsFlag : String → Option (FlagKind LogsOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--all" => some (.boolFlag fun o => .ok { o with showAll := true })
+  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | _ => none
 
-def parseSyncArgsLoop : List String → SyncOptions → Bool → Except String Command
-  | [], opts, _ => .ok (.sync opts)
-  | "--json" :: rest, opts, modeSet => parseSyncArgsLoop rest { opts with json := true } modeSet
-  | "--recover" :: rest, opts, modeSet =>
-    if modeSet then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
-    else parseSyncArgsLoop rest { opts with mode := .recover } true
-  | "--keep-local" :: rest, opts, modeSet =>
-    if modeSet then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
-    else parseSyncArgsLoop rest { opts with mode := .keepLocal } true
-  | "--adopt-published" :: rest, opts, modeSet =>
-    if modeSet then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
-    else parseSyncArgsLoop rest { opts with mode := .adoptPublished } true
-  | "--branch" :: val :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with branch := parseBranchFlag val } modeSet
-  | ["--branch"], _, _ => .error "--branch requires a branch name or 'current'"
-  | "--repo" :: val :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with repoPath := some val } modeSet
-  | ["--repo"], _, _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with remote := val } modeSet
-  | ["--remote"], _, _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with defaultBranch := some val } modeSet
-  | ["--default-branch"], _, _ => .error "--default-branch requires a branch name"
-  | "--owner" :: val :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with owners := opts.owners ++ [val] } modeSet
-  | ["--owner"], _, _ => .error "--owner requires an actor id"
-  | "--human-only" :: rest, opts, modeSet =>
-    parseSyncArgsLoop rest { opts with humanOnly := true } modeSet
-  | arg :: _, _, _ =>
-    if isHelpFlag arg then .ok (.help (some "sync"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for sync"
+def classifySyncFlag : String → Option (FlagKind (SyncOptions × Bool))
+  | "--json" => some (.boolFlag fun (o, m) => .ok ({ o with json := true }, m))
+  | "--recover" => some (.boolFlag fun (o, m) =>
+      if m then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
+      else .ok ({ o with mode := .recover }, true))
+  | "--keep-local" => some (.boolFlag fun (o, m) =>
+      if m then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
+      else .ok ({ o with mode := .keepLocal }, true))
+  | "--adopt-published" => some (.boolFlag fun (o, m) =>
+      if m then .error "sync mode flags (--recover, --keep-local, --adopt-published) are mutually exclusive"
+      else .ok ({ o with mode := .adoptPublished }, true))
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun (o, m) v => .ok ({ o with branch := parseBranchFlag v }, m))
+  | "--repo" => some (.valueFlag "a path" fun (o, m) v => .ok ({ o with repoPath := some v }, m))
+  | "--remote" => some (.valueFlag "a name" fun (o, m) v => .ok ({ o with remote := v }, m))
+  | "--default-branch" => some (.valueFlag "a branch name" fun (o, m) v => .ok ({ o with defaultBranch := some v }, m))
+  | "--owner" => some (.valueFlag "an actor id" fun (o, m) v => .ok ({ o with owners := o.owners ++ [v] }, m))
+  | "--human-only" => some (.boolFlag fun (o, m) => .ok ({ o with humanOnly := true }, m))
+  | _ => none
 
-def parseAbortArgsLoop : List String → AbortOptions → Except String Command
-  | [], opts =>
-    if (VandVCore.trimStr opts.reason).isEmpty then .error "abort requires non-empty --reason <text>"
-    else .ok (.abort opts)
-  | "--json" :: rest, opts => parseAbortArgsLoop rest { opts with json := true }
-  | "--run" :: val :: rest, opts => parseAbortArgsLoop rest { opts with runId := some val }
-  | ["--run"], _ => .error "--run requires a run id"
-  | "--branch" :: val :: rest, opts => parseAbortArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--reason" :: val :: rest, opts => parseAbortArgsLoop rest { opts with reason := val }
-  | ["--reason"], _ => .error "--reason requires text"
-  | "--repo" :: val :: rest, opts => parseAbortArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseAbortArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts => parseAbortArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--actor" :: val :: rest, opts =>
-    parseAbortArgsLoop rest { opts with actor := some val }
-  | ["--actor"], _ => .error "--actor requires an actor id"
-  | "--owner" :: val :: rest, opts =>
-    parseAbortArgsLoop rest { opts with owners := opts.owners ++ [val] }
-  | ["--owner"], _ => .error "--owner requires an actor id"
-  | "--human-only" :: rest, opts =>
-    parseAbortArgsLoop rest { opts with humanOnly := true }
-  | "--principal" :: val :: rest, opts =>
-    match parseOwnerPrincipal val with
-    | .error e => .error e
-    | .ok p => parseAbortArgsLoop rest { opts with principal := some p }
-  | ["--principal"], _ => .error "--principal requires human-owner|authorized-owner-coordinator"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "abort"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for abort"
+def classifyAbortFlag : String → Option (FlagKind AbortOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--reason" => some (.valueFlag "text" fun o v => .ok { o with reason := v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--actor" => some (.valueFlag "an actor id" fun o v => .ok { o with actor := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v => .ok { o with owners := o.owners ++ [v] })
+  | "--human-only" => some (.boolFlag fun o => .ok { o with humanOnly := true })
+  | "--principal" => some (.valueFlag "human-owner|authorized-owner-coordinator" fun o v =>
+      match parseOwnerPrincipal v with
+      | .error e => .error e
+      | .ok p => .ok { o with principal := some p })
+  | _ => none
 
-def parseEjectChangeArgsLoop : List String → EjectChangeOptions → Except String Command
-  | [], opts =>
-    if (VandVCore.trimStr opts.changeId).isEmpty then .error "eject-change requires --change <id>"
-    else if (VandVCore.trimStr opts.reason).isEmpty then .error "eject-change requires non-empty --reason <text>"
-    else .ok (.ejectChange opts)
-  | "--json" :: rest, opts => parseEjectChangeArgsLoop rest { opts with json := true }
-  | "--change" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with changeId := val }
-  | ["--change"], _ => .error "--change requires a change id"
-  | "--run" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with runId := some val }
-  | ["--run"], _ => .error "--run requires a run id"
-  | "--branch" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with branch := parseBranchFlag val }
-  | ["--branch"], _ => .error "--branch requires a branch name or 'current'"
-  | "--reason" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with reason := val }
-  | ["--reason"], _ => .error "--reason requires text"
-  | "--destination-changeset" :: val :: rest, opts =>
-    parseEjectChangeArgsLoop rest { opts with destinationChangeSetId := some val }
-  | ["--destination-changeset"], _ => .error "--destination-changeset requires a changeset id"
-  | "--repo" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts => parseEjectChangeArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--actor" :: val :: rest, opts =>
-    parseEjectChangeArgsLoop rest { opts with actor := some val }
-  | ["--actor"], _ => .error "--actor requires an actor id"
-  | "--owner" :: val :: rest, opts =>
-    parseEjectChangeArgsLoop rest { opts with owners := opts.owners ++ [val] }
-  | ["--owner"], _ => .error "--owner requires an actor id"
-  | "--human-only" :: rest, opts =>
-    parseEjectChangeArgsLoop rest { opts with humanOnly := true }
-  | "--principal" :: val :: rest, opts =>
-    match parseOwnerPrincipal val with
-    | .error e => .error e
-    | .ok p => parseEjectChangeArgsLoop rest { opts with principal := some p }
-  | ["--principal"], _ => .error "--principal requires human-owner|authorized-owner-coordinator"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "eject-change"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for eject-change"
+def classifyEjectChangeFlag : String → Option (FlagKind EjectChangeOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--change" => some (.valueFlag "a change id" fun o v => .ok { o with changeId := v })
+  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
+  | "--reason" => some (.valueFlag "text" fun o v => .ok { o with reason := v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--actor" => some (.valueFlag "an actor id" fun o v => .ok { o with actor := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v => .ok { o with owners := o.owners ++ [v] })
+  | "--human-only" => some (.boolFlag fun o => .ok { o with humanOnly := true })
+  | "--principal" => some (.valueFlag "human-owner|authorized-owner-coordinator" fun o v =>
+      match parseOwnerPrincipal v with
+      | .error e => .error e
+      | .ok p => .ok { o with principal := some p })
+  | _ => none
 
-def parseGateEscapeArgsLoop : List String → GateEscapeOptions → Except String Command
-  | [], opts =>
-    if (VandVCore.trimStr opts.defectId).isEmpty then .error "gate-escape requires --defect <id>"
-    else if (VandVCore.trimStr opts.commitSha).isEmpty then .error "gate-escape requires --commit <sha>"
-    else if (VandVCore.trimStr opts.reason).isEmpty then .error "gate-escape requires non-empty --reason <text>"
-    else .ok (.gateEscape opts)
-  | "--json" :: rest, opts => parseGateEscapeArgsLoop rest { opts with json := true }
-  | "--defect" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with defectId := val }
-  | ["--defect"], _ => .error "--defect requires a defect id"
-  | "--commit" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with commitSha := val }
-  | ["--commit"], _ => .error "--commit requires a 40-hex commit sha"
-  | "--reason" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with reason := val }
-  | ["--reason"], _ => .error "--reason requires text"
-  | "--changeset" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with changeSetId := some val }
-  | ["--changeset"], _ => .error "--changeset requires a changeset id"
-  | "--change" :: val :: rest, opts =>
-    parseGateEscapeArgsLoop rest { opts with changes := opts.changes ++ [val] }
-  | ["--change"], _ => .error "--change requires a change id"
-  | "--defect-class" :: val :: rest, opts =>
-    parseGateEscapeArgsLoop rest { opts with defectClass := some val }
-  | ["--defect-class"], _ => .error "--defect-class requires a defect class"
-  | "--scope" :: val :: rest, opts =>
-    parseGateEscapeArgsLoop rest { opts with scope := some val }
-  | ["--scope"], _ => .error "--scope requires a scope value"
-  | "--repo" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts => parseGateEscapeArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | "--owner" :: val :: rest, opts =>
-    parseGateEscapeArgsLoop rest { opts with owners := opts.owners ++ [val] }
-  | ["--owner"], _ => .error "--owner requires an actor id"
-  | "--human-only" :: rest, opts =>
-    parseGateEscapeArgsLoop rest { opts with humanOnly := true }
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "gate-escape"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for gate-escape"
+def classifyGateEscapeFlag : String → Option (FlagKind GateEscapeOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--defect" => some (.valueFlag "a defect id" fun o v => .ok { o with defectId := v })
+  | "--commit" => some (.valueFlag "a 40-hex commit sha" fun o v => .ok { o with commitSha := v })
+  | "--reason" => some (.valueFlag "text" fun o v => .ok { o with reason := v })
+  | "--changeset" => some (.valueFlag "a changeset id" fun o v => .ok { o with changeSetId := some v })
+  | "--change" => some (.valueFlag "a change id" fun o v => .ok { o with changes := o.changes ++ [v] })
+  | "--defect-class" => some (.valueFlag "a defect class" fun o v => .ok { o with defectClass := some v })
+  | "--scope" => some (.valueFlag "a scope value" fun o v => .ok { o with scope := some v })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v => .ok { o with owners := o.owners ++ [v] })
+  | "--human-only" => some (.boolFlag fun o => .ok { o with humanOnly := true })
+  | _ => none
 
-def parseStatsArgsLoop : List String → StatsOptions → Except String Command
-  | [], opts =>
-    if !opts.fv then .error "stats requires --fv"
-    else .ok (.stats opts)
-  | "--fv" :: rest, opts => parseStatsArgsLoop rest { opts with fv := true }
-  | "--json" :: rest, opts => parseStatsArgsLoop rest { opts with json := true }
-  | "--repo" :: val :: rest, opts => parseStatsArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseStatsArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "stats"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for stats"
+def classifyStatsFlag : String → Option (FlagKind StatsOptions)
+  | "--fv" => some (.boolFlag fun o => .ok { o with fv := true })
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | _ => none
 
-def parseDoctorArgsLoop : List String → DoctorOptions → Except String Command
-  | [], opts => .ok (.doctor opts)
-  | "--json" :: rest, opts => parseDoctorArgsLoop rest { opts with json := true }
-  | "--repo" :: val :: rest, opts => parseDoctorArgsLoop rest { opts with repoPath := some val }
-  | ["--repo"], _ => .error "--repo requires a path"
-  | "--remote" :: val :: rest, opts => parseDoctorArgsLoop rest { opts with remote := val }
-  | ["--remote"], _ => .error "--remote requires a name"
-  | "--default-branch" :: val :: rest, opts => parseDoctorArgsLoop rest { opts with defaultBranch := some val }
-  | ["--default-branch"], _ => .error "--default-branch requires a branch name"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "doctor"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for doctor"
+def classifyDoctorFlag : String → Option (FlagKind DoctorOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
+  | "--default-branch" => some (.valueFlag "a branch name" fun o v => .ok { o with defaultBranch := some v })
+  | _ => none
 
-def parseGcArgsLoop : List String → GcOptions → Except String Command
-  | [], opts => .ok (.gc opts)
-  | "--json" :: rest, opts => parseGcArgsLoop rest { opts with json := true }
-  | "--retention-ms" :: val :: rest, opts =>
-    match parseStrictNatArg "--retention-ms" val with
-    | .error e => .error e
-    | .ok ms => parseGcArgsLoop rest { opts with retentionMs := some ms }
-  | ["--retention-ms"], _ => .error "--retention-ms requires milliseconds"
-  | arg :: _, _ =>
-    if isHelpFlag arg then .ok (.help (some "gc"))
-    else match checkForbiddenFlag arg with
-      | .error msg => .error msg
-      | .ok () => .error s!"unexpected argument '{sanitizeTerminalText arg}' for gc"
+def classifyGcFlag : String → Option (FlagKind GcOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--retention-ms" => some (.valueFlag "milliseconds" fun o v =>
+      match parseStrictNatArg "--retention-ms" v with
+      | .error e => .error e
+      | .ok ms => .ok { o with retentionMs := some ms })
+  | _ => none
 
 def normalizeAdmitTimeoutMs : List String → Except String (List String)
   | [] => .ok []
@@ -731,6 +564,18 @@ def normalizeAdmitTimeoutMs : List String → Except String (List String)
       | .error e => .error e
       | .ok tail => .ok ("--timeout" :: s!"{n}ms" :: tail)
   | ["--timeout-ms"] => .error "--timeout-ms requires milliseconds"
+  | "--memory" :: val :: rest =>
+    match normalizeAdmitTimeoutMs rest with
+    | .error e => .error e
+    | .ok tail => .ok ("--memory" :: val :: tail)
+  | "--limit" :: val :: rest =>
+    match normalizeAdmitTimeoutMs rest with
+    | .error e => .error e
+    | .ok tail => .ok ("--limit" :: val :: tail)
+  | "--timeout" :: val :: rest =>
+    match normalizeAdmitTimeoutMs rest with
+    | .error e => .error e
+    | .ok tail => .ok ("--timeout" :: val :: tail)
   | arg :: rest =>
     if arg.startsWith "--timeout-ms=" then
       let val := (arg.dropPrefix "--timeout-ms=").toString
@@ -752,7 +597,7 @@ def normalizeAdmitTimeoutMs : List String → Except String (List String)
 def parseAdmitSubArgs (args : List String) : Except String Command :=
   match args with
   | [arg] =>
-    if isHelpFlag arg then .ok (.help (some "admit"))
+    if isHelpFlag arg then .ok .help
     else
       match normalizeAdmitTimeoutMs args with
       | .error e => .error e
@@ -768,26 +613,107 @@ def parseAdmitSubArgs (args : List String) : Except String Command :=
       | .ok act => .ok (.admit act)
       | .error e => .error e.format
 
+def scanJsonFlagAdmit : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | "--json" :: _ => true
+  | "--memory" :: _ :: rest => scanJsonFlagAdmit rest
+  | "--limit" :: _ :: rest => scanJsonFlagAdmit rest
+  | "--timeout" :: _ :: rest => scanJsonFlagAdmit rest
+  | "--timeout-ms" :: _ :: rest => scanJsonFlagAdmit rest
+  | _ :: rest => scanJsonFlagAdmit rest
+
+def scanJsonBeforeDashDash : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | "--json" :: _ => true
+  | _ :: rest => scanJsonBeforeDashDash rest
+
+def wantsJsonOnError : List String → Bool
+  | "capabilities" :: rest => scanJsonFlagWith classifyCapabilitiesFlag rest
+  | "init" :: rest => scanJsonFlagWith classifyInitFlag rest
+  | "admit-push" :: rest => scanJsonFlagWith classifyAdmitPushFlag rest
+  | "run" :: rest => scanJsonFlagWith classifyRunFlag rest
+  | "respond" :: rest => scanJsonFlagWith classifyRespondFlag rest
+  | "status" :: rest => scanJsonFlagWith classifyStatusFlag rest
+  | "logs" :: rest => scanJsonFlagWith classifyLogsFlag rest
+  | "sync" :: rest => scanJsonFlagWith classifySyncFlag rest
+  | "abort" :: rest => scanJsonFlagWith classifyAbortFlag rest
+  | "eject-change" :: rest => scanJsonFlagWith classifyEjectChangeFlag rest
+  | "gate-escape" :: rest => scanJsonFlagWith classifyGateEscapeFlag rest
+  | "stats" :: rest => scanJsonFlagWith classifyStatsFlag rest
+  | "doctor" :: rest => scanJsonFlagWith classifyDoctorFlag rest
+  | "gc" :: rest => scanJsonFlagWith classifyGcFlag rest
+  | "admit" :: rest => scanJsonFlagAdmit rest
+  | args => scanJsonBeforeDashDash args
+
 def parseArgs : List String → Except String Command
   | [] => .error "missing command (run 'vandv --help' for usage)"
   | ["--version"] | ["-V"] => .ok .version
-  | ["--help"] | ["-h"] | ["help"] => .ok (.help none)
-  | ["help", topic] => .ok (.help (some topic))
-  | "capabilities" :: rest => parseCapabilitiesArgs (expandEqFlags rest) false
-  | "init" :: rest => parseInitArgsLoop (expandEqFlags rest) {}
-  | "admit-push" :: rest => parseAdmitPushArgsLoop (expandEqFlags rest) {}
-  | "run" :: rest => parseRunArgsLoop (expandEqFlags rest) {}
-  | "respond" :: rest => parseRespondArgsLoop (expandEqFlags rest) {}
-  | "status" :: rest => parseStatusArgsLoop (expandEqFlags rest) {}
-  | "logs" :: rest => parseLogsArgsLoop (expandEqFlags rest) {}
-  | "sync" :: rest => parseSyncArgsLoop (expandEqFlags rest) {} false
-  | "abort" :: rest => parseAbortArgsLoop (expandEqFlags rest) {}
-  | "eject-change" :: rest => parseEjectChangeArgsLoop (expandEqFlags rest) {}
-  | "gate-escape" :: rest => parseGateEscapeArgsLoop (expandEqFlags rest) {}
-  | "stats" :: rest => parseStatsArgsLoop (expandEqFlags rest) {}
-  | "doctor" :: rest => parseDoctorArgsLoop (expandEqFlags rest) {}
+  | ["--help"] | ["-h"] => .ok .help
+  | "capabilities" :: rest =>
+    parseFlagLoop "capabilities" classifyCapabilitiesFlag (fun j => .ok (.capabilities j)) rest false
+  | "init" :: rest =>
+    parseFlagLoop "init" classifyInitFlag (fun o => .ok (.init o)) rest {}
+  | "admit-push" :: rest =>
+    parseFlagLoop "admit-push" classifyAdmitPushFlag (fun o => .ok (.admitPush o)) rest {}
+  | "run" :: rest =>
+    parseFlagLoop "run" classifyRunFlag
+      (fun o =>
+        if o.intent.isSome && o.intentFile.isSome then
+          .error "--intent and --intent-file are mutually exclusive"
+        else
+          .ok (.run o))
+      rest {}
+  | "respond" :: rest =>
+    parseFlagLoop "respond" classifyRespondFlag
+      (fun o =>
+        if o.action.isNone && o.twoPartProposals.isEmpty && o.twoPartProposalsFile.isNone &&
+           o.ownerResolutions.isEmpty && o.ownerResolutionsFile.isNone then
+          .error "respond requires --action, --two-part-proposal(s), or --owner-resolution(s)"
+        else if o.action.isSome && (!o.ownerResolutions.isEmpty || o.ownerResolutionsFile.isSome) then
+          .error "--action cannot be combined with --owner-resolution or --owner-resolutions-file"
+        else if o.action.isSome && (!o.twoPartProposals.isEmpty || o.twoPartProposalsFile.isSome) then
+          .error "--action cannot be combined with --two-part-proposal or --two-part-proposals-file"
+        else
+          .ok (.respond o))
+      rest {}
+  | "status" :: rest =>
+    parseFlagLoop "status" classifyStatusFlag (fun o => .ok (.status o)) rest {}
+  | "logs" :: rest =>
+    parseFlagLoop "logs" classifyLogsFlag (fun o => .ok (.logs o)) rest {}
+  | "sync" :: rest =>
+    parseFlagLoop "sync" classifySyncFlag (fun (o, _) => .ok (.sync o)) rest ({}, false)
+  | "abort" :: rest =>
+    parseFlagLoop "abort" classifyAbortFlag
+      (fun o =>
+        if (VandVCore.trimStr o.reason).isEmpty then .error "abort requires non-empty --reason <text>"
+        else .ok (.abort o))
+      rest {}
+  | "eject-change" :: rest =>
+    parseFlagLoop "eject-change" classifyEjectChangeFlag
+      (fun o =>
+        if (VandVCore.trimStr o.changeId).isEmpty then .error "eject-change requires --change <id>"
+        else if (VandVCore.trimStr o.reason).isEmpty then .error "eject-change requires non-empty --reason <text>"
+        else .ok (.ejectChange o))
+      rest {}
+  | "gate-escape" :: rest =>
+    parseFlagLoop "gate-escape" classifyGateEscapeFlag
+      (fun o =>
+        if (VandVCore.trimStr o.defectId).isEmpty then .error "gate-escape requires --defect <id>"
+        else if (VandVCore.trimStr o.commitSha).isEmpty then .error "gate-escape requires --commit <sha>"
+        else if (VandVCore.trimStr o.reason).isEmpty then .error "gate-escape requires non-empty --reason <text>"
+        else .ok (.gateEscape o))
+      rest {}
+  | "stats" :: rest =>
+    parseFlagLoop "stats" classifyStatsFlag
+      (fun o => if !o.fv then .error "stats requires --fv" else .ok (.stats o))
+      rest {}
+  | "doctor" :: rest =>
+    parseFlagLoop "doctor" classifyDoctorFlag (fun o => .ok (.doctor o)) rest {}
   | "admit" :: rest => parseAdmitSubArgs rest
-  | "gc" :: rest => parseGcArgsLoop (expandEqFlags rest) {}
+  | "gc" :: rest =>
+    parseFlagLoop "gc" classifyGcFlag (fun o => .ok (.gc o)) rest {}
   | "axi" :: _ =>
     .error "subcommand 'axi' does not exist; vandv uses one unified CLI with '--json' for structured output"
   | "daemon" :: _ | "update" :: _ | "tui" :: _ | "wizard" :: _ =>
@@ -801,9 +727,13 @@ theorem parseArgs_version : parseArgs ["--version"] = .ok .version := rfl
 
 theorem parseArgs_versionShort : parseArgs ["-V"] = .ok .version := rfl
 
-theorem parseArgs_help : parseArgs ["--help"] = .ok (.help none) := rfl
+theorem parseArgs_help : parseArgs ["--help"] = .ok .help := rfl
 
-theorem parseArgs_helpShort : parseArgs ["-h"] = .ok (.help none) := rfl
+theorem parseArgs_helpShort : parseArgs ["-h"] = .ok .help := rfl
+
+theorem parseArgs_helpSubcommand_rejected : (parseArgs ["help"]).isOk = false := rfl
+
+theorem parseArgs_helpTopicSubcommand_rejected : (parseArgs ["help", "run"]).isOk = false := rfl
 
 theorem parseArgs_capabilitiesJson :
     parseArgs ["capabilities", "--json"] = .ok (.capabilities true) := rfl
@@ -820,5 +750,36 @@ theorem parseArgs_daemon_rejected : (parseArgs ["daemon", "start"]).isOk = false
 
 theorem parseArgs_respond_actionAndResolution_rejected :
     (parseArgs ["respond", "--action", "fix", "--owner-resolution", "{\"kind\":\"retry-parked-step\"}"]).isOk = false := rfl
+
+theorem parseArgs_respond_actionAndProposal_rejected :
+    (parseArgs ["respond", "--action", "fix", "--two-part-proposal", "{}"]).isOk = false := rfl
+
+theorem parseArgs_run_intentEqValueNotSplit :
+    parseArgs ["run", "--intent", "--foo=--json"] =
+      .ok (.run { intent := some "--foo=--json", json := false }) := rfl
+
+theorem parseArgs_run_inlineEqIntentValue :
+    parseArgs ["run", "--intent=--foo=--json"] =
+      .ok (.run { intent := some "--foo=--json", json := false }) := rfl
+
+theorem parseArgs_abort_reasonWithDashEq :
+    parseArgs ["abort", "--reason", "--flag=val failed"] =
+      .ok (.abort { reason := "--flag=val failed" }) := rfl
+
+theorem normalizeAdmitTimeoutMs_limitValueWaitPreserved :
+    normalizeAdmitTimeoutMs ["--memory", "1MiB", "--limit", "--wait", "--", "true"] =
+      .ok ["--memory", "1MiB", "--limit", "--wait", "--", "true"] := rfl
+
+theorem wantsJsonOnError_ignoresOptionValue :
+    wantsJsonOnError ["run", "--intent", "--json", "--bad"] = false := rfl
+
+theorem wantsJsonOnError_ignoresAdmitChildArg :
+    wantsJsonOnError ["admit", "--memory", "1MiB", "--limit", "1", "--", "echo", "--json"] = false := rfl
+
+theorem wantsJsonOnError_detectsFlagPosition :
+    wantsJsonOnError ["run", "--intent", "ok", "--bad", "--json"] = true := rfl
+
+theorem parseOwnerPrincipal_shorthandRejected :
+    (parseOwnerPrincipal "coordinator").isOk = false := rfl
 
 end VandVCLI

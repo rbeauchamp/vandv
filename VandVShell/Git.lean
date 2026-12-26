@@ -368,32 +368,32 @@ inductive RefTxnOp where
   | '\n' :: rest => '\n' :: rest
   | _ :: rest => skipCommentToEol rest
 
-@[expose] def parseConfigSectionHeader (configPath : String) (line : Nat) (cs : List Char) :
-    Except GitError (String × Bool × List Char) :=
+@[expose] def parseConfigSectionHeaderWithSub (configPath : String) (line : Nat) (cs : List Char) :
+    Except GitError (String × Option String × List Char) :=
   let rec readSec (xs : List Char) (acc : List Char) : List Char × List Char :=
     match xs with
     | c :: rest =>
       if isSectionNameChar c then readSec rest (c :: acc)
       else (acc.reverse, xs)
     | [] => (acc.reverse, [])
-  let rec readQuotedSub (xs : List Char) : Except GitError (List Char) :=
+  let rec readQuotedSub (xs : List Char) (acc : List Char) : Except GitError (String × List Char) :=
     match xs with
     | [] => .error (.configUnreadable configPath s!"unclosed subsection quote at line {line}")
     | '\n' :: _ => .error (.configUnreadable configPath s!"newline inside subsection quote at line {line}")
     | '\\' :: '\n' :: _ => .error (.configUnreadable configPath s!"newline escape inside subsection at line {line}")
     | '\\' :: '\r' :: '\n' :: _ => .error (.configUnreadable configPath s!"newline escape inside subsection at line {line}")
-    | '\\' :: _ :: rest => readQuotedSub rest
+    | '\\' :: c :: rest => readQuotedSub rest (c :: acc)
     | '\\' :: [] => .error (.configUnreadable configPath s!"dangling escape in subsection at line {line}")
-    | '"' :: rest => .ok rest
-    | _ :: rest => readQuotedSub rest
-  let rec readDotSub (xs : List Char) : Except GitError (List Char) :=
+    | '"' :: rest => .ok (String.ofList acc.reverse, rest)
+    | c :: rest => readQuotedSub rest (c :: acc)
+  let rec readDotSub (xs : List Char) (acc : List Char) : Except GitError (String × List Char) :=
     match xs with
     | [] => .error (.configUnreadable configPath s!"unclosed legacy section header at line {line}")
     | '\n' :: _ => .error (.configUnreadable configPath s!"newline in section header at line {line}")
-    | ']' :: rest => .ok rest
+    | ']' :: rest => .ok (VandVCore.asciiLower (String.ofList acc.reverse), rest)
     | c :: rest =>
       if VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c || c == '-' || c == '.' then
-        readDotSub rest
+        readDotSub rest (c :: acc)
       else
         .error (.configUnreadable configPath s!"invalid character in legacy section header at line {line}")
   let (secChars, afterSec) := readSec cs []
@@ -402,26 +402,32 @@ inductive RefTxnOp where
   else
     let secLower := VandVCore.asciiLower (String.ofList secChars)
     match afterSec with
-    | ']' :: rest => .ok (secLower, false, rest)
+    | ']' :: rest => .ok (secLower, none, rest)
     | '.' :: rest =>
-      match readDotSub rest with
+      match readDotSub rest [] with
       | .error e => .error e
-      | .ok afterBracket => .ok (secLower, true, afterBracket)
+      | .ok (sub, afterBracket) => .ok (secLower, some sub, afterBracket)
     | c :: rest =>
       if isHorizSpace c then
         let skipped := rest.dropWhile isHorizSpace
         match skipped with
         | '"' :: subStart =>
-          match readQuotedSub subStart with
+          match readQuotedSub subStart [] with
           | .error e => .error e
-          | .ok afterQuote =>
+          | .ok (sub, afterQuote) =>
             match afterQuote.dropWhile isHorizSpace with
-            | ']' :: afterBracket => .ok (secLower, true, afterBracket)
+            | ']' :: afterBracket => .ok (secLower, some sub, afterBracket)
             | _ => .error (.configUnreadable configPath s!"expected ']' after subsection at line {line}")
         | _ => .error (.configUnreadable configPath s!"expected quoted subsection at line {line}")
       else
         .error (.configUnreadable configPath s!"unexpected character in section header at line {line}")
     | [] => .error (.configUnreadable configPath s!"unclosed section header at line {line}")
+
+@[expose] def parseConfigSectionHeader (configPath : String) (line : Nat) (cs : List Char) :
+    Except GitError (String × Bool × List Char) :=
+  match parseConfigSectionHeaderWithSub configPath line cs with
+  | .error e => .error e
+  | .ok (secLower, sub?, rest) => .ok (secLower, sub?.isSome, rest)
 
 @[expose] def parseConfigValue (configPath : String) (startLine : Nat) (cs : List Char) :
     Except GitError (String × Nat × List Char) :=

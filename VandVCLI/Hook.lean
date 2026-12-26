@@ -304,10 +304,20 @@ def runQuarantineGitCheck (gateDir : String) (args : Array String) : IO (Except 
       env := env.push ("GIT_ALTERNATE_OBJECT_DIRECTORIES=" ++ String.intercalate ":" confinedParts)
   | none => pure ()
   let fullArgs := Git.neutralizationConfigArgs [] none ++ (#["--git-dir=" ++ gateDir] ++ args)
-  let tmpBase :=
+  let tmpBase ←
     match ← IO.getEnv "TMPDIR" with
-    | some t => if (trimStr t).isEmpty then "/tmp" else Context.stripTrailingSlashesCli (trimStr t)
-    | none => "/tmp"
+    | none => pure "/tmp"
+    | some raw =>
+      if raw.isEmpty then
+        pure "/tmp"
+      else if Git.hasNulChar raw || hasForbiddenControl raw false || !raw.startsWith "/" then
+        return .error s!"invalid TMPDIR '{sanitizeTerminalText raw}': must be an absolute control-free path"
+      else
+        let t := Context.stripTrailingSlashesCli raw
+        if t == "/" || (t.splitOn "/").contains ".." then
+          return .error s!"invalid TMPDIR '{sanitizeTerminalText raw}': must be an absolute control-free path"
+        else
+          pure t
   let pid ← Posix.getPid
   let ns ← IO.monoNanosNow
   let scratch := s!"{tmpBase}/vv-ap-{pid}-{ns}"
@@ -340,39 +350,39 @@ def runQuarantineGitCheck (gateDir : String) (args : Array String) : IO (Except 
       try IO.FS.removeDirAll (System.FilePath.mk scratch) catch _ => pure ()
 
 def verifyPushUpdateCommitAndAncestry
-    (gateDir? : Option String)
+    (gateDir : String)
     (oldRev : String)
     (newSha : CommitSha) : IO (Except String Unit) := do
-  match gateDir? with
-  | none => return .ok ()
-  | some gateDir =>
-    let confinedGate ← match ← Posix.resolveConfined "/" gateDir with
-      | .ok p => pure p
-      | .error e => return .error s!"invalid --gate-dir '{gateDir}': {reprStr e}"
-    match ← runQuarantineGitCheck confinedGate #["cat-file", "-t", newSha.value] with
+  let layout ← match ← Git.resolveAndScanRepo {} gateDir with
+    | .ok l => pure l
+    | .error e => return .error s!"invalid gate repo '{gateDir}': {reprStr e}"
+  let confinedGate ← match ← Posix.resolveConfined "/" layout.gitDir with
+    | .ok p => pure p
+    | .error e => return .error s!"invalid --gate-dir '{gateDir}': {reprStr e}"
+  match ← runQuarantineGitCheck confinedGate #["cat-file", "-t", newSha.value] with
+  | .error e => return .error e
+  | .ok (rc, objType) =>
+    if rc != 0 || objType != "commit" then
+      return .error s!"refusing push: object {newSha.value} is not a valid commit"
+  if oldRev != nullCommitShaStr then
+    let oldSha ← match CommitSha.parse oldRev with
+      | .ok s => pure s
+      | .error e => return .error s!"invalid oldrev '{oldRev}': {reprStr e}"
+    match ← runQuarantineGitCheck confinedGate #["merge-base", "--is-ancestor", oldSha.value, newSha.value] with
     | .error e => return .error e
-    | .ok (rc, objType) =>
-      if rc != 0 || objType != "commit" then
-        return .error s!"refusing push: object {newSha.value} is not a valid commit"
-    if oldRev != nullCommitShaStr then
-      let oldSha ← match CommitSha.parse oldRev with
-        | .ok s => pure s
-        | .error e => return .error s!"invalid oldrev '{oldRev}': {reprStr e}"
-      match ← runQuarantineGitCheck confinedGate #["merge-base", "--is-ancestor", oldSha.value, newSha.value] with
-      | .error e => return .error e
-      | .ok (0, _) => return .ok ()
-      | .ok (1, _) =>
-        return .error s!"invalid ancestry (non-fast-forward): {oldSha.value} is not an ancestor of {newSha.value}"
-      | .ok (rc, _) =>
-        return .error s!"ancestry verification failed (git exit {rc})"
-    else
-      return .ok ()
+    | .ok (0, _) => return .ok ()
+    | .ok (1, _) =>
+      return .error s!"invalid ancestry (non-fast-forward): {oldSha.value} is not an ancestor of {newSha.value}"
+    | .ok (rc, _) =>
+      return .error s!"ancestry verification failed (git exit {rc})"
+  else
+    return .ok ()
 
 def validateSinglePushUpdate
     (vandvHome : String)
     (repoId : RepoId)
     (defaultBranch : String)
-    (gateDir? : Option String)
+    (gateDir : String)
     (u : PushRefUpdate) : IO (Except String (BranchRef × CommitSha)) := do
   if !u.refName.startsWith "refs/heads/" then
     return .error s!"refusing non-branch ref '{u.refName}' (only refs/heads/* feature branches may be staged)"
@@ -391,7 +401,7 @@ def validateSinglePushUpdate
       return .error s!"refusing direct push to default branch '{b}'"
     | .error e =>
       return .error s!"invalid branch ref '{u.refName}': {reprStr e}"
-  match ← verifyPushUpdateCommitAndAncestry gateDir? u.oldRev newSha with
+  match ← verifyPushUpdateCommitAndAncestry gateDir u.oldRev newSha with
   | .error e => return .error e
   | .ok () => pure ()
   match ← Locks.probeBranchStatusWithLiveness vandvHome repoId branchRef.branch with
@@ -417,22 +427,41 @@ def runAdmitPush (opts : AdmitPushOptions) (nofileLimit? : Option UInt64) : IO U
     | .ok us => pure us
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   let defaultBranch := opts.defaultBranch.getD "main"
-  let repoId ←
+  let (repoId, gateDir) ←
     match opts.repoId with
     | some raw =>
-      match RepoId.parse raw with
-      | .ok r => pure r
-      | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"invalid --repo-id: {reprStr e}"
+      let rid ← match RepoId.parse raw with
+        | .ok r => pure r
+        | .error e => return ← Format.emitError opts.json nofileLimit? exitUsage s!"invalid --repo-id: {reprStr e}"
+      let gd ←
+        match opts.gateDir with
+        | some g =>
+          let tg := trimStr g
+          if tg.isEmpty then
+            return ← Format.emitError opts.json nofileLimit? exitUsage "--gate-dir must not be empty"
+          else
+            pure tg
+        | none =>
+          match ← Context.findRepoRoot none with
+          | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+          | .ok (some root) => pure root
+          | .ok none =>
+            match Context.resolveGatePushDir vandvHome rid with
+            | .ok d => pure d
+            | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+      pure (rid, gd)
     | none =>
-      match ← Context.findRepoRoot opts.gateDir with
-      | .ok (some root) =>
-        match ← Context.resolveRepoContextFast root "origin" with
-        | .ok ctx => pure ctx.repoId
+      let root ← match ← Context.findRepoRoot opts.gateDir with
         | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-      | _ => return ← Format.emitError opts.json nofileLimit? exitFailed "admit-push requires --repo-id or a git repo"
+        | .ok none => return ← Format.emitError opts.json nofileLimit? exitFailed "admit-push requires --repo-id or a git repo"
+        | .ok (some r) => pure r
+      let ctx ← match ← Context.resolveRepoContextFast root "origin" with
+        | .ok c => pure c
+        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+      pure (ctx.repoId, root)
   let mut staged : List (BranchRef × CommitSha) := []
   for u in updates do
-    match ← validateSinglePushUpdate vandvHome repoId defaultBranch opts.gateDir u with
+    match ← validateSinglePushUpdate vandvHome repoId defaultBranch gateDir u with
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
     | .ok pair => staged := staged ++ [pair]
   if opts.json then

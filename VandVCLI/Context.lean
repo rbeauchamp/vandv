@@ -104,8 +104,32 @@ def resolveActorAndOwnership
     | .error e => return .error e
   return .ok (actor, ownership)
 
-def nestedGateAncestryCommands : List String :=
+@[expose] def nestedGateAncestryCommands : List String :=
   ["vandv", "no-mistakes"]
+
+@[expose] def evaluateNestedGateContext
+    (selfPid : UInt32)
+    (markers : List (String × String))
+    (chain : List Posix.ProcInfo)
+    (isSinglePath : Bool) : Option String :=
+  match markers with
+  | (k, _) :: _ => some s!"{k} is set"
+  | [] =>
+    match chain with
+    | [] => some "process ancestry chain is empty"
+    | first :: rest =>
+      if first.pid != selfPid then
+        some s!"ancestry head pid {first.pid} does not match self pid {selfPid}"
+      else
+        let strictAncestors := rest.filter fun p => p.pid != selfPid
+        match Auth.findBlockedAncestor? nestedGateAncestryCommands isSinglePath strictAncestors with
+        | some (info, tok) =>
+          some s!"nested gate ancestor process pid {info.pid} ({tok})"
+        | none =>
+          if !Auth.ancestryChainReachesRoot chain then
+            some s!"process ancestry chain is discontinuous or did not reach init root (depth {chain.length}, limit 64)"
+          else
+            none
 
 def checkNestedGateContext : IO (Option String) := do
   let markers ← Auth.collectNestedEnvMarkers
@@ -114,11 +138,7 @@ def checkNestedGateContext : IO (Option String) := do
   | [] =>
     let selfPid ← Posix.getPid
     let chain ← Posix.procAncestry selfPid 64
-    let strictAncestors := chain.filter fun p => p.pid != selfPid
-    match Auth.findBlockedAncestor? nestedGateAncestryCommands System.Platform.isOSX strictAncestors with
-    | some (info, tok) =>
-      return some s!"nested gate ancestor process pid {info.pid} ({tok})"
-    | none => return none
+    return evaluateNestedGateContext selfPid [] chain System.Platform.isOSX
 
 def findEnclosingGitRepoAux (cur : String) : Nat → IO (Option String)
   | 0 => pure none
@@ -165,70 +185,129 @@ def readHeadBranchFast (layout : Git.GitLayout) : IO (Option String) := do
     else
       return none
 
-def stripOptionalConfigQuotes (s : String) : String :=
-  let t := trimStr s
-  match t.toList with
-  | '"' :: rest =>
-    match rest.reverse with
-    | '"' :: midRev => String.ofList midRev.reverse
-    | _ => t
-  | _ => t
+@[expose] def extractRemoteUrlFromConfigRaw
+    (rawCfg : String)
+    (remoteName : String)
+    (configPath : String := "<config>") : Option String :=
+  if Git.hasNulChar rawCfg then
+    none
+  else
+    let chars0 :=
+      match rawCfg.toList with
+      | c :: rest => if c.val == 0xFEFF then rest else c :: rest
+      | [] => []
+    let rec readKey (xs : List Char) (acc : List Char) : List Char × List Char :=
+      match xs with
+      | c :: rest =>
+        if Git.isKeyNameChar c then readKey rest (c :: acc)
+        else (acc.reverse, xs)
+      | [] => (acc.reverse, [])
+    let rec loop (fuel : Nat) (xs : List Char) (line : Nat)
+        (curSec : Option (String × Option String)) (lastUrl? : Option String) : Option String :=
+      match fuel with
+      | 0 => lastUrl?
+      | fuel' + 1 =>
+        match xs with
+        | [] => lastUrl?
+        | '\r' :: '\n' :: rest => loop fuel' rest (line + 1) curSec lastUrl?
+        | '\n' :: rest => loop fuel' rest (line + 1) curSec lastUrl?
+        | '\r' :: rest => loop fuel' rest line curSec lastUrl?
+        | ' ' :: rest | '\t' :: rest => loop fuel' rest line curSec lastUrl?
+        | '#' :: rest | ';' :: rest => loop fuel' (Git.skipCommentToEol rest) line curSec lastUrl?
+        | '[' :: rest =>
+          match Git.parseConfigSectionHeaderWithSub configPath line rest with
+          | .error _ => none
+          | .ok (secLower, sub?, afterHeader) =>
+            loop fuel' afterHeader line (some (secLower, sub?)) lastUrl?
+        | c :: _ =>
+          if !isAsciiLetter c then
+            none
+          else
+            match curSec with
+            | none => none
+            | some (secLower, sub?) =>
+              let (keyChars, afterKey) := readKey xs []
+              let keyLower := asciiLower (String.ofList keyChars)
+              let afterSpace := afterKey.dropWhile Git.isHorizSpace
+              match afterSpace with
+              | [] => lastUrl?
+              | '\r' :: '\n' :: rest => loop fuel' rest (line + 1) curSec lastUrl?
+              | '\n' :: rest => loop fuel' rest (line + 1) curSec lastUrl?
+              | '#' :: rest | ';' :: rest =>
+                loop fuel' (Git.skipCommentToEol rest) line curSec lastUrl?
+              | '=' :: valStart =>
+                match Git.parseConfigValue configPath line valStart with
+                | .error _ => none
+                | .ok (valTrimmed, nextLine, restAfterVal) =>
+                  let nextUrl? :=
+                    if secLower == "remote" && sub? == some remoteName &&
+                       keyLower == "url" && !valTrimmed.isEmpty then
+                      some valTrimmed
+                    else
+                      lastUrl?
+                  loop fuel' restAfterVal nextLine curSec nextUrl?
+              | _ => none
+    loop (chars0.length + 2) chars0 1 none none
 
-def extractRemoteUrlFromConfigRaw (rawCfg : String) (remoteName : String) : Option String :=
-  let targetHeader := s!"[remote \"{remoteName}\"]"
-  let lines := rawCfg.splitOn "\n"
-  let rec go (inSection : Bool) : List String → Option String
-    | [] => none
-    | rawLine :: rest =>
-      let line := trimStr rawLine
-      if line.startsWith "[" then
-        go (line == targetHeader) rest
-      else if inSection && (line.startsWith "url " || line.startsWith "url=" || line.startsWith "url\t") then
-        match line.splitOn "=" with
-        | _ :: firstVal :: more =>
-          let val := stripOptionalConfigQuotes (String.intercalate "=" (firstVal :: more))
-          if val.isEmpty then go inSection rest else some val
-        | _ => go inSection rest
-      else
-        go inSection rest
-  go false lines
-
-def stripGitSuffix (s : String) : String :=
+@[expose] def stripGitSuffix (s : String) : String :=
   if s.endsWith ".git" && s.length > 4 then
     String.ofList (s.toList.take (s.length - 4))
   else
     s
 
-def parseRemoteUrlInfo (url : String) : Option (String × String × Git.TrustedTransport) :=
+@[expose] def stripAuthorityUserAndPort (authority : String) : Option String :=
+  let hostPort :=
+    match authority.splitOn "@" with
+    | [hp] => hp
+    | [user, hp] => if user.isEmpty then "" else hp
+    | _ => ""
+  if hostPort.isEmpty then
+    none
+  else
+    match hostPort.splitOn ":" with
+    | [host] => if host.isEmpty then none else some host
+    | [host, port] =>
+      if !host.isEmpty && !port.isEmpty && port.toList.all isAsciiDigit then
+        some host
+      else
+        none
+    | _ => none
+
+@[expose] def parseRemoteUrlInfo (url : String) : Option (String × String × Git.TrustedTransport) :=
   let u := trimStr url
   let uLow := asciiLower u
   if uLow.startsWith "https://" then
     let after := String.ofList (u.toList.drop 8)
     match after.splitOn "/" with
-    | hostPart :: owner :: repoPart :: _ =>
-      let host := match hostPart.splitOn "@" with | [_, h] => h | _ => hostPart
-      let slug := owner ++ "/" ++ stripGitSuffix repoPart
-      if Host.isValidOwnerRepo slug then some (host, slug, .https) else none
+    | [hostPart, owner, repoPart] =>
+      match stripAuthorityUserAndPort hostPart with
+      | none => none
+      | some host =>
+        let slug := owner ++ "/" ++ stripGitSuffix repoPart
+        if Host.isValidOwnerRepo slug then some (host, slug, .https) else none
     | _ => none
   else if uLow.startsWith "ssh://" then
     let after := String.ofList (u.toList.drop 6)
     match after.splitOn "/" with
-    | hostPart :: owner :: repoPart :: _ =>
-      let hostNoUser := match hostPart.splitOn "@" with | [_, h] => h | _ => hostPart
-      let host := match hostNoUser.splitOn ":" with | h :: _ => h | [] => hostNoUser
-      let slug := owner ++ "/" ++ stripGitSuffix repoPart
-      if Host.isValidOwnerRepo slug then some (host, slug, .ssh) else none
+    | [hostPart, owner, repoPart] =>
+      match stripAuthorityUserAndPort hostPart with
+      | none => none
+      | some host =>
+        let slug := owner ++ "/" ++ stripGitSuffix repoPart
+        if Host.isValidOwnerRepo slug then some (host, slug, .ssh) else none
     | _ => none
   else if Git.isValidScpSshRemote u then
     match u.splitOn ":" with
     | [hostPart, pathPart] =>
-      let host := match hostPart.splitOn "@" with | [_, h] => h | _ => hostPart
-      let trimmedPath := if pathPart.startsWith "/" then (pathPart.dropPrefix "/").toString else pathPart
-      match trimmedPath.splitOn "/" with
-      | owner :: repoPart :: _ =>
-        let slug := owner ++ "/" ++ stripGitSuffix repoPart
-        if Host.isValidOwnerRepo slug then some (host, slug, .ssh) else none
-      | _ => none
+      match stripAuthorityUserAndPort hostPart with
+      | none => none
+      | some host =>
+        let trimmedPath := if pathPart.startsWith "/" then (pathPart.dropPrefix "/").toString else pathPart
+        match trimmedPath.splitOn "/" with
+        | [owner, repoPart] =>
+          let slug := owner ++ "/" ++ stripGitSuffix repoPart
+          if Host.isValidOwnerRepo slug then some (host, slug, .ssh) else none
+        | _ => none
     | _ => none
   else
     none
@@ -257,10 +336,16 @@ def resolveRepoContextFast
     | .error e => return .error s!"git repository check failed: {reprStr e}"
   let branch? ← readHeadBranchFast layout
   let cfgPath := joinCliPath layout.commonDir "config"
-  let remoteUrl? ←
+  let baseUrl? ←
     match ← Git.readUtf8FileNoFollowBounded cfgPath 262144 with
-    | .ok rawCfg => pure (extractRemoteUrlFromConfigRaw rawCfg remoteName)
+    | .ok rawCfg => pure (extractRemoteUrlFromConfigRaw rawCfg remoteName cfgPath)
     | .error _ => pure none
+  let wtCfgPath := joinCliPath layout.gitDir "config.worktree"
+  let wtUrl? ←
+    match ← Git.readUtf8FileNoFollowBounded wtCfgPath 262144 with
+    | .ok rawWtCfg => pure (extractRemoteUrlFromConfigRaw rawWtCfg remoteName wtCfgPath)
+    | .error _ => pure none
+  let remoteUrl? := wtUrl?.orElse (fun _ => baseUrl?)
   let ghRepoEnv? ← IO.getEnv "GH_REPO"
   let (forgeHost, slug, transports) :=
     match remoteUrl? with
@@ -344,10 +429,7 @@ def admitConfigFromGlobal (vandvHome : String) (gcfg : GlobalConfig) : Admit.Adm
 def buildDriverConfig
     (vandvHome : String)
     (ctx : RepoContext)
-    (gcfg : GlobalConfig)
-    (callerPublishIntent : Bool := true)
-    (prTitleOverride : Option String := none)
-    (prSummaryOverride : Option String := none) : IO (Except String Driver.DriverConfig) := do
+    (gcfg : GlobalConfig) : IO (Except String Driver.DriverConfig) := do
   let checker ← match ActorId.parse "vandv-checker" with
     | .ok a => pure a | .error e => return .error (reprStr e)
   let fixer ← match ActorId.parse "vandv-fixer" with
@@ -381,9 +463,9 @@ def buildDriverConfig
       docEditorActor := docEd
       lintEditorActor := lintEd
       formatterActor := fmtEd
-      callerPublishIntent := gcfg.publishIntent && callerPublishIntent
-      prTitleOverride := prTitleOverride
-      prSummaryOverride := prSummaryOverride
+      callerPublishIntent := gcfg.publishIntent
+      prTitleOverride := none
+      prSummaryOverride := none
       nowMs := currentWallClockMs }
 
 def generateRunId (branchName : String) : IO String := do
@@ -404,5 +486,37 @@ def readRegularFileBoundedCli (path : String) (maxBytes : UInt64 := 1048576) :
   match ← Git.readUtf8FileNoFollowBounded path maxBytes with
   | .ok s => return .ok s
   | .error e => return .error s!"failed reading '{path}': {reprStr e}"
+
+theorem evaluateNestedGateContext_empty_failClosed :
+    (evaluateNestedGateContext 42 [] [] true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_headMismatch_failClosed :
+    (evaluateNestedGateContext 42 []
+      [{ pid := 99, ppid := 1, command := "sh" }, { pid := 1, ppid := 0, command := "init" }]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_truncated_failClosed :
+    (evaluateNestedGateContext 42 []
+      [{ pid := 42, ppid := 10, command := "vandv" }]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_blockedAncestor_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "vandv" }
+      , { pid := 10, ppid := 1, command := "no-mistakes" }
+      , { pid := 1, ppid := 0, command := "init" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_cleanRoot_ok :
+    evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "vandv" }
+      , { pid := 10, ppid := 1, command := "sh" }
+      , { pid := 1, ppid := 0, command := "init" } ]
+      true = none := rfl
+
+theorem extractRemoteUrl_caseWhitespaceCommentLastWins :
+    extractRemoteUrlFromConfigRaw
+      "[Remote  \"o\"]\nURL=https://a/b/c # x\nurl=https://a/b/d\n"
+      "o" = some "https://a/b/d" := rfl
 
 end VandVCLI.Context

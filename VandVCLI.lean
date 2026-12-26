@@ -16,10 +16,9 @@ def run (args : List String) : IO UInt32 := do
     try
       Commands.dispatchCommand cmd nofileLimit?
     catch ex =>
-      let wantJson := args.contains "--json"
-      Format.emitError wantJson nofileLimit? exitFailed (toString ex)
+      Format.emitError cmd.wantsJson nofileLimit? exitFailed (toString ex)
   | .error msg =>
-    let wantJson := args.contains "--json"
+    let wantJson := wantsJsonOnError args
     let _ ← Format.emitError wantJson nofileLimit? exitUsage msg
     if !wantJson then
       IO.eprintln cliUsageText

@@ -152,12 +152,16 @@ def checkRepoReadOnly (opts : DoctorOptions) (vandvHome : String) : IO (List Doc
         let hookPath := Context.joinCliPath gateDir "hooks/pre-receive"
         match ← Posix.lstatPath hookPath with
         | .ok st =>
-          if st.kind == .file && (st.mode &&& 0o100) != 0 then
+          if st.kind == .symlink then
+            checks := checks ++ [{ name := "gate_hook", status := "fail", detail := "pre-receive hook symlink refused" }]
+          else if st.kind == .file && (st.mode &&& 0o100) != 0 then
             checks := checks ++ [{ name := "gate_hook", status := "ok", detail := "stage-and-prompt pre-receive hook installed" }]
           else
             checks := checks ++ [{ name := "gate_hook", status := "warn", detail := "pre-receive hook present but not executable regular file" }]
-        | .error _ =>
+        | .error .notFound =>
           checks := checks ++ [{ name := "gate_hook", status := "ok", detail := "gate hook not yet initialized (run 'vandv init')" }]
+        | .error e =>
+          checks := checks ++ [{ name := "gate_hook", status := "fail", detail := s!"pre-receive hook lstat failed: {reprStr e}" }]
       | .error e =>
         checks := checks ++ [{ name := "gate_hook", status := "fail", detail := e }]
       return checks
