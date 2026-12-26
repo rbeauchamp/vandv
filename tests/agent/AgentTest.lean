@@ -636,8 +636,8 @@ def testSuite2StrictDecodingAndConfig
   match resolveGlobalConfigPathFromEnv (some "/tmp/vh///") none with
   | .ok p => requireTrue "resolveGlobalConfigPathFromEnv normalizes VANDV_HOME trailing slashes" (p == "/tmp/vh/config.yaml")
   | .error err => failTest s!"resolveGlobalConfigPathFromEnv VANDV_HOME failed: {reprStr err}"
-  match resolveGlobalConfigPathFromEnv none (some "/Users/alice///") with
-  | .ok p => requireTrue "resolveGlobalConfigPathFromEnv normalizes HOME trailing slashes" (p == "/Users/alice/.vandv/config.yaml")
+  match resolveGlobalConfigPathFromEnv none (some "/opt/alice///") with
+  | .ok p => requireTrue "resolveGlobalConfigPathFromEnv normalizes HOME trailing slashes" (p == "/opt/alice/.vandv/config.yaml")
   | .error err => failTest s!"resolveGlobalConfigPathFromEnv HOME failed: {reprStr err}"
   for badHome in ["/", "///", "/tmp/..", "/tmp/.", "/tmp/a/../b", "/tmp/./b", "/tmp/a" ++ String.singleton (Char.ofNat 0)] do
     requireTrue s!"resolveGlobalConfigPathFromEnv rejects bad VANDV_HOME '{badHome}'"
