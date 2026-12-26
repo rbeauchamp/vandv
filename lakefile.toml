@@ -2,7 +2,7 @@ name = "vandv"
 defaultTargets = ["VandVCore", "VandVShell", "VandVCLI", "vandv"]
 lintDriver = "regula/lint"
 lintDriverArgs = ["standard-logical"]
-moreLeancArgs = ["-Oz"]
+moreLeancArgs = ["-Oz", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 
 [[require]]
 name = "regula"
@@ -42,6 +42,7 @@ globs = ["VandVCLI.*"]
 [[lean_exe]]
 name = "vandv"
 root = "VandVCLI.Main"
+moreLinkArgs = ["-Wl,-S", "-Wl,-x"]
 
 [[lean_exe]]
 name = "vandv-audit"
