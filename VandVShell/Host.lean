@@ -89,20 +89,22 @@ def isMatch (r : ReconciliationReport) : Bool :=
   r.headShaMatches && r.attestationMatchesHead && r.closingRefsVerified && r.failureReasons.isEmpty
 
 def toObservedExternalFact (r : ReconciliationReport) : VandVCore.ObservedExternalFact :=
+  let isOpen := r.livePr.state == "OPEN"
   .pullRequestObserved
     r.livePr.info.prRef
     r.livePr.info.liveBaseBranch
     r.livePr.headSha
-    r.attestationMatchesHead
-    r.closingRefsVerified
+    (r.attestationMatchesHead && isOpen)
+    (r.closingRefsVerified && isOpen)
 
 def toPullRequestPublishedOutcome (r : ReconciliationReport) : VandVCore.EffectOutcome :=
+  let isOpen := r.livePr.state == "OPEN"
   .pullRequestPublished
     r.livePr.info.prRef
     r.livePr.info.liveBaseBranch
     r.livePr.headSha
-    r.attestationMatchesHead
-    r.closingRefsVerified
+    (r.attestationMatchesHead && isOpen)
+    (r.closingRefsVerified && isOpen)
 
 end ReconciliationReport
 
@@ -561,6 +563,9 @@ def verifyLivePullRequest
   match verifyRequiredClosingRefs exp.repoSlug live.body exp.requiredClosingRefs with
   | .error err => .error err
   | .ok (closesOk, missingCloses) =>
+    let stateReasons :=
+      if live.state == "OPEN" then []
+      else [s!"PR is not OPEN: observed state {live.state}"]
     let headOk := live.headSha == exp.expectedHeadSha
     let headReasons :=
       if headOk then []
@@ -594,7 +599,7 @@ def verifyLivePullRequest
         attestationMatchesHead := attestOk
         closingRefsVerified := closesOk
         missingClosingRefs := missingCloses
-        failureReasons := headReasons ++ attestReasons ++ closesReasons }
+        failureReasons := stateReasons ++ headReasons ++ attestReasons ++ closesReasons }
 
 end VandVShell.Host
 
@@ -627,6 +632,8 @@ def writePrePushAttestation
   let live ← match ← host.getLivePullRequest prRef with
     | .ok pr => pure pr
     | .error err => return .error (.attestationFailed s!"read existing PR before attestation failed: {err.describe}")
+  if live.state != "OPEN" then
+    return .error (.attestationFailed s!"refusing pre-push attestation on non-open PR (state={live.state})")
   let updatedBody ← match stampPrePushAttestationBody live.body proposedHead policyDigest with
     | .ok b => pure b
     | .error err => return .error err
@@ -648,6 +655,8 @@ def verifyPrePushAttestation
   let live ← match ← host.getLivePullRequest prRef with
     | .ok pr => pure pr
     | .error err => return .error (.attestationFailed s!"read PR to verify pre-push attestation failed: {err.describe}")
+  if live.state != "OPEN" then
+    return .error (.attestationFailed s!"PR is not OPEN during pre-push attestation verification (state={live.state})")
   match extractLiveAttestation live.body with
   | .error err => return .error err
   | .ok none => return .error (.attestationFailed "pre-push attestation marker missing after write")

@@ -487,38 +487,64 @@ def renderAppendixBlock (input : PRRenderInput) : String :=
       joinMarkdownBlocks [riskSec, verSec, marker]
   appendixStartMarker ++ "\n" ++ inner ++ "\n" ++ appendixEndMarker
 
+def hasReservedMarkers (s : String) : Bool :=
+  hasReservedAppendixToken s || hasReservedAttestationToken s
+
 def renderPullRequestBody (input : PRRenderInput) : Except HostError String :=
-  match normalizeClosingRefs input.repoSlug input.closingRefs with
-  | .error err => .error err
-  | .ok normClosing =>
-    match renderNarrativeSection input with
+  let intentHasReserved :=
+    match input.intentText with
+    | some rawIntent => hasReservedMarkers rawIntent
+    | none => false
+  if intentHasReserved then
+    .error (.hygieneViolation ["PR intentText must not contain reserved vandv appendix/attestation markers"])
+  else if hasReservedMarkers input.riskSummary then
+    .error (.hygieneViolation ["PR riskSummary must not contain reserved vandv appendix/attestation markers"])
+  else if hasReservedMarkers input.verificationSummary then
+    .error (.hygieneViolation ["PR verificationSummary must not contain reserved vandv appendix/attestation markers"])
+  else
+    match normalizeClosingRefs input.repoSlug input.closingRefs with
     | .error err => .error err
-    | .ok narrative =>
-      let shouldPublishIntent := input.policy.prPublishIntent && input.callerPublishIntent
-      let intentBlock :=
-        if shouldPublishIntent then
-          match input.intentText with
-          | some rawIntent =>
-            let cleanIntent := VandVCore.trimStr (normalizeNewlines rawIntent)
-            if cleanIntent.isEmpty then ""
-            else "## Intent\n\n" ++ cleanIntent
-          | none => ""
-        else ""
-      let appendixBlock := renderAppendixBlock input
-      let alreadyClosed := extractStandaloneClosingTargets input.repoSlug narrative
-      let remainingCloses := normClosing.filter (fun r => !alreadyClosed.contains r)
-      let issuesBlock :=
-        if remainingCloses.isEmpty then ""
-        else "## Issues\n\n" ++ String.intercalate "\n\n" (remainingCloses.map renderClosingLine)
-      let body := joinMarkdownBlocks [narrative, intentBlock, appendixBlock, issuesBlock]
-      match checkOutboundLeakHygiene "" body (some input.runId.value) with
+    | .ok normClosing =>
+      match renderNarrativeSection input with
       | .error err => .error err
-      | .ok () =>
-        if body.length > githubMaxPRBodyCodePoints then
-          .error (.hygieneViolation
-            [s!"rendered PR body exceeds GitHub limit of {githubMaxPRBodyCodePoints} code points ({body.length})"])
-        else
-          .ok body
+      | .ok narrative =>
+        let shouldPublishIntent := input.policy.prPublishIntent && input.callerPublishIntent
+        let intentBlock :=
+          if shouldPublishIntent then
+            match input.intentText with
+            | some rawIntent =>
+              let cleanIntent := VandVCore.trimStr (normalizeNewlines rawIntent)
+              if cleanIntent.isEmpty then ""
+              else "## Intent\n\n" ++ cleanIntent
+            | none => ""
+          else ""
+        let appendixBlock := renderAppendixBlock input
+        let alreadyClosed := extractStandaloneClosingTargets input.repoSlug narrative
+        let remainingCloses := normClosing.filter (fun r => !alreadyClosed.contains r)
+        let issuesBlock :=
+          if remainingCloses.isEmpty then ""
+          else "## Issues\n\n" ++ String.intercalate "\n\n" (remainingCloses.map renderClosingLine)
+        let body := joinMarkdownBlocks [narrative, intentBlock, appendixBlock, issuesBlock]
+        match checkOutboundLeakHygiene "" body (some input.runId.value) with
+        | .error err => .error err
+        | .ok () =>
+          if body.length > githubMaxPRBodyCodePoints then
+            .error (.hygieneViolation
+              [s!"rendered PR body exceeds GitHub limit of {githubMaxPRBodyCodePoints} code points ({body.length})"])
+          else
+            match extractLiveAttestation body with
+            | .error err =>
+              .error (.hygieneViolation
+                [s!"rendered PR body failed attestation round-trip: {err.describe}"])
+            | .ok none =>
+              .error (.hygieneViolation
+                ["rendered PR body missing parseable vandv attestation marker"])
+            | .ok (some parsed) =>
+              if parsed.headSha != input.headSha || parsed.policyDigest != input.policy.digest then
+                .error (.hygieneViolation
+                  ["rendered PR body attestation round-trip mismatch"])
+              else
+                .ok body
 
 def renderPullRequest (title : String) (input : PRRenderInput) : Except HostError PRContent :=
   let cleanTitle := VandVCore.trimStr title
@@ -1100,11 +1126,19 @@ def resolveGhExecutable (configured : Option String) : IO (Except HostError Stri
       else
         return .error (.unavailable s!"configured gh executable not found or not executable: {p}")
     else if p.toList.contains '/' then
-      let absPath := ((← IO.currentDir) / (System.FilePath.mk p)).normalize.toString
-      if ← isExecutableFile absPath then
-        return .ok absPath
-      else
-        return .error (.unavailable s!"configured relative gh executable not found or not executable: {p}")
+      let cwdRes : Except HostError System.FilePath ←
+        try
+          pure (.ok (← IO.currentDir))
+        catch e =>
+          pure (.error (.unavailable s!"could not determine current directory: {e}"))
+      match cwdRes with
+      | .error err => return .error err
+      | .ok cwd =>
+        let absPath := (cwd / (System.FilePath.mk p)).normalize.toString
+        if ← isExecutableFile absPath then
+          return .ok absPath
+        else
+          return .error (.unavailable s!"configured relative gh executable not found or not executable: {p}")
     else
       let pathEnv := (← IO.getEnv "PATH").getD ""
       match ← searchPathForExe p pathEnv with
@@ -1117,10 +1151,36 @@ def resolveGhExecutable (configured : Option String) : IO (Except HostError Stri
     | none => return .error (.unavailable "gh executable not found on PATH")
 
 def trimTrailingSlashes (s : String) : String :=
-  if s == "/" then "/"
+  let cs := s.toList.reverse.dropWhile (· == '/')
+  if cs.isEmpty then
+    if s.startsWith "/" then "/" else ""
   else
-    let cs := s.toList.reverse.dropWhile (· == '/')
-    if cs.isEmpty then "/" else String.ofList cs.reverse
+    String.ofList cs.reverse
+
+def resolveScratchBase (tempDirOpt : Option String) (ambientTmpDir : Option String) :
+    Except HostError String :=
+  match tempDirOpt with
+  | some raw =>
+    if raw.toList.contains (Char.ofNat 0) || VandVCore.hasForbiddenControl raw false then
+      .error (.unavailable "invalid tempDir for gh scratch directory")
+    else
+      let base := trimTrailingSlashes (VandVCore.trimStr raw)
+      if base.isEmpty || !base.startsWith "/" || base == "/" then
+        .error (.unavailable "invalid tempDir for gh scratch directory")
+      else
+        .ok base
+  | none =>
+    match ambientTmpDir with
+    | some raw =>
+      if raw.toList.contains (Char.ofNat 0) || VandVCore.hasForbiddenControl raw false then
+        .ok "/tmp"
+      else
+        let base := trimTrailingSlashes (VandVCore.trimStr raw)
+        if base.isEmpty || !base.startsWith "/" || base == "/" then
+          .ok "/tmp"
+        else
+          .ok base
+    | none => .ok "/tmp"
 
 def createScratchDirLoop (base : String) (pid : UInt32) (stamp : Nat) : Nat → IO (Except HostError String)
   | 0 => pure (.error (.unavailable "could not allocate unique private temp directory for gh"))
@@ -1132,12 +1192,10 @@ def createScratchDirLoop (base : String) (pid : UInt32) (stamp : Nat) : Nat → 
     | .error err => return .error (.processError err)
 
 def createPrivateScratchDir (tempDirOpt : Option String) : IO (Except HostError String) := do
-  let rawBase ← match tempDirOpt with
-    | some d => pure d
-    | none => pure ((← IO.getEnv "TMPDIR").getD "/tmp")
-  let base := trimTrailingSlashes (VandVCore.trimStr rawBase)
-  if base.isEmpty then
-    return .error (.unavailable "invalid TMPDIR for gh scratch directory")
+  let ambient ← IO.getEnv "TMPDIR"
+  let base ← match resolveScratchBase tempDirOpt ambient with
+    | .ok b => pure b
+    | .error err => return .error err
   let pid ← VandVShell.Posix.getPid
   let stamp ← IO.monoNanosNow
   createScratchDirLoop base pid stamp 32
@@ -1181,6 +1239,8 @@ def readBoundedOutputFile (label path : String) : IO (Except HostError String) :
     else
       try
         let data ← IO.FS.readFile (System.FilePath.mk path)
+        if data.utf8ByteSize.toUInt64 > maxGhOutputBytes then
+          return .error (.permanent none s!"gh {label} exceeded {maxGhOutputBytes} byte cap")
         return .ok data
       catch e =>
         return .error (.unavailable s!"failed to read gh {label}: {e}")
@@ -1378,7 +1438,10 @@ def createPullRequestLoop
               return .error (.transient
                 s!"{err.describe} (pre-replay PR verification failed: {readErr.describe})")
             | .ok live =>
-              if normalizeNewlines live.body != normalizeNewlines content.body ||
+              if live.state != "OPEN" then
+                return .error (.permanent none
+                  s!"pre-replay lookup found non-open PR {found.prRef.value} (state={live.state}); refusing to adopt")
+              else if normalizeNewlines live.body != normalizeNewlines content.body ||
                  VandVCore.trimStr live.title != VandVCore.trimStr content.title then
                 return .error (.permanent none
                   s!"pre-replay lookup found open PR {found.prRef.value} with non-matching title or body; refusing to adopt")
@@ -1452,12 +1515,12 @@ def fetchCommitChecksLoop
     args := args ++ #[
       "graphql",
       "-f", "query=" ++ commitChecksQuery,
-      "-F", "owner=" ++ owner,
-      "-F", "name=" ++ repo,
-      "-F", "oid=" ++ headSha
+      "-f", "owner=" ++ owner,
+      "-f", "name=" ++ repo,
+      "-f", "oid=" ++ headSha
     ]
     if !cursor.isEmpty then
-      args := args ++ #["-F", "cursor=" ++ cursor]
+      args := args ++ #["-f", "cursor=" ++ cursor]
     match ← runGhWithRetry cfg args sleepMs with
     | .error err => return .error err
     | .ok stdout =>
@@ -1476,6 +1539,8 @@ def pollCheckRunsImpl
   let liveBefore ← match ← getLivePullRequestImpl cfg sleepMs prRef with
     | .ok pr => pure pr
     | .error err => return .error err
+  if liveBefore.state != "OPEN" then
+    return .error (.permanent none s!"refusing CI check poll on non-open PR (state={liveBefore.state})")
   if liveBefore.headSha != expectedHead then
     return .error (.headChanged expectedHead liveBefore.headSha)
   let (owner, repo) ← match splitOwnerRepo cfg.repoSlug with
@@ -1487,6 +1552,8 @@ def pollCheckRunsImpl
   let liveAfter ← match ← getLivePullRequestImpl cfg sleepMs prRef with
     | .ok pr => pure pr
     | .error err => return .error err
+  if liveAfter.state != "OPEN" then
+    return .error (.permanent none s!"PR transitioned to non-open state during CI check poll (state={liveAfter.state})")
   if liveAfter.headSha != expectedHead then
     return .error (.headChanged expectedHead liveAfter.headSha)
   return decodeGitHubCIStatusFromChecks policy expectedHead checks

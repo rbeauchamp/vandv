@@ -241,7 +241,7 @@ def probeAndDecodePrePushSafetyPlan
   (low.splitOn "stale info").length > 1 ||
     (low.splitOn "fetch first").length > 1 ||
     (low.splitOn "non-fast-forward").length > 1 ||
-    (low.splitOn "[rejected]").length > 1
+    (low.splitOn "already exists").length > 1
 
 def executeGuardedPush
     (cfg : Git.GitExecConfig)
@@ -284,6 +284,8 @@ def executeGuardedPush
     else
       match ← Git.lsRemoteExact cfg worktreeDir remote fullRef transports with
       | .ok observedRemote =>
+        if observedRemote == some witness.proposedHead then
+          return .ok (.pushed witness.proposedHead witness.archiveRef)
         let isCas := observedRemote != witness.expectedRemoteHead || isCasPushFailureStderr pushOut.stderr
         if isCas then
           match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
@@ -363,7 +365,7 @@ def fetchCommitBetweenLocalRepos
     match ← Git.resolveAndScanRepo cfg srcRepoDir with
     | .error e => return .error (.gitError e)
     | .ok srcLayout =>
-      match ← Git.scanHooksDirForActiveHooks (Git.joinPath srcLayout.commonDir "hooks") with
+      match ← Git.scanLayoutHooks srcLayout with
       | .error e => return .error (.gitError e)
       | .ok () =>
         let pid ← Posix.getPid
@@ -411,6 +413,50 @@ def syncGateBranchToHead
           match ← archiveBeforeRefUpdateAtomic cfg gateDir gateArchiveRef fullRef gateHead (some targetHead) with
           | .error e => return .error e
           | .ok () => return .ok (true, some gateArchiveRef)
+
+def verifyArchiveInRepoIfPresent
+    (cfg : Git.GitExecConfig)
+    (repoDir : String)
+    (pipelineHead : VandVCore.CommitSha)
+    (archiveRef : String) : IO (Except CustodyError Bool) := do
+  let hasPipeline ← match ← Git.commitObjectExists cfg repoDir pipelineHead with
+    | .ok b => pure b
+    | .error e => return .error (.gitError e)
+  if hasPipeline then
+    match ← ensureArchiveRef cfg repoDir archiveRef pipelineHead with
+    | .error e => return .error e
+    | .ok () => return .ok true
+  else
+    match ← Git.directRefTarget cfg repoDir archiveRef with
+    | .error e => return .error (.gitError e)
+    | .ok none => return .ok false
+    | .ok (some existing) =>
+      if existing == pipelineHead then
+        return .ok false
+      else
+        return .error (.archiveConflict archiveRef existing.value pipelineHead.value)
+
+def verifyAndEnsureStrandedArchive
+    (cfg : Git.GitExecConfig)
+    (worktreeDir : String)
+    (gateDir? : Option String)
+    (pipelineHead : VandVCore.CommitSha)
+    (archiveRef : String) : IO (Except CustodyError Unit) := do
+  if !VandVCore.isValidArchiveRef archiveRef || !Git.isValidRefName archiveRef then
+    return .error (.invalidArchiveSegment archiveRef)
+  let verifiedLocal ← match ← verifyArchiveInRepoIfPresent cfg worktreeDir pipelineHead archiveRef with
+    | .ok b => pure b
+    | .error e => return .error e
+  let verifiedGate ←
+    match gateDir? with
+    | none => pure false
+    | some gateDir =>
+      match ← verifyArchiveInRepoIfPresent cfg gateDir pipelineHead archiveRef with
+      | .ok b => pure b
+      | .error e => return .error e
+  if !verifiedLocal && !verifiedGate then
+    return .error (.custodyStateRejected s!"stranded pipelineHead {pipelineHead.value} is absent; cannot verify archive {archiveRef}")
+  return .ok ()
 
 def executeSyncRecovery
     (cfg : Git.GitExecConfig)
@@ -530,32 +576,16 @@ def executeSyncRecovery
       let localHead ← match ← requireCheckedOutBranchHead cfg worktreeDir branch with
         | .ok sha => pure sha
         | .error e => return .error e
-      let hasLocalPipeline ← match ← Git.commitObjectExists cfg worktreeDir pipelineHead with
-        | .ok b => pure b
-        | .error e => return .error (.gitError e)
-      let mut verifiedArchive := false
-      if hasLocalPipeline then
-        match ← ensureArchiveRef cfg worktreeDir archiveRef pipelineHead with
-        | .error e => return .error e
-        | .ok () => verifiedArchive := true
+      match ← verifyAndEnsureStrandedArchive cfg worktreeDir gateDir? pipelineHead archiveRef with
+      | .error e => return .error e
+      | .ok () => pure ()
       let gateArch? ←
         match gateDir? with
         | none => pure none
         | some gateDir =>
-          let hasGatePipeline ← match ← Git.commitObjectExists cfg gateDir pipelineHead with
-            | .ok b => pure b
-            | .error e => return .error (.gitError e)
-          if hasGatePipeline then
-            match ← ensureArchiveRef cfg gateDir archiveRef pipelineHead with
-            | .error e => return .error e
-            | .ok () => verifiedArchive := true
-          if !verifiedArchive then
-            return .error (.custodyStateRejected s!"stranded pipelineHead {pipelineHead.value} is absent in worktree and gate; cannot verify archive {archiveRef}")
           match ← syncGateBranchToHead cfg gateDir worktreeDir branch localHead "keep-local" with
           | .error e => return .error e
           | .ok (_, arch?) => pure arch?
-      if !verifiedArchive then
-        return .error (.custodyStateRejected s!"stranded pipelineHead {pipelineHead.value} is absent; cannot verify archive {archiveRef}")
       return .ok
         { mode := .keepLocal
           changed := true
@@ -568,14 +598,17 @@ def executeSyncRecovery
     | .pipelineOwned _ _ _ _ | .pushInProgress _ _ _ _ =>
       return .error (.custodyStateRejected s!"--adopt-published refused while custody is active: {reprStr currentCustody}")
     | .custodyReturned _ _ | .strandedRecoverable _ _ _ _ | .userOwned _ =>
-      let existingArch? ←
+      let (existingArch?, strandedVerify?) ←
         match currentCustody with
-        | .custodyReturned _ a => pure a
-        | .strandedRecoverable wtId _ a _ =>
+        | .custodyReturned _ a => pure (a, none)
+        | .strandedRecoverable wtId pipelineHead a _ =>
           match VandVCore.validateWorktreeId wtId with
           | .error err => return .error (.custodyStateRejected s!"invalid custody worktreeId: {reprStr err}")
-          | .ok _ => pure (some a)
-        | _ => pure none
+          | .ok _ =>
+            if !VandVCore.isValidArchiveRef a || !Git.isValidRefName a then
+              return .error (.invalidArchiveSegment a)
+            pure (some a, some (pipelineHead, a))
+        | _ => pure (none, none)
       let remote ← match remote? with
         | some r => pure r
         | none => return .error (.custodyStateRejected "--adopt-published requires configured remote")
@@ -588,6 +621,12 @@ def executeSyncRecovery
         | .error e => return .error (.gitError e)
       if observedRemote != some localHead then
         return .error (.unpublishedHeadRefused localHead observedRemote)
+      match strandedVerify? with
+      | none => pure ()
+      | some (pipelineHead, archiveRef) =>
+        match ← verifyAndEnsureStrandedArchive cfg worktreeDir gateDir? pipelineHead archiveRef with
+        | .error e => return .error e
+        | .ok () => pure ()
       let (changed, gateArch?) ←
         match gateDir? with
         | none => pure (false, none)
@@ -596,9 +635,9 @@ def executeSyncRecovery
           | .error e => return .error e
           | .ok res => pure res
       let finalArch? :=
-        match gateArch? with
+        match existingArch? with
         | some a => some a
-        | none => existingArch?
+        | none => gateArch?
       return .ok
         { mode := .adoptPublished
           changed := changed

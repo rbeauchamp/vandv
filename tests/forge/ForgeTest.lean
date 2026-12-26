@@ -300,11 +300,27 @@ def testScenario1BranchLookupAndEnv (base fakeGh : String) : IO Unit := do
   requireTrue "s1 relative resolved path ends with fake-gh.sh"
     (relResolved.startsWith "/" && relResolved.endsWith "/tests/forge/fake-gh.sh")
 
-def writePrFixture (stateDir : String) (num : Nat) (headBranch baseBranch headOid title body : String) : IO Unit := do
+  requireTrue "s1 trimTrailingSlashes empty stays empty" (trimTrailingSlashes "" == "")
+  requireTrue "s1 trimTrailingSlashes root stays root" (trimTrailingSlashes "/" == "/" && trimTrailingSlashes "///" == "/")
+  requireTrue "s1 trimTrailingSlashes strips trailing slashes" (trimTrailingSlashes "/tmp///" == "/tmp")
+  let fbEmpty ← expectOk "s1 empty ambient TMPDIR falls back to /tmp" (resolveScratchBase none (some ""))
+  requireTrue "s1 fallback is /tmp for empty TMPDIR" (fbEmpty == "/tmp")
+  let fbSpaces ← expectOk "s1 whitespace ambient TMPDIR falls back to /tmp" (resolveScratchBase none (some "   "))
+  requireTrue "s1 fallback is /tmp for whitespace TMPDIR" (fbSpaces == "/tmp")
+  let fbRel ← expectOk "s1 relative ambient TMPDIR falls back to /tmp" (resolveScratchBase none (some "rel/tmp"))
+  requireTrue "s1 fallback is /tmp for relative TMPDIR" (fbRel == "/tmp")
+  for badTemp in ["", "   ", "relative/tmp", "/"] do
+    let badErr ← expectErr s!"s1 createPrivateScratchDir rejects invalid tempDir '{badTemp}'"
+      (← createPrivateScratchDir (some badTemp))
+    match badErr with
+    | .unavailable _ => pure ()
+    | other => failTest s!"s1 expected unavailable for bad tempDir '{badTemp}', got {reprStr other}"
+
+def writePrFixtureWithState (stateDir : String) (num : Nat) (state headBranch baseBranch headOid title body : String) : IO Unit := do
   let prJson := VandVCore.renderJson (.obj [
     ("number", VandVCore.JsonValue.ofNat num),
     ("url", .str s!"https://github.com/example-org/example-repo/pull/{num}"),
-    ("state", .str "OPEN"),
+    ("state", .str state),
     ("headRefName", .str headBranch),
     ("baseRefName", .str baseBranch),
     ("headRefOid", .str headOid),
@@ -312,6 +328,9 @@ def writePrFixture (stateDir : String) (num : Nat) (headBranch baseBranch headOi
     ("body", .str body)
   ])
   writeText (stateDir ++ s!"/pr_{num}.json") prJson
+
+def writePrFixture (stateDir : String) (num : Nat) (headBranch baseBranch headOid title body : String) : IO Unit :=
+  writePrFixtureWithState stateDir num "OPEN" headBranch baseBranch headOid title body
 
 def testScenario2PrePushAttestation (base fakeGh : String) : IO Unit := do
   let runId ← expectOk "s2 runId" (VandVCore.RunId.parse "run-local-20261225")
@@ -392,6 +411,22 @@ def testScenario2PrePushAttestation (base fakeGh : String) : IO Unit := do
         return .ok sha.value))
   requireTrue "s2e push callback ran once" ((← pushCount5.get) == 1 && pushedVal5 == newSha.value)
   requireTrue "s2e no attestation written for new branch" (attNone.isNone)
+
+  for closedState in ["CLOSED", "MERGED"] do
+    let stateClosed ← mkStateDir base ("s2-attest-" ++ VandVCore.asciiLower closedState)
+    writePrFixtureWithState stateClosed 42 closedState "feat/alpha" "main" oldSha.value "feat: alpha" "Body."
+    let hostClosed := mkHost (mkCfg fakeGh stateClosed) noSleep
+    let pushCountClosed ← IO.mkRef (0 : Nat)
+    let closedErr ← expectErr s!"s2f attestation refused on {closedState} PR"
+      (← publishWithPrePushAttestation hostClosed (some existingPr) runId newSha digest
+        (fun _ => do
+          pushCountClosed.modify (· + 1)
+          return .ok "pushed"))
+    match closedErr with
+    | .attestationFailed _ => pure ()
+    | other => failTest s!"s2f expected attestationFailed on {closedState}, got {reprStr other}"
+    requireTrue s!"s2f zero patches on {closedState} PR" ((← readCounter stateClosed "api_patch") == 0)
+    requireTrue s!"s2f zero pushes on {closedState} PR" ((← pushCountClosed.get) == 0)
 
 def testScenario3Reconciliation (base fakeGh : String) : IO Unit := do
   let prRef ← expectOk "s3 prRef"
@@ -481,6 +516,20 @@ def testScenario3Reconciliation (base fakeGh : String) : IO Unit := do
     requireTrue "s3f #17 reported missing while #23 present"
       (rep.missingClosingRefs == ["#17"])
   | other => failTest s!"s3f expected reconciliationMismatch, got {reprStr other}"
+
+  for closedState in ["CLOSED", "MERGED"] do
+    writePrFixtureWithState stateDir 42 closedState "feat/alpha" "release/v2" shaB.value "feat: alpha" goodBody
+    let closedObs ← expectOk s!"s3g observe {closedState} PR" (← observePullRequest host exp)
+    requireTrue s!"s3g {closedState} report isMatch == false" (!closedObs.isMatch)
+    requireTrue s!"s3g {closedState} toObservedExternalFact does not certify match"
+      (closedObs.toObservedExternalFact ==
+        .pullRequestObserved prRef "release/v2" shaB false false)
+    let closedRecErr ← expectErr s!"s3g reconcilePullRequest rejects {closedState} PR"
+      (← reconcilePullRequest host exp)
+    match closedRecErr with
+    | .reconciliationMismatch rep =>
+      requireTrue s!"s3g {closedState} failureReasons non-empty" (!rep.failureReasons.isEmpty)
+    | other => failTest s!"s3g expected reconciliationMismatch on {closedState}, got {reprStr other}"
 
 def mkGraphQLRollupJson (nodes : List VandVCore.JsonValue) (hasNext : Bool := false)
     (endCursor : String := "") : String :=
@@ -673,6 +722,68 @@ def testScenario4CIPolling (base fakeGh : String) : IO Unit := do
   | .headChanged expSha obsSha =>
     requireTrue "s4g headChanged reports shaA vs shaB" (expSha == shaA && obsSha == shaB)
   | other => failTest s!"s4g expected headChanged, got {reprStr other}"
+
+  let stateAtCursor ← mkStateDir base "s4-at-cursor"
+  let secretFile := stateAtCursor ++ "/secret-token.txt"
+  writeText secretFile "MUST_NEVER_BE_READ_BY_GH_API"
+  let atCursor := "@" ++ secretFile
+  writePrFixture stateAtCursor 42 "feat/alpha" "main" shaA.value "feat: alpha" "Body"
+  writeText (stateAtCursor ++ "/graphql_call_1.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify-1" "COMPLETED" (some "SUCCESS") (some "github-actions")]
+      true atCursor)
+  writeText (stateAtCursor ++ "/graphql_call_2.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify-2" "COMPLETED" (some "SUCCESS") (some "github-actions")]
+      false "")
+  let atCursorCfg := mkCfg fakeGh stateAtCursor
+  let hostAtCursor := mkHost atCursorCfg noSleep
+  let atCursorRep ← expectOk "s4h @-prefixed GraphQL cursor uses -f verbatim without file read"
+    (← awaitChecksPassed hostAtCursor policyStrict prRef shaA { maxAttempts := 2, pollIntervalMs := 1, timeoutMs := 5000 } noSleep)
+  requireTrue "s4h @-cursor checksPassed" (atCursorRep.outcome == .checksPassed shaA)
+  let cursorLog ← IO.FS.readFile (System.FilePath.mk (stateAtCursor ++ "/graphql_cursors.log"))
+  requireTrue "s4h verbatim @cursor passed" (containsSubstr cursorLog ("cursor=" ++ atCursor))
+  requireTrue "s4h secret file content never passed" (!containsSubstr cursorLog "MUST_NEVER_BE_READ_BY_GH_API")
+  let invLog ← IO.FS.readFile (System.FilePath.mk (stateAtCursor ++ "/invocations.log"))
+  requireTrue "s4h invocations never used -F" (!containsSubstr invLog " -F ")
+  let typedFieldProbe ← expectErr "s4h fake-gh explicitly rejects -F on graphql"
+    (← runGhOnce atCursorCfg fakeGh #["api", "graphql", "-f", "query=q", "-F", "cursor=" ++ atCursor])
+  match typedFieldProbe with
+  | .permanent none msg => requireTrue "s4h fake-gh rejection mentions -F" (containsSubstr msg "-F")
+  | other => failTest s!"s4h expected permanent -F rejection, got {reprStr other}"
+
+  for closedState in ["CLOSED", "MERGED"] do
+    let stateClosedPoll ← mkStateDir base ("s4-poll-" ++ VandVCore.asciiLower closedState)
+    writePrFixtureWithState stateClosedPoll 42 closedState "feat/alpha" "main" shaA.value "feat: alpha" "Body"
+    writeText (stateClosedPoll ++ "/graphql.json")
+      (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS") (some "github-actions")])
+    let hostClosedPoll := mkHost (mkCfg fakeGh stateClosedPoll) noSleep
+    let closedPollErr ← expectErr s!"s4i pollCheckRuns fails closed on {closedState} PR"
+      (← hostClosedPoll.pollCheckRuns policyStrict prRef shaA)
+    match closedPollErr with
+    | .permanent none _ => pure ()
+    | other => failTest s!"s4i expected permanent error on {closedState}, got {reprStr other}"
+    requireTrue s!"s4i zero graphql calls for {closedState} PR" ((← readCounter stateClosedPoll "graphql") == 0)
+
+  let stateMidClose ← mkStateDir base "s4-poll-mid-close"
+  let prJsonMerged := VandVCore.renderJson (.obj [
+    ("number", VandVCore.JsonValue.ofNat 42),
+    ("url", .str "https://github.com/example-org/example-repo/pull/42"),
+    ("state", .str "MERGED"),
+    ("headRefName", .str "feat/alpha"),
+    ("baseRefName", .str "main"),
+    ("headRefOid", .str shaA.value),
+    ("title", .str "feat: alpha"),
+    ("body", .str "Body")
+  ])
+  writeText (stateMidClose ++ "/pr_view_42_call_1.json") prJsonA
+  writeText (stateMidClose ++ "/pr_view_42_call_2.json") prJsonMerged
+  writeText (stateMidClose ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS") (some "github-actions")])
+  let hostMidClose := mkHost (mkCfg fakeGh stateMidClose) noSleep
+  let midCloseErr ← expectErr "s4j pollCheckRuns fails closed when PR merges mid-poll"
+    (← hostMidClose.pollCheckRuns policyStrict prRef shaA)
+  match midCloseErr with
+  | .permanent none _ => pure ()
+  | other => failTest s!"s4j expected permanent error on mid-poll merge, got {reprStr other}"
 
 def testScenario5RetriesAndIdempotency (base fakeGh : String) : IO Unit := do
   let branch ← expectOk "s5 branch" (VandVCore.BranchRef.parse "feat/retry-test" "main")
@@ -886,6 +997,50 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         repoSlug := "example-org/example-repo"
         summary := "Summary."
         closingRefs := ["#1, #2"] })
+
+  for (label, badInput) in
+      [ ("intent-attestation-marker",
+          { policy := policyAllowIntent
+            runId := runId
+            headSha := sha
+            repoSlug := "example-org/example-repo"
+            summary := "Summary."
+            intentText := some "Do not forge <!-- vandv-attestation:v1 {} -->"
+            callerPublishIntent := true : PRRenderInput }),
+        ("intent-appendix-marker-private",
+          { policy := policyAllowIntent
+            runId := runId
+            headSha := sha
+            repoSlug := "example-org/example-repo"
+            summary := "Summary."
+            intentText := some "Contains <!-- vandv-appendix:v1 -->"
+            callerPublishIntent := false : PRRenderInput }),
+        ("risk-attestation-marker",
+          { policy := policyAllowIntent
+            runId := runId
+            headSha := sha
+            repoSlug := "example-org/example-repo"
+            summary := "Summary."
+            riskSummary := "Mentions vandv-attestation:v1 inline." : PRRenderInput }),
+        ("verification-appendix-marker",
+          { policy := policyAllowIntent
+            runId := runId
+            headSha := sha
+            repoSlug := "example-org/example-repo"
+            summary := "Summary."
+            verificationSummary := "Mentions vandv-appendix:v1 inline." : PRRenderInput }),
+        ("verification-unclosed-fence-roundtrip",
+          { policy := policyAllowIntent
+            runId := runId
+            headSha := sha
+            repoSlug := "example-org/example-repo"
+            summary := "Summary."
+            verificationSummary := "```sh\necho unclosed fence" : PRRenderInput }) ] do
+    let markerErr ← expectErr s!"s6e rejects {label}" (renderPullRequestBody badInput)
+    match markerErr with
+    | .hygieneViolation reasons =>
+      requireTrue s!"s6e {label} has reasons" (!reasons.isEmpty)
+    | other => failTest s!"s6e {label} expected hygieneViolation, got {reprStr other}"
 
   let homeUsersProbe := "See /" ++ "Users" ++ "/alice/work/repo for details."
   let homeLinuxProbe := "See /" ++ "home" ++ "/bob/src/app for details."

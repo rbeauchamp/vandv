@@ -201,16 +201,21 @@ case "$cmd1" in
     input_file=""
     cursor=""
     is_graphql=0
+    saw_typed_field=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
         --hostname) shift 2 ;;
         --method) method="$2"; shift 2 ;;
         --input) input_file="$2"; shift 2 ;;
-        -f|-F)
+        -f|--raw-field)
           kv="$2"
           case "$kv" in
             cursor=*) cursor="${kv#cursor=}" ;;
           esac
+          shift 2
+          ;;
+        -F|--field)
+          saw_typed_field=1
           shift 2
           ;;
         graphql)
@@ -224,6 +229,11 @@ case "$cmd1" in
       esac
     done
     if [ "$is_graphql" -eq 1 ]; then
+      if [ "$saw_typed_field" -eq 1 ]; then
+        echo "fake-gh: forbidden -F/--field flag for GraphQL string variables (use -f/--raw-field)" >&2
+        exit 95
+      fi
+      printf 'cursor=%s\n' "$cursor" >> "${state_dir}/graphql_cursors.log"
       n="$(bump_counter "graphql")"
       if [ -f "${state_dir}/graphql_fail_${n}" ]; then
         cat "${state_dir}/graphql_fail_${n}" >&2
