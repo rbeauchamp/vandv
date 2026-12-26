@@ -40,28 +40,64 @@ review:
       instructions: |
         Thin imperative Init/Std shell barrel/module only (never import Lean or Lake). Keep
         decision logic in VandVCore; require real OS/FFI/SQLite/Git/process integration tests
-        outside VandVCore/ for runtime boundaries rather than mocked unit tests. Zero Lean
-        comments (0 comment(s), 0 line(s)).
+        outside VandVCore/ for runtime boundaries rather than mocked unit tests. Enforce closed
+        allowlists (rejecting open denylists on untrusted Git config keys, remote URLs, env
+        vars, CLI flags, and filesystem paths), upfront path confinement with
+        O_NOFOLLOW/regular-file checks, pinned trusted-base reads, closed inductive state ADTs
+        over overloaded booleans, and single-pass total decoders over ad-hoc multi-pass string
+        scanners. Zero Lean comments (0 comment(s), 0 line(s)).
     - path: "VandVShell/**"
       instructions: |
         Thin imperative Init/Std shell only (never import Lean or Lake). Keep decision logic in
         VandVCore; require real OS/FFI/SQLite/Git/process integration tests outside VandVCore/
-        for runtime boundaries rather than mocked unit tests. Zero Lean comments.
+        for runtime boundaries rather than mocked unit tests. Enforce closed allowlists
+        (rejecting open denylists on untrusted Git config keys, remote URLs, env vars, CLI
+        flags, and filesystem paths), upfront canonical path confinement plus
+        O_NOFOLLOW/regular-file checks, pinned trusted-base regular-blob reads (never untrusted
+        worktree reads for policy or config), closed inductive state ADTs over overloaded
+        booleans, and single-pass total decoders over ad-hoc multi-pass string scanners. Zero
+        Lean comments (0 comment(s), 0 line(s)).
     - path: "VandVCLI.lean"
       instructions: |
         Thin Init/Std CLI layer only (never import Lean or Lake; compiled vandv binary must stay
         <= 10 MiB). Require real end-to-end CLI integration tests outside VandVCore/ covering
-        commands, exit codes, and fail-closed refusal paths. Zero Lean comments (0 comment(s),
-        0 line(s)).
+        commands, exit codes, and fail-closed refusal paths. Enforce closed allowlists
+        (rejecting open denylists on CLI flags, env vars, remote URLs, Git config keys, and
+        filesystem paths), upfront path confinement with O_NOFOLLOW/regular-file checks, pinned
+        trusted-base reads, closed inductive command/state ADTs over overloaded booleans, and
+        single-pass total flag/input decoders over ad-hoc multi-pass string scanners. Zero Lean
+        comments (0 comment(s), 0 line(s)).
     - path: "VandVCLI/**"
       instructions: |
         Thin Init/Std CLI layer only (never import Lean or Lake; compiled vandv binary must stay
         <= 10 MiB). Require real end-to-end CLI integration tests outside VandVCore/ covering
-        commands, exit codes, and fail-closed refusal paths. Zero Lean comments.
+        commands, exit codes, and fail-closed refusal paths. Enforce closed allowlists
+        (rejecting open denylists on CLI flags, env vars, remote URLs, Git config keys, and
+        filesystem paths), upfront path confinement with O_NOFOLLOW/regular-file checks, pinned
+        trusted-base reads, closed inductive command/state ADTs over overloaded booleans, and
+        single-pass total flag/input decoders over ad-hoc multi-pass string scanners. Zero Lean
+        comments (0 comment(s), 0 line(s)).
     - path: "csrc/**"
       instructions: |
-        Minimal C FFI shim only. Require real compiled C/OS/SQLite/lock integration tests outside
-        VandVCore/ covering error, boundary, and crash-safety paths.
+        Minimal zero-logic C FFI shim and Init/Std VandVFFI bindings only (never import Lean or
+        Lake in csrc/VandVFFI/**; zero Lean comments across tracked csrc/**/*.lean). Require
+        real compiled C/OS/SQLite/lock integration tests outside VandVCore/ covering error,
+        boundary, crash-safety, and macOS/Linux POSIX parity paths. Enforce closed allowlists
+        (rejecting open denylists on untrusted boundary inputs, env vars, flags, and filesystem
+        paths), upfront path confinement with O_NOFOLLOW, regular-file, and fstat==stat checks
+        (0o700/0o600, zero umask mutation), pinned trusted artifacts (csrc/sqlite3/sqlite3.pin
+        SHA-256) and pinned trusted-base reads, closed tagged enums/inductive ADTs over
+        overloaded booleans, and single-pass total decoders over ad-hoc multi-pass string
+        scanners.
+    - path: "tests/**"
+      instructions: |
+        Real compiled-binary, OS, FFI, Git, SQLite, lock, and CLI integration tests outside
+        VandVCore/ only (never weaken existing regression checks or introduce unit, scenario, or
+        property tests inside VandVCore/). Guard against vacuous assertions: require explicit
+        non-vacuous reachability witnesses and deliberate-break sensitivity on negative/failure
+        integration assertions so disabling or inverting each tested guard fails for the exact
+        intended reason rather than passing silently via fallback, empty output, or wrong error
+        code. Zero Lean comments (0 comment(s), 0 line(s)) in tracked .lean test files.
 
 verify:
   instructions: |
