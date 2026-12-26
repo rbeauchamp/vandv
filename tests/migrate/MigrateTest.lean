@@ -2,6 +2,7 @@ module
 
 import VandVCore
 import VandVShell.Git
+import VandVShell.Locks
 import VandVShell.Migrate
 import VandVShell.Posix
 import VandVShell.Store
@@ -114,6 +115,14 @@ def setFileReadOnly0400 (path : String) : IO Unit := do
   IO.setAccessRights (System.FilePath.mk path)
     { user := { read := true }, group := {}, other := {} }
 
+def setDirReadOnly0500 (path : String) : IO Unit := do
+  IO.setAccessRights (System.FilePath.mk path)
+    { user := { read := true, execution := true }, group := {}, other := {} }
+
+def setDirWritable0700 (path : String) : IO Unit := do
+  IO.setAccessRights (System.FilePath.mk path)
+    { user := { read := true, write := true, execution := true }, group := {}, other := {} }
+
 def checkTableCountsObj (label : String) (v : JsonValue)
     (cs ch sw defC att tpc sc wm ge gec : Nat) : IO Unit := do
   let es ← expectObj label v
@@ -165,8 +174,58 @@ def testCliArgValidation (vandvBin workDir : String) : IO Unit := do
   let dupFrom ← runVandv vandvBin #["migrate", "config", "--from", "a", "--from", "b"] home
   requireEq "migrate config duplicate --from exit 2" dupFrom.exitCode 2
 
-def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit := do
-  let srcDb := fixturesDir ++ "/v1_valid.sqlite3"
+def testWalSourceReadOnlyIsolation (vandvBin fixturesDir workDir : String) : IO Unit := do
+  let asOfStr := "1770000000000"
+  let roDir := workDir ++ "/ro-wal-src-dir"
+  IO.FS.createDirAll (System.FilePath.mk roDir)
+  let roDb := roDir ++ "/v1_valid.sqlite3"
+  IO.FS.writeBinFile (System.FilePath.mk roDb)
+    (← IO.FS.readBinFile (System.FilePath.mk (fixturesDir ++ "/v1_valid.sqlite3")))
+  setFileReadOnly0400 roDb
+  let roSha ← fileSha256 roDb
+  setDirReadOnly0500 roDir
+  try
+    let dryHome := workDir ++ "/home-wal-ro-dry"
+    let out ← runVandv vandvBin #["migrate", "db", "--from", roDb, "--dry-run", "--as-of-ms", asOfStr, "--json"] dryHome
+    requireEq s!"0500 RO dir WAL dry-run exit (out={out.stdout}, err={out.stderr})" out.exitCode 0
+    requireTrue "0500 RO dir WAL dry-run creates zero files in VANDV_HOME" (!(← pathExists dryHome))
+    requireTrue "0500 RO dir has zero -shm sidecar" (!(← pathExists (roDb ++ "-shm")))
+    requireTrue "0500 RO dir has zero -wal sidecar" (!(← pathExists (roDb ++ "-wal")))
+    requireEq "0500 RO dir source sha unchanged" (← fileSha256 roDb) roSha
+  finally
+    setDirWritable0700 roDir
+
+  let liveWalDir := workDir ++ "/ro-wal-live-dir"
+  IO.FS.createDirAll (System.FilePath.mk liveWalDir)
+  let liveWalDb := liveWalDir ++ "/v1_wal_live.sqlite3"
+  let liveWalSidecar := liveWalDb ++ "-wal"
+  IO.FS.writeBinFile (System.FilePath.mk liveWalDb)
+    (← IO.FS.readBinFile (System.FilePath.mk (fixturesDir ++ "/v1_wal_live.sqlite3")))
+  IO.FS.writeBinFile (System.FilePath.mk liveWalSidecar)
+    (← IO.FS.readBinFile (System.FilePath.mk (fixturesDir ++ "/v1_wal_live.sqlite3-wal")))
+  setFileReadOnly0400 liveWalDb
+  setFileReadOnly0400 liveWalSidecar
+  let liveDbSha ← fileSha256 liveWalDb
+  let liveWalSha ← fileSha256 liveWalSidecar
+  setDirReadOnly0500 liveWalDir
+  try
+    let walHome := workDir ++ "/home-wal-live"
+    let wOut ← runVandv vandvBin #["migrate", "db", "--from", liveWalDb, "--as-of-ms", asOfStr, "--json"] walHome
+    requireEq s!"live uncheckpointed WAL import exit (out={wOut.stdout}, err={wOut.stderr})" wOut.exitCode 0
+    let wEs ← expectObj "wal-live" (← expectJson "wal-live" wOut.stdout)
+    checkTableCountsObj "wal-live.destination_counts" (← expectField "wal-live" wEs "destination_counts") 2 2 2 0 0 0 0 0 0 0
+    requireTrue "live WAL RO dir has zero -shm created" (!(← pathExists (liveWalDb ++ "-shm")))
+    requireEq "live WAL source DB sha unchanged" (← fileSha256 liveWalDb) liveDbSha
+    requireEq "live WAL source -wal sha unchanged" (← fileSha256 liveWalSidecar) liveWalSha
+  finally
+    setDirWritable0700 liveWalDir
+
+def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureBin : String) : IO Unit := do
+  let wrDir := workDir ++ "/writable-wal-src-dir"
+  IO.FS.createDirAll (System.FilePath.mk wrDir)
+  let srcDb := wrDir ++ "/v1_valid.sqlite3"
+  IO.FS.writeBinFile (System.FilePath.mk srcDb)
+    (← IO.FS.readBinFile (System.FilePath.mk (fixturesDir ++ "/v1_valid.sqlite3")))
   setFileReadOnly0400 srcDb
   let origSha ← fileSha256 srcDb
   let asOfStr := "1770000000000"
@@ -175,13 +234,15 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
   let dryJsonOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--dry-run", "--as-of-ms", asOfStr, "--json"] dryHome
   requireEq s!"dry-run json exit (out={dryJsonOut.stdout}, err={dryJsonOut.stderr})" dryJsonOut.exitCode 0
   requireTrue "dry-run creates zero files in VANDV_HOME" (!(← pathExists dryHome))
+  requireTrue "writable source dir has ZERO -shm created after dry-run" (!(← pathExists (srcDb ++ "-shm")))
+  requireTrue "writable source dir has ZERO -wal created after dry-run" (!(← pathExists (srcDb ++ "-wal")))
   let dryEs ← expectObj "dry-run" (← expectJson "dry-run" dryJsonOut.stdout)
   requireEq "dry_run true" (← expectBoolField "dry-run" dryEs "dry_run") true
   requireEq "dry parity_ok" (← expectBoolField "dry-run" dryEs "parity_ok") true
   requireEq "dry repo_count" (← expectNatField "dry-run" dryEs "repo_count") 2
   requireEq "dry dropped_yaml_config_blobs" (← expectNatField "dry-run" dryEs "dropped_yaml_config_blobs") 2
-  checkTableCountsObj "dry.source_counts" (← expectField "dry-run" dryEs "source_counts") 4 5 5 4 4 4 4 1 1 1
-  checkTableCountsObj "dry.destination_counts" (← expectField "dry-run" dryEs "destination_counts") 4 5 5 4 4 4 4 1 1 1
+  checkTableCountsObj "dry.source_counts" (← expectField "dry-run" dryEs "source_counts") 5 6 6 4 4 4 4 1 1 1
+  checkTableCountsObj "dry.destination_counts" (← expectField "dry-run" dryEs "destination_counts") 5 6 6 4 4 4 4 1 1 1
 
   let dryToonOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--dry-run", "--as-of-ms", asOfStr] dryHome
   requireEq "dry-run toon exit" dryToonOut.exitCode 0
@@ -192,14 +253,16 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
   let liveHome := workDir ++ "/home-live"
   let liveOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
   requireEq s!"live migrate exit (out={liveOut.stdout}, err={liveOut.stderr})" liveOut.exitCode 0
+  requireTrue "writable source dir has ZERO -shm created after live migrate" (!(← pathExists (srcDb ++ "-shm")))
+  requireTrue "writable source dir has ZERO -wal created after live migrate" (!(← pathExists (srcDb ++ "-wal")))
   let liveEs ← expectObj "live" (← expectJson "live" liveOut.stdout)
   requireEq "live dry_run false" (← expectBoolField "live" liveEs "dry_run") false
   requireEq "live parity_ok" (← expectBoolField "live" liveEs "parity_ok") true
   requireEq "live idempotent_replay false" (← expectBoolField "live" liveEs "idempotent_replay") false
   requireEq "live backup null on fresh home" (← expectField "live" liveEs "backup") .null
   requireEq "live dropped_yaml_config_blobs" (← expectNatField "live" liveEs "dropped_yaml_config_blobs") 2
-  checkTableCountsObj "live.source_counts" (← expectField "live" liveEs "source_counts") 4 5 5 4 4 4 4 1 1 1
-  checkTableCountsObj "live.destination_counts" (← expectField "live" liveEs "destination_counts") 4 5 5 4 4 4 4 1 1 1
+  checkTableCountsObj "live.source_counts" (← expectField "live" liveEs "source_counts") 5 6 6 4 4 4 4 1 1 1
+  checkTableCountsObj "live.destination_counts" (← expectField "live" liveEs "destination_counts") 5 6 6 4 4 4 4 1 1 1
   requireEq "source DB sha unchanged after live migrate" (← fileSha256 srcDb) origSha
 
   let perRepo ← expectArrField "live" liveEs "per_repo"
@@ -209,6 +272,9 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
     | _ => failTest s!"expected 2 per_repo entries, got {perRepo.length}"
   let repoAEs ← expectObj "per_repo[0]" repoAJson
   requireEq "repoA name" (← expectStrField "repoA" repoAEs "repo") "acme/service-a"
+  let ownersA ← expectArrField "repoA" repoAEs "owners"
+  requireTrue "repoA owners includes coord-1" (ownersA.contains (.str "coord-1"))
+  requireTrue "repoA owners includes owner-1" (ownersA.contains (.str "owner-1"))
   requireEq "repoA counts_match" (← expectBoolField "repoA" repoAEs "counts_match") true
   requireEq "repoA fv_match" (← expectBoolField "repoA" repoAEs "fv_match") true
   let repoAFvEs ← expectObj "repoA.destination_fv" (← expectField "repoA" repoAEs "destination_fv")
@@ -218,12 +284,23 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
 
   let repoBEs ← expectObj "per_repo[1]" repoBJson
   requireEq "repoB name" (← expectStrField "repoB" repoBEs "repo") "acme/service-b"
+  let ownersBJson ← expectArrField "repoB" repoBEs "owners"
+  let ownersBStrs ← ownersBJson.mapM fun v =>
+    match v with
+    | .str s => pure s
+    | other => failTest s!"repoB.owners expected string, got {renderJson other}"
+  let ownersBNel ← match decodeActorList "repoB.owners" ownersBStrs with
+    | .ok nel => pure nel
+    | .error e => failTest (reprStr e)
   let repoBFvEs ← expectObj "repoB.destination_fv" (← expectField "repoB" repoBEs "destination_fv")
-  checkWindowObj "repoB.window_7d" (← expectField "repoB.fv" repoBFvEs "window_7d") 1 0 0 0 1 12000 12000
+  checkWindowObj "repoB.window_7d" (← expectField "repoB.fv" repoBFvEs "window_7d") 2 0 0 0 1 18000 9000
 
   let repoAId ← match RepoId.parse "acme/service-a" with | .ok r => pure r | .error e => failTest (reprStr e)
+  let repoBId ← match RepoId.parse "acme/service-b" with | .ok r => pure r | .error e => failTest (reprStr e)
+  let coord1 ← match ActorId.parse "coord-1" with | .ok a => pure a | .error e => failTest (reprStr e)
   let owner1 ← match ActorId.parse "owner-1" with | .ok a => pure a | .error e => failTest (reprStr e)
-  let ownA : RepoOwnership := { repo := repoAId, owners := NonEmptyList.singleton owner1, humanOnlyGovernance := false }
+  let ownA : RepoOwnership :=
+    { repo := repoAId, owners := { head := coord1, tail := [owner1] }, humanOnlyGovernance := false }
   match ← Store.withReadOnlyStore liveHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro ownA) with
   | .error e => failTest s!"rehydrate migrated acme/service-a failed: {reprStr e}"
   | .ok stA =>
@@ -231,6 +308,17 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
     requireEq "rehydrated passed changesets" stA.ledger.passedChangeSets.length 3
     requireEq "rehydrated gate escapes" stA.ledger.gateEscapes.length 1
     requireEq "rehydrated change authors" stA.ledger.changeAuthors.length 4
+
+  let ownB : RepoOwnership :=
+    { repo := repoBId, owners := ownersBNel, humanOnlyGovernance := false }
+  match ← Store.withReadOnlyStore liveHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro ownB) with
+  | .error e => failTest s!"rehydrate migrated acme/service-b failed: {reprStr e}"
+  | .ok stB =>
+    let chgBId ← match ChangeId.parse "chg-b-7d" with | .ok c => pure c | .error e => failTest (reprStr e)
+    let unknownActor ← match ActorId.parse "v1-unknown-author" with | .ok a => pure a | .error e => failTest (reprStr e)
+    match stB.ledger.changeAuthors.find? (fun p => p.1 == chgBId) with
+    | some (_, authors) => requireEq "empty v1 authors maps to v1-unknown-author" authors.head unknownActor
+    | none => failTest "missing chg-b-7d in rehydrated service-b authors"
 
   let repoADir := workDir ++ "/repo-a-stats"
   initGitRepoWithRemote repoADir "https://github.com/acme/service-a.git"
@@ -244,31 +332,54 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
   requireEq "stats 30d changes" (← expectNatField "stats.w30" w30Es "changes_entered") 3
   requireEq "stats 30d escapes" (← expectNatField "stats.w30" w30Es "gate_escapes") 1
 
+  let lockRoot ← match ← Locks.ensureLockRoot liveHome with | .ok r => pure r | .error e => failTest (reprStr e)
+  let repoALockName ← match Locks.repoLockFileName repoAId with | .ok f => pure f | .error e => failTest (reprStr e)
+  match ← Locks.acquireExclusiveFd lockRoot repoALockName true with
+  | .error e => failTest s!"failed acquiring test repo lock: {reprStr e}"
+  | .ok (heldRepoFd, _) =>
+    try
+      let contendedOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
+      requireEq "held repo-*.lock causes exitContention (11)" contendedOut.exitCode 11
+      requireTrue "contended migrate created no backups dir" (!(← pathExists (liveHome ++ "/backups")))
+    finally
+      Locks.releaseLockFd heldRepoFd
+
+  match ← Locks.acquireExclusiveFd lockRoot Locks.gcLockFileName true with
+  | .error e => failTest s!"failed acquiring test gc lock: {reprStr e}"
+  | .ok (heldGcFd, _) =>
+    try
+      let contendedGc ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
+      requireEq "held gc.lock causes exitContention (11)" contendedGc.exitCode 11
+    finally
+      Locks.releaseLockFd heldGcFd
+
   let destDbPath := liveHome ++ "/state.sqlite3"
+  let destWalPath := destDbPath ++ "-wal"
+  let walMkOut ← runProc fixtureBin #["--add-wal-marker", destDbPath]
+  requireEq s!"add real uncheckpointed WAL marker failed: {walMkOut.stderr}" walMkOut.exitCode 0
   let preRerunBytes ← IO.FS.readBinFile (System.FilePath.mk destDbPath)
   let preRerunSha := Migrate.sha256BytesHex preRerunBytes
-  let fakeWalBytes := "simulated-uncheckpointed-wal-frame-bytes".toUTF8
-  let destWalPath := destDbPath ++ "-wal"
-  IO.FS.writeBinFile (System.FilePath.mk destWalPath) fakeWalBytes
-  let preWalSha := Migrate.sha256BytesHex fakeWalBytes
+  let preWalBytes ← IO.FS.readBinFile (System.FilePath.mk destWalPath)
+  requireTrue "real destination SQLite WAL is non-empty" (preWalBytes.size > 0)
+  let preWalSha := Migrate.sha256BytesHex preWalBytes
 
   let rerunOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
   requireEq s!"idempotent rerun exit (out={rerunOut.stdout}, err={rerunOut.stderr})" rerunOut.exitCode 0
   let rerunEs ← expectObj "rerun" (← expectJson "rerun" rerunOut.stdout)
   requireEq "rerun idempotent_replay true" (← expectBoolField "rerun" rerunEs "idempotent_replay") true
   requireEq "rerun parity_ok true" (← expectBoolField "rerun" rerunEs "parity_ok") true
-  checkTableCountsObj "rerun.destination_counts" (← expectField "rerun" rerunEs "destination_counts") 4 5 5 4 4 4 4 1 1 1
+  checkTableCountsObj "rerun.destination_counts" (← expectField "rerun" rerunEs "destination_counts") 5 6 6 4 4 4 4 1 1 1
   let bakEs ← expectObj "rerun.backup" (← expectField "rerun" rerunEs "backup")
   let bakPath ← expectStrField "backup" bakEs "path"
   let bakSha ← expectStrField "backup" bakEs "sha256"
   let walBakPath ← expectStrField "backup" bakEs "wal_path"
   let walBakSha ← expectStrField "backup" bakEs "wal_sha256"
   requireEq "backup sha matches pre-migration DB" bakSha preRerunSha
-  requireEq "wal backup sha matches pre-migration WAL" walBakSha preWalSha
+  requireEq "wal backup sha matches pre-migration real WAL" walBakSha preWalSha
   let bakBytes ← IO.FS.readBinFile (System.FilePath.mk bakPath)
   requireTrue "backup bytes match pre-migration DB byte-for-byte" (bakBytes == preRerunBytes)
   let walBakBytes ← IO.FS.readBinFile (System.FilePath.mk walBakPath)
-  requireTrue "wal backup bytes match pre-migration WAL byte-for-byte" (walBakBytes == fakeWalBytes)
+  requireTrue "wal backup bytes match pre-migration real WAL byte-for-byte" (walBakBytes == preWalBytes)
   match ← lstatPath bakPath with
   | .error e => failTest s!"lstat backup failed: {reprStr e}"
   | .ok st =>
@@ -283,18 +394,26 @@ def testMigrateDbDryRunAndLive (vandvBin fixturesDir workDir : String) : IO Unit
   requireTrue "zero leftover .tmp files in backups dir"
     (bakDirEntries.toList.all fun e => !(hasSubstr e.fileName ".tmp."))
 
+  let restoreDir := workDir ++ "/restore-wal-backup"
+  IO.FS.createDirAll (System.FilePath.mk restoreDir)
+  let restoredDb := restoreDir ++ "/restored.sqlite3"
+  IO.FS.writeBinFile (System.FilePath.mk restoredDb) bakBytes
+  IO.FS.writeBinFile (System.FilePath.mk (restoredDb ++ "-wal")) walBakBytes
+  let checkRestoreOut ← runProc fixtureBin #["--check-wal-marker", restoredDb]
+  requireEq s!"restored backup DB + real WAL retains uncheckpointed marker: {checkRestoreOut.stderr}" checkRestoreOut.exitCode 0
+
   match ← Store.probeMigratedTableCountsReadOnly liveHome ["acme/service-a", "acme/service-b"] with
   | .error e => failTest s!"probeMigratedTableCountsReadOnly failed: {reprStr e}"
   | .ok counts =>
-    requireEq "zero duplicate rows in migrated_domain_changesets" counts.domainChangeSets 4
-    requireEq "zero duplicate rows in migrated_domain_changes" counts.domainChanges 5
+    requireEq "zero duplicate rows in migrated_domain_changesets" counts.domainChangeSets 5
+    requireEq "zero duplicate rows in migrated_domain_changes" counts.domainChanges 6
     requireEq "zero duplicate rows in migrated_domain_change_defects" counts.domainChangeDefects 4
     requireEq "zero duplicate rows in migrated_domain_gate_escapes" counts.domainGateEscapes 1
 
 def testMigrateDbRefusalsAndRollback (vandvBin fixturesDir workDir : String) : IO Unit := do
   let emptyHome := workDir ++ "/home-empty"
   let emptyOut ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/v1_empty.sqlite3", "--json"] emptyHome
-  requireEq s!"empty v1 db exit (stderr={emptyOut.stderr})" emptyOut.exitCode 0
+  requireEq s!"empty v1 db exit (out={emptyOut.stdout}, err={emptyOut.stderr})" emptyOut.exitCode 0
   let emptyEs ← expectObj "empty" (← expectJson "empty" emptyOut.stdout)
   requireEq "empty repo_count 0" (← expectNatField "empty" emptyEs "repo_count") 0
   checkTableCountsObj "empty.destination_counts" (← expectField "empty" emptyEs "destination_counts") 0 0 0 0 0 0 0 0 0 0
@@ -335,7 +454,11 @@ def testMigrateDbRefusalsAndRollback (vandvBin fixturesDir workDir : String) : I
     , "v1_corrupt_attr_mismatch.sqlite3"
     , "v1_corrupt_unpassed_escape.sqlite3"
     , "v1_corrupt_synthetic_scope.sqlite3"
-    , "v1_corrupt_unscoped_unclassified.sqlite3" ]
+    , "v1_corrupt_unscoped_unclassified.sqlite3"
+    , "v1_corrupt_older_cs_mode.sqlite3"
+    , "v1_corrupt_sm1_substate.sqlite3"
+    , "v1_corrupt_sm1_contradict_elim.sqlite3"
+    , "v1_corrupt_sm1_contradict_def.sqlite3" ]
   for cname in corruptNames do
     let cout ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/" ++ cname, "--json"] refuseHome
     requireTrue s!"corrupt fixture {cname} must fail closed" (cout.exitCode != 0)
@@ -391,7 +514,8 @@ def sampleLegacyConfigYaml : String :=
   "commands:\n" ++
   "  prepare: \"make deps\"\n" ++
   "  test: \"make test\"\n" ++
-  "  lint: \"make lint\"\n" ++
+  "  lint: \"\"\n" ++
+  "  format: \"\"\n" ++
   "build_outputs:\n" ++
   "  - \"target/**\"\n" ++
   "ci:\n" ++
@@ -405,19 +529,26 @@ def sampleLegacyConfigYaml : String :=
   "fv:\n" ++
   "  ecosystem: generic\n" ++
   "  premise_attack_churn: true\n" ++
+  "document:\n" ++
+  "  instructions: \"\"\n" ++
   "test:\n" ++
   "  instructions: |\n" ++
   "    Drive the compiled binary end-to-end.\n" ++
   "    Verify both positive and refusal paths.\n" ++
   "  max_fix_rounds: 4\n" ++
   "  no_surface: proceed\n" ++
+  "  no_surface_fast_path:\n" ++
+  "    mode: exhaustive-deterministic\n" ++
+  "    allow_paths:\n" ++
+  "      - \"docs/**\"\n" ++
+  "    require_reason: \"Docs-only changes have no runtime verification surface\"\n" ++
   "  open_claims: report\n" ++
   "  allow_approve_over_failure: \"owner-override-policy\"\n" ++
   "  prepare: \"legacy-prep\"\n" ++
   "  tests_as_evidence:\n" ++
   "    policy: forbid\n" ++
   "    list_command: \"make list-tests\"\n" ++
-  "    list_timeout: 5m\n" ++
+  "    list_timeout: 1m30s\n" ++
   "    list_reads_build_outputs: true\n" ++
   "lint:\n" ++
   "  covered_by_test: true\n" ++
@@ -429,10 +560,11 @@ def sampleLegacyConfigYaml : String :=
   "  test:\n" ++
   "    memory: 4GiB\n" ++
   "    limit: \"none; bounded fixture build\"\n" ++
-  "    timeout: 10m\n" ++
+  "    timeout: 1h30m\n" ++
   "  lint:\n" ++
   "    memory: 2GiB\n" ++
   "    limit: \"none; static analysis\"\n" ++
+  "    timeout: \"\"\n" ++
   "review:\n" ++
   "  max_fix_rounds: 3\n" ++
   "  agent_timeout: 15m\n" ++
@@ -442,7 +574,7 @@ def sampleLegacyConfigYaml : String :=
   "        Keep pure domain logic free of I/O.\n" ++
   "pr:\n" ++
   "  template: .github/pull_request_template.md\n" ++
-  "  appendix: minimal\n" ++
+  "  appendix: collapsed\n" ++
   "  title_format: \"legacy\"\n" ++
   "chronic_churn_threshold: 3\n"
 
@@ -457,8 +589,12 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   requireTrue "preview does not write .vandv.yaml" (!(← pathExists (repoDir ++ "/.vandv.yaml")))
   validateYamlWithCore previewOut.stdout true
   requireTrue "preview translates commands.verify" (hasSubstr previewOut.stdout "verify: make test")
+  requireTrue "preview omits empty optional commands.lint" (!(hasSubstr previewOut.stdout "lint: \"\""))
   requireTrue "preview translates lint.covered_by_verify" (hasSubstr previewOut.stdout "covered_by_verify: true")
-  requireTrue "preview translates list_timeout_sec: 300" (hasSubstr previewOut.stdout "list_timeout_sec: 300")
+  requireTrue "preview translates compound list_timeout 1m30s -> 90" (hasSubstr previewOut.stdout "list_timeout_sec: 90")
+  requireTrue "preview translates compound heavy_steps timeout 1h30m -> 5400s" (hasSubstr previewOut.stdout "timeout: 5400s")
+  requireTrue "preview translates require_reason string -> true" (hasSubstr previewOut.stdout "require_reason: true")
+  requireTrue "preview translates pr.appendix collapsed -> full" (hasSubstr previewOut.stdout "appendix: full")
   requireTrue "preview translates open_claims: allow" (hasSubstr previewOut.stdout "open_claims: allow")
   requireTrue "preview translates allow_approve_over_failure: true" (hasSubstr previewOut.stdout "allow_approve_over_failure: true")
   requireTrue "preview preserves heavy_steps.verify" (hasSubstr previewOut.stdout "heavy_steps:")
@@ -473,7 +609,7 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   requireEq "cfg written false" (← expectBoolField "cfg.json" jEs "written") false
   let renames ← expectArrField "cfg.json" jEs "renames"
   let retired ← expectArrField "cfg.json" jEs "retired"
-  requireTrue "renames >= 6" (renames.length >= 6)
+  requireTrue "renames >= 9" (renames.length >= 9)
   requireTrue "retired >= 8" (retired.length >= 8)
 
   let writeOut ← runVandv vandvBin #["migrate", "config", "--from", repoDir, "--write", "--json"] home
@@ -497,6 +633,13 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   requireEq "canon direct written false" (← expectBoolField "cfg.canon" cdEs "written") false
   requireEq "canon direct already_canonical true" (← expectBoolField "cfg.canon" cdEs "already_canonical") true
   requireEq "canon direct source_was_canonical true" (← expectBoolField "cfg.canon" cdEs "source_was_canonical") true
+
+  let emptyPrDir := workDir ++ "/empty-opt-pr"
+  writeText (emptyPrDir ++ "/.no-mistakes.yaml") "pr:\n  template: \"\"\n  base_branch: \"\"\n"
+  let epOut ← runVandv vandvBin #["migrate", "config", "--from", emptyPrDir, "--json"] home
+  requireEq s!"empty optional pr strings exit (out={epOut.stdout})" epOut.exitCode 0
+  let epEs ← expectObj "empty-pr" (← expectJson "empty-pr" epOut.stdout)
+  validateYamlWithCore (← expectStrField "empty-pr" epEs "canonical_yaml") false
 
   let dogfoodDir := workDir ++ "/dogfood-vandv"
   let srcVandvCfg ← IO.FS.readFile (System.FilePath.mk (repoRoot ++ "/.no-mistakes.yaml"))
@@ -527,13 +670,28 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
     , ("unknown_key", "allow_secret_bypass: true\n")
     , ("conflict_cmd", "commands:\n  test: make test\n  verify: make check\n")
     , ("conflict_verify", "test:\n  no_surface: park\nverify:\n  no_surface: proceed\n")
-    , ("zero_fix_rounds", "review:\n  max_fix_rounds: 0\n") ]
+    , ("zero_fix_rounds", "review:\n  max_fix_rounds: 0\n")
+    , ("empty_required_mem", "heavy_steps:\n  verify:\n    memory: \"\"\n    limit: \"none\"\n")
+    , ("empty_required_path", "review:\n  path_instructions:\n    - path: \"\"\n      instructions: \"Check\"\n")
+    , ("bad_dur_zero", "test:\n  tests_as_evidence:\n    policy: forbid\n    list_timeout: 0s\n")
+    , ("bad_dur_order", "heavy_steps:\n  verify:\n    memory: 2GiB\n    limit: \"none\"\n    timeout: 30s1m\n") ]
   for (name, yaml) in badConfigs do
     let d := workDir ++ "/bad-cfg-" ++ name
     writeText (d ++ "/.no-mistakes.yaml") yaml
     let out ← runVandv vandvBin #["migrate", "config", "--from", d, "--json"] home
     requireTrue s!"bad config '{name}' must fail closed" (out.exitCode != 0)
     requireTrue s!"bad config '{name}' wrote no .vandv.yaml" (!(← pathExists (d ++ "/.vandv.yaml")))
+
+  let roCfgDir := workDir ++ "/ro-write-cfg-dir"
+  writeText (roCfgDir ++ "/.no-mistakes.yaml") "no_ci: true\n"
+  setDirReadOnly0500 roCfgDir
+  try
+    let roWriteOut ← runVandv vandvBin #["migrate", "config", "--from", roCfgDir, "--write", "--json"] home
+    requireTrue "write to 0500 dir fails closed" (roWriteOut.exitCode != 0)
+    requireTrue "config write failure does not misreport backup failure"
+      (!(hasSubstr (roWriteOut.stdout ++ roWriteOut.stderr) "pre-migration backup failed"))
+  finally
+    setDirWritable0700 roCfgDir
 
   let symDir := workDir ++ "/sym-cfg-dir"
   writeText (symDir ++ "/real.yaml") "no_ci: true\n"
@@ -617,14 +775,15 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
 
 public def main (args : List String) : IO UInt32 := do
   match args with
-  | [vandvBin, fixturesDir, workDir, repoRoot] =>
+  | [vandvBin, fixturesDir, workDir, repoRoot, fixtureBin] =>
     testCliArgValidation vandvBin workDir
-    testMigrateDbDryRunAndLive vandvBin fixturesDir workDir
+    testWalSourceReadOnlyIsolation vandvBin fixturesDir workDir
+    testMigrateDbDryRunLiveBackupAndLocks vandvBin fixturesDir workDir fixtureBin
     testMigrateDbRefusalsAndRollback vandvBin fixturesDir workDir
     testMigrateConfigPositive vandvBin workDir repoRoot
     testMigrateConfigRefusalsAndNoFallback vandvBin workDir
-    IO.println "MigrateTest: all 10-table DB migration, parity, backup, rollback, config translation, and zero-fallback tests passed"
+    IO.println "MigrateTest: all 10-table DB migration, WAL RO isolation, lock contention, real WAL backup, parity, rollback, config translation, and zero-fallback tests passed"
     return 0
   | _ =>
-    IO.eprintln "usage: vandv-migrate-test <vandv-bin> <fixtures-dir> <work-dir> <repo-root>"
+    IO.eprintln "usage: vandv-migrate-test <vandv-bin> <fixtures-dir> <work-dir> <repo-root> <fixture-bin>"
     return 2

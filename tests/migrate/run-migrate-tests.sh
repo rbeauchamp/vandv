@@ -86,4 +86,5 @@ env \
     "${repo_root}/.lake/build/bin/vandv" \
     "$fixtures_dir" \
     "$run_dir" \
-    "$repo_root"
+    "$repo_root" \
+    "$fixture_bin"

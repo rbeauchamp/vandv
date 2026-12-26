@@ -122,17 +122,19 @@ def removeFileBestEffort (path : String) : IO Unit := do
   catch _ =>
     pure ()
 
-def writeTempFile0600Verified (tmpPath : String) (payload : ByteArray) :
-    IO (Except MigrateError Unit) := do
+def writeTempFile0600Verified
+    (mkErr : String → MigrateError)
+    (tmpPath : String)
+    (payload : ByteArray) : IO (Except MigrateError Unit) := do
   match ← openFile0600 tmpPath true true with
-  | .error e => return .error (.backupFailed s!"cannot create temp file '{tmpPath}': {reprStr e}")
+  | .error e => return .error (mkErr s!"cannot create temp file '{tmpPath}': {reprStr e}")
   | .ok fd =>
     let writeRes : Except MigrateError Unit ←
       try
         IO.FS.writeBinFile (System.FilePath.mk tmpPath) payload
         pure (.ok ())
       catch e =>
-        pure (.error (.backupFailed s!"write failed for '{tmpPath}': {e}"))
+        pure (.error (mkErr s!"write failed for '{tmpPath}': {e}"))
     match writeRes with
     | .error err =>
       let _ ← closeFd fd
@@ -143,13 +145,13 @@ def writeTempFile0600Verified (tmpPath : String) (payload : ByteArray) :
       | .error e =>
         let _ ← closeFd fd
         removeFileBestEffort tmpPath
-        return .error (.backupFailed s!"inode verification failed for '{tmpPath}': {reprStr e}")
+        return .error (mkErr s!"inode verification failed for '{tmpPath}': {reprStr e}")
       | .ok () =>
         match ← fsyncFd fd with
         | .error e =>
           let _ ← closeFd fd
           removeFileBestEffort tmpPath
-          return .error (.backupFailed s!"fsync failed for '{tmpPath}': {reprStr e}")
+          return .error (mkErr s!"fsync failed for '{tmpPath}': {reprStr e}")
         | .ok () =>
           let _ ← closeFd fd
           return .ok ()
@@ -164,7 +166,7 @@ def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
   let rnd ← IO.rand 0 0xFFFFFF
   let tmpPath := joinPath backupsDir s!".{destName}.tmp.{pid}.{rnd}"
   let finalPath := joinPath backupsDir destName
-  match ← writeTempFile0600Verified tmpPath srcBytes with
+  match ← writeTempFile0600Verified MigrateError.backupFailed tmpPath srcBytes with
   | .error e => return .error e
   | .ok () =>
     let readBack ← match ← Git.readFileNoFollowBounded tmpPath maxBackupFileBytes with
@@ -278,6 +280,7 @@ structure MigrateDbRequest where
 
 structure RepoParityReceipt where
   repo : RepoId
+  owners : List ActorId
   sourceCounts : V1TableCounts
   destinationCounts : V1TableCounts
   sourceFV : V1PerChangeFVTelemetry
@@ -313,29 +316,58 @@ def directDumpCounts (dump : V1DatabaseDump) : V1TableCounts :=
     domainGateEscapes := dump.gateEscapes.length
     domainGateEscapeChanges := dump.gateEscapeChanges.length }
 
-def computeSourceFingerprint (confinedSourcePath : String) :
-    IO (Except MigrateError (String × String)) := do
-  let dbBytes ← match ← Git.readFileNoFollowBounded confinedSourcePath maxBackupFileBytes with
-    | .ok bs => pure bs
-    | .error e => return .error (.ioError s!"cannot hash v1 source database: {reprStr e}")
+def fingerprintSourceBytes (dbBytes : ByteArray) (walBytes? : Option ByteArray) : String × String :=
   let dbSha := sha256BytesHex dbBytes
-  let walPath := confinedSourcePath ++ "-wal"
-  match ← lstatPath walPath with
-  | .error .notFound => return .ok (dbSha, dbSha)
-  | .error e => return .error (.posix e)
-  | .ok wst =>
-    if wst.kind == .symlink then
-      return .error (.posix .symlinkRefused)
-    else if wst.kind != .file then
-      return .error (.posix .modeMismatch)
-    else if wst.size == 0 then
-      return .ok (dbSha, dbSha)
-    else
-      match ← Git.readFileNoFollowBounded walPath maxBackupFileBytes with
-      | .error e => return .error (.ioError s!"cannot hash v1 source WAL sidecar: {reprStr e}")
-      | .ok walBytes =>
-        let walSha := sha256BytesHex walBytes
-        return .ok (dbSha, Locks.sha256Hex (dbSha ++ ":" ++ walSha))
+  match walBytes? with
+  | none => (dbSha, dbSha)
+  | some walBytes =>
+    let walSha := sha256BytesHex walBytes
+    (dbSha, Locks.sha256Hex (dbSha ++ ":" ++ walSha))
+
+def isCoordinatedLockFileName (nm : String) : Bool :=
+  isSafeRelFileName nm &&
+  nm.endsWith ".lock" &&
+  (nm == Locks.gcLockFileName || nm == "migrate.lock" ||
+   nm.startsWith "repo-" || nm.startsWith "branch-" || nm.startsWith "run-")
+
+def collectMigrationLockNames
+    (lockRoot : Locks.LockRoot)
+    (plans : List V1RepoMigrationPlan) : IO (Except MigrateError (List String)) := do
+  let mut names : List String := [Locks.gcLockFileName, "migrate.lock"]
+  for plan in plans do
+    match Locks.repoLockFileName plan.repo with
+    | .ok nm => names := names ++ [nm]
+    | .error e => return .error (.lock e)
+  let existingRes : Except MigrateError (List String) ←
+    try
+      let es ← (System.FilePath.mk lockRoot.locksDir).readDir
+      pure (.ok ((es.toList.map (·.fileName)).filter isCoordinatedLockFileName))
+    catch e =>
+      pure (.error (.ioError s!"cannot scan locks dir '{lockRoot.locksDir}': {e}"))
+  match existingRes with
+  | .error e => return .error e
+  | .ok existing =>
+    let allSorted := ((names ++ existing).mergeSort (· <= ·)).eraseDups
+    return .ok allSorted
+
+def releaseMigrationLocks (fds : List Fd) : IO Unit := do
+  for fd in fds.reverse do
+    Locks.releaseLockFd fd
+
+def acquireMigrationLocks
+    (lockRoot : Locks.LockRoot)
+    (plans : List V1RepoMigrationPlan) : IO (Except MigrateError (List Fd)) := do
+  let lockNames ← match ← collectMigrationLockNames lockRoot plans with
+    | .ok ns => pure ns
+    | .error e => return .error e
+  let mut held : List Fd := []
+  for nm in lockNames do
+    match ← Locks.acquireExclusiveFd lockRoot nm true with
+    | .ok (fd, _) => held := held ++ [fd]
+    | .error e =>
+      releaseMigrationLocks held
+      return .error (.lock e)
+  return .ok held
 
 def buildAllV1MigrationPlans
     (dump : V1DatabaseDump)
@@ -376,6 +408,7 @@ def verifyPerRepoParity
       return ← .error (.parityMismatch s!"rolling 7d/30d FV telemetry mismatch for repo '{plan.repo.value}'")
     out := out ++
       [{ repo := plan.repo
+         owners := plan.ownership.owners.toList
          sourceCounts := plan.tableCounts
          destinationCounts := destCounts
          sourceFV := plan.perChangeFV
@@ -390,15 +423,11 @@ def runMigrateDbWithHook
     return .error (.invalidPath s!"unsafe destination dbRelName '{req.dbRelName}'")
   if req.vandvHome.isEmpty || req.vandvHome.toList.contains (Char.ofNat 0) then
     return .error (.invalidPath "VANDV_HOME must be non-empty without NUL bytes")
-  let confinedSource ← match ← validateV1SourceDbPath req.sourceDbPath with
-    | .ok p => pure p
+  let (confinedSource, dump, dbBytes, walBytes?) ←
+    match ← loadV1DatabaseWithBytesReadOnly req.sourceDbPath with
+    | .ok quad => pure quad
     | .error e => return .error (.store e)
-  let (sourceSha256, sourceFingerprint) ← match ← computeSourceFingerprint confinedSource with
-    | .ok pair => pure pair
-    | .error e => return .error e
-  let dump ← match ← loadV1DatabaseReadOnly confinedSource with
-    | .ok d => pure d
-    | .error e => return .error (.store e)
+  let (sourceSha256, sourceFingerprint) := fingerprintSourceBytes dbBytes walBytes?
   let asOfMs := req.asOfMsOverride.getD req.nowMs
   let (plans, sourceCounts) ←
     match buildAllV1MigrationPlans dump req.extraOwners req.fallbackOwner asOfMs with
@@ -408,6 +437,7 @@ def runMigrateDbWithHook
   if req.dryRun then
     let perRepo := plans.map fun p =>
       { repo := p.repo
+        owners := p.ownership.owners.toList
         sourceCounts := p.tableCounts
         destinationCounts := p.tableCounts
         sourceFV := p.perChangeFV
@@ -430,40 +460,40 @@ def runMigrateDbWithHook
   let lockRoot ← match ← Locks.ensureLockRoot req.vandvHome with
     | .ok r => pure r
     | .error e => return .error (.lock e)
-  match ← Locks.acquireExclusiveFd lockRoot "migrate.lock" true with
-  | .error e => return .error (.lock e)
-  | .ok (lockFd, _) =>
-    try
-      let backup? ← match ← createPreMigrationBackupIfExists lockRoot.vandvHome req.dbRelName req.nowMs with
-        | .ok b => pure b
-        | .error e => return .error e
-      let commitRes ←
-        match ← commitV1MigrationAtomicWithHook lockRoot.vandvHome sourceFingerprint sourceCounts
-            plans dump.droppedYamlBlobCount req.nowMs req.dbRelName beforeVerifyHook with
-        | .ok r => pure r
-        | .error e => return .error (.store e)
-      if commitRes.destinationCounts != sourceCounts then
-        return .error (.parityMismatch "aggregate source vs destination 10-table counts differ")
-      let perRepo ← match verifyPerRepoParity plans commitRes with
-        | .ok rs => pure rs
-        | .error e => return .error e
-      return .ok
-        { dryRun := false
-          sourcePath := confinedSource
-          sourceSha256
-          destinationDbPath := joinPath lockRoot.vandvHome req.dbRelName
-          backup := backup?
-          idempotentReplay := commitRes.idempotentReplay
-          parityOk := true
-          asOfMs
-          repoCount := plans.length
-          repos := plans.map (·.repo)
-          droppedYamlConfigBlobs := dump.droppedYamlBlobCount
-          sourceCounts
-          destinationCounts := commitRes.destinationCounts
-          perRepo }
-    finally
-      Locks.releaseLockFd lockFd
+  let heldLocks ← match ← acquireMigrationLocks lockRoot plans with
+    | .ok fds => pure fds
+    | .error e => return .error e
+  try
+    let backup? ← match ← createPreMigrationBackupIfExists lockRoot.vandvHome req.dbRelName req.nowMs with
+      | .ok b => pure b
+      | .error e => return .error e
+    let commitRes ←
+      match ← commitV1MigrationAtomicWithHook lockRoot.vandvHome sourceFingerprint sourceCounts
+          plans dump.droppedYamlBlobCount req.nowMs req.dbRelName beforeVerifyHook with
+      | .ok r => pure r
+      | .error e => return .error (.store e)
+    if commitRes.destinationCounts != sourceCounts then
+      return .error (.parityMismatch "aggregate source vs destination 10-table counts differ")
+    let perRepo ← match verifyPerRepoParity plans commitRes with
+      | .ok rs => pure rs
+      | .error e => return .error e
+    return .ok
+      { dryRun := false
+        sourcePath := confinedSource
+        sourceSha256
+        destinationDbPath := joinPath lockRoot.vandvHome req.dbRelName
+        backup := backup?
+        idempotentReplay := commitRes.idempotentReplay
+        parityOk := true
+        asOfMs
+        repoCount := plans.length
+        repos := plans.map (·.repo)
+        droppedYamlConfigBlobs := dump.droppedYamlBlobCount
+        sourceCounts
+        destinationCounts := commitRes.destinationCounts
+        perRepo }
+  finally
+    releaseMigrationLocks heldLocks
 
 def runMigrateDb (req : MigrateDbRequest) : IO (Except MigrateError MigrateDbReceipt) :=
   runMigrateDbWithHook req none
@@ -480,6 +510,7 @@ def encodeDbBackupInfo (b : DbBackupInfo) : JsonValue :=
 def encodeRepoParityReceipt (r : RepoParityReceipt) : JsonValue :=
   .obj
     [ ("repo", .str r.repo.value)
+    , ("owners", .arr (r.owners.map fun a => .str a.value))
     , ("counts_match", .bool (r.sourceCounts == r.destinationCounts))
     , ("fv_match", .bool (r.sourceFV == r.destinationFV))
     , ("source_counts", encodeV1TableCounts r.sourceCounts)
@@ -549,13 +580,50 @@ def isEmptyOptionalYaml : YamlValue → Bool
   | .map [] => true
   | _ => false
 
+def isEmptyOptionalStringYaml : YamlValue → Bool
+  | .null => true
+  | .str s => (trimStr s).isEmpty
+  | _ => false
+
+def parseGoDurationLoop (field raw : String) : Nat → List Char → Nat → Nat → Except MigrateError Nat
+  | 0, _, _, _ => .error (.configError s!"duration too long for '{field}': '{raw}'")
+  | _ + 1, [], _, acc =>
+    if acc > 0 then .ok acc
+    else .error (.configError s!"duration must be positive for '{field}': '{raw}'")
+  | fuel + 1, cs, prevRank, acc =>
+    let (digits, tail) := splitLeadingDigits cs
+    if digits.isEmpty then
+      .error (.configError s!"invalid duration syntax for '{field}': '{raw}'")
+    else
+      match parseYamlAsciiDigits digits 0, tail with
+      | some n, 'h' :: rest =>
+        if prevRank > 3 then parseGoDurationLoop field raw fuel rest 3 (acc + n * 3600)
+        else .error (.configError s!"out-of-order or duplicate hour unit in '{field}': '{raw}'")
+      | some _, 'm' :: 's' :: _ =>
+        .error (.configError s!"sub-second unit unsupported for '{field}': '{raw}'")
+      | some n, 'm' :: rest =>
+        if prevRank > 2 then parseGoDurationLoop field raw fuel rest 2 (acc + n * 60)
+        else .error (.configError s!"out-of-order or duplicate minute unit in '{field}': '{raw}'")
+      | some n, 's' :: rest =>
+        if prevRank > 1 then parseGoDurationLoop field raw fuel rest 1 (acc + n)
+        else .error (.configError s!"out-of-order or duplicate second unit in '{field}': '{raw}'")
+      | _, _ =>
+        .error (.configError s!"unsupported duration unit for '{field}': '{raw}' (expected h/m/s)")
+
+def parseGoDurationToSec (field raw : String) : Except MigrateError Nat :=
+  let t := trimStr raw
+  if t.isEmpty || hasForbiddenControl t false then
+    .error (.configError s!"invalid duration for '{field}': '{raw}'")
+  else
+    parseGoDurationLoop field raw (t.length + 1) t.toList 4 0
+
 def translateCommandsSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
   match v with
   | .null => .ok (none, acc)
   | .map entries =>
-    let hasTest := entries.any (fun p => p.1 == "test")
-    let hasVerify := entries.any (fun p => p.1 == "verify")
+    let hasTest := entries.any (fun p => p.1 == "test" && !isEmptyOptionalStringYaml p.2)
+    let hasVerify := entries.any (fun p => p.1 == "verify" && !isEmptyOptionalStringYaml p.2)
     if hasTest && hasVerify then
       return ← .error (.configError "conflicting keys 'commands.test' and 'commands.verify' cannot both be set")
     let mut out : List (String × YamlValue) := []
@@ -563,13 +631,13 @@ def translateCommandsSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     for (k, val) in entries do
       match k with
       | "prepare" | "verify" | "lint" | "format" =>
-        if !isEmptyOptionalYaml val then
+        if !isEmptyOptionalStringYaml val then
           out := upsertMapEntry out k val
       | "test" =>
-        if !isEmptyOptionalYaml val then
+        if !isEmptyOptionalStringYaml val then
           out := upsertMapEntry out "verify" val
-        curAcc := curAcc.addRename "commands.test" "commands.verify"
-          "renamed legacy commands.test to canonical commands.verify"
+          curAcc := curAcc.addRename "commands.test" "commands.verify"
+            "renamed legacy commands.test to canonical commands.verify"
       | other =>
         return ← .error (.unsupportedConfigKey ("commands." ++ other)
           "unknown commands key refused fail-closed; supported keys are prepare, verify, lint, format")
@@ -642,7 +710,7 @@ def translateDocumentSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     for (k, val) in entries do
       match k with
       | "instructions" =>
-        if !isEmptyOptionalYaml val then
+        if !isEmptyOptionalStringYaml val then
           out := upsertMapEntry out "instructions" val
       | other =>
         return ← .error (.unsupportedConfigKey ("document." ++ other)
@@ -655,29 +723,30 @@ def translateTestsAsEvidenceSection (prefixKey : String) (v : YamlValue) (acc : 
   match v with
   | .null => .ok (none, acc)
   | .map entries =>
-    let hasDur := entries.any (fun p => p.1 == "list_timeout")
-    let hasSec := entries.any (fun p => p.1 == "list_timeout_sec")
+    let hasDur := entries.any (fun p => p.1 == "list_timeout" && !isEmptyOptionalStringYaml p.2)
+    let hasSec := entries.any (fun p => p.1 == "list_timeout_sec" && !isEmptyOptionalYaml p.2)
     if hasDur && hasSec then
       return ← .error (.configError s!"conflicting keys '{prefixKey}.list_timeout' and '{prefixKey}.list_timeout_sec'")
     let mut out : List (String × YamlValue) := []
     let mut curAcc := acc
     for (k, val) in entries do
       match k with
-      | "policy" | "list_command" | "list_timeout_sec" =>
+      | "policy" | "list_command" =>
+        if !isEmptyOptionalStringYaml val then
+          out := upsertMapEntry out k val
+      | "list_timeout_sec" =>
         if !isEmptyOptionalYaml val then
           out := upsertMapEntry out k val
       | "list_timeout" =>
         match val with
         | .null => pure ()
         | .str rawDur =>
-          match parseDurationSec (prefixKey ++ ".list_timeout") rawDur with
-          | .ok sec =>
+          if !(trimStr rawDur).isEmpty then
+            let sec ← parseGoDurationToSec (prefixKey ++ ".list_timeout") rawDur
             out := upsertMapEntry out "list_timeout_sec" (.int (Int.ofNat sec))
             curAcc := curAcc.addRename (prefixKey ++ ".list_timeout")
               "verify.tests_as_evidence.list_timeout_sec"
               s!"converted duration '{rawDur}' to {sec} seconds"
-          | .error e =>
-            return ← .error (.configError s!"invalid {prefixKey}.list_timeout '{rawDur}': {reprStr e}")
         | .int (Int.ofNat sec) =>
           out := upsertMapEntry out "list_timeout_sec" (.int (Int.ofNat sec))
           curAcc := curAcc.addRename (prefixKey ++ ".list_timeout")
@@ -696,6 +765,57 @@ def translateTestsAsEvidenceSection (prefixKey : String) (v : YamlValue) (acc : 
     .ok (if ordered.isEmpty then none else some (.map ordered), curAcc)
   | _ => .error (.configError s!"expected YAML mapping for '{prefixKey}'")
 
+def translateFastPathSection (srcSection : String) (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map fpEntries =>
+    for (fk, _) in fpEntries do
+      if !["mode", "allow_paths", "require_reason"].contains fk then
+        return ← .error (.unsupportedConfigKey (srcSection ++ ".no_surface_fast_path." ++ fk)
+          "unknown no_surface_fast_path key refused fail-closed")
+    let modeLower : String :=
+      match fpEntries.find? (fun p => p.1 == "mode") with
+      | some (_, .str m) =>
+        let tm := asciiLower (trimStr m)
+        if tm.isEmpty then "off" else tm
+      | _ => "off"
+    let mut out : List (String × YamlValue) := []
+    let mut curAcc := acc
+    for (fk, fv) in fpEntries do
+      match fk with
+      | "mode" =>
+        if !isEmptyOptionalStringYaml fv then
+          out := upsertMapEntry out "mode" fv
+      | "allow_paths" =>
+        if !isEmptyOptionalYaml fv then
+          out := upsertMapEntry out "allow_paths" fv
+      | "require_reason" =>
+        match fv with
+        | .null => pure ()
+        | .bool b =>
+          if modeLower == "off" && !b then pure ()
+          else out := upsertMapEntry out "require_reason" (.bool b)
+        | .str raw =>
+          let trimmed := trimStr raw
+          if trimmed.isEmpty then
+            if modeLower != "off" then
+              return ← .error (.configError s!"{srcSection}.no_surface_fast_path.require_reason must not be empty under '{modeLower}' mode")
+          else
+            out := upsertMapEntry out "require_reason" (.bool true)
+            curAcc := curAcc.addRename (srcSection ++ ".no_surface_fast_path.require_reason")
+              "verify.no_surface_fast_path.require_reason"
+              "translated legacy string require_reason to canonical boolean true"
+            curAcc := curAcc.addNote "verify.no_surface_fast_path.require_reason"
+              s!"v2 verify.no_surface_fast_path.require_reason is boolean true; previous rationale text was: {trimmed}"
+        | other =>
+          out := upsertMapEntry out "require_reason" other
+      | _ => pure ()
+    let orderedFp := ["mode", "allow_paths", "require_reason"].filterMap fun fk =>
+      (out.find? (fun p => p.1 == fk)).map fun p => (fk, p.2)
+    .ok (if orderedFp.isEmpty then none else some (.map orderedFp), curAcc)
+  | _ => .error (.configError s!"expected YAML mapping for '{srcSection}.no_surface_fast_path'")
+
 def translateVerifySection (srcSection : String) (v : YamlValue) (acc : ConfigTranslateAcc) :
     Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
   match v with
@@ -705,35 +825,30 @@ def translateVerifySection (srcSection : String) (v : YamlValue) (acc : ConfigTr
     let mut curAcc := acc
     for (k, val) in entries do
       match k with
-      | "instructions" | "max_fix_rounds" | "no_surface" =>
+      | "instructions" | "no_surface" =>
+        if !isEmptyOptionalStringYaml val then
+          out := upsertMapEntry out k val
+      | "max_fix_rounds" =>
         if !isEmptyOptionalYaml val then
           out := upsertMapEntry out k val
       | "no_surface_fast_path" =>
-        match val with
-        | .null => pure ()
-        | .map fpEntries =>
-          for (fk, _) in fpEntries do
-            if !["mode", "allow_paths", "require_reason"].contains fk then
-              return ← .error (.unsupportedConfigKey (srcSection ++ ".no_surface_fast_path." ++ fk)
-                "unknown no_surface_fast_path key refused fail-closed")
-          let orderedFp := ["mode", "allow_paths", "require_reason"].filterMap fun fk =>
-            match fpEntries.find? (fun p => p.1 == fk) with
-            | some (_, fv) => if isEmptyOptionalYaml fv then none else some (fk, fv)
-            | none => none
-          if !orderedFp.isEmpty then
-            out := upsertMapEntry out "no_surface_fast_path" (.map orderedFp)
-        | _ => return ← .error (.configError s!"expected YAML mapping for '{srcSection}.no_surface_fast_path'")
+        let (fp?, acc') ← translateFastPathSection srcSection val curAcc
+        curAcc := acc'
+        match fp? with
+        | some fv => out := upsertMapEntry out "no_surface_fast_path" fv
+        | none => pure ()
       | "open_claims" =>
         match val with
         | .null => pure ()
         | .str raw =>
-          match asciiLower (trimStr raw) with
-          | "report" =>
-            out := upsertMapEntry out "open_claims" (.str "allow")
-            curAcc := curAcc.addRename (srcSection ++ ".open_claims=report") "verify.open_claims=allow"
-              "mapped legacy open_claims value 'report' to canonical 'allow'"
-          | _ =>
-            out := upsertMapEntry out "open_claims" val
+          if !(trimStr raw).isEmpty then
+            match asciiLower (trimStr raw) with
+            | "report" =>
+              out := upsertMapEntry out "open_claims" (.str "allow")
+              curAcc := curAcc.addRename (srcSection ++ ".open_claims=report") "verify.open_claims=allow"
+                "mapped legacy open_claims value 'report' to canonical 'allow'"
+            | _ =>
+              out := upsertMapEntry out "open_claims" val
         | _ =>
           out := upsertMapEntry out "open_claims" val
       | "allow_approve_over_failure" =>
@@ -810,9 +925,28 @@ def translatePrSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     let mut curAcc := acc
     for (k, val) in entries do
       match k with
-      | "template" | "base_branch" | "publish_intent" | "appendix" =>
+      | "template" | "base_branch" =>
+        if !isEmptyOptionalStringYaml val then
+          out := upsertMapEntry out k val
+      | "publish_intent" =>
         if !isEmptyOptionalYaml val then
           out := upsertMapEntry out k val
+      | "appendix" =>
+        match val with
+        | .null => pure ()
+        | .str raw =>
+          let trimmed := trimStr raw
+          if !trimmed.isEmpty then
+            if asciiLower trimmed == "collapsed" then
+              out := upsertMapEntry out "appendix" (.str "full")
+              curAcc := curAcc.addRename "pr.appendix=collapsed" "pr.appendix=full"
+                "translated legacy pr.appendix 'collapsed' to non-weakening canonical 'full'"
+              curAcc := curAcc.addNote "pr.appendix"
+                "v2 supports pr.appendix values 'full' or 'minimal'; set 'minimal' manually if you prefer a compact appendix"
+            else
+              out := upsertMapEntry out "appendix" val
+        | _ =>
+          out := upsertMapEntry out "appendix" val
       | "title_format" =>
         curAcc := curAcc.addRetired "pr.title_format"
           "v1 pr.title_format is retired; vandv derives PR titles from ChangeSet intent or --title"
@@ -833,7 +967,7 @@ def translateRebaseSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     for (k, val) in entries do
       match k with
       | "strategy" =>
-        if !isEmptyOptionalYaml val then
+        if !isEmptyOptionalStringYaml val then
           out := upsertMapEntry out "strategy" val
       | other =>
         return ← .error (.unsupportedConfigKey ("rebase." ++ other)
@@ -900,10 +1034,31 @@ def translateHeavyStepsSection (v : YamlValue) (acc : ConfigTranslateAcc) :
           if !["memory", "limit", "timeout"].contains sk then
             return ← .error (.unsupportedConfigKey ("heavy_steps." ++ step ++ "." ++ sk)
               "unknown heavy_steps field refused fail-closed; supported keys are memory, limit, timeout")
+        let mut stepOut : List (String × YamlValue) := []
+        for (sk, sv) in stepEntries do
+          match sk with
+          | "memory" | "limit" =>
+            if !isEmptyOptionalYaml sv then
+              stepOut := upsertMapEntry stepOut sk sv
+          | "timeout" =>
+            match sv with
+            | .null => pure ()
+            | .str rawDur =>
+              let trimmed := trimStr rawDur
+              if !trimmed.isEmpty then
+                match parseDurationSec ("heavy_steps." ++ targetStep ++ ".timeout") trimmed with
+                | .ok _ => stepOut := upsertMapEntry stepOut "timeout" (.str trimmed)
+                | .error _ =>
+                  let sec ← parseGoDurationToSec ("heavy_steps." ++ step ++ ".timeout") trimmed
+                  stepOut := upsertMapEntry stepOut "timeout" (.str s!"{sec}s")
+                  curAcc := curAcc.addRename ("heavy_steps." ++ step ++ ".timeout")
+                    ("heavy_steps." ++ targetStep ++ ".timeout")
+                    s!"normalized compound Go duration '{trimmed}' to canonical '{sec}s'"
+            | other =>
+              stepOut := upsertMapEntry stepOut "timeout" other
+          | _ => pure ()
         let orderedStep := ["memory", "limit", "timeout"].filterMap fun sk =>
-          match stepEntries.find? (fun p => p.1 == sk) with
-          | some (_, sv) => if isEmptyOptionalYaml sv then none else some (sk, sv)
-          | none => none
+          (stepOut.find? (fun p => p.1 == sk)).map fun p => (sk, p.2)
         if !orderedStep.isEmpty then
           out := upsertMapEntry out targetStep (.map orderedStep)
       | _ =>
@@ -1292,7 +1447,7 @@ def writeConfigAtomic0644 (baseDir targetPath content : String) :
   let pid ← getPid
   let rnd ← IO.rand 0 0xFFFFFF
   let tmpPath := joinPath baseDir s!".vandv.yaml.migrate.{pid}.{rnd}.tmp"
-  match ← writeTempFile0600Verified tmpPath content.toUTF8 with
+  match ← writeTempFile0600Verified MigrateError.ioError tmpPath content.toUTF8 with
   | .error e => return .error e
   | .ok () =>
     let modeRes : Except MigrateError Unit ←

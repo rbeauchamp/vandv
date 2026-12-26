@@ -1420,43 +1420,174 @@ def loadV1OptionalStepRoundsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except Stor
         pure 0
     return .ok (rounds, blobCount)
 
-def loadV1DatabaseReadOnly (sourceDbPath : String) : IO (Except StoreError V1DatabaseDump) := do
+def v1MaxStageFileBytes : UInt64 := 268435456
+
+def readRegularBytesNoFollowBounded (path : String) (maxBytes : UInt64) :
+    IO (Except StoreError ByteArray) := do
+  match ← lstatPath path with
+  | .error .notFound => return .error .notFound
+  | .error e => return .error (.posix e)
+  | .ok stBefore =>
+    if stBefore.kind == .symlink then return .error (.posix .symlinkRefused)
+    else if stBefore.kind != .file then return .error (.posix .modeMismatch)
+    else if stBefore.size > maxBytes then
+      return .error (.invalidArg s!"file '{path}' exceeds max migration size ({maxBytes} bytes)")
+    else
+      match ← openReadOnlyNoFollow path with
+      | .error e => return .error (.posix e)
+      | .ok fd =>
+        try
+          match ← verifyFdInode fd path with
+          | .error e => return .error (.posix e)
+          | .ok () =>
+            let readRes : Except StoreError ByteArray ←
+              try
+                let bs ← IO.FS.readBinFile (System.FilePath.mk path)
+                pure (.ok bs)
+              catch e =>
+                pure (.error (.invalidArg s!"failed reading '{path}': {e}"))
+            match readRes with
+            | .error e => return .error e
+            | .ok bytes =>
+              match ← verifyFdInode fd path with
+              | .error e => return .error (.posix e)
+              | .ok () =>
+                if bytes.size.toUInt64 > maxBytes then
+                  return .error (.invalidArg s!"file '{path}' exceeds max migration size ({maxBytes} bytes)")
+                return .ok bytes
+        finally
+          let _ ← closeFd fd
+
+def writeStagedFile0600 (path : String) (bytes : ByteArray) : IO (Except StoreError Unit) := do
+  match ← openFile0600 path true true with
+  | .error e => return .error (.posix e)
+  | .ok fd =>
+    try
+      let wRes : Except StoreError Unit ←
+        try
+          IO.FS.writeBinFile (System.FilePath.mk path) bytes
+          pure (.ok ())
+        catch e =>
+          pure (.error (.invalidArg s!"failed writing staged copy '{path}': {e}"))
+      match wRes with
+      | .error e => return .error e
+      | .ok () =>
+        match ← verifyFdInode fd path with
+        | .error e => return .error (.posix e)
+        | .ok () => return .ok ()
+    finally
+      let _ ← closeFd fd
+
+def createEphemeralV1StageDir : IO (Except StoreError String) := do
+  let rawBase :=
+    match ← IO.getEnv "TMPDIR" with
+    | some t =>
+      let trimmed := trimStr t
+      if trimmed.isEmpty then "/tmp" else trimmed
+    | none => "/tmp"
+  let cleanBase :=
+    let rev := rawBase.toList.reverse.dropWhile (· == '/')
+    if rev.isEmpty then "/" else String.ofList rev.reverse
+  let pid ← getPid
+  let rnd ← IO.rand 0 0xFFFFFF
+  let stageDir := joinPath cleanBase s!"vandv-v1-stage-{pid}-{rnd}"
+  match ← mkdir0700 stageDir false with
+  | .error e => return .error (.posix e)
+  | .ok () =>
+    match ← checkLocalFs stageDir with
+    | .error e =>
+      try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+      return .error (.posix e)
+    | .ok () =>
+      match ← resolveConfined stageDir stageDir with
+      | .error e =>
+        try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+        return .error (.posix e)
+      | .ok resolved => return .ok resolved
+
+def loadV1DumpFromHandle (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError V1DatabaseDump) :=
+  withReadTx db do
+    for tbl in v1RequiredDomainTables do
+      match ← v1TableExists db tbl with
+      | .error e => return .error e
+      | .ok false => return .error (.schemaMismatch s!"source v1 database is missing required table '{tbl}'")
+      | .ok true => pure ()
+    let changeSets ← match ← loadV1ChangeSetsDb db with | .ok x => pure x | .error e => return .error e
+    let changes ← match ← loadV1ChangesDb db with | .ok x => pure x | .error e => return .error e
+    let runSweptChanges ← match ← loadV1RunSweptChangesDb db with | .ok x => pure x | .error e => return .error e
+    let changeDefects ← match ← loadV1ChangeDefectsDb db with | .ok x => pure x | .error e => return .error e
+    let defectAttributions ← match ← loadV1DefectAttributionsDb db with | .ok x => pure x | .error e => return .error e
+    let twoPartClosures ← match ← loadV1TwoPartClosuresDb db with | .ok x => pure x | .error e => return .error e
+    let standingClosures ← match ← loadV1StandingClosuresDb db with | .ok x => pure x | .error e => return .error e
+    let churnWatermarks ← match ← loadV1ChurnWatermarksDb db with | .ok x => pure x | .error e => return .error e
+    let gateEscapes ← match ← loadV1GateEscapesDb db with | .ok x => pure x | .error e => return .error e
+    let gateEscapeChanges ← match ← loadV1GateEscapeChangesDb db with | .ok x => pure x | .error e => return .error e
+    let repos ← match ← loadV1OptionalReposDb db with | .ok x => pure x | .error e => return .error e
+    let runs ← match ← loadV1OptionalRunsDb db with | .ok x => pure x | .error e => return .error e
+    let stepResults ← match ← loadV1OptionalStepResultsDb db with | .ok x => pure x | .error e => return .error e
+    let (stepRounds, droppedYamlBlobCount) ← match ← loadV1OptionalStepRoundsDb db with
+      | .ok x => pure x | .error e => return .error e
+    return .ok
+      { repos, changeSets, changes, runSweptChanges, changeDefects, defectAttributions,
+        twoPartClosures, standingClosures, churnWatermarks, gateEscapes, gateEscapeChanges,
+        runs, stepResults, stepRounds, droppedYamlBlobCount }
+
+def loadV1DatabaseWithBytesReadOnly (sourceDbPath : String) :
+    IO (Except StoreError (String × V1DatabaseDump × ByteArray × Option ByteArray)) := do
   let confinedPath ← match ← validateV1SourceDbPath sourceDbPath with
     | .ok p => pure p
     | .error e => return .error e
-  let (packed, msg, handle?) ← VandVFFI.Sqlite.openRo confinedPath
-  match decodeFfiStatus packed msg, handle? with
-  | .error e, _ => return .error e
-  | .ok (), none => return .error (.sqlite 9 0 "openRo returned empty handle")
-  | .ok (), some db =>
-    try
-      withReadTx db do
-        for tbl in v1RequiredDomainTables do
-          match ← v1TableExists db tbl with
-          | .error e => return .error e
-          | .ok false => return .error (.schemaMismatch s!"source v1 database is missing required table '{tbl}'")
-          | .ok true => pure ()
-        let changeSets ← match ← loadV1ChangeSetsDb db with | .ok x => pure x | .error e => return .error e
-        let changes ← match ← loadV1ChangesDb db with | .ok x => pure x | .error e => return .error e
-        let runSweptChanges ← match ← loadV1RunSweptChangesDb db with | .ok x => pure x | .error e => return .error e
-        let changeDefects ← match ← loadV1ChangeDefectsDb db with | .ok x => pure x | .error e => return .error e
-        let defectAttributions ← match ← loadV1DefectAttributionsDb db with | .ok x => pure x | .error e => return .error e
-        let twoPartClosures ← match ← loadV1TwoPartClosuresDb db with | .ok x => pure x | .error e => return .error e
-        let standingClosures ← match ← loadV1StandingClosuresDb db with | .ok x => pure x | .error e => return .error e
-        let churnWatermarks ← match ← loadV1ChurnWatermarksDb db with | .ok x => pure x | .error e => return .error e
-        let gateEscapes ← match ← loadV1GateEscapesDb db with | .ok x => pure x | .error e => return .error e
-        let gateEscapeChanges ← match ← loadV1GateEscapeChangesDb db with | .ok x => pure x | .error e => return .error e
-        let repos ← match ← loadV1OptionalReposDb db with | .ok x => pure x | .error e => return .error e
-        let runs ← match ← loadV1OptionalRunsDb db with | .ok x => pure x | .error e => return .error e
-        let stepResults ← match ← loadV1OptionalStepResultsDb db with | .ok x => pure x | .error e => return .error e
-        let (stepRounds, droppedYamlBlobCount) ← match ← loadV1OptionalStepRoundsDb db with
-          | .ok x => pure x | .error e => return .error e
-        return .ok
-          { repos, changeSets, changes, runSweptChanges, changeDefects, defectAttributions,
-            twoPartClosures, standingClosures, churnWatermarks, gateEscapes, gateEscapeChanges,
-            runs, stepResults, stepRounds, droppedYamlBlobCount }
-    finally
-      let _ ← closeRawDb db
+  let dbBytes ← match ← readRegularBytesNoFollowBounded confinedPath v1MaxStageFileBytes with
+    | .ok bs => pure bs
+    | .error e => return .error e
+  let walPath := confinedPath ++ "-wal"
+  let walBytes? ← match ← lstatPath walPath with
+    | .error .notFound => pure none
+    | .error e => return .error (.posix e)
+    | .ok wst =>
+      if wst.kind == .symlink then return .error (.posix .symlinkRefused)
+      else if wst.kind != .file then return .error (.posix .modeMismatch)
+      else if wst.size == 0 then pure none
+      else
+        match ← readRegularBytesNoFollowBounded walPath v1MaxStageFileBytes with
+        | .ok wbs => pure (some wbs)
+        | .error e => return .error e
+  let stageDir ← match ← createEphemeralV1StageDir with
+    | .ok d => pure d
+    | .error e => return .error e
+  try
+    let stagedDb := joinPath stageDir "source.sqlite3"
+    match ← writeStagedFile0600 stagedDb dbBytes with
+    | .error e => return .error e
+    | .ok () => pure ()
+    if let some wbs := walBytes? then
+      match ← writeStagedFile0600 (stagedDb ++ "-wal") wbs with
+      | .error e => return .error e
+      | .ok () => pure ()
+      let (rwPacked, rwMsg, rwHandle?) ← VandVFFI.Sqlite.openRw stagedDb
+      match decodeFfiStatus rwPacked rwMsg, rwHandle? with
+      | .error e, _ => return .error e
+      | .ok (), none => return .error (.sqlite 9 0 "staged WAL recovery returned empty handle")
+      | .ok (), some rwDb =>
+        let _ ← closeRawDb rwDb
+    let (packed, msg, handle?) ← VandVFFI.Sqlite.openRo stagedDb
+    match decodeFfiStatus packed msg, handle? with
+    | .error e, _ => return .error e
+    | .ok (), none => return .error (.sqlite 9 0 "openRo returned empty handle")
+    | .ok (), some db =>
+      try
+        match ← loadV1DumpFromHandle db with
+        | .error e => return .error e
+        | .ok dump => return .ok (confinedPath, dump, dbBytes, walBytes?)
+      finally
+        let _ ← closeRawDb db
+  finally
+    try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+
+def loadV1DatabaseReadOnly (sourceDbPath : String) : IO (Except StoreError V1DatabaseDump) := do
+  match ← loadV1DatabaseWithBytesReadOnly sourceDbPath with
+  | .ok (_, dump, _, _) => return .ok dump
+  | .error e => return .error e
 
 def upsertV1PlanCoreTablesInTx (db : VandVFFI.Sqlite.DbHandle) (plan : V1RepoMigrationPlan) :
     IO (Except StoreError Unit) := do

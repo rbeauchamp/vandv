@@ -2714,7 +2714,8 @@ def parseV1ShaOrDerive (hashHex : String → String) (raw? : Option String) (tag
 def parseV1Principal (raw : String) : Except DecodeError Principal :=
   match normV1Token raw with
   | "human-owner" | "human" => .ok .humanOwner
-  | "authorized-owner-coordinator" | "authorized-coordinator" | "coordinator" => .ok .authorizedOwnerCoordinator
+  | "authorized-owner-coordinator" | "authorized-owner-agent" | "authorized-coordinator" | "coordinator" =>
+    .ok .authorizedOwnerCoordinator
   | "independent-checker" | "checker" => .ok .independentChecker
   | "author-or-fixer" => .ok .authorOrFixer
   | other => .error (.unauthorizedPrincipal other)
@@ -2723,7 +2724,7 @@ def parseV1ResponseOrigin (raw : String) : Except DecodeError ResponseOrigin :=
   match normV1Token raw with
   | "explicit-interactive" | "interactive" | "interactive-cli" | "tui" | "human" | "operator" | "user" =>
     .ok .explicitInteractive
-  | "unattended-automation" | "unattended" | "auto" | "auto-fix" | "automated" | "axi" =>
+  | "unattended-automation" | "unattended" | "auto" | "auto-fix" | "auto-yes" | "automated" | "axi" =>
     .ok .unattendedAutomation
   | other => .error (.rehydrationError s!"unknown v1 response origin: {other}")
 
@@ -2783,7 +2784,11 @@ def decodeV1ActorListJson (rawJson : String) : Except DecodeError (NonEmptyList 
   let v ← match parseJson rawJson with
     | .ok val => .ok val
     | .error e => .error (errMsg "v1.authors_and_fixers" e.format)
-  decodeNel "v1.authors_and_fixers" (decodeStringWith "actor_id" ActorId.parse) v
+  match v with
+  | .arr [] =>
+    let sentinel ← ActorId.parse "v1-unknown-author"
+    .ok (NonEmptyList.singleton sentinel)
+  | _ => decodeNel "v1.authors_and_fixers" (decodeStringWith "actor_id" ActorId.parse) v
 
 def decodeV1ChangeIdsJson (rawJson : String) : Except DecodeError OccurrenceKey := do
   let v ← match parseJson rawJson with
@@ -2883,7 +2888,12 @@ def decodeV1SystemicClosureJson
         (← reqStr "v1.systemic_closure" es "certifier_origin")
       let rawForms ← reqNel "v1.systemic_closure" es "elimination_forms"
         (decodeStringWith "elimination_form" (fun s => EliminationForm.parse (normV1Token s)))
-      let eState := (← optStr "v1.systemic_closure" es "elimination_state").map normV1Token
+      let eState ← match (← optStr "v1.systemic_closure" es "elimination_state").map normV1Token with
+        | none => .ok none
+        | some "valid" => .ok (some "valid")
+        | some "active" => .ok (some "active")
+        | some "falsified" => .ok (some "falsified")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown elimination_state '{other}'")
       let sha ← parseV1ShaOrDerive hashHex (← optStr "v1.systemic_closure" es "landed_commit") fallbackShaTag
       .ok { closure := .eliminatedUpstream src rawForms cert sha, eliminationState? := eState, deferralState? := none, acceptanceState? := none }
     | "deferred-within-bounds" =>
@@ -2894,7 +2904,11 @@ def decodeV1SystemicClosureJson
       let rawBounds ← reqStrList "v1.systemic_closure" es "deferral_bounds"
       let trRef? ← optStr "v1.systemic_closure" es "tracking_ref"
       let bounds ← parseV1DeferralBounds rawBounds trRef?
-      let dState := (← optStr "v1.systemic_closure" es "deferral_state").map normV1Token
+      let dState ← match (← optStr "v1.systemic_closure" es "deferral_state").map normV1Token with
+        | none => .ok none
+        | some "active" => .ok (some "active")
+        | some "expired" => .ok (some "expired")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown deferral_state '{other}'")
       .ok { closure := .deferredWithinBounds src bounds cert, eliminationState? := none, deferralState? := dState, acceptanceState? := none }
     | "owner-accepted-risk" =>
       let ownerRec ← parseV1AuthorityRecord src.repo
@@ -2902,7 +2916,11 @@ def decodeV1SystemicClosureJson
         (← reqStr "v1.systemic_closure" es "owner_kind")
         (← reqStr "v1.systemic_closure" es "owner_origin")
       let rat ← NonVacuousRationale.parse (← reqStr "v1.systemic_closure" es "rationale")
-      let aState := (← optStr "v1.systemic_closure" es "acceptance_state").map normV1Token
+      let aState ← match (← optStr "v1.systemic_closure" es "acceptance_state").map normV1Token with
+        | none => .ok none
+        | some "active" => .ok (some "active")
+        | some "reopened" => .ok (some "reopened")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown acceptance_state '{other}'")
       .ok { closure := .ownerAcceptedRisk src ownerRec rat, eliminationState? := none, deferralState? := none, acceptanceState? := aState }
     | other => .error (errMsg "v1.systemic_closure" s!"unknown v1 systemic closure kind: {other}")
 
@@ -2956,19 +2974,53 @@ def v1RunPassedGate (r : V1RunRow) : Bool :=
       | "running" | "ci_monitor_interrupted" => r.ciReadyAt.isSome
       | _ => false
 
+def v1GateRunMatchesPipelineRun
+    (gateRunId pipelineRunId : String)
+    (runCsId? : Option String)
+    (gateRunCsId : String)
+    (exactRunIds : List String) : Bool :=
+  let pr := trimStr pipelineRunId
+  if pr.isEmpty then false
+  else
+    let csOk :=
+      match runCsId? with
+      | some wcs =>
+        let tw := trimStr wcs
+        tw.isEmpty || gateRunCsId.isEmpty || gateRunCsId == tw
+      | none => true
+    if !csOk then false
+    else if gateRunId == pr then true
+    else if exactRunIds.contains gateRunId then false
+    else
+      let prefixStr := pr ++ "-"
+      if !gateRunId.startsWith prefixStr then false
+      else
+        let rest := (gateRunId.dropPrefix prefixStr).toString
+        match rest.splitOn "-" |>.reverse with
+        | seqStr :: stagePartsRev =>
+          let stage := asciiLower (String.intercalate "-" stagePartsRev.reverse)
+          let validSeq :=
+            !seqStr.isEmpty && seqStr.toList.all isAsciiDigit && seqStr != "0" && !seqStr.startsWith "0"
+          validSeq && (stage == "clean" || stage == "review" || stage == "verify" || stage == "test" ||
+            stage == "document" || stage == "lint" || stage == "push")
+        | _ => false
+
 def v1RunsForChangeSet (cs : V1ChangeSetRow) (runs : List V1RunRow)
     (swept : List V1RunSweptChangeRow) : List V1RunRow :=
-  let sweptRunIds := (swept.filter (fun s => s.changeSetId == cs.id)).map (·.runId)
+  let csSwept := swept.filter (fun s => s.changeSetId == cs.id)
+  let exactRunIds := runs.map (fun r => trimStr r.id)
   runs.filter fun r =>
-    r.changeSetId == some cs.id || sweptRunIds.contains r.id
+    r.changeSetId == some cs.id ||
+    csSwept.any (fun s => v1GateRunMatchesPipelineRun s.runId r.id r.changeSetId s.changeSetId exactRunIds)
 
 def v1ChangeSetPassedGate
     (cs : V1ChangeSetRow)
     (runs : List V1RunRow)
     (swept : List V1RunSweptChangeRow) : Bool :=
   let csRuns := v1RunsForChangeSet cs runs swept
+  let hasPr := match cs.pullRequest with | some p => !(trimStr p).isEmpty | none => false
   if csRuns.isEmpty then
-    cs.pullRequest.isSome
+    hasPr
   else if csRuns.any (fun r => v1RunPassedGate r && (r.prState.map (fun s => asciiLower (trimStr s))) == some "merged") then
     true
   else
@@ -3012,9 +3064,7 @@ def v1FindingsJsonHasActionableDefect (raw? : Option String) : Bool :=
 def v1FixSummaryIsDirectEdit (raw? : Option String) : Bool :=
   match raw? with
   | none => false
-  | some raw =>
-    let low := asciiLower (trimStr raw)
-    !low.isEmpty && low != "no-op" && low != "no_op" && low != "none" && low != "clean"
+  | some raw => asciiLower (trimStr raw) == "changes applied"
 
 def v1StepObservedDurationMs (step : V1StepResultRow) (rounds : List V1StepRoundRow) : Option Nat :=
   match step.durationMs with
@@ -3074,37 +3124,6 @@ def evaluateV1RunTelemetry
     pass1HadDefect := pass1Defect
     hasGateWallDuration := hasWall
     gateWallMs := wallMs }
-
-def v1GateRunMatchesPipelineRun
-    (gateRunId pipelineRunId : String)
-    (runCsId? : Option String)
-    (gateRunCsId : String)
-    (exactRunIds : List String) : Bool :=
-  let pr := trimStr pipelineRunId
-  if pr.isEmpty then false
-  else
-    let csOk :=
-      match runCsId? with
-      | some wcs =>
-        let tw := trimStr wcs
-        tw.isEmpty || gateRunCsId.isEmpty || gateRunCsId == tw
-      | none => true
-    if !csOk then false
-    else if gateRunId == pr then true
-    else if exactRunIds.contains gateRunId then false
-    else
-      let prefixStr := pr ++ "-"
-      if !gateRunId.startsWith prefixStr then false
-      else
-        let rest := (gateRunId.dropPrefix prefixStr).toString
-        match rest.splitOn "-" |>.reverse with
-        | seqStr :: stagePartsRev =>
-          let stage := asciiLower (String.intercalate "-" stagePartsRev.reverse)
-          let validSeq :=
-            !seqStr.isEmpty && seqStr.toList.all isAsciiDigit && seqStr != "0" && !seqStr.startsWith "0"
-          validSeq && (stage == "clean" || stage == "review" || stage == "verify" || stage == "test" ||
-            stage == "document" || stage == "lint" || stage == "push")
-        | _ => false
 
 def addNatAssoc (xs : List (ChangeId × Nat)) (k : ChangeId) (delta : Nat) : List (ChangeId × Nat) :=
   if xs.any (fun p => p.1 == k) then
@@ -3334,50 +3353,65 @@ def buildV1SM1Record
     let lastOcc := seenNel.toList.reverse.head?.getD seenNel.head
     let sm1State ←
       match normV1Token row.state with
-      | "defect-detected" => .ok SM1State.defectDetected
+      | "defect-detected" =>
+        match decodedClosure? with
+        | none => .ok SM1State.defectDetected
+        | some _ => .error (errMsg "v1.standing_closure" s!"defect-detected must not carry an active closure_json for {source.render}")
       | "eliminated-upstream" =>
         match decodedClosure? with
         | some { closure := .eliminatedUpstream _ forms cert sha, eliminationState? := st?, .. } =>
-          if st? == some "falsified" then
-            .error (errMsg "v1.standing_closure" s!"eliminated-upstream conflicts with falsified elimination_state for {source.render}")
-          else .ok (.eliminatedUpstream forms cert sha)
+          if st? == none || st? == some "valid" || st? == some "active" then
+            .ok (.eliminatedUpstream forms cert sha)
+          else
+            .error (errMsg "v1.standing_closure" s!"eliminated-upstream conflicts with elimination_state for {source.render}")
         | _ => .error (errMsg "v1.standing_closure" s!"eliminated-upstream missing valid eliminated-upstream closure_json for {source.render}")
       | "elimination-falsified" =>
         match decodedClosure? with
-        | some { closure := .eliminatedUpstream _ forms _ _, .. } =>
-          .ok (.eliminationFalsified forms lastOcc)
+        | some { closure := .eliminatedUpstream _ forms _ _, eliminationState? := st?, .. } =>
+          if st? == none || st? == some "falsified" then
+            .ok (.eliminationFalsified forms lastOcc)
+          else
+            .error (errMsg "v1.standing_closure" s!"elimination-falsified conflicts with non-falsified elimination_state for {source.render}")
         | _ => .error (errMsg "v1.standing_closure" s!"elimination-falsified missing prior elimination_forms in closure_json for {source.render}")
       | "deferred-active" =>
         match decodedClosure? with
         | some { closure := .deferredWithinBounds _ bounds cert, deferralState? := st?, .. } =>
-          if st? == some "expired" then
+          if st? == none || st? == some "active" then
+            .ok (.deferredActive bounds cert seenNel.head)
+          else
             .error (errMsg "v1.standing_closure" s!"deferred-active conflicts with expired deferral_state for {source.render}")
-          else .ok (.deferredActive bounds cert seenNel.head)
         | _ => .error (errMsg "v1.standing_closure" s!"deferred-active missing valid deferred-within-bounds closure_json for {source.render}")
       | "deferred-expired" =>
         match decodedClosure? with
-        | some { closure := .deferredWithinBounds _ bounds _, .. } =>
-          let totalOccs := seenNel.length + repCount
-          let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
-          let unack := totalOccs - wmCnt
-          let trig :=
-            if unack >= row.churnThreshold then DeferralExpiryTrigger.chronicChurnBreach unack row.churnThreshold
-            else if repCount > 0 then DeferralExpiryTrigger.repairIntroducedDefect lastOcc
-            else DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
-          .ok (.deferredExpired bounds trig)
+        | some { closure := .deferredWithinBounds _ bounds _, deferralState? := st?, .. } =>
+          if st? == none || st? == some "expired" then
+            let totalOccs := seenNel.length + repCount
+            let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+            let unack := totalOccs - wmCnt
+            let trig :=
+              if unack >= row.churnThreshold then DeferralExpiryTrigger.chronicChurnBreach unack row.churnThreshold
+              else if repCount > 0 then DeferralExpiryTrigger.repairIntroducedDefect lastOcc
+              else DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
+            .ok (.deferredExpired bounds trig)
+          else
+            .error (errMsg "v1.standing_closure" s!"deferred-expired conflicts with active deferral_state for {source.render}")
         | _ => .error (errMsg "v1.standing_closure" s!"deferred-expired missing prior deferral_bounds in closure_json for {source.render}")
       | "owner-accepted-risk" =>
         match decodedClosure? with
         | some { closure := .ownerAcceptedRisk _ acc rat, acceptanceState? := st?, .. } =>
-          if st? == some "reopened" then
+          if st? == none || st? == some "active" then
+            .ok (.ownerAcceptedRisk acc rat)
+          else
             .error (errMsg "v1.standing_closure" s!"owner-accepted-risk conflicts with reopened acceptance_state for {source.render}")
-          else .ok (.ownerAcceptedRisk acc rat)
         | _ => .error (errMsg "v1.standing_closure" s!"owner-accepted-risk missing valid owner-accepted-risk closure_json for {source.render}")
       | "reopened-by-owner" =>
         match decodedClosure?, row.lastReopenRationale with
-        | some { closure := .ownerAcceptedRisk _ priorAcc _, .. }, some rawReopen =>
-          let reopenRat ← NonVacuousRationale.parse rawReopen
-          .ok (.reopenedByOwner priorAcc priorAcc reopenRat)
+        | some { closure := .ownerAcceptedRisk _ priorAcc _, acceptanceState? := st?, .. }, some rawReopen =>
+          if st? == none || st? == some "reopened" then
+            let reopenRat ← NonVacuousRationale.parse rawReopen
+            .ok (.reopenedByOwner priorAcc priorAcc reopenRat)
+          else
+            .error (errMsg "v1.standing_closure" s!"reopened-by-owner conflicts with active acceptance_state for {source.render}")
         | _, _ => .error (errMsg "v1.standing_closure" s!"reopened-by-owner missing prior owner-accepted-risk closure_json or last_reopen_rationale for {source.render}")
       | other => .error (errMsg "v1.standing_closure" s!"unknown v1 SM1 state '{other}' for {source.render}")
     .ok
@@ -3681,6 +3715,26 @@ def buildV1RepoSM1List
              thresholdValid := by decide }]
   .ok sm1s
 
+def validateAllV1ChangeSetRows
+    (csRows : List V1ChangeSetRow)
+    (changePairs : List (V1ChangeRow × ChangeRecord)) : Except DecodeError Unit := do
+  let mut seenPrs : List PullRequestRef := []
+  for cs in csRows do
+    let _ ← ChangeSetId.parse cs.id
+    let _ ← BranchRef.parse cs.branch cs.defaultBranch
+    let activeCount := (changePairs.filter fun (cr, _) => cr.activeChangeSetId == some cs.id).length
+    validateV1ChangeSetMode cs.mode activeCount
+    match cs.pullRequest with
+    | none => pure ()
+    | some rawPr =>
+      let trimmed := trimStr rawPr
+      if !trimmed.isEmpty then
+        let prRef ← PullRequestRef.parse trimmed
+        if seenPrs.contains prRef then
+          return ← .error (.duplicateIdentifier "v1.domain_changesets.pull_request" s!"duplicate pull_request '{prRef.value}'")
+        seenPrs := seenPrs ++ [prRef]
+  .ok ()
+
 def computeV1PassedChangeSets
     (repo : RepoId)
     (csRows : List V1ChangeSetRow)
@@ -3729,6 +3783,9 @@ def buildV1RepoMigrationPlan
   if csIds.eraseDups.length != csIds.length then
     return ← .error s!"duplicate changeset id in repo '{rawRepoId}'"
   let (changePairs, changeAuthors, changeTimestamps) ← decodeV1RepoChanges repo csIds changeRows
+  match validateAllV1ChangeSetRows csRows changePairs with
+  | .ok () => pure ()
+  | .error e => return ← .error (fmtDec e)
   let knownChangeIds := changeAuthors.map Prod.fst
   for sw in sweptRows do
     if !csIds.contains sw.changeSetId then
