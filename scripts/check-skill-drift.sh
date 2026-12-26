@@ -717,7 +717,7 @@ run_drift_check() {
   while IFS='	' read -r cmd_name sub_name; do
     [ -n "$cmd_name" ] || continue
     case "$cmd_name" in
-      --version|-V|--help|-h|help)
+      --version|-V|--help|-h)
         if ! VANDV_HOME="$rdc_home" "$rdc_bin" "$cmd_name" >/dev/null 2>&1; then
           echo "check-skill-drift: top-level invocation 'vandv ${cmd_name}' rejected by live binary" >&2
           rdc_failed=1
@@ -751,7 +751,7 @@ run_drift_check() {
   while IFS='	' read -r f_cmd f_sub f_flag; do
     [ -n "$f_cmd" ] || continue
     case "$f_cmd" in
-      --version|-V|--help|-h|help)
+      --version|-V|--help|-h)
         echo "check-skill-drift: unexpected extra flag '${f_flag}' after top-level 'vandv ${f_cmd}' in ${rdc_skill}" >&2
         rdc_failed=1
         continue
@@ -1119,6 +1119,12 @@ run_self_tests() {
   make_fixture_dir "$st_case"
   printf '\n%ssh\nvandv --help extra-positional\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
   expect_fail_case "top-level-extra-pos" "$st_case" "unexpected extra flag 'extra-positional' after top-level 'vandv --help'"
+
+  # Negative 23: rejected 'vandv help' subcommand (only --help / -h are valid)
+  st_case="${st_root}/case-help-subcommand"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv help\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "help-subcommand" "$st_case" "unknown or retired subcommand 'vandv help'"
 
   echo "check-skill-drift --self-test: OK"
 }

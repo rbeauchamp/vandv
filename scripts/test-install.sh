@@ -362,6 +362,11 @@ expect_fail "install-prefix-disallowed-char" "disallowed characters outside safe
   make --no-print-directory install PREFIX="${tmp_root}/bad;inject"
 expect_fail "install-prefix-backslash-octal-a" "disallowed characters outside safe path allowlist" \
   ./scripts/install.sh install --src "$real_bin" --prefix "${tmp_root}/foo\\141bar" --destdir ""
+if ! grep -Fq -- 'foo\141bar' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: backslash diagnostic did not preserve literal '\\141' in stderr" >&2
+  cat "${tmp_root}/probe.log" >&2
+  exit 1
+fi
 if [ -e "${tmp_root}/fooabar" ]; then
   echo "test-install: backslash octal escape silently expanded into ${tmp_root}/fooabar" >&2
   exit 1

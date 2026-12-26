@@ -89,21 +89,16 @@ vandv run \
   --json
 ```
 
-For multi-Change batches (such as a merge train), supply stable per-Change identities and intents via repeatable `--change <id>=<intent>`, or pass an intent file with `--intent-file`:
+For multi-Change batches (such as a merge train), supply stable per-Change identities and intents via repeatable `--change <id>=<intent>`, or pass an intent file with `--intent-file` (PR intent publication is controlled by `~/.vandv/config.yaml` `intent.publish_intent` and trusted `.vandv.yaml` `pr.publish_intent`):
 
 ```sh
 vandv run \
   --intent-file ./intent.txt \
   --change "chg-auth=Require non-agent process ancestry on owner pauses" \
   --change "chg-docs=Document Two-Part Closure payload fields" \
-  --title "Harden owner pause authentication" \
-  --summary "Enforce PTY and process-ancestry checks across pause flows" \
   --author author-id \
   --owner owner-id \
-  --run-id run-custom-01 \
-  --changeset-id cs-custom-01 \
   --human-only \
-  --no-publish-intent \
   --json
 ```
 
@@ -122,7 +117,7 @@ Every confirmed Change Defect (including pass-1 factual documentation and lint a
 
 ### Fork 4 (PTY & Ancestry Floor) and Fork 5a (Non-Self-Certification)
 
-- **Fork 4 Owner authentication:** `vandv respond`, `vandv abort`, and `vandv eject-change` verify an interactive TTY on stdin plus a controlling TTY, reject nested agent/command environment markers (`VANDV_AGENT_TURN`, `VANDV_REPO_COMMAND`) and blocked agent process ancestors, and scrub operator credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`) from checking/fixer/command subprocesses. Do not attempt to bypass interactive PTY authentication from inside a coding-agent subprocess; escalate reserved Owner pauses to an interactive operator terminal. See `SECURITY.md` for the documented same-UID residual TCB.
+- **Fork 4 Owner authentication:** `vandv respond`, `vandv abort`, and `vandv eject-change` verify an interactive TTY on stdin plus a controlling TTY, reject nested agent/command environment markers (`VANDV_AGENT_TURN`, `VANDV_REPO_COMMAND`, `NO_MISTAKES_GATE`) and blocked agent process ancestors, and scrub operator credentials (`GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`) from checking/fixer/command subprocesses. Do not attempt to bypass interactive PTY authentication from inside a coding-agent subprocess; escalate reserved Owner pauses to an interactive operator terminal. See `SECURITY.md` for the documented same-UID residual TCB.
 - **Fork 5a strict non-self-certification:** No role — not even a solo authoring human owner — may self-certify `eliminated-upstream` on a Change they authored or fixed. An `authorized-owner-coordinator` (`--principal authorized-owner-coordinator`) must be distinct from all Change authors and fixers and is forbidden when `--human-only` governance is active.
 - **Six reserved Owner pause triggers:** `scoped-shipped-exception`, `owner-accepted-risk`, expired deferral, falsified elimination, reopened accepted risk, and chronic-churn breach always park fail-closed (`exit 10`) for explicit authorized Owner action. Neither an expired deferral nor a falsified elimination may re-enter `deferred-within-bounds`.
 
@@ -150,15 +145,14 @@ vandv respond \
 
 ### Submitting Reserved Owner Resolutions & Direct Actions
 
-Use either `--action` (`fix`, `approve`, `abort`, `retry`) **or** `--owner-resolution` / `--owner-resolutions-file` (`--action` cannot be combined with `--owner-resolution` or `--owner-resolutions-file`):
+Use either `--action` (`fix`, `approve`, `abort`, `retry`) **or** `--two-part-proposal`/`--two-part-proposals-file` and/or `--owner-resolution`/`--owner-resolutions-file` (`--action` cannot be combined with `--two-part-proposal`, `--two-part-proposals-file`, `--owner-resolution`, or `--owner-resolutions-file`):
 
 ```sh
 vandv respond \
   --run run-feature-01 \
   --action fix \
-  --step review \
   --fixer fixer-id \
-  --instructions "Tighten boundary validation before re-running review" \
+  --reason "Tighten boundary validation before re-running active step" \
   --json
 
 vandv respond \
@@ -178,7 +172,6 @@ vandv respond \
 vandv respond \
   --run run-feature-01 \
   --action retry \
-  --cleanup \
   --json
 
 vandv respond \
@@ -188,7 +181,7 @@ vandv respond \
   --json
 ```
 
-Structured `--owner-resolution` payloads accept `kind` values `clean-no-surface`, `scoped-shipped-exception`, `owner-accepted-risk`, `reopen-accepted-risk`, `eliminated-upstream`, `direct-repair`, `resume-after-external-fix`, `retry-parked-step`, `retry-cleanup`, `override-blocking-ci`, `approve-protected-path`, and `abort-run`:
+Structured `--owner-resolution` payloads accept `kind` values `clean-no-surface`, `scoped-shipped-exception`, `owner-accepted-risk`, `reopen-accepted-risk`, `eliminated-upstream`, `direct-repair` (optional `step`, `fixer_actor`, `churn_ack`), `resume-after-external-fix`, `retry-parked-step`, `retry-cleanup`, `override-blocking-ci`, `approve-protected-path`, and `abort-run`:
 
 ```sh
 vandv respond \
@@ -287,7 +280,6 @@ vandv eject-change \
   --change chg-auth \
   --run run-batch-01 \
   --branch current \
-  --destination-changeset cs-auth-solo \
   --reason "Split parked change out so clean siblings land independently" \
   --actor owner-id \
   --owner owner-id \

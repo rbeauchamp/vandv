@@ -15,7 +15,7 @@ usage() {
 require_tools() {
   for req_tool in awk jq mktemp mv cp chmod rm wc tr uname readlink; do
     if ! command -v "$req_tool" >/dev/null 2>&1; then
-      echo "${cmd_label}: ${req_tool} is required on PATH" >&2
+      printf '%s\n' "${cmd_label}: ${req_tool} is required on PATH" >&2
       exit 1
     fi
   done
@@ -25,7 +25,7 @@ validate_abs_path() {
   vap_label="$1"
   vap_val="$2"
   if [ -z "$vap_val" ]; then
-    echo "${cmd_label}: ${vap_label} must not be empty" >&2
+    printf '%s\n' "${cmd_label}: ${vap_label} must not be empty" >&2
     return 1
   fi
   vap_nl='
@@ -33,35 +33,35 @@ validate_abs_path() {
   vap_cr="$(printf '\r')"
   case "$vap_val" in
     *"$vap_nl"*|*"$vap_cr"*)
-      echo "${cmd_label}: ${vap_label} must not contain control line breaks" >&2
+      printf '%s\n' "${cmd_label}: ${vap_label} must not contain control line breaks" >&2
       return 1
       ;;
   esac
   case "$vap_val" in
     //*)
-      echo "${cmd_label}: ${vap_label} must not begin with '//': ${vap_val}" >&2
+      printf '%s\n' "${cmd_label}: ${vap_label} must not begin with '//': ${vap_val}" >&2
       return 1
       ;;
     /*) ;;
     *)
-      echo "${cmd_label}: ${vap_label} must be an absolute path: ${vap_val}" >&2
+      printf '%s\n' "${cmd_label}: ${vap_label} must be an absolute path: ${vap_val}" >&2
       return 1
       ;;
   esac
   if ! VAP_VAL="$vap_val" LC_ALL=C awk 'BEGIN { s = ENVIRON["VAP_VAL"]; exit (s ~ /^[A-Za-z0-9\/._+@:~,= -]+$/ ? 0 : 1) }'; then
-    echo "${cmd_label}: ${vap_label} contains disallowed characters outside safe path allowlist: ${vap_val}" >&2
+    printf '%s\n' "${cmd_label}: ${vap_label} contains disallowed characters outside safe path allowlist: ${vap_val}" >&2
     return 1
   fi
   case "${vap_val}/" in
     */../*|*/./*)
-      echo "${cmd_label}: ${vap_label} must not contain '.' or '..' traversal segments: ${vap_val}" >&2
+      printf '%s\n' "${cmd_label}: ${vap_label} must not contain '.' or '..' traversal segments: ${vap_val}" >&2
       return 1
       ;;
   esac
   vap_val="$(VAP_VAL="$vap_val" LC_ALL=C awk 'BEGIN { s = ENVIRON["VAP_VAL"]; gsub(/\/+/, "/", s); print s }')"
   case "${vap_val}/" in
     */../*|*/./*)
-      echo "${cmd_label}: ${vap_label} must not contain '.' or '..' traversal segments: ${vap_val}" >&2
+      printf '%s\n' "${cmd_label}: ${vap_label} must not contain '.' or '..' traversal segments: ${vap_val}" >&2
       return 1
       ;;
   esac
@@ -69,7 +69,7 @@ validate_abs_path() {
     vap_val="${vap_val%/}"
   done
   if [ "$vap_val" = "/" ]; then
-    echo "${cmd_label}: refusing ${vap_label}='/'" >&2
+    printf '%s\n' "${cmd_label}: refusing ${vap_label}='/'" >&2
     return 1
   fi
   validated_path="$vap_val"
@@ -115,11 +115,11 @@ check_ancestor_components() {
     cac_cur="${cac_cur}/${cac_seg}"
     if [ -L "$cac_cur" ]; then
       if ! is_allowed_os_root_symlink "$cac_cur"; then
-        echo "${cmd_label}: refusing symlink path component: ${cac_cur}" >&2
+        printf '%s\n' "${cmd_label}: refusing symlink path component: ${cac_cur}" >&2
         return 1
       fi
     elif [ -e "$cac_cur" ] && [ ! -d "$cac_cur" ]; then
-      echo "${cmd_label}: refusing non-directory path component: ${cac_cur}" >&2
+      printf '%s\n' "${cmd_label}: refusing non-directory path component: ${cac_cur}" >&2
       return 1
     fi
   done
@@ -129,15 +129,15 @@ check_ancestor_components() {
 check_dst_safety() {
   cds_dst="$1"
   if [ -L "$cds_dst" ]; then
-    echo "${cmd_label}: refusing symlink target: ${cds_dst}" >&2
+    printf '%s\n' "${cmd_label}: refusing symlink target: ${cds_dst}" >&2
     return 1
   fi
   if [ -d "$cds_dst" ]; then
-    echo "${cmd_label}: refusing directory target: ${cds_dst}" >&2
+    printf '%s\n' "${cmd_label}: refusing directory target: ${cds_dst}" >&2
     return 1
   fi
   if [ -e "$cds_dst" ] && [ ! -f "$cds_dst" ]; then
-    echo "${cmd_label}: refusing non-regular target: ${cds_dst}" >&2
+    printf '%s\n' "${cmd_label}: refusing non-regular target: ${cds_dst}" >&2
     return 1
   fi
   return 0
@@ -210,13 +210,13 @@ verify_binary() {
   vb_ver=""
 
   if ! vb_ver="$(VANDV_HOME="$vb_probe_home" "$vb_bin" --version 2>&1)"; then
-    echo "install: ${vb_phase} verification failed (--version): ${vb_ver}" >&2
+    printf '%s\n' "install: ${vb_phase} verification failed (--version): ${vb_ver}" >&2
     vb_ok=0
   else
     case "$vb_ver" in
       "vandv "?*) ;;
       *)
-        echo "install: ${vb_phase} verification failed (unexpected --version output): ${vb_ver}" >&2
+        printf '%s\n' "install: ${vb_phase} verification failed (unexpected --version output): ${vb_ver}" >&2
         vb_ok=0
         ;;
     esac
@@ -289,11 +289,11 @@ do_install() {
   resolve_install_paths "$di_prefix" "$di_destdir"
 
   if [ -L "$di_src" ]; then
-    echo "install: refusing symlink source binary: ${di_src}" >&2
+    printf '%s\n' "install: refusing symlink source binary: ${di_src}" >&2
     exit 1
   fi
   if [ ! -f "$di_src" ] || [ ! -x "$di_src" ]; then
-    echo "install: source binary missing, non-regular, or non-executable: ${di_src}" >&2
+    printf '%s\n' "install: source binary missing, non-regular, or non-executable: ${di_src}" >&2
     exit 1
   fi
 
@@ -337,7 +337,7 @@ do_install() {
 
   post_ok=1
   if [ -L "$dst" ] || [ ! -f "$dst" ] || [ ! -x "$dst" ]; then
-    echo "install: post-swap verification failed: installed target missing, symlinked, or non-executable: ${dst}" >&2
+    printf '%s\n' "install: post-swap verification failed: installed target missing, symlinked, or non-executable: ${dst}" >&2
     post_ok=0
   elif ! verify_binary "$dst" "post-swap"; then
     post_ok=0
@@ -347,10 +347,10 @@ do_install() {
     if [ "$had_existing" -eq 1 ] && [ -n "$backup_file" ] && [ -f "$backup_file" ] && [ ! -L "$backup_file" ]; then
       mv -f -- "$backup_file" "$dst"
       backup_file=""
-      echo "install: rolled back previous binary at ${dst}" >&2
+      printf '%s\n' "install: rolled back previous binary at ${dst}" >&2
     else
       rm -f -- "$dst"
-      echo "install: rolled back fresh install by removing unverified ${dst}" >&2
+      printf '%s\n' "install: rolled back fresh install by removing unverified ${dst}" >&2
     fi
     exit 1
   fi
@@ -362,7 +362,7 @@ do_install() {
   trap - EXIT INT TERM
 
   printf '%s\n' "$verified_version"
-  echo "installed ${dst}"
+  printf '%s\n' "installed ${dst}"
 }
 
 do_uninstall() {
@@ -371,11 +371,11 @@ do_uninstall() {
 
   resolve_install_paths "$du_prefix" "$du_destdir"
   if [ ! -e "$dst_path" ]; then
-    echo "vandv not installed at ${dst_path}"
+    printf '%s\n' "vandv not installed at ${dst_path}"
     exit 0
   fi
   rm -f -- "$dst_path"
-  echo "uninstalled ${dst_path}"
+  printf '%s\n' "uninstalled ${dst_path}"
 }
 
 if [ "$#" -lt 1 ]; then
