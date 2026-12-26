@@ -30,11 +30,14 @@ linter.unusedVariables.analyzeTactics = true
 
 [[lean_lib]]
 name = "VandVSpecification"
+roots = ["VandVSpecification"]
+globs = ["VandVSpecification.*"]
 
 [[lean_exe]]
 name = "spec-check"
 root = "tools.check"
 needs = [
+  "VandVSpecification",
   "@vandv/VandVCore",
   "@vandv/VandVShell",
   "@vandv/VandVCLI",

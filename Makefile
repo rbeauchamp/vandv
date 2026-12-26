@@ -58,7 +58,7 @@ check-sqlite-pin:
 
 check-specification:
 	@set -eu; \
-	( cd specification && lake build --wfail && env -u REGULA_FULL lake lint && lake build --wfail spec-check && lake exe spec-check )
+	( cd specification && lake build --wfail && env -u REGULA_FULL lake lint && lake build --wfail spec-check && lake exe spec-check --self-test && lake exe spec-check )
 
 check-comments:
 	@set -eu; \

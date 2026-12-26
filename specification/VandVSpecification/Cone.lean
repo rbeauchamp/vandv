@@ -12,6 +12,7 @@ def specRecordNames : List Lean.Name :=
 
 def implModules : List Lean.Name :=
   [ `VandVCore.Decoders
+  , `VandVCore.Step
   , `VandVCore.Step.SM1
   , `VandVCore.Step.Authority
   , `VandVCore.Step.Proposals
@@ -21,8 +22,20 @@ def implModules : List Lean.Name :=
   , `VandVCore.Step.Owner
   , `VandVCore.Step.Kernel ]
 
+def implBarrelModules : List Lean.Name :=
+  [ `VandVCore.Step ]
+
+def nameHasPrefix (pfx : Lean.Name) : Lean.Name → Bool
+  | .anonymous => pfx == .anonymous
+  | n@(.str parent _) => n == pfx || nameHasPrefix pfx parent
+  | n@(.num parent _) => n == pfx || nameHasPrefix pfx parent
+
+def isCoreImplModule (m : Lean.Name) : Bool :=
+  nameHasPrefix `VandVCore.Decoders m || nameHasPrefix `VandVCore.Step m
+
 def prodAuditModules : List Lean.Name :=
-  [ `VandVShell.Runtime
+  [ `VandVShell
+  , `VandVShell.Runtime
   , `VandVShell.Posix
   , `VandVShell.Admit
   , `VandVShell.Auth
@@ -37,6 +50,9 @@ def prodAuditModules : List Lean.Name :=
   , `VandVShell.GC
   , `VandVCLI
   , `VandVCLI.Main ]
+
+def prodBarrelModules : List Lean.Name :=
+  [ `VandVShell ]
 
 def exemptExecutables : List Lean.Name :=
   [ `vandv

@@ -35,7 +35,7 @@ make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, a
 make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
 make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
 make check-sqlite-pin    # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
-make check-specification # build, regula-lint, and run isolated specification/ spec-check (lean-intent v0.9.0)
+make check-specification # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
 make check-comments      # SHA-256-verified no-comments check + 0-comment inventory across root and specification/
 make check-spec          # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
 make check-hygiene       # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene

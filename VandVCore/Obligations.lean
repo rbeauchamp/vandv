@@ -507,30 +507,6 @@ def MultiChangeBatchRecurrence : Prop :=
     report.findings = [.confirmedDefect f1, .confirmedDefect f2] ∧
     step s nowMs (.reviewStepReported runId report) = .ok (.appended s' cmds))
 
-structure ProofObligationEntry where
-  id : String
-  name : String
-  tracesTo : String
-  deriving @[expose] Repr, @[expose] DecidableEq
-
-def obligationInventory : List ProofObligationEntry :=
-  [ ⟨"O1", "ReplaySnapshotEquivalence", "bounded per-repo replay + monotonic seqNo + non-vacuity witness"⟩,
-    ⟨"O2", "NoUnattendedOwnerAuthority", "INTENT.md Owner authority + step-level & positive witness"⟩,
-    ⟨"O3", "AuthorFixerSeparation", "INTENT.md Independent checking + fixer recording + witness"⟩,
-    ⟨"O4", "IrreversibleDeferralExpiry", "INTENT.md SM1 irreversibility lifted to reachable step + witness"⟩,
-    ⟨"O5", "FalsifiedEliminationNoDefer", "INTENT.md SM1 falsification lifted to reachable step + witness"⟩,
-    ⟨"O6", "SameChangeSiblingDeadlockFreedom", "#408 SM1 N=1 sibling attachment vs N>=2 expiry + witness"⟩,
-    ⟨"O7", "VerifyNoGoZeroFindingSM1Isolation", "#409 VerifyVerdict vs GateFinding disjointness + witness"⟩,
-    ⟨"O8", "CleanNoSurfaceApprovalClearsVerifyRecheck", "#420 phase-level non-vacuous recheck clear + witness"⟩,
-    ⟨"O9", "IdempotentEffectSettlement", "idempotentNoOp on effectCompleted & reconcilePendingEffect + witness"⟩,
-    ⟨"O10", "NeutralizationFailClosed", "INTENT.md disable_project_settings + private NeutralizationDecision + witness"⟩,
-    ⟨"O11", "CleanSetImmunity", "INTENT.md Clean-Set Immunity under reserved SM1 debt + witness"⟩,
-    ⟨"O12", "NonOwnerProgressWitness", "INTENT.md Zero Ceremony non-vacuity reachability witness"⟩,
-    ⟨"O13", "ClosedDefectLandingInvariant", "INTENT.md Two-Part Closure landing invariant + non-empty witness"⟩,
-    ⟨"O14", "CustodyAndPrePushAttestationSafety", "INTENT.md Never Lose Work + pre-push attestation witness"⟩,
-    ⟨"O15", "NoPrematureSM1Mutation", "uniform stagedClosures until clean re-verification + witness"⟩,
-    ⟨"O16", "MultiChangeBatchRecurrence", "INTENT.md per-Change attribution (batching never hides recurrence) + witness"⟩ ]
-
 end
 
 end VandVCore.Obligations
