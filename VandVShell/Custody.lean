@@ -372,7 +372,7 @@ def fetchCommitBetweenLocalRepos
         let ns ← IO.monoNanosNow
         let stageRef := s!"{stageRefPrefix}-{pid}-{ns}"
         let refspec := s!"+{commitSha.value}:{stageRef}"
-        match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", srcLayout.repoDir, refspec] [.file] with
+        match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", srcLayout.gitDir, refspec] [.file] with
         | .error e => return .error (.gitError e)
         | .ok _ =>
           match ← Git.revParseCommit cfg dstRepoDir stageRef with

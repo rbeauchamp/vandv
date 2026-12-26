@@ -609,6 +609,113 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
   requireTrue "valid commondir parsed cleanly" (okCommon == "../..")
   requireTrue "whitespace metadata sentinel NEVER created" (!(← pathExists sentinel))
 
+  let _ ← expectOk "validateHeadContent accepts standard symref"
+    (validateHeadContent "test-head" "ref: refs/heads/main\n")
+  let _ ← expectOk "validateHeadContent accepts tab and CRLF symref"
+    (validateHeadContent "test-head" "ref:\trefs/heads/feat/x\r\n")
+  let _ ← expectOk "validateHeadContent accepts 40-char hex OID"
+    (validateHeadContent "test-head" (String.ofList (List.replicate 40 'a') ++ "\n"))
+  let _ ← expectOk "validateHeadContent accepts 64-char hex OID"
+    (validateHeadContent "test-head" (String.ofList (List.replicate 64 'b') ++ "\r\n"))
+  for badHead in
+      [ "invalid\n",
+        "",
+        "ref: HEAD\n",
+        "ref: refs/\n",
+        "ref: refs/heads/main \n",
+        "ref: refs/heads/main\n\n",
+        "ref: refs/heads/a..b\n",
+        String.ofList (List.replicate 39 'a') ++ "\n",
+        " " ++ String.ofList (List.replicate 40 'a') ++ "\n" ] do
+    expectErr "validateHeadContent rejects malformed HEAD"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (validateHeadContent "test-head" badHead)
+
+  let bareEvilCommon := base ++ "/bare-evil-common.git"
+  initTestBareRepo bareEvilCommon "main"
+  let bareEvilCommonCfg ← IO.FS.readFile (System.FilePath.mk (bareEvilCommon ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (bareEvilCommon ++ "/config"))
+    (bareEvilCommonCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  let bareWithEvilCommon := base ++ "/bare-with-evil-commondir.git"
+  initTestBareRepo bareWithEvilCommon "main"
+  IO.FS.writeFile (System.FilePath.mk (bareWithEvilCommon ++ "/commondir")) "../bare-evil-common.git\n"
+  expectErr "bare repo commondir pointing to hostile config rejected on direct git call"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← revParseCommit cfg bareWithEvilCommon "HEAD")
+  expectErr "bare repo commondir pointing to hostile config rejected as local remote"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork bareWithEvilCommon "refs/heads/main" [.file])
+
+  let bareHookCommon := base ++ "/bare-hook-common.git"
+  initTestBareRepo bareHookCommon "main"
+  IO.FS.writeFile (System.FilePath.mk (bareHookCommon ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", bareHookCommon ++ "/hooks/pre-receive"]
+  let bareWithHookCommon := base ++ "/bare-with-hook-commondir.git"
+  initTestBareRepo bareWithHookCommon "main"
+  IO.FS.writeFile (System.FilePath.mk (bareWithHookCommon ++ "/commondir")) "../bare-hook-common.git\n"
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", bareWithHookCommon]
+  expectErr "bare repo commondir pointing to active hooks rejected before push"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == "hooks.active" | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+  let bareDstFetch := base ++ "/bare-commondir-fetch-dst.git"
+  initTestBareRepo bareDstFetch "main"
+  expectErr "fetchCommitBetweenLocalRepos rejects bare src with commondir active hooks"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == "hooks.active" | _ => false)
+    (← fetchCommitBetweenLocalRepos cfg bareDstFetch bareWithHookCommon puFeat "refs/vandv/probe/bare-cd")
+
+  let hostileBareDecoyDotGit := base ++ "/hostile-decoy-dotgit.git"
+  initTestBareRepo hostileBareDecoyDotGit "main"
+  let hostileBareDecoyCfg ← IO.FS.readFile (System.FilePath.mk (hostileBareDecoyDotGit ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (hostileBareDecoyDotGit ++ "/config"))
+    (hostileBareDecoyCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  IO.FS.writeFile (System.FilePath.mk (hostileBareDecoyDotGit ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", hostileBareDecoyDotGit ++ "/hooks/pre-receive"]
+  let decoySubDotGit := hostileBareDecoyDotGit ++ "/.git"
+  IO.FS.createDirAll (System.FilePath.mk decoySubDotGit)
+  IO.FS.writeFile (System.FilePath.mk (decoySubDotGit ++ "/HEAD")) "ref: refs/heads/main\n"
+  IO.FS.writeFile (System.FilePath.mk (decoySubDotGit ++ "/config")) "[core]\n\tbare = false\n"
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", hostileBareDecoyDotGit]
+  expectErr "decoy .git/ without objects or refs inside hostile bare remote rejected before push"
+    (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+  expectErr "decoy .git/ without objects or refs rejected by lsRemoteExact"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork hostileBareDecoyDotGit "refs/heads/main" [.file])
+  IO.FS.createDirAll (System.FilePath.mk (decoySubDotGit ++ "/objects"))
+  expectErr "decoy .git/ with objects but missing refs still rejected fail-closed"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork hostileBareDecoyDotGit "refs/heads/main" [.file])
+
+  let hostileSiblingBare := base ++ "/enter-decoy.git"
+  initTestBareRepo hostileSiblingBare "main"
+  IO.FS.writeFile (System.FilePath.mk (hostileSiblingBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", hostileSiblingBare ++ "/hooks/pre-receive"]
+  let decoyNoSuffix := base ++ "/enter-decoy"
+  IO.FS.createDirAll (System.FilePath.mk (decoyNoSuffix ++ "/objects"))
+  IO.FS.writeFile (System.FilePath.mk (decoyNoSuffix ++ "/HEAD")) "invalid\n"
+  IO.FS.writeFile (System.FilePath.mk (decoyNoSuffix ++ "/config")) "[core]\n\tbare = true\n"
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", decoyNoSuffix]
+  expectErr "decoy /decoy with invalid HEAD and no refs beside hostile /decoy.git rejected before push"
+    (fun | .gitError (.invalidGitDir _ _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+  expectErr "decoy /decoy beside hostile /decoy.git rejected by lsRemoteExact"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork decoyNoSuffix "refs/heads/main" [.file])
+  IO.FS.writeFile (System.FilePath.mk (decoyNoSuffix ++ "/HEAD")) "ref: refs/heads/main\n"
+  expectErr "decoy /decoy with valid HEAD but missing refs beside hostile /decoy.git rejected"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork decoyNoSuffix "refs/heads/main" [.file])
+  IO.FS.createDirAll (System.FilePath.mk (decoyNoSuffix ++ "/refs"))
+  IO.FS.writeFile (System.FilePath.mk (decoyNoSuffix ++ "/HEAD")) "invalid\n"
+  expectErr "decoy /decoy with refs and invalid HEAD beside hostile /decoy.git rejected"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork decoyNoSuffix "refs/heads/main" [.file])
+  requireTrue "enter_repo and bare commondir sentinel NEVER created"
+    (!(← pathExists sentinel) && !(← pathExists pushUrlSentinel))
+
   let legacyRemRepo := base ++ "/legacy-remotes-repo"
   initTestWorkRepo legacyRemRepo "main"
   let _ ← commitFile legacyRemRepo "l.txt" "l\n" "init"

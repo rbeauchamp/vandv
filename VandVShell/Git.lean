@@ -686,7 +686,57 @@ def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64)
       else
         .ok target
 
-def verifyRegularHead (gitDir : String) : IO (Except GitError Unit) := do
+@[expose] def isValidRefName (ref : String) : Bool :=
+  VandVCore.isStrictToken ref VandVCore.maxTrackingRefBytes &&
+    !ref.startsWith "-" &&
+    !ref.startsWith "/" &&
+    !ref.endsWith "/" &&
+    !ref.endsWith "." &&
+    !ref.endsWith ".lock" &&
+    (ref.splitOn "..").length == 1 &&
+    (ref.splitOn "@{").length == 1 &&
+    !ref.toList.contains '\\' &&
+    !ref.toList.contains '~' &&
+    !ref.toList.contains '^' &&
+    !ref.toList.contains ':' &&
+    !ref.toList.contains '?' &&
+    !ref.toList.contains '*' &&
+    !ref.toList.contains '[' &&
+    let segs := ref.splitOn "/"
+    !segs.isEmpty && segs.all (fun s => !s.isEmpty && !s.startsWith "." && !s.endsWith ".lock")
+
+@[expose] def isAsciiHexChar (c : Char) : Bool :=
+  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
+
+@[expose] def isValidHeadOid (s : String) : Bool :=
+  let cs := s.toList
+  (cs.length == 40 || cs.length == 64) && cs.all isAsciiHexChar
+
+@[expose] def validateHeadContent (gitDir : String) (raw : String) : Except GitError Unit :=
+  if hasNulChar raw then
+    .error (.invalidGitDir gitDir "NUL byte in HEAD")
+  else
+    let line := stripSingleTrailingNewline raw
+    if line.toList.contains '\n' || line.toList.contains '\r' then
+      .error (.invalidGitDir gitDir "unexpected newline in HEAD")
+    else if line.startsWith "ref:" then
+      let afterPrefix := (line.dropPrefix "ref:").toString
+      let refTarget := String.ofList (afterPrefix.toList.dropWhile isHorizSpace)
+      if refTarget.isEmpty ||
+         !refTarget.startsWith "refs/" ||
+         hasNulChar refTarget ||
+         VandVCore.hasForbiddenControl refTarget false ||
+         hasTrailingHorizSpace refTarget ||
+         !isValidRefName refTarget then
+        .error (.invalidGitDir gitDir "invalid symref target in HEAD")
+      else
+        .ok ()
+    else if isValidHeadOid line then
+      .ok ()
+    else
+      .error (.invalidGitDir gitDir "invalid HEAD content")
+
+def verifyRegularHead (gitDir : String) (maxBytes : UInt64) : IO (Except GitError Unit) := do
   let headPath := joinPath gitDir "HEAD"
   match ← Posix.lstatPath headPath with
   | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused headPath "symlinked HEAD refused")
@@ -696,7 +746,26 @@ def verifyRegularHead (gitDir : String) : IO (Except GitError Unit) := do
       return .error (.symlinkOrTraversalRefused headPath "symlinked HEAD refused")
     if st.kind != .file then
       return .error (.invalidGitDir gitDir "HEAD is not a regular file")
-    return .ok ()
+    match ← readUtf8FileNoFollowBounded headPath (min maxBytes 8192) with
+    | .error e => return .error e
+    | .ok raw => return validateHeadContent gitDir raw
+
+def verifyReadableNonSymlinkDir (dirPath : String) (label : String) : IO (Except GitError Unit) := do
+  match ← Posix.lstatPath dirPath with
+  | .error .symlinkRefused =>
+    return .error (.symlinkOrTraversalRefused dirPath s!"symlinked {label} dir refused")
+  | .error e =>
+    return .error (.invalidGitDir dirPath s!"{label} dir check failed: {reprStr e}")
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.symlinkOrTraversalRefused dirPath s!"symlinked {label} dir refused")
+    if st.kind != .dir then
+      return .error (.invalidGitDir dirPath s!"{label} entry is not a directory")
+    try
+      let _ ← (System.FilePath.mk dirPath).readDir
+      return .ok ()
+    catch e =>
+      return .error (.invalidGitDir dirPath s!"unreadable {label} dir: {e}")
 
 @[expose] def parseCommonDirContent (gitDir : String) (raw : String) : Except GitError String :=
   if hasNulChar raw then
@@ -777,6 +846,26 @@ def scanGitLayoutConfigAndLegacyRemotes (cfg : GitExecConfig) (layout : GitLayou
     | .ok () => pure ()
   return .ok layout
 
+def verifyAndScanGitDir
+    (cfg : GitExecConfig)
+    (repoDir : String)
+    (gitDir : String)
+    (isBare : Bool) : IO (Except GitError GitLayout) := do
+  match ← verifyRegularHead gitDir cfg.maxConfigBytes with
+  | .error e => return .error e
+  | .ok () =>
+    match ← resolveCommonDir gitDir cfg.maxConfigBytes with
+    | .error e => return .error e
+    | .ok commonDir =>
+      match ← verifyReadableNonSymlinkDir (joinPath commonDir "objects") "objects" with
+      | .error e => return .error e
+      | .ok () =>
+        match ← verifyReadableNonSymlinkDir (joinPath commonDir "refs") "refs" with
+        | .error e => return .error e
+        | .ok () =>
+          scanGitLayoutConfigAndLegacyRemotes cfg
+            { repoDir := repoDir, gitDir := gitDir, commonDir := commonDir, isBare := isBare }
+
 def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except GitError GitLayout) := do
   let cleanRepo ← match ← resolveKernelDirPath none repoDir "repoDir" with
     | .ok p => pure p
@@ -784,20 +873,7 @@ def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except Git
   let dotGit := joinPath cleanRepo ".git"
   match ← Posix.lstatPath dotGit with
   | .error .notFound =>
-    match ← verifyRegularHead cleanRepo with
-    | .error e => return .error e
-    | .ok () =>
-      let objPath := joinPath cleanRepo "objects"
-      match ← Posix.lstatPath objPath with
-      | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused objPath "symlinked objects dir refused")
-      | .error e => return .error (.invalidGitDir cleanRepo s!"bare objects check failed: {reprStr e}")
-      | .ok ost =>
-        if ost.kind == .symlink then
-          return .error (.symlinkOrTraversalRefused objPath "symlinked objects dir refused")
-        if ost.kind != .dir then
-          return .error (.invalidGitDir cleanRepo "bare objects entry is not a directory")
-        scanGitLayoutConfigAndLegacyRemotes cfg
-          { repoDir := cleanRepo, gitDir := cleanRepo, commonDir := cleanRepo, isBare := true }
+    verifyAndScanGitDir cfg cleanRepo cleanRepo true
   | .error .symlinkRefused =>
     return .error (.symlinkOrTraversalRefused dotGit "symlinked .git refused")
   | .error e =>
@@ -806,14 +882,7 @@ def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except Git
     if dst.kind == .symlink then
       return .error (.symlinkOrTraversalRefused dotGit "symlinked .git refused")
     else if dst.kind == .dir then
-      match ← verifyRegularHead dotGit with
-      | .error e => return .error e
-      | .ok () =>
-        match ← resolveCommonDir dotGit cfg.maxConfigBytes with
-        | .error e => return .error e
-        | .ok commonDir =>
-          scanGitLayoutConfigAndLegacyRemotes cfg
-            { repoDir := cleanRepo, gitDir := dotGit, commonDir := commonDir, isBare := false }
+      verifyAndScanGitDir cfg cleanRepo dotGit false
     else if dst.kind == .file then
       match ← readUtf8FileNoFollowBounded dotGit (min cfg.maxConfigBytes 8192) with
       | .error e => return .error e
@@ -824,14 +893,7 @@ def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except Git
           match ← resolveKernelDirPath (some cleanRepo) target "linked gitdir" with
           | .error e => return .error e
           | .ok gitDir =>
-            match ← verifyRegularHead gitDir with
-            | .error e => return .error e
-            | .ok () =>
-              match ← resolveCommonDir gitDir cfg.maxConfigBytes with
-              | .error e => return .error e
-              | .ok commonDir =>
-                scanGitLayoutConfigAndLegacyRemotes cfg
-                  { repoDir := cleanRepo, gitDir := gitDir, commonDir := commonDir, isBare := false }
+            verifyAndScanGitDir cfg cleanRepo gitDir false
     else
       return .error (.invalidGitDir dotGit "unexpected .git file kind")
 
@@ -1205,25 +1267,6 @@ def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : S
     !hasNulChar remote &&
     !VandVCore.hasForbiddenControl remote false &&
     !hasLeadingOrTrailingHorizSpace remote
-
-@[expose] def isValidRefName (ref : String) : Bool :=
-  VandVCore.isStrictToken ref VandVCore.maxTrackingRefBytes &&
-    !ref.startsWith "-" &&
-    !ref.startsWith "/" &&
-    !ref.endsWith "/" &&
-    !ref.endsWith "." &&
-    !ref.endsWith ".lock" &&
-    (ref.splitOn "..").length == 1 &&
-    (ref.splitOn "@{").length == 1 &&
-    !ref.toList.contains '\\' &&
-    !ref.toList.contains '~' &&
-    !ref.toList.contains '^' &&
-    !ref.toList.contains ':' &&
-    !ref.toList.contains '?' &&
-    !ref.toList.contains '*' &&
-    !ref.toList.contains '[' &&
-    let segs := ref.splitOn "/"
-    !segs.isEmpty && segs.all (fun s => !s.isEmpty && !s.startsWith "." && !s.endsWith ".lock")
 
 @[expose] def parseLsRemoteExactOutput (raw : String) (fullRef : String) :
     Except GitError (Option VandVCore.CommitSha) := do
