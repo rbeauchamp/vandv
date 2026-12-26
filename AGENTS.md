@@ -7,7 +7,7 @@
 - **Pinned toolchain:** `leanprover/lean4:v4.37.1` (`lean-toolchain`), compiled with `autoImplicit = false`, `relaxedAutoImplicit = false`, and `warningAsError = true`.
 - **Production `Init`/`Std`-only boundary:** `VandVCore`, `VandVShell`, `VandVCLI`, and the shipped `vandv` executable depend strictly on `Init` and `Std` and must **never** import `Lean` or `Lake` (`<= 10 MiB` binary footprint, `< 20 ms` warm start, `< 50 ms` read-only `status --json`).
 - **Proved pure core (`VandVCore/`):** All gate decisions, state machines, custody rules, decoders, and authority boundaries live here as pure, total, immutable functions proved by Lean 4 theorems. **Zero unit, scenario, or property tests may be substituted inside `VandVCore/`.**
-- **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, `csrc/`):** Performs fail-closed decoding, POSIX/SQLite WAL I/O, Git/forge/harness adapters, and process-group execution with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, Git, and end-to-end integration tests outside `VandVCore/`.
+- **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, `csrc/`):** Performs fail-closed decoding, POSIX/SQLite WAL I/O, process-group execution, flock admission, Fork 4 auth, agent harness, hostile-repo Git/custody (`VandVShell/{Git,Custody}.lean`), and forge-neutral Host/GitHub (`VandVShell/{Host,GitHub}.lean`) adapters with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, Git, forge, and end-to-end integration tests outside `VandVCore/`.
 - **Dev-only audit & specifications:** `VandVAudit` (`vandv-audit`) is the sole target permitted to `import Lean`; it verifies `VandVCore` root imports strictly within `{VandVCore, Init, Std}`, `VandVShell`/`VandVCLI` root imports strictly within `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}`, and rejects custom axioms, `sorryAx`, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`/`BaseIO`/`EIO`/`EST`, `panic`/`*!`, and `dbgTrace`. `spec/` (TLA+/TLC `bash spec/check.sh`) and planned isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, M2) must add zero dependency weight to shipped `vandv`.
 
 ## Mandatory Static Hygiene & Verification Tools
@@ -30,6 +30,8 @@ make test-ffi        # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integ
 make test-core-smoke # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
 make test-admit      # multi-process OS flock resource admission integration tests
 make test-agent      # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
+make test-git        # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
+make test-forge      # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
 make check-comments  # SHA-256-verified no-comments check + 0-comment inventory
 make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
 make check           # runs all checks above plus conditional check-spec
