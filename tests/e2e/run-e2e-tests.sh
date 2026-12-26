@@ -12,17 +12,29 @@ clean_dir="$(cd "$clean_dir" && pwd -P)"
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
 work_dir="$(mktemp -d "${tmp_base}/vandv-e2e-work-XXXXXX")"
+work_dir_phys="$(cd "$work_dir" && pwd -P)"
 hostile_fallback=""
+hostile_fallback_phys=""
 agents_poison_root="$(mktemp -d /tmp/vandv-e2e-poison-XXXXXX)"
+agents_poison_root="$(cd "$agents_poison_root" && pwd -P)"
 
 find_stray_procs() {
   if ! command -v ps >/dev/null 2>&1; then
     return 0
   fi
-  ps -ww -eo pid=,command= 2>/dev/null | E2E_W="$work_dir" E2E_C="$clean_dir" E2E_H="$hostile_fallback" E2E_SELF="$$" awk '
-    BEGIN { w = ENVIRON["E2E_W"]; c = ENVIRON["E2E_C"]; h = ENVIRON["E2E_H"]; self = ENVIRON["E2E_SELF"] }
-    $1 != self && (index($0, w) > 0 || index($0, c) > 0 || (h != "" && index($0, h) > 0)) { print }
-  ' || true
+  ps_out="$(ps -ww -eo pid=,command= 2>/dev/null || true)"
+  if [ -z "$ps_out" ]; then
+    return 0
+  fi
+  printf '%s\n' "$ps_out" | \
+    E2E_W="$work_dir" \
+    E2E_WP="$work_dir_phys" \
+    E2E_C="$clean_dir" \
+    E2E_H="$hostile_fallback" \
+    E2E_HP="$hostile_fallback_phys" \
+    E2E_P="$agents_poison_root" \
+    E2E_SELF="$$" \
+    awk 'BEGIN { w = ENVIRON["E2E_W"]; wp = ENVIRON["E2E_WP"]; c = ENVIRON["E2E_C"]; h = ENVIRON["E2E_H"]; hp = ENVIRON["E2E_HP"]; p = ENVIRON["E2E_P"]; self = ENVIRON["E2E_SELF"] } { if ($1 != self && (index($0, w) > 0 || index($0, wp) > 0 || index($0, c) > 0 || (h != "" && index($0, h) > 0) || (hp != "" && index($0, hp) > 0) || index($0, p) > 0)) print }'
 }
 
 reap_stray_procs() {
@@ -81,7 +93,7 @@ pty_runner="${helper_bin_dir}/pty_runner"
   -fstack-protector-strong \
   -fsanitize=address,undefined \
   -o "$pty_runner" \
-  "${repo_root}/tests/e2e/pty_runner.c"
+  "${repo_root}/tests/cli/pty_runner.c"
 chmod 0755 "$pty_runner"
 
 ancestry_agy="${helper_bin_dir}/agy"
@@ -114,6 +126,7 @@ if git -C "$tmp_base" rev-parse --is-inside-work-tree >/dev/null 2>&1 && [ "${#w
   mkdir -p "$hostile_tmp"
 else
   hostile_fallback="$(mktemp -d /tmp/vandv-e2e-hostile-XXXXXX)"
+  hostile_fallback_phys="$(cd "$hostile_fallback" && pwd -P)"
   git init -q "$hostile_fallback"
   hostile_tmp="${hostile_fallback}/inherited-tmpdir"
   while [ "${#hostile_tmp}" -lt 92 ]; do
@@ -170,7 +183,9 @@ env \
   GH_TOKEN="e2e-default-gh-token" \
   GH_REPO="example-org/example-repo" \
   VANDV_FAKE_AGY_MODEL="gemini-4-neon-xhigh" \
-  "$test_bin" \
+  "$pty_runner" \
+    --detach \
+    "$test_bin" \
     "$vandv_bin" \
     "$pty_runner" \
     "$ancestry_agy" \
@@ -191,7 +206,13 @@ if [ -n "$leftovers" ]; then
   exit 1
 fi
 
+settle_tries=0
 stray_procs="$(find_stray_procs)"
+while [ -n "$stray_procs" ] && [ "$settle_tries" -lt 10 ]; do
+  sleep 0.05 2>/dev/null || sleep 1
+  settle_tries=$((settle_tries + 1))
+  stray_procs="$(find_stray_procs)"
+done
 if [ -n "$stray_procs" ]; then
   echo "run-e2e-tests: stray child processes remained after E2E suite:" >&2
   printf '%s\n' "$stray_procs" >&2

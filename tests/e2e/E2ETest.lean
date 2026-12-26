@@ -620,7 +620,7 @@ def journey3OwnerTriggersAndFork5a (ee : E2EEnv) : IO Unit := do
   let unauthRefuse ← runVandvPty ee
     #["respond", "--repo", rh.srcDir, "--branch", "feat/j3-t1-scoped-exc",
       "--two-part-proposal", excProposal,
-      "--actor", "author-t1", "--principal", "coordinator",
+      "--actor", "author-t1", "--principal", "authorized-owner-coordinator",
       "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
     rh.vandvHome (some ee.cleanTmp) envRun
   requireTrue "J3-T1 unauthorized non-owner refused" (unauthRefuse.exitCode != 0)
@@ -819,7 +819,7 @@ def journey3OwnerTriggersAndFork5a (ee : E2EEnv) : IO Unit := do
   let t3ElimDone ← runVandvPty ee
     #["respond", "--repo", rh.srcDir, "--branch", "feat/j3-t3-expired",
       "--two-part-proposal", elimPropJson,
-      "--actor", "coord-bob", "--principal", "coordinator",
+      "--actor", "coord-bob", "--principal", "authorized-owner-coordinator",
       "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
     rh.vandvHome (some ee.cleanTmp) envRun
   requireTrue s!"J3-T3 independent coordinator certifies EliminatedUpstream exit 0 (got {t3ElimDone.exitCode}, stdout={t3ElimDone.stdout}, stderr={t3ElimDone.stderr})"
@@ -1020,7 +1020,7 @@ def journey4ExternalEjectionAndCase108 (ee : E2EEnv) : IO Unit := do
   let coordBatchRefuse ← runVandvPty ee
     #["respond", "--repo", rhB.srcDir, "--branch", "feat/j4b-case108-batch",
       "--two-part-proposal", keepBatchProp,
-      "--actor", "coord-bob", "--principal", "coordinator",
+      "--actor", "coord-bob", "--principal", "authorized-owner-coordinator",
       "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
     rhB.vandvHome (some ee.cleanTmp) envB
   requireTrue "J4B Case108 refuses co-author coord-bob on kept batch" (coordBatchRefuse.exitCode != 0)
@@ -1056,7 +1056,7 @@ def journey4ExternalEjectionAndCase108 (ee : E2EEnv) : IO Unit := do
   let coordSplitRefuse ← runVandvPty ee
     #["respond", "--repo", rhB.srcDir, "--branch", "feat/j4b-case108-solo-b",
       "--two-part-proposal", splitCloseProp,
-      "--actor", "coord-bob", "--principal", "coordinator",
+      "--actor", "coord-bob", "--principal", "authorized-owner-coordinator",
       "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
     rhB.vandvHome (some ee.cleanTmp) envB
   requireTrue "J4B Case108 refuses prior co-author coord-bob on split branch" (coordSplitRefuse.exitCode != 0)
@@ -1836,17 +1836,21 @@ def journey7LegacyRegressions (ee : E2EEnv) : IO Unit := do
   let hasRepoLock := locksEntries.toList.any fun e => e.fileName.startsWith "repo-"
   requireTrue "#403 branch-*.lock and repo-*.lock never unlinked" (hasBranchLock && hasRepoLock)
 
-  let bad407 : List (String × Array String) :=
-    [ ("run --wait", #["run", "--wait", "--intent", "valid intent"])
-    , ("respond --wait", #["respond", "--wait", "--action", "retry"])
-    , ("axi run", #["axi", "run", "--intent", "valid intent"])
-    , ("daemon", #["daemon", "start"])
-    , ("update", #["update"])
-    , ("tui", #["tui"])
-    , ("wizard", #["wizard"]) ]
-  for (lbl, args) in bad407 do
-    let o ← runVandv ee args (ee.workDir ++ "/j7-407-absent") (some ee.cleanTmp)
-    requireTrue s!"#407 {lbl} rejected with exit 2 (got {o.exitCode})" (o.exitCode == 2)
+  let bad407 : List (String × Array String × String) :=
+    [ ("run --wait", #["run", "--wait", "--intent", "valid intent"], "'--wait' polling flag does not exist in vandv")
+    , ("respond --wait", #["respond", "--wait", "--action", "retry"], "'--wait' polling flag does not exist in vandv")
+    , ("axi run", #["axi", "run", "--intent", "valid intent"], "subcommand 'axi' does not exist")
+    , ("daemon", #["daemon", "start"], "daemon/update/TUI/wizard commands are intentionally absent")
+    , ("update", #["update"], "daemon/update/TUI/wizard commands are intentionally absent")
+    , ("tui", #["tui"], "daemon/update/TUI/wizard commands are intentionally absent")
+    , ("wizard", #["wizard"], "daemon/update/TUI/wizard commands are intentionally absent") ]
+  let absent407 := ee.workDir ++ "/j7-407-absent"
+  for (lbl, args, expectedMsg) in bad407 do
+    let o ← runVandv ee args absent407 (some ee.cleanTmp)
+    let outText := o.stdout ++ o.stderr
+    requireTrue s!"#407 {lbl} rejected with exit 2 (got {o.exitCode}, out={outText})" (o.exitCode == 2)
+    requireTrue s!"#407 {lbl} rejection explains '{expectedMsg}' (got {outText})" (hasSubstr outText expectedMsg)
+  requireTrue "#407 rejected commands created 0 files in absent VANDV_HOME" (!(← pathExists absent407))
 
   let rh408 ← initRepoHarness ee ee.workDir "j7-reg-408" baseYaml "sibling-408"
   let env408 : Array (String × Option String) :=

@@ -53,5 +53,6 @@ needs = [
   "@vandv/vandv-forge-test",
   "@vandv/vandv-driver-test",
   "@vandv/vandv-cli-test",
+  "@vandv/vandv-e2e-test",
 ]
 supportInterpreter = true
