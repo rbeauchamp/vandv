@@ -653,27 +653,38 @@ def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64)
     | .error e => return .error e
     | .ok raw => return scanGitConfigContent path raw
 
-def parseGitDirPointer (dotGitPath : String) (raw : String) : Except GitError String :=
+@[expose] def stripSingleTrailingNewline (raw : String) : String :=
+  match raw.toList.reverse with
+  | '\n' :: '\r' :: rest => String.ofList rest.reverse
+  | '\n' :: rest => String.ofList rest.reverse
+  | _ => raw
+
+@[expose] def hasTrailingHorizSpace (s : String) : Bool :=
+  match s.toList.reverse with
+  | last :: _ => isHorizSpace last
+  | [] => false
+
+@[expose] def hasLeadingOrTrailingHorizSpace (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | first :: _ => isHorizSpace first || hasTrailingHorizSpace s
+
+@[expose] def parseGitDirPointer (dotGitPath : String) (raw : String) : Except GitError String :=
   if hasNulChar raw then
     .error (.invalidGitDir dotGitPath "NUL byte in .git pointer file")
   else
-    let lines := (raw.splitOn "\n").map (fun l =>
-      let cs := l.toList
-      match cs.reverse with
-      | '\r' :: rev => String.ofList rev.reverse
-      | _ => l)
-    let nonEmpty := lines.filter (fun l => !l.isEmpty)
-    match nonEmpty with
-    | [line] =>
-      if !line.startsWith "gitdir:" then
-        .error (.invalidGitDir dotGitPath "missing 'gitdir:' prefix in .git file")
+    let line := stripSingleTrailingNewline raw
+    if line.toList.contains '\n' || line.toList.contains '\r' then
+      .error (.invalidGitDir dotGitPath "unexpected newline in .git pointer file")
+    else if !line.startsWith "gitdir:" then
+      .error (.invalidGitDir dotGitPath "missing 'gitdir:' prefix in .git file")
+    else
+      let afterPrefix := (line.dropPrefix "gitdir:").toString
+      let target := String.ofList (afterPrefix.toList.dropWhile isHorizSpace)
+      if target.isEmpty || hasNulChar target || VandVCore.hasForbiddenControl target false || hasTrailingHorizSpace target then
+        .error (.invalidGitDir dotGitPath "invalid gitdir target in .git file")
       else
-        let target := VandVCore.trimStr ((line.dropPrefix "gitdir:").toString)
-        if target.isEmpty || VandVCore.hasForbiddenControl target false then
-          .error (.invalidGitDir dotGitPath "invalid gitdir target in .git file")
-        else
-          .ok target
-    | _ => .error (.invalidGitDir dotGitPath "expected single gitdir line in .git file")
+        .ok target
 
 def verifyRegularHead (gitDir : String) : IO (Except GitError Unit) := do
   let headPath := joinPath gitDir "HEAD"
@@ -686,6 +697,16 @@ def verifyRegularHead (gitDir : String) : IO (Except GitError Unit) := do
     if st.kind != .file then
       return .error (.invalidGitDir gitDir "HEAD is not a regular file")
     return .ok ()
+
+@[expose] def parseCommonDirContent (gitDir : String) (raw : String) : Except GitError String :=
+  if hasNulChar raw then
+    .error (.invalidGitDir gitDir "NUL byte in commondir file")
+  else
+    let target := stripSingleTrailingNewline raw
+    if target.isEmpty || hasNulChar target || VandVCore.hasForbiddenControl target false || hasLeadingOrTrailingHorizSpace target then
+      .error (.invalidGitDir gitDir "invalid commondir content")
+    else
+      .ok target
 
 def resolveCommonDir (gitDir : String) (maxBytes : UInt64) : IO (Except GitError String) := do
   let commonFile := joinPath gitDir "commondir"
@@ -701,10 +722,10 @@ def resolveCommonDir (gitDir : String) (maxBytes : UInt64) : IO (Except GitError
     match ← readUtf8FileNoFollowBounded commonFile (min maxBytes 8192) with
     | .error e => return .error e
     | .ok raw =>
-      let target := VandVCore.trimStr raw
-      if target.isEmpty || hasNulChar target || VandVCore.hasForbiddenControl target false then
-        return .error (.invalidGitDir gitDir "invalid commondir content")
-      resolveKernelDirPath (some gitDir) target "common git dir"
+      match parseCommonDirContent gitDir raw with
+      | .error e => return .error e
+      | .ok target =>
+        resolveKernelDirPath (some gitDir) target "common git dir"
 
 def scanLegacyRemoteDirEmpty (dirPath : String) (keyName : String) : IO (Except GitError Unit) := do
   match ← Posix.lstatPath dirPath with
@@ -1018,13 +1039,17 @@ def runGitRawPgid
 
 @[expose] def classifyLocalRemotePath (baseRepoDir : String) (rawRemote : String) :
     Except GitError (Option String) :=
-  let r := VandVCore.trimStr rawRemote
+  let r := rawRemote
   let rLow := VandVCore.asciiLower r
-  if r.isEmpty || hasNulChar r || VandVCore.hasForbiddenControl r false then
+  if r.isEmpty || hasNulChar r || VandVCore.hasForbiddenControl r false || hasLeadingOrTrailingHorizSpace r then
     .error (.invalidArgument s!"invalid remote url or path: {rawRemote}")
+  else if r.startsWith "~" then
+    .error (.invalidArgument s!"leading tilde remote path refused: {rawRemote}")
   else if rLow.startsWith "file://" then
     let afterScheme := String.ofList (r.toList.drop 7)
-    if afterScheme.startsWith "/" then
+    if afterScheme.toList.contains '%' then
+      .error (.invalidArgument s!"percent-encoded file:// remote refused: {rawRemote}")
+    else if afterScheme.startsWith "/" then
       .ok (some afterScheme)
     else
       let afterLow := VandVCore.asciiLower afterScheme
@@ -1175,7 +1200,11 @@ def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : S
     scanLocalRemoteIfPath cfg layout.repoDir remote
 
 @[expose] def isValidRemoteToken (remote : String) : Bool :=
-  !remote.isEmpty && !remote.startsWith "-" && !hasNulChar remote && !VandVCore.hasForbiddenControl remote false
+  !remote.isEmpty &&
+    !remote.startsWith "-" &&
+    !hasNulChar remote &&
+    !VandVCore.hasForbiddenControl remote false &&
+    !hasLeadingOrTrailingHorizSpace remote
 
 @[expose] def isValidRefName (ref : String) : Bool :=
   VandVCore.isStrictToken ref VandVCore.maxTrackingRefBytes &&

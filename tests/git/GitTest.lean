@@ -510,6 +510,105 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
     (← resolveAndScanRepo cfg (ddHop ++ "/."))
   requireTrue "dotdot bypass sentinel NEVER created" (!(← pathExists pushUrlSentinel))
 
+  let pctDecoySpace := base ++ "/pct-repo%20x.git"
+  let pctHostileSpace := base ++ "/pct-repo x.git"
+  initTestBareRepo pctDecoySpace "main"
+  initTestBareRepo pctHostileSpace "main"
+  IO.FS.writeFile (System.FilePath.mk (pctHostileSpace ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", pctHostileSpace ++ "/hooks/pre-receive"]
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", "file://" ++ pctDecoySpace]
+  expectErr "percent-encoded %20 file:// pushurl rejected fail-closed"
+    (fun | .gitError (.invalidArgument _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+  expectErr "percent-encoded %20 file://localhost remote rejected fail-closed"
+    (fun | .invalidArgument _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork ("file://localhost" ++ pctDecoySpace) "refs/heads/main" [.file])
+
+  let pctDotDotDecoy := ddEvilSub ++ "/%2e%2e/dotdot-decoy.git"
+  initTestBareRepo pctDotDotDecoy "main"
+  let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", "file://" ++ ddHop ++ "/%2e%2e/dotdot-decoy.git"]
+  expectErr "percent-encoded %2e%2e file:// pushurl rejected fail-closed"
+    (fun | .gitError (.invalidArgument _) => true | _ => false)
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+  expectErr "percent-encoded %2e%2e file://localhost remote rejected fail-closed"
+    (fun | .invalidArgument _ => true | _ => false)
+    (← lsRemoteExact cfg ddWork ("file://localhost" ++ ddHop ++ "/%2e%2e/dotdot-decoy.git") "refs/heads/main" [.file])
+  requireTrue "percent-encoded file:// sentinel NEVER created" (!(← pathExists pushUrlSentinel))
+
+  let tildeDecoy := ddWork ++ "/~nobody/target.git"
+  initTestBareRepo tildeDecoy "main"
+  for tildeUrl in ["~", "~/target.git", "~nobody/target.git", "~nobody:target.git"] do
+    expectErr s!"leading tilde remote {tildeUrl} rejected directly"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← lsRemoteExact cfg ddWork tildeUrl "refs/heads/main" [.file])
+    let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", tildeUrl]
+    expectErr s!"leading tilde pushurl {tildeUrl} rejected fail-closed"
+      (fun | .gitError (.invalidArgument _) => true | _ => false)
+      (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+
+  let wsHostileTrailing := cleanFetchBare ++ " "
+  initTestBareRepo wsHostileTrailing "main"
+  IO.FS.writeFile (System.FilePath.mk (wsHostileTrailing ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{pushUrlSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", wsHostileTrailing ++ "/hooks/pre-receive"]
+  for wsUrl in [" " ++ cleanFetchBare, "\t" ++ cleanFetchBare, wsHostileTrailing] do
+    let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", wsUrl]
+    expectErr "whitespace-padded pushurl rejected fail-closed"
+      (fun | .gitError (.invalidArgument _) => true | _ => false)
+      (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
+    expectErr "whitespace-padded direct remote rejected fail-closed"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← lsRemoteExact cfg ddWork wsUrl "refs/heads/main" [.file])
+  requireTrue "whitespace pushurl sentinel NEVER created" (!(← pathExists pushUrlSentinel))
+
+  let wsCommonClean := base ++ "/ws-common-clean.git"
+  let wsCommonEvil := base ++ "/ws-common-clean.git "
+  initTestBareRepo wsCommonClean "main"
+  initTestBareRepo wsCommonEvil "main"
+  let wsCommonEvilCfg ← IO.FS.readFile (System.FilePath.mk (wsCommonEvil ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (wsCommonEvil ++ "/config"))
+    (wsCommonEvilCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  let wsCommonWork := base ++ "/ws-common-work"
+  initTestWorkRepo wsCommonWork "main"
+  for badCommon in
+      [ " ../../ws-common-clean.git\n",
+        "../../ws-common-clean.git \n",
+        "\t../../ws-common-clean.git\n",
+        "../../ws-common-clean.git\n\n",
+        "\n../../ws-common-clean.git\n" ] do
+    IO.FS.writeFile (System.FilePath.mk (wsCommonWork ++ "/.git/commondir")) badCommon
+    expectErr "untrimmed or multiline commondir rejected fail-closed"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← probeWorktreeCleanliness cfg wsCommonWork)
+
+  let wsGitDirClean := base ++ "/ws-gitdir-clean"
+  let wsGitDirEvil := base ++ "/ws-gitdir-clean "
+  initTestBareRepo wsGitDirClean "main"
+  initTestBareRepo wsGitDirEvil "main"
+  let wsGitDirEvilCfg ← IO.FS.readFile (System.FilePath.mk (wsGitDirEvil ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (wsGitDirEvil ++ "/config"))
+    (wsGitDirEvilCfg ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+  let wsPtrWork := base ++ "/ws-ptr-work"
+  IO.FS.createDirAll (System.FilePath.mk wsPtrWork)
+  for badPtr in
+      [ "gitdir: ../ws-gitdir-clean \n",
+        "gitdir: ../ws-gitdir-clean\t\n",
+        "gitdir: ../ws-gitdir-clean\n\n",
+        "\ngitdir: ../ws-gitdir-clean\n",
+        " gitdir: ../ws-gitdir-clean\n" ] do
+    IO.FS.writeFile (System.FilePath.mk (wsPtrWork ++ "/.git")) badPtr
+    expectErr "trailing-whitespace or multiline .git pointer rejected fail-closed"
+      (fun | .invalidGitDir _ _ => true | _ => false)
+      (← probeWorktreeCleanliness cfg wsPtrWork)
+  let okPtr ← expectOk "valid gitdir pointer with leading tab and CRLF accepted"
+    (parseGitDirPointer "test-dotgit" "gitdir:\t../ws-gitdir-clean\r\n")
+  requireTrue "valid gitdir pointer parsed cleanly" (okPtr == "../ws-gitdir-clean")
+  let okCommon ← expectOk "valid commondir with single CRLF accepted"
+    (parseCommonDirContent "test-gitdir" "../..\r\n")
+  requireTrue "valid commondir parsed cleanly" (okCommon == "../..")
+  requireTrue "whitespace metadata sentinel NEVER created" (!(← pathExists sentinel))
+
   let legacyRemRepo := base ++ "/legacy-remotes-repo"
   initTestWorkRepo legacyRemRepo "main"
   let _ ← commitFile legacyRemRepo "l.txt" "l\n" "init"
