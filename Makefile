@@ -66,12 +66,12 @@ test-migrate:
 	./tests/migrate/run-migrate-tests.sh
 
 install:
-	@./scripts/install.sh preflight --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
+	@./scripts/install.sh preflight --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
 	lake build --wfail vandv
-	@./scripts/install.sh install --src ./.lake/build/bin/vandv --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
+	@./scripts/install.sh install --src ./.lake/build/bin/vandv --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
 
 uninstall:
-	@./scripts/install.sh uninstall --prefix "$(PREFIX)" --destdir "$(DESTDIR)"
+	@./scripts/install.sh uninstall --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
 
 test-install:
 	./scripts/test-install.sh

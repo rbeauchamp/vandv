@@ -76,14 +76,14 @@ check_retired_and_hygiene_tokens() {
     crt_failed=1
   fi
 
-  if grep -n -i -E '(^|[^[:alnum:]_-])vandv[[:space:]]+(daemon|update|tui|wizard|axi)([^[:alnum:]_-]|$)' "$crt_skill" >/dev/null 2>&1; then
+  if grep -n -i -E '(^|[^[:alnum:]_-])vandv[[:space:]]+(daemon|update|tui|wizard|axi|help)([^[:alnum:]_-]|$)' "$crt_skill" >/dev/null 2>&1; then
     echo "check-skill-drift: forbidden retired vandv command invocation found in ${crt_skill}:" >&2
-    grep -n -i -E '(^|[^[:alnum:]_-])vandv[[:space:]]+(daemon|update|tui|wizard|axi)([^[:alnum:]_-]|$)' "$crt_skill" >&2
+    grep -n -i -E '(^|[^[:alnum:]_-])vandv[[:space:]]+(daemon|update|tui|wizard|axi|help)([^[:alnum:]_-]|$)' "$crt_skill" >&2
     crt_failed=1
   fi
 
   bt="$(printf '\140')"
-  crt_bt_re="${bt}(--wait|daemon|axi|axi[[:space:]]+run|axi[[:space:]]+release|update|tui|wizard)${bt}"
+  crt_bt_re="${bt}(--wait|daemon|axi|axi[[:space:]]+run|axi[[:space:]]+release|update|tui|wizard|help)${bt}"
   if grep -n -i -E "$crt_bt_re" "$crt_skill" >/dev/null 2>&1; then
     echo "check-skill-drift: forbidden backticked retired command/flag token found in ${crt_skill}:" >&2
     grep -n -i -E "$crt_bt_re" "$crt_skill" >&2
@@ -163,22 +163,22 @@ extract_skill_invocations() {
       printf "CMD\t%d\t%s\t%s\n", line_no, subcmd, subsub
       for (j = start_i; j <= seg_len; j++) {
         t = seg_toks[j]
+        if (subcmd == "--version" || subcmd == "-V" || subcmd == "--help" || subcmd == "-h") {
+          printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, t
+          continue
+        }
         if (t == "--") {
           break
         }
         if (substr(t, 1, 2) == "--" && length(t) > 2) {
           eqpos = index(t, "=")
-          if (eqpos > 0) {
+          if (eqpos > 3) {
             fl = substr(t, 1, eqpos - 1)
           } else {
             fl = t
           }
-          if (fl ~ /^--[A-Za-z0-9][A-Za-z0-9-]*$/) {
-            printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, fl
-          }
-        } else if (t ~ /^-[A-Za-z0-9?][A-Za-z0-9-]*$/) {
-          printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, t
-        } else if (subcmd == "--version" || subcmd == "-V" || subcmd == "--help" || subcmd == "-h") {
+          printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, fl
+        } else if (substr(t, 1, 1) == "-" && length(t) > 1) {
           printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, t
         }
       }
@@ -381,30 +381,60 @@ extract_skill_invocations() {
         scan_shell_text(cur_txt, cur_ln)
       }
     }
-    function scan_inline_backticks(line, line_no,    rest, p1, p2, span, fl) {
+    function scan_inline_backticks(line, line_no,    rest, p1, bt_len, delim, srch, offset, p2, idx, run, before_ok, after_ok, span, n_st, st_toks, si, st, eqpos, fl) {
       rest = line
-      while (1) {
-        p1 = index(rest, "`")
-        if (p1 == 0) break
-        rest = substr(rest, p1 + 1)
-        p2 = index(rest, "`")
-        if (p2 == 0) break
+      while ((p1 = index(rest, "`")) > 0) {
+        bt_len = 0
+        while (substr(rest, p1 + bt_len, 1) == "`") {
+          bt_len++
+        }
+        delim = substr(rest, p1, bt_len)
+        rest = substr(rest, p1 + bt_len)
+        srch = rest
+        offset = 0
+        p2 = 0
+        while ((idx = index(srch, delim)) > 0) {
+          before_ok = (idx == 1 || substr(srch, idx - 1, 1) != "`")
+          after_ok = (substr(srch, idx + bt_len, 1) != "`")
+          if (before_ok && after_ok) {
+            p2 = offset + idx
+            break
+          }
+          run = bt_len
+          while (substr(srch, idx + run, 1) == "`") {
+            run++
+          }
+          offset += idx + run - 1
+          srch = substr(srch, idx + run)
+        }
+        if (p2 == 0) continue
         span = substr(rest, 1, p2 - 1)
-        rest = substr(rest, p2 + 1)
+        rest = substr(rest, p2 + bt_len)
         if (span ~ /(^|[[:space:];|&(\/])vandv[[:space:]]+/) {
           process_shell_line(span, line_no)
-        } else if (span ~ /^--[A-Za-z0-9][A-Za-z0-9-]*([[:space:]]|=|$)/) {
-          fl = span
-          sub(/[[:space:]].*$/, "", fl)
-          sub(/=.*$/, "", fl)
-          printf "STANDALONE_FLAG\t%d\t%s\n", line_no, fl
+        } else {
+          n_st = split(span, st_toks, /[[:space:]]+/)
+          for (si = 1; si <= n_st; si++) {
+            st = st_toks[si]
+            if (st == "--") break
+            if (substr(st, 1, 2) == "--" && length(st) > 2) {
+              eqpos = index(st, "=")
+              if (eqpos > 3) {
+                fl = substr(st, 1, eqpos - 1)
+              } else {
+                fl = st
+              }
+              printf "STANDALONE_FLAG\t%d\t%s\n", line_no, fl
+            }
+          }
         }
       }
     }
     BEGIN {
       in_fm = 0
-      fm_done = 0
       in_fence = 0
+      fence_char = ""
+      fence_len = 0
       fence_shell = 0
       cont_buf = ""
       cont_line = 0
@@ -417,51 +447,74 @@ extract_skill_invocations() {
       if (in_fm) {
         if ($0 ~ /^---[[:space:]]*$/) {
           in_fm = 0
-          fm_done = 1
         }
         next
       }
-      if ($0 ~ /^[[:space:]]{0,3}```/) {
-        if (in_fence) {
+      if (!in_fence) {
+        if ($0 ~ /^[[:space:]]?[[:space:]]?[[:space:]]?(```+|~~~+)/) {
+          f_line = $0
+          sub(/^[[:space:]]?[[:space:]]?[[:space:]]?/, "", f_line)
+          f_ch = substr(f_line, 1, 1)
+          f_len = 0
+          while (substr(f_line, f_len + 1, 1) == f_ch) {
+            f_len++
+          }
+          f_rest = substr(f_line, f_len + 1)
+          if (f_ch != "`" || index(f_rest, "`") == 0) {
+            in_fence = 1
+            fence_char = f_ch
+            fence_len = f_len
+            lang = f_rest
+            sub(/^[[:space:]]+/, "", lang)
+            sub(/[[:space:]].*$/, "", lang)
+            lang = tolower(lang)
+            if (lang == "" || lang == "sh" || lang == "bash" || lang == "shell" || lang == "zsh" || lang == "console") {
+              fence_shell = 1
+            } else {
+              fence_shell = 0
+            }
+            next
+          }
+        }
+        scan_inline_backticks($0, NR)
+        next
+      }
+      if ($0 ~ /^[[:space:]]?[[:space:]]?[[:space:]]?(```+|~~~+)[[:space:]]*$/) {
+        c_line = $0
+        sub(/^[[:space:]]?[[:space:]]?[[:space:]]?/, "", c_line)
+        c_ch = substr(c_line, 1, 1)
+        c_len = 0
+        while (substr(c_line, c_len + 1, 1) == c_ch) {
+          c_len++
+        }
+        c_rest = substr(c_line, c_len + 1)
+        if (c_ch == fence_char && c_len >= fence_len && c_rest ~ /^[[:space:]]*$/) {
           if (cont_buf != "") {
             process_shell_line(cont_buf, cont_line)
             cont_buf = ""
             cont_line = 0
           }
           in_fence = 0
+          fence_char = ""
+          fence_len = 0
           fence_shell = 0
-        } else {
-          in_fence = 1
-          lang = $0
-          sub(/^[[:space:]]*```[[:space:]]*/, "", lang)
-          sub(/[[:space:]].*$/, "", lang)
-          lang = tolower(lang)
-          if (lang == "" || lang == "sh" || lang == "bash" || lang == "shell" || lang == "zsh" || lang == "console") {
-            fence_shell = 1
-          } else {
-            fence_shell = 0
-          }
+          next
         }
-        next
       }
-      if (in_fence) {
-        if (fence_shell) {
-          raw = $0
-          if (cont_buf == "") {
-            cont_line = NR
-          }
-          if (raw ~ /\\[[:space:]]*$/) {
-            sub(/\\[[:space:]]*$/, " ", raw)
-            cont_buf = cont_buf raw
-          } else {
-            cont_buf = cont_buf raw
-            process_shell_line(cont_buf, cont_line)
-            cont_buf = ""
-            cont_line = 0
-          }
+      if (fence_shell) {
+        raw = $0
+        if (cont_buf == "") {
+          cont_line = NR
         }
-      } else {
-        scan_inline_backticks($0, NR)
+        if (raw ~ /\\[[:space:]]*$/) {
+          sub(/\\[[:space:]]*$/, " ", raw)
+          cont_buf = cont_buf raw
+        } else {
+          cont_buf = cont_buf raw
+          process_shell_line(cont_buf, cont_line)
+          cont_buf = ""
+          cont_line = 0
+        }
       }
     }
     END {
@@ -583,14 +636,16 @@ validate_example_config() {
     return 1
   fi
 
-  ruby -ryaml -e '
+  if ! ruby -ryaml -e '
     path = ARGV.fetch(0)
     expected = ARGV.fetch(1)
     data = YAML.safe_load(File.read(path, encoding: "UTF-8"))
     abort("check-skill-drift: example YAML must be a mapping: #{path}") unless data.is_a?(Hash)
     pol = data.dig("verify", "tests_as_evidence", "policy")
     abort("check-skill-drift: #{path} expected verify.tests_as_evidence.policy=#{expected}, got #{pol.inspect}") unless pol == expected
-  ' "$vec_file" "$vec_expected_policy"
+  ' "$vec_file" "$vec_expected_policy"; then
+    return 1
+  fi
 
   vec_json="${vec_tmp}/migrate_config.json"
   if ! VANDV_HOME="$vec_home" "$vec_bin" migrate config --from "$vec_file" --json >"$vec_json"; then
@@ -612,16 +667,19 @@ validate_example_config() {
   fi
 
   vec_canon="${vec_tmp}/canonical.yaml"
-  jq -j '.canonical_yaml' "$vec_json" >"$vec_canon"
+  if ! jq -j '.canonical_yaml' "$vec_json" >"$vec_canon"; then
+    echo "check-skill-drift: failed to extract canonical_yaml for ${vec_file}" >&2
+    return 1
+  fi
   if ! diff -u "$vec_file" "$vec_canon" >&2; then
     echo "check-skill-drift: example ${vec_file} differs from canonical VandVCore YAML output" >&2
     return 1
   fi
 
   vec_roundtrip_dir="${vec_tmp}/roundtrip-$(basename -- "$vec_file")"
-  rm -rf -- "$vec_roundtrip_dir"
-  mkdir -p "$vec_roundtrip_dir"
-  cp -- "$vec_file" "${vec_roundtrip_dir}/.vandv.yaml"
+  rm -rf -- "$vec_roundtrip_dir" || return 1
+  mkdir -p "$vec_roundtrip_dir" || return 1
+  cp -- "$vec_file" "${vec_roundtrip_dir}/.vandv.yaml" || return 1
   vec_rt_json="${vec_tmp}/roundtrip.json"
   if ! VANDV_HOME="$vec_home" "$vec_bin" migrate config --from "$vec_roundtrip_dir" --json >"$vec_rt_json"; then
     echo "check-skill-drift: round-trip .vandv.yaml validation failed for ${vec_file}" >&2
@@ -1120,11 +1178,173 @@ run_self_tests() {
   printf '\n%ssh\nvandv --help extra-positional\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
   expect_fail_case "top-level-extra-pos" "$st_case" "unexpected extra flag 'extra-positional' after top-level 'vandv --help'"
 
-  # Negative 23: rejected 'vandv help' subcommand (only --help / -h are valid)
   st_case="${st_root}/case-help-subcommand"
   make_fixture_dir "$st_case"
   printf '\n%ssh\nvandv help\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
-  expect_fail_case "help-subcommand" "$st_case" "unknown or retired subcommand 'vandv help'"
+  expect_fail_case "help-subcommand" "$st_case" "forbidden retired vandv command invocation"
+
+  st_case="${st_root}/case-prose-help"
+  make_fixture_dir "$st_case"
+  printf '\nRun vandv help for command details.\n' >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "prose-help" "$st_case" "forbidden retired vandv command invocation"
+
+  for ret_bt in daemon update tui wizard axi help; do
+    st_case="${st_root}/case-backtick-retired-${ret_bt}"
+    make_fixture_dir "$st_case"
+    printf '\nDo not invoke %s%s%s directly.\n' "$bt" "$ret_bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+    expect_fail_case "backtick-retired-${ret_bt}" "$st_case" "forbidden backticked retired command/flag token"
+  done
+
+  for bad_fl in --dry_run ---bad --foo.bar --=bad -_; do
+    st_case="${st_root}/case-bad-flag-${bad_fl}"
+    make_fixture_dir "$st_case"
+    printf '\n%ssh\nvandv run %s --intent "probe"\n%s\n' "$fence" "$bad_fl" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+    expect_fail_case "bad-flag-${bad_fl}" "$st_case" "unknown or retired flag '${bad_fl}' for 'vandv run'"
+  done
+
+  st_case="${st_root}/case-standalone-underscore"
+  make_fixture_dir "$st_case"
+  printf '\nAvoid %s--dry_run%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "standalone-underscore" "$st_case" "standalone flag '--dry_run'"
+
+  st_case="${st_root}/case-standalone-triple-dash"
+  make_fixture_dir "$st_case"
+  printf '\nAvoid %s---bad%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "standalone-triple-dash" "$st_case" "standalone flag '---bad'"
+
+  st_case="${st_root}/case-standalone-secondary-flag"
+  make_fixture_dir "$st_case"
+  printf '\nPass %s--intent <text> --bogus-second%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "standalone-secondary-flag" "$st_case" "standalone flag '--bogus-second'"
+
+  st_case="${st_root}/case-standalone-double-bt"
+  make_fixture_dir "$st_case"
+  printf '\nPass %s%s--bogus-double-bt%s%s.\n' "$bt" "$bt" "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "standalone-double-bt" "$st_case" "standalone flag '--bogus-double-bt'"
+
+  fence4="${fence}${bt}"
+  st_case="${st_root}/case-four-backtick-fence"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\n%s\nvandv run --bogus-four-bt --intent "probe"\n%s\n' "$fence4" "$fence" "$fence4" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "four-backtick-fence" "$st_case" "unknown or retired flag '--bogus-four-bt' for 'vandv run'"
+
+  st_case="${st_root}/case-backtick-fence-inner-tilde"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\n~~~\nvandv run --bogus-after-tilde --intent "probe"\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "backtick-fence-inner-tilde" "$st_case" "unknown or retired flag '--bogus-after-tilde' for 'vandv run'"
+
+  st_case="${st_root}/case-tilde-fence"
+  make_fixture_dir "$st_case"
+  printf '\n~~~sh\nvandv run --bogus-tilde --intent "probe"\n~~~\n' >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "tilde-fence" "$st_case" "unknown or retired flag '--bogus-tilde' for 'vandv run'"
+
+  st_case="${st_root}/case-indented-tilde-fence"
+  make_fixture_dir "$st_case"
+  printf '\n   ~~~sh\nvandv run --bogus-indented --intent "probe"\n   ~~~\n' >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "indented-tilde-fence" "$st_case" "unknown or retired flag '--bogus-indented' for 'vandv run'"
+
+  st_case="${st_root}/case-admit-bogus"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv admit bogus\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "admit-bogus" "$st_case" "unknown admit subcommand 'vandv admit bogus'"
+
+  st_case="${st_root}/case-migrate-bogus"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv migrate bogus\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "migrate-bogus" "$st_case" "unknown migrate subcommand 'vandv migrate bogus'"
+
+  st_case="${st_root}/case-missing-migrate-db"
+  make_fixture_dir "$st_case"
+  grep -v 'vandv migrate db' "${st_case}/skills/vandv/SKILL.md" > "${st_case}/skill.tmp"
+  mv "${st_case}/skill.tmp" "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "missing-migrate-db" "$st_case" "required live subcommand 'migrate	db' is not documented"
+
+  st_case="${st_root}/case-missing-migrate-config"
+  make_fixture_dir "$st_case"
+  grep -v 'vandv migrate config' "${st_case}/skills/vandv/SKILL.md" > "${st_case}/skill.tmp"
+  mv "${st_case}/skill.tmp" "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "missing-migrate-config" "$st_case" "required live subcommand 'migrate	config' is not documented"
+
+  st_case="${st_root}/case-missing-admit-status"
+  make_fixture_dir "$st_case"
+  sed 's/vandv admit status/vandv status/g' "${st_case}/skills/vandv/SKILL.md" > "${st_case}/skill.tmp"
+  mv "${st_case}/skill.tmp" "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "missing-admit-status" "$st_case" "required live subcommand 'admit	status' is not documented"
+
+  for req_ref in "examples/vandv-lean-proved.yaml" "examples/vandv-test-backed.yaml"; do
+    st_case="${st_root}/case-missing-ref-$(basename -- "$req_ref")"
+    make_fixture_dir "$st_case"
+    grep -Fv "$req_ref" "${st_case}/skills/vandv/SKILL.md" > "${st_case}/skill.tmp"
+    mv "${st_case}/skill.tmp" "${st_case}/skills/vandv/SKILL.md"
+    expect_fail_case "missing-ref-${req_ref}" "$st_case" "required onboarding example reference '${req_ref}' missing"
+  done
+
+  st_case="${st_root}/case-wrong-lean-policy"
+  make_fixture_dir "$st_case"
+  sed 's/^    policy: forbid$/    policy: allow/' "${st_case}/examples/vandv-lean-proved.yaml" > "${st_case}/ex.tmp"
+  mv "${st_case}/ex.tmp" "${st_case}/examples/vandv-lean-proved.yaml"
+  expect_fail_case "wrong-lean-policy" "$st_case" "expected verify.tests_as_evidence.policy=forbid"
+
+  st_case="${st_root}/case-wrong-test-policy"
+  make_fixture_dir "$st_case"
+  sed 's/^    policy: allow$/    policy: forbid/' "${st_case}/examples/vandv-test-backed.yaml" > "${st_case}/ex.tmp"
+  mv "${st_case}/ex.tmp" "${st_case}/examples/vandv-test-backed.yaml"
+  expect_fail_case "wrong-test-policy" "$st_case" "expected verify.tests_as_evidence.policy=allow"
+
+  st_case="${st_root}/case-reordered-example-yaml"
+  make_fixture_dir "$st_case"
+  awk '
+    /^chronic_churn_threshold:/ { tail = $0; next }
+    { lines[++n] = $0 }
+    END {
+      print lines[1]
+      print tail
+      for (i = 2; i <= n; i++) print lines[i]
+    }
+  ' "${st_case}/examples/vandv-lean-proved.yaml" > "${st_case}/ex.tmp"
+  mv "${st_case}/ex.tmp" "${st_case}/examples/vandv-lean-proved.yaml"
+  expect_fail_case "reordered-example-yaml" "$st_case" "differs from canonical VandVCore YAML output"
+
+  st_case="${st_root}/case-symlink-example"
+  make_fixture_dir "$st_case"
+  mv "${st_case}/examples/vandv-lean-proved.yaml" "${st_case}/real-lean.yaml"
+  ln -s "${st_case}/real-lean.yaml" "${st_case}/examples/vandv-lean-proved.yaml"
+  expect_fail_case "symlink-example" "$st_case" "refusing symlink in examples/"
+  if ! grep -Fq -- "refusing symlink example config" "${st_root}/probe.log"; then
+    echo "check-skill-drift --self-test FAILED (symlink-example): expected 'refusing symlink example config'" >&2
+    cat "${st_root}/probe.log" >&2
+    exit 1
+  fi
+
+  st_case="${st_root}/case-cold-ro-violation"
+  make_fixture_dir "$st_case"
+  dirty_ro_bin="${st_root}/dirty-ro-vandv"
+  cat <<EOF > "$dirty_ro_bin"
+#!/bin/sh
+set -eu
+mkdir -m 0700 -p "\${VANDV_HOME}"
+exec "${live_bin}" "\$@"
+EOF
+  chmod 0755 "$dirty_ro_bin"
+  st_ro_rc=0
+  VANDV_BIN="$dirty_ro_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >"${st_root}/probe.log" 2>&1 || st_ro_rc=$?
+  if [ "$st_ro_rc" -eq 0 ] || ! grep -Fq -- "cold-RO probe unexpectedly created VANDV_HOME" "${st_root}/probe.log"; then
+    echo "check-skill-drift --self-test FAILED (cold-ro-violation): expected cold-RO VANDV_HOME failure" >&2
+    cat "${st_root}/probe.log" >&2
+    exit 1
+  fi
+
+  st_case="${st_root}/case-ignore-ambient-skill-file"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv frobnicate\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  st_sf_rc=0
+  VANDV_SKILL_FILE="${repo_root}/skills/vandv/SKILL.md" VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" \
+    "$self_script" >"${st_root}/probe.log" 2>&1 || st_sf_rc=$?
+  if [ "$st_sf_rc" -eq 0 ] || ! grep -Fq -- "unknown or retired subcommand 'vandv frobnicate'" "${st_root}/probe.log"; then
+    echo "check-skill-drift --self-test FAILED (ignore-ambient-skill-file): ambient VANDV_SKILL_FILE hijacked drift_root" >&2
+    cat "${st_root}/probe.log" >&2
+    exit 1
+  fi
 
   echo "check-skill-drift --self-test: OK"
 }
@@ -1133,7 +1353,7 @@ case "$#" in
   0)
     drift_root="${VANDV_DRIFT_ROOT:-$(git rev-parse --show-toplevel)}"
     vandv_bin="${VANDV_BIN:-${drift_root}/.lake/build/bin/vandv}"
-    skill_file="${VANDV_SKILL_FILE:-${drift_root}/skills/vandv/SKILL.md}"
+    skill_file="${drift_root}/skills/vandv/SKILL.md"
     lean_example="${drift_root}/examples/vandv-lean-proved.yaml"
     test_example="${drift_root}/examples/vandv-test-backed.yaml"
     run_drift_check "$drift_root" "$vandv_bin" "$skill_file" "$lean_example" "$test_example"

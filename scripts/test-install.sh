@@ -201,6 +201,71 @@ if [ "$rb_inode_orig" != "$rb_inode_after_preswap" ]; then
 fi
 assert_no_temp_leftovers "${rb_prefix}/bin" "pre-swap-bad-version"
 
+make_fault_bin() {
+  mfb_path="$1"
+  mfb_mode="$2"
+  cat <<EOF > "$mfb_path"
+#!/bin/sh
+set -eu
+case "\${1:-}" in
+  --version)
+    if [ "${mfb_mode}" = "bad-version-out" ]; then
+      echo "other-tool 1.0"
+      exit 0
+    fi
+    ;;
+  --help)
+    if [ "${mfb_mode}" = "bad-help-rc" ]; then
+      exit 1
+    elif [ "${mfb_mode}" = "bad-help-out" ]; then
+      echo "no usage banner"
+      exit 0
+    fi
+    ;;
+  capabilities)
+    if [ "${mfb_mode}" = "bad-caps-rc" ]; then
+      exit 1
+    elif [ "${mfb_mode}" = "bad-caps-json" ]; then
+      echo '{"tool":"vandv","no_daemon":false,"commands":[]}'
+      exit 0
+    fi
+    ;;
+  doctor)
+    if [ "${mfb_mode}" = "bad-doctor-rc" ]; then
+      exit 1
+    elif [ "${mfb_mode}" = "bad-doctor-unhealthy" ]; then
+      echo '{"healthy":false}'
+      exit 0
+    fi
+    ;;
+esac
+exec "${real_bin}" "\$@"
+EOF
+  chmod 0755 "$mfb_path"
+}
+
+for fault_spec in \
+  "bad-version-out:pre-swap verification failed (unexpected --version output)" \
+  "bad-help-rc:pre-swap verification failed (--help)" \
+  "bad-help-out:pre-swap verification failed (unexpected --help output)" \
+  "bad-caps-rc:pre-swap verification failed (capabilities --json)" \
+  "bad-caps-json:pre-swap verification failed (invalid capabilities --json payload)" \
+  "bad-doctor-rc:pre-swap verification failed (doctor --json)" \
+  "bad-doctor-unhealthy:pre-swap verification failed (doctor --json reported unhealthy)"; do
+  fault_mode="${fault_spec%%:*}"
+  fault_expect="${fault_spec#*:}"
+  fault_bin="${tmp_root}/fault-${fault_mode}"
+  make_fault_bin "$fault_bin" "$fault_mode"
+  expect_fail "pre-swap-${fault_mode}" "$fault_expect" \
+    ./scripts/install.sh install --src "$fault_bin" --prefix "$rb_prefix" --destdir ""
+  rb_inode_now="$(ruby -e 'puts File.lstat(ARGV.fetch(0)).ino' "$rb_dst")"
+  if [ "$rb_inode_orig" != "$rb_inode_now" ]; then
+    echo "test-install: pre-swap ${fault_mode} mutated existing installed binary inode" >&2
+    exit 1
+  fi
+  assert_no_temp_leftovers "${rb_prefix}/bin" "pre-swap-${fault_mode}"
+done
+
 # 5b. Pre-swap cold-RO violation rejected before swap
 dirty_ro_bin="${tmp_root}/dirty-ro-bin"
 cat <<EOF > "$dirty_ro_bin"
@@ -360,10 +425,84 @@ expect_fail "install-prefix-root" "refusing PREFIX='/'" \
   make --no-print-directory install PREFIX="/"
 expect_fail "install-prefix-disallowed-char" "disallowed characters outside safe path allowlist" \
   make --no-print-directory install PREFIX="${tmp_root}/bad;inject"
+expect_fail "install-prefix-double-slash" "must not begin with '//'" \
+  make --no-print-directory install PREFIX="//network/share"
+expect_fail "install-destdir-double-slash" "must not begin with '//'" \
+  make --no-print-directory install DESTDIR="//network/share" PREFIX="/usr/local"
+
+inj_canary="${tmp_root}/inj-canary"
+bt="$(printf '\140')"
+dlr="$(printf '\044')"
+inj_quote="${tmp_root}/a\";touch ${inj_canary};\""
+inj_bt="${tmp_root}/${bt}touch ${inj_canary}${bt}"
+inj_subst="${tmp_root}/${dlr}(touch ${inj_canary})\";touch ${inj_canary};\""
+bs_oct="${tmp_root}/foo\\0141bar\\tbaz"
+
+expect_fail "make-install-prefix-quote-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install PREFIX="$inj_quote"
+expect_fail "make-uninstall-prefix-quote-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall PREFIX="$inj_quote"
+expect_fail "make-install-destdir-quote-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install DESTDIR="$inj_quote" PREFIX="/usr/local"
+expect_fail "make-uninstall-destdir-quote-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall DESTDIR="$inj_quote" PREFIX="/usr/local"
+
+expect_fail "make-install-prefix-backtick-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install PREFIX="$inj_bt"
+expect_fail "make-uninstall-prefix-backtick-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall PREFIX="$inj_bt"
+expect_fail "make-install-destdir-backtick-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install DESTDIR="$inj_bt" PREFIX="/usr/local"
+expect_fail "make-uninstall-destdir-backtick-inj" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall DESTDIR="$inj_bt" PREFIX="/usr/local"
+
+expect_fail "make-install-env-prefix-subst-inj" "disallowed characters outside safe path allowlist" \
+  env PREFIX="$inj_subst" make --no-print-directory install
+expect_fail "make-uninstall-env-prefix-subst-inj" "disallowed characters outside safe path allowlist" \
+  env PREFIX="$inj_subst" make --no-print-directory uninstall
+expect_fail "make-install-env-destdir-subst-inj" "disallowed characters outside safe path allowlist" \
+  env DESTDIR="$inj_subst" PREFIX="/usr/local" make --no-print-directory install
+expect_fail "make-uninstall-env-destdir-subst-inj" "disallowed characters outside safe path allowlist" \
+  env DESTDIR="$inj_subst" PREFIX="/usr/local" make --no-print-directory uninstall
+
+if [ -e "$inj_canary" ]; then
+  echo "test-install: Make recipe shell injection created canary file: ${inj_canary}" >&2
+  exit 1
+fi
+
+expect_fail "make-install-prefix-bs-octal" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install PREFIX="$bs_oct"
+if ! grep -Fq -- 'foo\0141bar\tbaz' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: make install did not preserve literal '\\0141'/'\\t' in stderr" >&2
+  cat "${tmp_root}/probe.log" >&2
+  exit 1
+fi
+expect_fail "make-uninstall-prefix-bs-octal" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall PREFIX="$bs_oct"
+if ! grep -Fq -- 'foo\0141bar\tbaz' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: make uninstall did not preserve literal '\\0141'/'\\t' in stderr" >&2
+  cat "${tmp_root}/probe.log" >&2
+  exit 1
+fi
+expect_fail "make-install-destdir-bs-octal" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory install DESTDIR="$bs_oct" PREFIX="/usr/local"
+if ! grep -Fq -- 'foo\0141bar\tbaz' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: make install DESTDIR did not preserve literal '\\0141'/'\\t' in stderr" >&2
+  cat "${tmp_root}/probe.log" >&2
+  exit 1
+fi
+expect_fail "make-uninstall-destdir-bs-octal" "disallowed characters outside safe path allowlist" \
+  make --no-print-directory uninstall DESTDIR="$bs_oct" PREFIX="/usr/local"
+if ! grep -Fq -- 'foo\0141bar\tbaz' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: make uninstall DESTDIR did not preserve literal '\\0141'/'\\t' in stderr" >&2
+  cat "${tmp_root}/probe.log" >&2
+  exit 1
+fi
+
 expect_fail "install-prefix-backslash-octal-a" "disallowed characters outside safe path allowlist" \
-  ./scripts/install.sh install --src "$real_bin" --prefix "${tmp_root}/foo\\141bar" --destdir ""
-if ! grep -Fq -- 'foo\141bar' "${tmp_root}/probe.log"; then
-  printf '%s\n' "test-install: backslash diagnostic did not preserve literal '\\141' in stderr" >&2
+  ./scripts/install.sh install --src "$real_bin" --prefix "$bs_oct" --destdir ""
+if ! grep -Fq -- 'foo\0141bar\tbaz' "${tmp_root}/probe.log"; then
+  printf '%s\n' "test-install: backslash diagnostic did not preserve literal '\\0141'/'\\t' in stderr" >&2
   cat "${tmp_root}/probe.log" >&2
   exit 1
 fi
@@ -376,7 +515,7 @@ expect_fail "install-prefix-backslash-octal-slash" "disallowed characters outsid
 expect_fail "install-prefix-literal-backslash" "disallowed characters outside safe path allowlist" \
   ./scripts/install.sh preflight --prefix "${tmp_root}/foo\\bar" --destdir ""
 expect_fail "install-destdir-backslash-octal" "disallowed characters outside safe path allowlist" \
-  ./scripts/install.sh preflight --prefix "/usr/local" --destdir "${tmp_root}/foo\\141bar"
+  ./scripts/install.sh preflight --prefix "/usr/local" --destdir "$bs_oct"
 tab_char="$(printf '\t')"
 expect_fail "install-prefix-tab-char" "disallowed characters outside safe path allowlist" \
   ./scripts/install.sh preflight --prefix "${tmp_root}/bad${tab_char}tab" --destdir ""
@@ -384,6 +523,11 @@ nl_char='
 '
 expect_fail "install-prefix-newline" "must not contain control line breaks" \
   ./scripts/install.sh preflight --prefix "${tmp_root}/bad${nl_char}line" --destdir ""
+cr_char="$(printf '\r')"
+expect_fail "install-prefix-cr" "must not contain control line breaks" \
+  ./scripts/install.sh preflight --prefix "${tmp_root}/bad${cr_char}cr" --destdir ""
+expect_fail "install-destdir-cr" "must not contain control line breaks" \
+  ./scripts/install.sh preflight --prefix "/usr/local" --destdir "${tmp_root}/bad${cr_char}cr"
 expect_fail "install-destdir-dotdot" "must not contain '.' or '..' traversal segments" \
   make --no-print-directory install DESTDIR="${tmp_root}/a/../escape" PREFIX="/usr/local"
 expect_fail "install-destdir-relative" "must be an absolute path" \
@@ -397,6 +541,23 @@ sym_src="${tmp_root}/sym-src-vandv"
 ln -s "$real_bin" "$sym_src"
 expect_fail "install-symlink-src" "refusing symlink source binary" \
   ./scripts/install.sh install --src "$sym_src" --prefix "${tmp_root}/sym-src-prefix" --destdir ""
+
+noexec_src="${tmp_root}/noexec-src-vandv"
+cp -- "$real_bin" "$noexec_src"
+chmod 0644 "$noexec_src"
+expect_fail "install-nonexec-src" "source binary missing, non-regular, or non-executable" \
+  ./scripts/install.sh install --src "$noexec_src" --prefix "${tmp_root}/noexec-src-prefix" --destdir ""
+
+oversize_src="${tmp_root}/oversize-src-vandv"
+ruby -e 'File.open(ARGV.fetch(0), "wb") { |f| f.truncate(10485761) }' "$oversize_src"
+chmod 0755 "$oversize_src"
+expect_fail "install-oversize-src" "exceeds 10 MiB limit: 10485761 > 10485760" \
+  ./scripts/install.sh install --src "$oversize_src" --prefix "${tmp_root}/oversize-prefix" --destdir ""
+rm -f -- "$oversize_src"
+if [ -e "${tmp_root}/oversize-prefix/bin/vandv" ]; then
+  echo "test-install: oversize binary was unexpectedly installed" >&2
+  exit 1
+fi
 
 bad_arg_rc=0
 ./scripts/install.sh --unknown-flag >"${tmp_root}/bad-arg.log" 2>&1 || bad_arg_rc=$?
