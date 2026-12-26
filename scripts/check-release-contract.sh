@@ -403,17 +403,17 @@ check_readme_badge_parity() {
   crbp_tag="$1"
   crbp_readme="$2"
   require_regular_file "README.md" "$crbp_readme"
-  crbp_matches="$(grep -E 'https://img\.shields\.io/badge/release-' "$crbp_readme" || true)"
-  if [ -z "$crbp_matches" ]; then
-    return 0
-  fi
-  crbp_expected="https://img.shields.io/badge/release-${crbp_tag}-"
-  crbp_bad="$(printf '%s\n' "$crbp_matches" | grep -Fv -- "$crbp_expected" || true)"
-  if [ -n "$crbp_bad" ]; then
-    echo "check-release-contract: README.md static release badge does not match ${crbp_tag}" >&2
-    return 1
-  fi
-  return 0
+  ruby -e '
+    tag = ARGV.fetch(0)
+    text = File.read(ARGV.fetch(1))
+    valid_re = /\A#{Regexp.escape(tag)}-[A-Za-z0-9_]+(?:\?[^\s)"'\''<>]*)?\z/
+    text.scan(%r{https://img\.shields\.io/badge/release-([^\s)"'\''<>]*)}) do |m|
+      token = m.fetch(0)
+      unless token.match?(valid_re)
+        abort("check-release-contract: README.md static release badge does not match #{tag}: release-#{token}")
+      end
+    end
+  ' "$crbp_tag" "$crbp_readme"
 }
 
 verify_binary_version_and_caps() {
@@ -653,11 +653,126 @@ verify_archive_contents() {
     return 1
   fi
 
-  vac_bin_size="$(tar -xOf "$vac_archive" vandv | wc -c | tr -d '[:space:]')"
-  if [ "$vac_bin_size" -le 0 ] || [ "$vac_bin_size" -gt "$MAX_BINARY_BYTES" ]; then
-    echo "check-release-contract: archived vandv binary size ${vac_bin_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
-    return 1
-  fi
+  ruby -rzlib -e '
+    archive = ARGV.fetch(0)
+    max_bin = Integer(ARGV.fetch(1))
+
+    raw_hdr = File.binread(archive, 10)
+    if raw_hdr.nil? || raw_hdr.bytesize < 10 || raw_hdr.getbyte(0) != 0x1f || raw_hdr.getbyte(1) != 0x8b
+      abort("check-release-contract: invalid gzip header in #{archive}")
+    end
+    gz_flags = raw_hdr.getbyte(3)
+    gz_mtime = raw_hdr.byteslice(4, 4).unpack1("V")
+    if (gz_flags & 0x08) != 0 || gz_mtime != 0
+      abort("check-release-contract: non-deterministic gzip header (flags=0x#{gz_flags.to_s(16)}, mtime=#{gz_mtime}) in #{archive}")
+    end
+
+    expected = [
+      { name: "LICENSE", mode: 0o644, min_size: 1, max_size: 1_048_576 },
+      { name: "README.md", mode: 0o644, min_size: 1, max_size: 1_048_576 },
+      { name: "vandv", mode: 0o755, min_size: 1, max_size: max_bin }
+    ]
+
+    entries = []
+    Zlib::GzipReader.open(archive) do |gz|
+      seen_eof = false
+      while (blk = gz.read(512))
+        if blk.bytesize != 512
+          abort("check-release-contract: truncated tar block (#{blk.bytesize} bytes) in #{archive}")
+        end
+        if blk.bytes.all?(&:zero?)
+          seen_eof = true
+          next
+        end
+        if seen_eof
+          abort("check-release-contract: unexpected non-zero tar block after EOF in #{archive}")
+        end
+
+        chk_str = blk.byteslice(148, 8).sub(/\0.*\z/m, "").strip
+        unless chk_str.match?(/\A[0-7]+\z/)
+          abort("check-release-contract: invalid tar header checksum field in #{archive}")
+        end
+        expected_chk = chk_str.to_i(8)
+        calc_chk = blk.bytes.each_with_index.sum { |b, idx| (idx >= 148 && idx < 156) ? 32 : b }
+        unless calc_chk == expected_chk
+          abort("check-release-contract: tar header checksum mismatch in #{archive}")
+        end
+
+        name = blk.byteslice(0, 100).sub(/\0.*\z/m, "")
+        mode_s = blk.byteslice(100, 8).sub(/\0.*\z/m, "").strip
+        uid_s = blk.byteslice(108, 8).sub(/\0.*\z/m, "").strip
+        gid_s = blk.byteslice(116, 8).sub(/\0.*\z/m, "").strip
+        size_s = blk.byteslice(124, 12).sub(/\0.*\z/m, "").strip
+        typeflag = blk.byteslice(156, 1)
+        linkname = blk.byteslice(157, 100).sub(/\0.*\z/m, "")
+        magic = blk.byteslice(257, 6)
+        uname = blk.byteslice(265, 32).sub(/\0.*\z/m, "")
+        gname = blk.byteslice(297, 32).sub(/\0.*\z/m, "")
+        prefix = blk.byteslice(345, 155).sub(/\0.*\z/m, "")
+
+        if typeflag == "x" || typeflag == "g" || typeflag == "L" || typeflag == "K"
+          abort("check-release-contract: forbidden PAX/GNU extended header (typeflag=#{typeflag.inspect}) in #{archive}")
+        end
+        unless typeflag == "0" || typeflag == "\0"
+          abort("check-release-contract: refusing non-regular tar entry #{name.inspect} (typeflag=#{typeflag.inspect}) in #{archive}")
+        end
+        unless linkname.empty?
+          abort("check-release-contract: refusing tar entry #{name.inspect} with linkname #{linkname.inspect} in #{archive}")
+        end
+        unless magic == "ustar\0"
+          abort("check-release-contract: expected POSIX ustar archive header, got magic=#{magic.inspect} in #{archive}")
+        end
+        unless prefix.empty?
+          abort("check-release-contract: unexpected ustar prefix #{prefix.inspect} for #{name.inspect} in #{archive}")
+        end
+        if name.match?(%r{(?:\A|/)\._})
+          abort("check-release-contract: forbidden AppleDouble metadata entry #{name.inspect} in #{archive}")
+        end
+        unless [mode_s, uid_s, gid_s, size_s].all? { |s| s.match?(/\A[0-7]+\z/) }
+          abort("check-release-contract: non-octal tar metadata for #{name.inspect} in #{archive}")
+        end
+
+        mode = mode_s.to_i(8) & 0o7777
+        uid = uid_s.to_i(8)
+        gid = gid_s.to_i(8)
+        size = size_s.to_i(8)
+
+        unless uid == 0 && gid == 0 && uname.empty? && gname.empty?
+          abort("check-release-contract: non-normalized tar owner for #{name.inspect} (uid=#{uid}, gid=#{gid}, uname=#{uname.inspect}, gname=#{gname.inspect}) in #{archive}")
+        end
+
+        entries << { name: name, mode: mode, size: size }
+
+        padded = ((size + 511) / 512) * 512
+        rem = padded
+        while rem > 0
+          chunk = gz.read(rem > 65536 ? 65536 : rem)
+          if chunk.nil? || chunk.empty?
+            abort("check-release-contract: truncated file payload for #{name.inspect} in #{archive}")
+          end
+          rem -= chunk.bytesize
+        end
+      end
+      abort("check-release-contract: missing tar EOF blocks in #{archive}") unless seen_eof
+    end
+
+    unless entries.length == expected.length
+      abort("check-release-contract: expected #{expected.length} regular tar entries in #{archive}, got #{entries.length}")
+    end
+
+    expected.each_with_index do |exp, idx|
+      got = entries.fetch(idx)
+      unless got[:name] == exp[:name]
+        abort("check-release-contract: tar entry #{idx} name #{got[:name].inspect} != #{exp[:name].inspect} in #{archive}")
+      end
+      unless got[:mode] == exp[:mode]
+        abort("check-release-contract: tar entry #{got[:name]} mode #{format("%04o", got[:mode])} != #{format("%04o", exp[:mode])} in #{archive}")
+      end
+      if got[:size] < exp[:min_size] || got[:size] > exp[:max_size]
+        abort("check-release-contract: tar entry #{got[:name]} size #{got[:size]} outside allowed range (#{exp[:min_size]}..#{exp[:max_size]}) in #{archive}")
+      end
+    end
+  ' "$vac_archive" "$MAX_BINARY_BYTES"
   return 0
 }
 
@@ -786,14 +901,24 @@ verify_release_checksums() {
 
   if [ "$vrc_write" -eq 1 ]; then
     for vrc_arch in "$vrc_darwin" "$vrc_linux"; do
-      if [ -e "${vrc_dist_dir}/${vrc_arch}.sha256" ] || [ -L "${vrc_dist_dir}/${vrc_arch}.sha256" ]; then
-        require_regular_file "per-target sha256" "${vrc_dist_dir}/${vrc_arch}.sha256"
-        (
-          cd "$vrc_dist_dir"
-          verify_sha256_manifest "${vrc_arch}.sha256" >/dev/null
-        )
-        rm -f -- "${vrc_dist_dir}/${vrc_arch}.sha256"
+      vrc_sidecar="${vrc_dist_dir}/${vrc_arch}.sha256"
+      require_regular_file "per-target sha256" "$vrc_sidecar"
+      vrc_sc_lines="$(wc -l < "$vrc_sidecar" | tr -d '[:space:]')"
+      if [ "$vrc_sc_lines" -ne 1 ]; then
+        echo "check-release-contract: expected exactly 1 line in ${vrc_arch}.sha256, got ${vrc_sc_lines}" >&2
+        return 1
       fi
+      vrc_sc_line="$(sed -n '1p' "$vrc_sidecar")"
+      vrc_arch_esc="$(printf '%s' "$vrc_arch" | sed 's/\./\\./g')"
+      if ! printf '%s\n' "$vrc_sc_line" | grep -Eq "^[0-9a-f]{64}  ${vrc_arch_esc}$"; then
+        echo "check-release-contract: per-target sidecar ${vrc_arch}.sha256 does not bind strictly to ${vrc_arch}: ${vrc_sc_line}" >&2
+        return 1
+      fi
+      (
+        cd "$vrc_dist_dir"
+        verify_sha256_manifest "${vrc_arch}.sha256" >/dev/null
+      )
+      rm -f -- "$vrc_sidecar"
     done
 
     if [ -L "${vrc_dist_dir}/SHA256SUMS.txt" ]; then
@@ -876,6 +1001,9 @@ check_release_workflow() {
 
     jobs = doc["jobs"]
     abort("check-release-contract: release.yml must define jobs") unless jobs.is_a?(Hash) && !jobs.empty?
+    unless jobs.size == 3
+      abort("check-release-contract: release.yml must define strictly 3 closed jobs (ci, build, publish), got #{jobs.size}: #{jobs.keys.join(", ")}")
+    end
 
     sha_pin_re = /\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?@[0-9a-f]{40}\z/
     local_use_re = /\A\.\/\.github\/(?:workflows|actions)\/[A-Za-z0-9_.-]+(?:\.yml)?\z/
@@ -884,6 +1012,7 @@ check_release_workflow() {
     build_job = nil
     publish_job = nil
     attest_seen = false
+    download_pattern_seen = false
     release_create_seen = false
     run_blocks = []
 
@@ -897,12 +1026,14 @@ check_release_workflow() {
         unless uses_val.is_a?(String) && (uses_val.match?(sha_pin_re) || uses_val.match?(local_use_re))
           abort("check-release-contract: job #{job_id} has unpinned uses: #{uses_val.inspect}")
         end
-        if uses_val == "./.github/workflows/ci.yml"
-          unless perms == { "contents" => "read" }
-            abort("check-release-contract: CI workflow_call job must have permissions: { contents: read }")
-          end
-          ci_job = job_id
+        unless uses_val == "./.github/workflows/ci.yml"
+          abort("check-release-contract: unexpected reusable workflow job #{job_id}: #{uses_val.inspect}")
         end
+        unless perms == { "contents" => "read" }
+          abort("check-release-contract: CI workflow_call job must have permissions: { contents: read }")
+        end
+        abort("check-release-contract: duplicate CI workflow_call job") if ci_job
+        ci_job = job_id
         next
       end
 
@@ -923,10 +1054,17 @@ check_release_workflow() {
               abort("check-release-contract: job #{job_id} step #{idx} actions/checkout must set persist-credentials: false")
             end
           end
+          if uses_val.start_with?("actions/download-artifact@")
+            with_cfg = step["with"]
+            if with_cfg.is_a?(Hash) && with_cfg["pattern"] == "dist-*" && with_cfg["merge-multiple"] == true
+              download_pattern_seen = true
+            else
+              abort("check-release-contract: actions/download-artifact must set pattern: dist-* and merge-multiple: true")
+            end
+          end
           if uses_val.start_with?("actions/attest-build-provenance@")
             attest_seen = true
-            unless perms == { "contents" => "write", "id-token" => "write", "attestations" => "write" } ||
-                   perms == { "contents" => "read", "id-token" => "write", "attestations" => "write" }
+            unless perms == { "contents" => "write", "id-token" => "write", "attestations" => "write" }
               abort("check-release-contract: attest-build-provenance job has unexpected permissions: #{perms.inspect}")
             end
           end
@@ -948,6 +1086,7 @@ check_release_workflow() {
       end
 
       strat = job["strategy"]
+      is_build = false
       if strat.is_a?(Hash) && strat["matrix"].is_a?(Hash) && strat["matrix"]["include"].is_a?(Array)
         inc = strat["matrix"]["include"]
         targets = inc.map { |entry| entry["target"] }.compact.sort
@@ -956,17 +1095,20 @@ check_release_workflow() {
           unless perms == { "contents" => "read" }
             abort("check-release-contract: build job must scope permissions to { contents: read }")
           end
+          abort("check-release-contract: duplicate build job") if build_job
           build_job = job_id
+          is_build = true
         end
       end
 
-      if perms.key?("attestations") || perms["contents"] == "write"
+      if !is_build
         unless perms == { "contents" => "write", "id-token" => "write", "attestations" => "write" }
-          abort("check-release-contract: publish job must scope permissions strictly to contents/id-token/attestations write")
+          abort("check-release-contract: unexpected job #{job_id} with permissions #{perms.inspect} (outside closed ci/build/publish allowlist)")
         end
         unless job["runs-on"] == "ubuntu-24.04"
           abort("check-release-contract: publish job must run on ubuntu-24.04")
         end
+        abort("check-release-contract: duplicate publish job") if publish_job
         publish_job = job_id
       end
     end
@@ -974,6 +1116,7 @@ check_release_workflow() {
     abort("check-release-contract: release.yml missing workflow_call job invoking ./.github/workflows/ci.yml") unless ci_job
     abort("check-release-contract: release.yml missing darwin-arm64 + linux-x86_64 build job") unless build_job
     abort("check-release-contract: release.yml missing publish job") unless publish_job
+    abort("check-release-contract: release.yml missing actions/download-artifact pattern: dist-*") unless download_pattern_seen
     abort("check-release-contract: release.yml missing SHA-pinned actions/attest-build-provenance step") unless attest_seen
     abort("check-release-contract: release.yml missing gh release create --verify-tag step") unless release_create_seen
 
@@ -1303,7 +1446,22 @@ EOF
   sed 's/\.\/\.github\/workflows\/ci\.yml/\.\/\.github\/workflows\/other\.yml/' \
     "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
   mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-missing-ci-call" "$st_wf" "missing workflow_call job invoking ./.github/workflows/ci.yml" \
+  expect_fail_in_repo "wf-missing-ci-call" "$st_wf" "unexpected reusable workflow job" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-rogue-job"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  cat <<'EOF' >> "${st_wf}/.github/workflows/release.yml"
+
+  rogue-job:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - run: echo rogue
+EOF
+  expect_fail_in_repo "wf-rogue-extra-job" "$st_wf" "must define strictly 3 closed jobs" \
     "$self_script"
 
   st_wf="${st_root}/repo-wf-no-annotated-tag"
@@ -1385,7 +1543,7 @@ EOF
   ( cd "$st_fence_cl" && "$self_script" ) >/dev/null
   "$self_script" --verify-version v0.1.0 --repo-dir "$st_fence_cl"
 
-  # README static release badge parity (matching passes, stale fails).
+  # README static release badge parity (matching passes; stale, same-line mixed, and prerelease fail).
   st_badge="${st_root}/repo-badge"
   make_fixture_repo "$st_badge" "0.1.0"
   printf '[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/rbeauchamp/vandv/releases/latest)\n' \
@@ -1396,6 +1554,20 @@ EOF
   mv "${st_badge}/rm.tmp" "${st_badge}/README.md"
   expect_fail "stale-readme-badge" "README.md static release badge does not match v0.1.0" \
     "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge"
+
+  st_badge_same="${st_root}/repo-badge-sameline"
+  make_fixture_repo "$st_badge_same" "0.1.0"
+  printf '[![R1](https://img.shields.io/badge/release-v0.1.0-blue)](https://example.invalid) [![R2](https://img.shields.io/badge/release-v0.0.9-blue)](https://example.invalid)\n' \
+    >> "${st_badge_same}/README.md"
+  expect_fail "same-line-stale-badge" "README.md static release badge does not match v0.1.0" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge_same"
+
+  st_badge_pre="${st_root}/repo-badge-prerelease"
+  make_fixture_repo "$st_badge_pre" "0.1.0"
+  printf '[![Release](https://img.shields.io/badge/release-v0.1.0-rc.1-blue)](https://example.invalid)\n' \
+    >> "${st_badge_pre}/README.md"
+  expect_fail "prerelease-readme-badge" "README.md static release badge does not match v0.1.0" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge_pre"
 
   # 5. --extract-notes positive & negative probes.
   st_notes="${st_root}/extracted-notes.md"
@@ -1598,8 +1770,86 @@ EOF
 
   "$self_script" --package "$st_fake_vandv" linux-x86_64 v0.1.0 "$st_dist1" \
     --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+
+  # Swapped per-target .sha256 sidecar fails closed under --write.
+  st_swap="${st_root}/dist-swap-sidecar"
+  cp -R -- "$st_dist1" "$st_swap"
+  cp -- "${st_swap}/vandv-v0.1.0-linux-x86_64.tar.gz.sha256" "${st_swap}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "swapped-sidecar-target" "does not bind strictly to vandv-v0.1.0-darwin-arm64.tar.gz" \
+    "$self_script" --verify-checksums "$st_swap" v0.1.0 --write
+
+  # Missing per-target .sha256 sidecar fails closed under --write.
+  st_nosidecar="${st_root}/dist-missing-sidecar"
+  cp -R -- "$st_dist1" "$st_nosidecar"
+  rm -f -- "${st_nosidecar}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "missing-sidecar" "missing or non-regular per-target sha256" \
+    "$self_script" --verify-checksums "$st_nosidecar" v0.1.0 --write
+
   "$self_script" --verify-checksums "$st_dist1" v0.1.0 --write >/dev/null
   "$self_script" --verify-checksums "$st_dist1" v0.1.0 >/dev/null
+
+  # Archive with symlink entry (LICENSE -> /etc/hosts) fails closed.
+  st_sym_arch="${st_root}/dist-symlink-entry"
+  cp -R -- "$st_dist1" "$st_sym_arch"
+  st_sym_stage="${st_root}/sym-archive-stage"
+  mkdir -p "$st_sym_stage"
+  ln -s /etc/hosts "${st_sym_stage}/LICENSE"
+  printf '# vandv\n' > "${st_sym_stage}/README.md"
+  printf '#!/bin/sh\necho ok\n' > "${st_sym_stage}/vandv"
+  chmod 0644 "${st_sym_stage}/README.md"
+  chmod 0755 "${st_sym_stage}/vandv"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_sym_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_sym_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  fi
+  st_sym_sha="$(sha256_of_file "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_sym_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  st_lin_sha="$(sha256_of_file "${st_sym_arch}/vandv-v0.1.0-linux-x86_64.tar.gz")"
+  printf '%s  %s\n' "$st_lin_sha" "vandv-v0.1.0-linux-x86_64.tar.gz" > "${st_sym_arch}/vandv-v0.1.0-linux-x86_64.tar.gz.sha256"
+  expect_fail "archive-symlink-entry" "refusing non-regular tar entry" \
+    "$self_script" --verify-checksums "$st_sym_arch" v0.1.0 --write
+
+  # Archive with non-executable vandv (0644) fails closed.
+  st_mode_arch="${st_root}/dist-mode-entry"
+  cp -R -- "$st_dist1" "$st_mode_arch"
+  st_mode_stage="${st_root}/mode-archive-stage"
+  mkdir -p "$st_mode_stage"
+  printf 'MIT\n' > "${st_mode_stage}/LICENSE"
+  printf '# vandv\n' > "${st_mode_stage}/README.md"
+  printf '#!/bin/sh\necho ok\n' > "${st_mode_stage}/vandv"
+  chmod 0644 "${st_mode_stage}/LICENSE" "${st_mode_stage}/README.md" "${st_mode_stage}/vandv"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_mode_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_mode_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  fi
+  st_mode_sha="$(sha256_of_file "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_mode_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  printf '%s  %s\n' "$st_lin_sha" "vandv-v0.1.0-linux-x86_64.tar.gz" > "${st_mode_arch}/vandv-v0.1.0-linux-x86_64.tar.gz.sha256"
+  expect_fail "archive-nonexec-vandv" "tar entry vandv mode 0644 != 0755" \
+    "$self_script" --verify-checksums "$st_mode_arch" v0.1.0 --write
+
+  # Archive with non-normalized tar owner (uid != 0 or non-empty uname) fails closed.
+  st_own_arch="${st_root}/dist-owner-entry"
+  cp -R -- "$st_dist1" "$st_own_arch"
+  st_own_stage="${st_root}/own-archive-stage"
+  mkdir -p "$st_own_stage"
+  printf 'MIT\n' > "${st_own_stage}/LICENSE"
+  printf '# vandv\n' > "${st_own_stage}/README.md"
+  printf '#!/bin/sh\necho ok\n' > "${st_own_stage}/vandv"
+  chmod 0644 "${st_own_stage}/LICENSE" "${st_own_stage}/README.md"
+  chmod 0755 "${st_own_stage}/vandv"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C tar --format=ustar --owner=1000 --group=1000 -C "$st_own_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_own_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --uid 1000 --gid 1000 --uname "alice" --gname "staff" -C "$st_own_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_own_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  fi
+  st_own_sha="$(sha256_of_file "${st_own_arch}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_own_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_own_arch}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  printf '%s  %s\n' "$st_lin_sha" "vandv-v0.1.0-linux-x86_64.tar.gz" > "${st_own_arch}/vandv-v0.1.0-linux-x86_64.tar.gz.sha256"
+  expect_fail "archive-non-normalized-owner" "non-normalized tar owner" \
+    "$self_script" --verify-checksums "$st_own_arch" v0.1.0 --write
 
   # Tampered tarball fails checksum verification.
   st_tamper="${st_root}/dist-tamper"

@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, shell/CLI/E2E/migrate/supervisor/install tests, pin, boundary, and skill-drift checks
+      - name: Build, lint, audit, smoke-test, shell/CLI/E2E/migrate/supervisor/install tests, pin, boundary, skill-drift, and release-contract checks
         timeout-minutes: 25
         shell: bash
         env:
@@ -123,6 +123,7 @@ jobs:
           make check-sqlite-pin
           make check-shell-boundaries
           make check-skill-drift
+          make check-release-contract
 
       - name: Build and verify isolated specification sub-package
         timeout-minutes: 15
