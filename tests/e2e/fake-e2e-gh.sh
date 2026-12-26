@@ -94,11 +94,6 @@ cmd1="${1:-}"
 shift || true
 
 case "$cmd1" in
-  auth)
-    bump_counter "auth" >/dev/null
-    echo "Logged in to github.com as fake-e2e-user"
-    exit 0
-    ;;
   pr)
     cmd2="${1:-}"
     shift || true
@@ -196,15 +191,6 @@ case "$cmd1" in
           > "$tmp_list"
         mv -f "$tmp_list" "${state_dir}/pr_list.json"
         release_gh_lock
-        if [ -f "${state_dir}/pause_after_pr_create" ]; then
-          : > "${state_dir}/after_pr_create_reached"
-          wait_n=0
-          while [ -f "${state_dir}/pause_after_pr_create" ] && [ "$wait_n" -lt 400 ]; do
-            sleep 0.05 2>/dev/null || sleep 1
-            wait_n=$((wait_n + 1))
-          done
-          : > "${state_dir}/after_pr_create_gh_done"
-        fi
         printf '%s\n' "$pr_url"
         exit 0
         ;;
