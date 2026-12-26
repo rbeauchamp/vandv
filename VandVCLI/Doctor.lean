@@ -38,6 +38,14 @@ def findExistingAncestorAux (cur : String) : Nat → IO (Option String)
       else findExistingAncestorAux parent fuel
     | .error _ => return none
 
+def formatOctalMode (mode : UInt32) : String :=
+  let n := mode.toNat &&& 0o7777
+  let d0 := (n / 512) % 8
+  let d1 := (n / 64) % 8
+  let d2 := (n / 8) % 8
+  let d3 := n % 8
+  s!"{d0}{d1}{d2}{d3}"
+
 def checkNofile (nofileLimit? : Option UInt64) : DoctorCheck :=
   match nofileLimit? with
   | some lim =>
@@ -69,7 +77,7 @@ def checkVandvHomeReadOnly (vandvHome : String) : IO (List DoctorCheck) := do
       return [{ name := "vandv_home", status := "fail", detail := "VANDV_HOME is not a directory" }]
     let mut checks : List DoctorCheck := []
     if st.mode != 0o700 then
-      checks := checks ++ [{ name := "vandv_home_mode", status := "fail", detail := s!"expected mode 0700, got octal {st.mode}" }]
+      checks := checks ++ [{ name := "vandv_home_mode", status := "fail", detail := s!"expected mode 0700, got octal {formatOctalMode st.mode}" }]
     else
       checks := checks ++ [{ name := "vandv_home_mode", status := "ok", detail := "owner-only mode 0700 verified" }]
     match ← Posix.checkLocalFs vandvHome with
@@ -87,7 +95,7 @@ def checkVandvHomeReadOnly (vandvHome : String) : IO (List DoctorCheck) := do
       if dbSt.kind == .symlink || dbSt.kind != .file then
         checks := checks ++ [{ name := "sqlite_store", status := "fail", detail := "state.sqlite3 must be a regular non-symlink file" }]
       else if dbSt.mode != 0o600 then
-        checks := checks ++ [{ name := "sqlite_store", status := "fail", detail := s!"state.sqlite3 expected mode 0600, got {dbSt.mode}" }]
+        checks := checks ++ [{ name := "sqlite_store", status := "fail", detail := s!"state.sqlite3 expected mode 0600, got octal {formatOctalMode dbSt.mode}" }]
       else
         checks := checks ++ [{ name := "sqlite_store", status := "ok", detail := "state.sqlite3 regular file mode 0600 verified" }]
     let cfgPath := Context.joinCliPath vandvHome "config.yaml"

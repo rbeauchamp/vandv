@@ -417,6 +417,8 @@ def parseRespondArgsLoop : List String → RespondOptions → Except String Comm
     if opts.action.isNone && opts.twoPartProposals.isEmpty && opts.twoPartProposalsFile.isNone &&
        opts.ownerResolutions.isEmpty && opts.ownerResolutionsFile.isNone then
       .error "respond requires --action, --two-part-proposal(s), or --owner-resolution(s)"
+    else if opts.action.isSome && (!opts.ownerResolutions.isEmpty || opts.ownerResolutionsFile.isSome) then
+      .error "--action cannot be combined with --owner-resolution or --owner-resolutions-file"
     else
       .ok (.respond opts)
   | "--json" :: rest, opts => parseRespondArgsLoop rest { opts with json := true }
@@ -815,5 +817,8 @@ theorem parseArgs_wait_rejected : (parseArgs ["run", "--wait", "--intent", "fix"
 theorem parseArgs_axi_rejected : (parseArgs ["axi", "status"]).isOk = false := rfl
 
 theorem parseArgs_daemon_rejected : (parseArgs ["daemon", "start"]).isOk = false := rfl
+
+theorem parseArgs_respond_actionAndResolution_rejected :
+    (parseArgs ["respond", "--action", "fix", "--owner-resolution", "{\"kind\":\"retry-parked-step\"}"]).isOk = false := rfl
 
 end VandVCLI

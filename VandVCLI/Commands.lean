@@ -84,10 +84,7 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
     | none => return ← Format.emitError opts.json nofileLimit? exitUsage "detached HEAD; pass --branch <name>"
   let headSha ← match ← Git.revParseCommit {} ctx.layout.repoDir ("refs/heads/" ++ branchName) with
     | .ok s => pure s
-    | .error _ =>
-      match ← Git.revParseCommit {} ctx.layout.repoDir "HEAD" with
-      | .ok s => pure s
-      | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"cannot resolve branch commit: {reprStr e}"
+    | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"local branch ref 'refs/heads/{branchName}' does not exist: {reprStr e}"
   let fallbackIntent? ← match ← resolveIntentInput opts with
     | .ok v => pure v
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
@@ -318,22 +315,29 @@ def runSyncCmd (opts : SyncOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
       | .error e =>
         outRef.set (.error s!"cannot resolve local HEAD: {reprStr e}")
         return .ok ()
-    let custodyFromDb ←
-      match ← Store.withReadOnlyStore vandvHome Store.defaultDbFileName (fun ro => do
-        match ← Store.rehydrateRepoStateReadOnly ro ownership with
-        | .ok st => return .ok ((findBranchRunByBranch? st branchRef.branch).bind (·.custody))
-        | .error _ => return .ok none) with
-      | .ok c? => pure c?
-      | .error _ => pure none
-    let curCustody := custodyFromDb.getD (.userOwned localHead)
-    let gateDir? ←
-      match ← Posix.lstatPath paths.bareGateDir with
-      | .ok st => pure (if st.kind == .dir then some paths.bareGateDir else none)
-      | .error _ => pure none
-    match ← Custody.executeSyncRecovery {} ctx.layout.repoDir gateDir? ctx.remoteUrl branchRef curCustody opts.mode ctx.transports with
-    | .ok outcome => outRef.set (.ok outcome)
-    | .error e => outRef.set (.error s!"sync failed: {reprStr e}")
-    return .ok ()) with
+    let custodyRes ←
+      match ← Locks.inspectReadOnlyHome vandvHome with
+      | .error e => pure (Except.error s!"inspect VANDV_HOME failed: {reprStr e}")
+      | .ok none => pure (Except.ok none)
+      | .ok (some resolvedHome) =>
+        match ← Store.withReadOnlyStore resolvedHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro ownership) with
+        | .error .notFound => pure (Except.ok none)
+        | .error e => pure (Except.error s!"failed reading persisted custody state: {reprStr e}")
+        | .ok st => pure (Except.ok ((findBranchRunByBranch? st branchRef.branch).bind (·.custody)))
+    match custodyRes with
+    | .error msg =>
+      outRef.set (.error msg)
+      return .ok ()
+    | .ok custodyFromDb =>
+      let curCustody := custodyFromDb.getD (.userOwned localHead)
+      let gateDir? ←
+        match ← Posix.lstatPath paths.bareGateDir with
+        | .ok st => pure (if st.kind == .dir then some paths.bareGateDir else none)
+        | .error _ => pure none
+      match ← Custody.executeSyncRecovery {} ctx.layout.repoDir gateDir? ctx.remoteUrl branchRef curCustody opts.mode ctx.transports with
+      | .ok outcome => outRef.set (.ok outcome)
+      | .error e => outRef.set (.error s!"sync failed: {reprStr e}")
+      return .ok ()) with
   | .error (.contentionRejected _ b) =>
     return ← Format.emitError opts.json nofileLimit? exitContention s!"branch '{b}' is currently locked by an active gate run"
   | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"lock error: {reprStr e}"
@@ -350,6 +354,9 @@ def deriveEscapeScope
     (commitSha : CommitSha)
     (clsOpt? : Option String)
     (scopeOpt? : Option String) : IO (Except String DefectSource) := do
+  let treeIdx ← match ← Driver.loadRepoTreeIndex {} repoDir commitSha with
+    | .ok idx => pure idx
+    | .error e => return .error s!"failed loading repository tree index for {commitSha.value}: {e.describe}"
   let cls? ← match clsOpt? with
     | none => pure none
     | some raw =>
@@ -365,13 +372,14 @@ def deriveEscapeScope
           let files := (out.splitOn "\n").filter (fun s => !(trimStr s).isEmpty)
           match files.head? with
           | some f =>
-            match SpecificScope.parseRepoFile (trimStr f) true with
+            let tf := trimStr f
+            match SpecificScope.parseRepoFile tf (treeIdx.pathExists tf) with
             | .ok sc => pure (some sc)
             | .error _ => pure (some (.knownRule .hygieneBoundary))
           | none => pure (some (.knownRule .hygieneBoundary))
         | .error _ => pure (some (.knownRule .hygieneBoundary))
     | some raw =>
-      match Respond.parseScopeString raw (fun _ => true) with
+      match Respond.parseScopeString raw treeIdx.pathExists with
       | .ok sc => pure (some sc)
       | .error e => return .error e
   match DefectSource.construct repoId cls? scope? with

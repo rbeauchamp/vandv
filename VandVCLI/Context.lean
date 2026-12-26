@@ -165,6 +165,15 @@ def readHeadBranchFast (layout : Git.GitLayout) : IO (Option String) := do
     else
       return none
 
+def stripOptionalConfigQuotes (s : String) : String :=
+  let t := trimStr s
+  match t.toList with
+  | '"' :: rest =>
+    match rest.reverse with
+    | '"' :: midRev => String.ofList midRev.reverse
+    | _ => t
+  | _ => t
+
 def extractRemoteUrlFromConfigRaw (rawCfg : String) (remoteName : String) : Option String :=
   let targetHeader := s!"[remote \"{remoteName}\"]"
   let lines := rawCfg.splitOn "\n"
@@ -177,7 +186,7 @@ def extractRemoteUrlFromConfigRaw (rawCfg : String) (remoteName : String) : Opti
       else if inSection && (line.startsWith "url " || line.startsWith "url=" || line.startsWith "url\t") then
         match line.splitOn "=" with
         | _ :: firstVal :: more =>
-          let val := trimStr (String.intercalate "=" (firstVal :: more))
+          let val := stripOptionalConfigQuotes (String.intercalate "=" (firstVal :: more))
           if val.isEmpty then go inSection rest else some val
         | _ => go inSection rest
       else

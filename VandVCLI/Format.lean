@@ -198,7 +198,7 @@ def statusProbeToJson
         , ("status", .str obsName)
         , ("liveness", .str obsName)
         , ("parked", .bool v.parked)
-        , ("awaiting_agent", .bool v.awaitingAgent)
+        , ("awaiting_agent", .bool (probe.observed == .working && v.awaitingAgent))
         , ("has_gate", .bool v.hasGate)
         , ("active_steps", .arr activeSteps)
         , ("pending_recheck", .arr (v.pendingRecheck.map fun st => .str (checkStepWireName st)))

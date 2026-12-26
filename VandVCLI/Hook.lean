@@ -21,7 +21,9 @@ def renderPreReceiveHookScript
     (gatePushDir : String) : String :=
   "#!/bin/sh\n" ++
   "set -eu\n" ++
-  "VANDV_HOME=\"${VANDV_HOME:-" ++ shellSingleQuote vandvHome ++ "}\"\n" ++
+  "if [ -z \"${VANDV_HOME:-}\" ]; then\n" ++
+  "  VANDV_HOME=" ++ shellSingleQuote vandvHome ++ "\n" ++
+  "fi\n" ++
   "export VANDV_HOME\n" ++
   "exec " ++ shellSingleQuote vandvBin ++
     " admit-push --repo-id " ++ shellSingleQuote repoId.value ++
@@ -283,7 +285,8 @@ def runQuarantineGitCheck (gateDir : String) (args : Array String) : IO (Except 
   | some objDir =>
     let cleanObj := trimStr objDir
     if !cleanObj.isEmpty then
-      match ← Posix.resolveConfined gateDir cleanObj with
+      let resolvedCand := if cleanObj.startsWith "/" then cleanObj else Context.joinCliPath gateDir cleanObj
+      match ← Posix.resolveConfined gateDir resolvedCand with
       | .ok confinedObj => env := env.push ("GIT_OBJECT_DIRECTORY=" ++ confinedObj)
       | .error e => return .error s!"unconfined GIT_OBJECT_DIRECTORY refused: {reprStr e}"
   | none => pure ()
@@ -292,7 +295,9 @@ def runQuarantineGitCheck (gateDir : String) (args : Array String) : IO (Except 
     let parts := (altDirs.splitOn ":").filter (fun s => !(trimStr s).isEmpty)
     let mut confinedParts : List String := []
     for p in parts do
-      match ← Posix.resolveConfined gateDir (trimStr p) with
+      let tp := trimStr p
+      let resolvedCand := if tp.startsWith "/" then tp else Context.joinCliPath gateDir tp
+      match ← Posix.resolveConfined gateDir resolvedCand with
       | .ok cp => confinedParts := confinedParts ++ [cp]
       | .error e => return .error s!"unconfined GIT_ALTERNATE_OBJECT_DIRECTORIES refused: {reprStr e}"
     if !confinedParts.isEmpty then

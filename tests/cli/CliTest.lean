@@ -305,7 +305,8 @@ def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
     , ("tui-cmd", #["tui"])
     , ("wizard-cmd", #["wizard"])
     , ("abort-empty-reason", #["abort", "--reason", "   "])
-    , ("stats-missing-fv", #["stats"]) ]
+    , ("stats-missing-fv", #["stats"])
+    , ("respond-action-and-resolution", #["respond", "--action", "fix", "--owner-resolution", "{\"kind\":\"retry-parked-step\"}"]) ]
   for (label, args) in badInvocations do
     let out ← runVandv ce args coldHome (some ce.cleanDir)
     requireTrue s!"{label} exits 2 (got {out.exitCode})" (out.exitCode == 2)
@@ -453,7 +454,25 @@ def testSuite3InitAndStageAndPromptHook (ce : CliEnv) : IO Unit := do
   requireTrue "pre-receive rejects non-fast-forward ancestry push" (forcePush.exitCode != 0)
   requireTrue "non-fast-forward error mentions ancestry"
     (hasSubstring (forcePush.stderr ++ forcePush.stdout) "ancestry")
-  IO.println "CliTest Suite 3 (vandv init & stage-and-prompt pre-receive hook): OK"
+
+  let (_, injSrc, _) ← initTestRepoPair ce.workDir "suite3-inj-repo" defaultRepoYaml
+  let injHome := ce.workDir ++ "/suite3-home-$(touch pwned_in_gate)"
+  let injInit ← runVandv ce #["init", "--repo", injSrc, "--json"] injHome (some ce.cleanDir)
+  requireTrue s!"metachar VANDV_HOME init exit 0 (stdout={injInit.stdout}, stderr={injInit.stderr})"
+    (injInit.exitCode == 0)
+  let injInitEs ← expectObj "inj init" (← expectJson "inj init" injInit.stdout)
+  let injGateRepo ← expectStrField "inj init" injInitEs "gate_repo"
+  let injSha ← checkoutFeatureBranch injSrc "feat/inj" "src/app.txt" "inj=1\n" "feat: injection test"
+  let injPush ← runGitRaw injSrc #["push", "gate", "feat/inj"] #[("VANDV_HOME", none)]
+  requireTrue s!"unset-VANDV_HOME push with metachar home succeeds (stderr={injPush.stderr})" (injPush.exitCode == 0)
+  requireTrue "unset-VANDV_HOME push prints prompt"
+    (hasSubstring (injPush.stderr ++ injPush.stdout) "Run 'vandv run'")
+  let injStaged ← runGitChecked injGateRepo #["rev-parse", "refs/heads/feat/inj"]
+  requireTrue "inj staged ref matches" (injStaged == injSha)
+  requireTrue "no command injection file in gate repo" (!(← pathExists (injGateRepo ++ "/pwned_in_gate")))
+  requireTrue "no command injection file in src repo" (!(← pathExists (injSrc ++ "/pwned_in_gate")))
+  requireTrue "no command injection file in work dir" (!(← pathExists (ce.workDir ++ "/pwned_in_gate")))
+  IO.println "CliTest Suite 3 (vandv init & stage-and-prompt pre-receive hook + metachar safety): OK"
 
 def waitForFile (path : String) (maxAttempts : Nat) : IO Bool := do
   for _ in List.range maxAttempts do
@@ -472,6 +491,16 @@ def testSuite4RunStatusLogsStatsEscapeGc (ce : CliEnv) : IO Unit := do
   let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
   requireTrue s!"suite4 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
   let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "clean-pass"
+
+  let missingBranchRun ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/does-not-exist", "--intent", "Attempt run on missing branch", "--json"]
+    vandvHome (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+  requireTrue "vandv run refuses nonexistent --branch instead of falling back to HEAD" (missingBranchRun.exitCode != 0)
+  let missingBranchSt ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/does-not-exist", "--json"]
+    vandvHome (some ce.cleanDir)
+  let missingRunEs ← expectObj "missing branch status.run"
+    (← expectField "missing branch status" (← expectObj "missing branch status" (← expectJson "missing branch status" missingBranchSt.stdout)) "run")
+  requireTrue "nonexistent branch remains idle" ((← expectStrField "missing branch" missingRunEs "liveness") == "idle")
 
   let _ ← checkoutFeatureBranch srcDir "feat/hostile-tmp" "src/app.txt" "hostile=true\n" "feat: hostile tmpdir check"
   let hostileRun ← runVandv ce
@@ -572,6 +601,19 @@ def testSuite4RunStatusLogsStatsEscapeGc (ce : CliEnv) : IO Unit := do
   requireTrue "stats lifetime pass1_clean_changesets >= 1" ((← expectNatField "life" lifeEs "pass1_clean_changesets") >= 1)
   requireTrue "stats lifetime gate_escape_count == 0" ((← expectNatField "life" lifeEs "gate_escape_count") == 0)
 
+  let badEscOut ← runVandv ce
+    #["gate-escape", "--repo", srcDir, "--defect", "esc-bad-scope", "--commit", featSha,
+      "--scope", "file:does/not/exist.txt", "--reason", "Invalid nonexistent path scope", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "gate-escape refuses nonexistent file scope" (badEscOut.exitCode != 0)
+
+  let badSyncOut ← runVandv ce
+    #["sync", "--recover", "--repo", srcDir, "--branch", "feat/clean-flow",
+      "--owner", "wrong-owner-mismatch", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "sync fails closed on DB ownership/rehydration error instead of degrading to userOwned"
+    (badSyncOut.exitCode != 0)
+
   let escOut ← runVandv ce
     #["gate-escape", "--repo", srcDir, "--defect", "esc-cli-1", "--commit", featSha,
       "--reason", "Post-merge boundary condition escaped initial review", "--json"]
@@ -634,6 +676,9 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
 
   let blockedPush ← runGitRaw srcDir #["push", "gate", "feat/parked-flow"] #[("VANDV_HOME", some vandvHome)]
   requireTrue "admit-push blocks push to branch with parked run" (blockedPush.exitCode != 0)
+  let blockedPushUnset ← runGitRaw srcDir #["push", "gate", "feat/parked-flow"] #[("VANDV_HOME", none)]
+  requireTrue "admit-push with unset VANDV_HOME uses hook fallback and blocks parked branch"
+    (blockedPushUnset.exitCode != 0)
 
   let nonTtyResp ← runVandv ce
     #["respond", "--repo", srcDir, "--branch", "feat/parked-flow",
@@ -683,6 +728,18 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
     vandvHome (some ce.cleanDir) cleanEnv
   requireTrue s!"abort fixture parks with exit 10 (got {parkAbort.exitCode})" (parkAbort.exitCode == 10)
 
+  let badScopeResJson :=
+    "{\"kind\":\"owner-accepted-risk\",\"source\":{\"defect_class\":\"missing-check\"," ++
+    "\"scope\":{\"kind\":\"repo-file\",\"value\":\"does/not/exist.txt\"}}," ++
+    "\"rationale\":\"Attempted acceptance on nonexistent file path\"}"
+  let badScopeResp ← runVandvPty ce
+    #["respond", "--repo", srcDir, "--branch", "feat/abort-flow",
+      "--owner-resolution", badScopeResJson,
+      "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"owner-resolution refuses nonexistent file scope (got {badScopeResp.exitCode})"
+    (badScopeResp.exitCode == 2)
+
   let abortOut ← runVandvPty ce
     #["abort", "--repo", srcDir, "--branch", "feat/abort-flow",
       "--actor", "owner-alice", "--owner", "owner-alice",
@@ -692,6 +749,24 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
     (abortOut.exitCode == 0)
   let abortEs ← expectObj "abort" (← expectJson "abort" abortOut.stdout)
   requireTrue "abort ok=true" (← expectBoolField "abort" abortEs "ok")
+
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcDir "feat/abort-res-flow" "src/app.txt" "abort_res=1\n" "feat: abort via owner-resolution"
+  let parkAbortRes ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/abort-res-flow",
+      "--intent", "Experiment to be aborted via structured owner-resolution",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"abort-res fixture parks with exit 10 (got {parkAbortRes.exitCode})" (parkAbortRes.exitCode == 10)
+
+  let abortResJson := "{\"kind\":\"abort-run\",\"reason\":\"Owner canceling via structured owner-resolution\"}"
+  let abortResOut ← runVandvPty ce
+    #["respond", "--repo", srcDir, "--branch", "feat/abort-res-flow",
+      "--owner-resolution", abortResJson,
+      "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"PTY respond --owner-resolution abort-run exits 0 (got {abortResOut.exitCode}, stdout={abortResOut.stdout}, stderr={abortResOut.stderr})"
+    (abortResOut.exitCode == 0)
 
   try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
   let _ ← checkoutFeatureBranch srcDir "feat/eject-flow" "src/app.txt" "eject_case=1\n" "feat: eject flow"
@@ -752,6 +827,64 @@ def testSuite6SyncAndAdmit (ce : CliEnv) : IO Unit := do
   let _ ← expectObj "admit status" (← expectJson "admit status" admSt.stdout)
   IO.println "CliTest Suite 6 (sync recovery modes & standalone admit wrapper): OK"
 
+def testSuite7DeadRunLivenessAndCoordSeparation (ce : CliEnv) : IO Unit := do
+  let (remoteDir, srcDir, _) ← initTestRepoPair ce.workDir "suite7-dead-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite7-home"
+  let fakeAgyDir := ce.workDir ++ "/suite7-agy"
+  let ghStateDir := ce.workDir ++ "/suite7-gh"
+  let binDir := ce.workDir ++ "/suite7-bin"
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite7 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "clean-pass"
+  let _ ← checkoutFeatureBranch srcDir "feat/dead-run" "src/app.txt" "dead=1\n" "feat: dead run test"
+
+  let runBaseEnv : Array (String × Option String) :=
+    #[ ("VANDV_HOME", some vandvHome)
+     , ("TMPDIR", some ce.cleanDir)
+     , ("PATH", some pathWithGh) ]
+  writeText (fakeAgyDir ++ "/pause_on_review") "1"
+  let child ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcDir, "--branch", "feat/dead-run",
+                "--intent", "Run to be SIGKILLed mid-review for dead-liveness and coordinator-conflict checks",
+                "--author", "coord-bob", "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := runBaseEnv
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let entered ← waitForFile (fakeAgyDir ++ "/review_entered") 400
+  if !entered then
+    try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+    let _ ← child.kill
+    let _ ← child.wait
+    failTest "suite7 background run never reached review_entered"
+  child.kill
+  let _ ← child.wait
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+
+  let deadSt ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/dead-run", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"dead status exit 0 (stderr={deadSt.stderr})" (deadSt.exitCode == 0)
+  let deadRunEs ← expectObj "dead status.run"
+    (← expectField "dead status" (← expectObj "dead status" (← expectJson "dead status" deadSt.stdout)) "run")
+  assertWatchdogRunShape "dead-status" deadRunEs
+  requireTrue "dead status liveness=dead" ((← expectStrField "dead-status" deadRunEs "liveness") == "dead")
+  requireTrue "dead status status=dead" ((← expectStrField "dead-status" deadRunEs "status") == "dead")
+  requireTrue "dead status awaiting_agent=false" (!(← expectBoolField "dead-status" deadRunEs "awaiting_agent"))
+  requireTrue "dead status parked=false" (!(← expectBoolField "dead-status" deadRunEs "parked"))
+
+  let coordConflict ← runVandvPty ce
+    #["respond", "--repo", srcDir, "--branch", "feat/dead-run",
+      "--action", "retry", "--principal", "coordinator",
+      "--actor", "coord-bob", "--owner", "owner-alice", "--owner", "coord-bob", "--json"]
+    vandvHome (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+  requireTrue "dead-run retry refuses coordinator who authored the run" (coordConflict.exitCode != 0)
+  requireTrue "dead-run retry mentions authorFixerConflict"
+    (hasSubstring (coordConflict.stdout ++ coordConflict.stderr) "authorFixerConflict")
+  IO.println "CliTest Suite 7 (dead-run awaiting_agent=false & Fork 4 coordinator-author conflict): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -763,7 +896,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite4RunStatusLogsStatsEscapeGc ce
     testSuite5ParkedRespondAbortEject ce
     testSuite6SyncAndAdmit ce
-    IO.println "vandv-cli-test: all 6 black-box CLI suites passed"
+    testSuite7DeadRunLivenessAndCoordSeparation ce
+    IO.println "vandv-cli-test: all 7 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

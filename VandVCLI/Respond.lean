@@ -71,11 +71,16 @@ def parseDefectSourceJson
   match v with
   | .str s => parseDefectSourceString repo s pathExists
   | .obj es =>
-    match Store.Codec.decDefectSource v with
-    | .ok src =>
-      if src.repo == repo then .ok src
-      else .error s!"defect source repo '{src.repo.value}' != '{repo.value}'"
-    | .error _ =>
+    let repoOk : Except String Unit :=
+      match jsonFindEntry es "repo" with
+      | none | some .null => .ok ()
+      | some (.str r) =>
+        if r == repo.value then .ok ()
+        else .error s!"defect source repo '{r}' != '{repo.value}'"
+      | some _ => .error "defect source 'repo' must be a string"
+    match repoOk with
+    | .error e => .error e
+    | .ok () =>
       let clsRes : Except String (Option DefectClass) :=
         match jsonFindEntry es "defect_class" with
         | none | some .null => .ok none
@@ -407,15 +412,19 @@ def resolveRunAndBranchTarget
       | .ok p => pure p
       | .error e => return .error s!"failed probing run '{rid.value}': {reprStr e}"
     let bName ←
-      match branchOpt? with
-      | some b => pure b
-      | none =>
-        match probe.status.bind (·.branch) with
-        | some br => pure br.branch
-        | none =>
-          match ctx.currentBranch with
-          | some cb => pure cb
-          | none => return .error s!"could not determine branch for run '{rid.value}' (pass --branch <name>)"
+      match branchOpt?, probe.status.bind (·.branch) with
+      | some b, some br =>
+        let stripped := BranchRef.stripHeadsPrefix (trimStr b)
+        if stripped != br.branch then
+          return .error s!"run '{rid.value}' belongs to branch '{br.branch}', not '{stripped}'"
+        else
+          pure br.branch
+      | some b, none => pure b
+      | none, some br => pure br.branch
+      | none, none =>
+        match ctx.currentBranch with
+        | some cb => pure cb
+        | none => return .error s!"could not determine branch for run '{rid.value}' (pass --branch <name>)"
     let branchRef ← match BranchRef.parse bName defaultBranch with
       | .ok b => pure b
       | .error e => return .error s!"invalid branch '{bName}': {reprStr e}"
@@ -537,6 +546,9 @@ def submitOwnerProposalsAndDrive
         | none =>
           resRef.set (.error s!"run '{runId.value}' not found")
           return .ok ()
+      if br.branch.branch != branchRef.branch then
+        resRef.set (.error s!"run '{runId.value}' belongs to branch '{br.branch.branch}', not '{branchRef.branch}'")
+        return .ok ()
       let authors := allActiveAuthorsForRun state.ledger br
       let ownerProof ← match ← Auth.authenticateOwner cfg.authConfig ownership actor principal authors with
         | .ok p => pure p
@@ -577,6 +589,68 @@ def exitCodeForDriverResult (res : Driver.DriverResult) (expectAbort : Bool := f
   else
     exitFailed
 
+def loadRunAuthorsReadOnly
+    (vandvHome dbRelName : String)
+    (ownership : RepoOwnership)
+    (runId : RunId) : IO (Except String (List ActorId)) := do
+  match ← Store.withReadOnlyStore vandvHome dbRelName (fun ro => Store.rehydrateRepoStateReadOnly ro ownership) with
+  | .error e => return .error s!"failed rehydrating run state for owner authorization: {reprStr e}"
+  | .ok state =>
+    match findBranchRunByRunId? state runId with
+    | none => return .error s!"run '{runId.value}' not found in repository state"
+    | some br => return .ok (allActiveAuthorsForRun state.ledger br)
+
+def loadTreeIndexForRespond
+    (vandvHome dbRelName : String)
+    (ctx : Context.RepoContext)
+    (ownership : RepoOwnership)
+    (branchRef : BranchRef)
+    (runId : RunId)
+    (defaultBranch : String) : IO (Except String Driver.RepoTreeIndex) := do
+  let paths ← match Driver.resolveDriverPaths vandvHome ctx.repoId with
+    | .ok p => pure p
+    | .error e => return .error e.describe
+  let wtDir? ←
+    match ← Store.withReadOnlyStore vandvHome dbRelName (fun ro => Store.rehydrateRepoStateReadOnly ro ownership) with
+    | .ok state =>
+      match (findBranchRunByRunId? state runId).bind activeWorktreeId? with
+      | some wtId =>
+        let cand := Driver.worktreeDirForId paths wtId
+        match ← Posix.resolveConfined paths.worktreeParentDir cand with
+        | .ok confined =>
+          match ← Posix.lstatPath confined with
+          | .ok st => pure (if st.kind == .dir then some confined else none)
+          | .error _ => pure none
+        | .error _ => pure none
+      | none => pure none
+    | .error _ => pure none
+  match wtDir? with
+  | some wtDir =>
+    match ← Git.revParseCommit {} wtDir "HEAD" with
+    | .ok sha =>
+      match ← Driver.loadRepoTreeIndex {} wtDir sha with
+      | .ok idx => return .ok idx
+      | .error e => return .error s!"failed loading worktree file index: {e.describe}"
+    | .error e => return .error s!"failed resolving worktree HEAD for scope validation: {reprStr e}"
+  | none =>
+    let refCand ←
+      match ← Git.revParseCommit {} ctx.layout.repoDir ("refs/heads/" ++ branchRef.branch) with
+      | .ok sha => pure (Except.ok sha)
+      | .error _ =>
+        match ← Git.revParseCommit {} ctx.layout.repoDir ("refs/heads/" ++ defaultBranch) with
+        | .ok sha => pure (Except.ok sha)
+        | .error e => pure (Except.error s!"cannot resolve branch '{branchRef.branch}' or '{defaultBranch}' for scope validation: {reprStr e}")
+    match refCand with
+    | .error msg => return .error msg
+    | .ok sha =>
+      match ← Driver.loadRepoTreeIndex {} ctx.layout.repoDir sha with
+      | .ok idx => return .ok idx
+      | .error e => return .error s!"failed loading repository file index: {e.describe}"
+
+def isAbortPayload : Driver.OwnerCommandPayload → Bool
+  | .abortRun _ => true
+  | _ => false
+
 def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
   let vandvHome ← match ← Context.resolveVandvHomeCli with
     | .ok h => pure h
@@ -611,23 +685,29 @@ def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt3
     | .ok xs => pure xs
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
   let mut lastResult? : Option Driver.DriverResult := none
+  let mut isAbort := false
   if !proposalVals.isEmpty then
     match ← submitOwnerProposalsAndDrive drvCfg ownership branchRef runId actor principal proposalVals with
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
     | .ok r => lastResult? := some r
   if !resolutionVals.isEmpty then
-    let pathExists := fun (_ : String) => true
-    let payloads ← match mapExcept (parseOwnerResolutionItem ctx.repoId drvCfg.fixerActor pathExists) resolutionVals with
+    let treeIdx ← match ← loadTreeIndexForRespond vandvHome drvCfg.dbRelName ctx ownership branchRef runId defaultBranch with
+      | .ok idx => pure idx
+      | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    let payloads ← match mapExcept (parseOwnerResolutionItem ctx.repoId drvCfg.fixerActor treeIdx.pathExists) resolutionVals with
       | .ok ps => pure ps
       | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
     for payload in payloads do
+      isAbort := isAbortPayload payload
       match ← Driver.respondOwner drvCfg ownership branchRef runId { actor, principal, payload } with
       | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed e.describe
       | .ok r => lastResult? := some r
-  let mut isAbort := false
   if opts.action.isSome && resolutionVals.isEmpty then
     if opts.action == some .retryAction && probe.observed == .dead && !opts.cleanupRetry then
-      match ← Auth.authenticateOwner drvCfg.authConfig ownership actor principal [] with
+      let authors ← match ← loadRunAuthorsReadOnly vandvHome drvCfg.dbRelName ownership runId with
+        | .ok as => pure as
+        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+      match ← Auth.authenticateOwner drvCfg.authConfig ownership actor principal authors with
       | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"owner authentication failed: {reprStr e}"
       | .ok _ =>
         match ← Driver.recoverAndDrive drvCfg ownership branchRef runId with
@@ -637,7 +717,7 @@ def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt3
       let payload ← match inferPayloadFromAction opts probe drvCfg.fixerActor with
         | .ok p => pure p
         | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
-      isAbort := opts.action == some .abortAction
+      isAbort := isAbortPayload payload
       match ← Driver.respondOwner drvCfg ownership branchRef runId { actor, principal, payload } with
       | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed e.describe
       | .ok r => lastResult? := some r
@@ -745,6 +825,9 @@ def runEjectChange (opts : EjectChangeOptions) (nofileLimit? : Option UInt64) : 
         | none =>
           resRef.set (.error s!"run '{runId.value}' not found")
           return .ok ()
+      if br.branch.branch != branchRef.branch then
+        resRef.set (.error s!"run '{runId.value}' belongs to branch '{br.branch.branch}', not '{branchRef.branch}'")
+        return .ok ()
       let authors := allActiveAuthorsForRun state.ledger br
       match ← Auth.authenticateOwner drvCfg.authConfig ownership actor principal authors with
       | .error e =>
