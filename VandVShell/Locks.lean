@@ -151,8 +151,7 @@ def u32ToHex (v : UInt32) : String :=
     , hexDigitChar (v >>> 4)
     , hexDigitChar v ]
 
-def sha256Hex (input : String) : String := Id.run do
-  let raw := input.toUTF8
+def sha256BytesHex (raw : ByteArray) : String := Id.run do
   let origLen : Nat := raw.size
   let bitLen : UInt64 := origLen.toUInt64 * 8
   let mut buf := raw.push 0x80
@@ -219,6 +218,9 @@ def sha256Hex (input : String) : String := Id.run do
     h7 := h7 + h
   u32ToHex h0 ++ u32ToHex h1 ++ u32ToHex h2 ++ u32ToHex h3 ++
   u32ToHex h4 ++ u32ToHex h5 ++ u32ToHex h6 ++ u32ToHex h7
+
+def sha256Hex (input : String) : String :=
+  sha256BytesHex input.toUTF8
 
 def isHexLower64 (s : String) : Bool :=
   s.length == 64 && s.toList.all isHexLowerDigit

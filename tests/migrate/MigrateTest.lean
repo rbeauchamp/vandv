@@ -62,6 +62,14 @@ def expectArrField (label : String) (es : List (String × JsonValue)) (k : Strin
 def hasSubstr (haystack needle : String) : Bool :=
   needle.isEmpty || (haystack.splitOn needle).length > 1
 
+def requireJsonErrorContains (label : String) (out : IO.Process.Output) (needle : String) : IO Unit := do
+  requireTrue s!"{label}: expected non-zero exit" (out.exitCode != 0)
+  let es ← expectObj label (← expectJson label out.stdout)
+  requireEq (label ++ ".ok") (← expectBoolField label es "ok") false
+  let errMsg ← expectStrField label es "error"
+  if !hasSubstr errMsg needle then
+    failTest s!"{label}: expected error containing '{needle}', got '{errMsg}'"
+
 def pathExists (p : String) : IO Bool :=
   System.FilePath.pathExists (System.FilePath.mk p)
 
@@ -109,7 +117,7 @@ def makeSymlink (target linkPath : String) : IO Unit := do
 
 def fileSha256 (path : String) : IO String := do
   let bs ← IO.FS.readBinFile (System.FilePath.mk path)
-  pure (Migrate.sha256BytesHex bs)
+  pure (Locks.sha256BytesHex bs)
 
 def setFileReadOnly0400 (path : String) : IO Unit := do
   IO.setAccessRights (System.FilePath.mk path)
@@ -306,6 +314,7 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   | .ok stA =>
     requireEq "rehydrated sm1 count" stA.ledger.sm1.length 4
     requireEq "rehydrated passed changesets" stA.ledger.passedChangeSets.length 3
+    requireEq "rehydrated service-a pass1CleanChangeSets" stA.ledger.pass1CleanChangeSets 1
     requireEq "rehydrated gate escapes" stA.ledger.gateEscapes.length 1
     requireEq "rehydrated change authors" stA.ledger.changeAuthors.length 4
 
@@ -314,11 +323,62 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   match ← Store.withReadOnlyStore liveHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro ownB) with
   | .error e => failTest s!"rehydrate migrated acme/service-b failed: {reprStr e}"
   | .ok stB =>
+    requireEq "rehydrated service-b passed changesets" stB.ledger.passedChangeSets.length 2
+    requireEq "rehydrated service-b pass1CleanChangeSets excludes direct edit" stB.ledger.pass1CleanChangeSets 1
     let chgBId ← match ChangeId.parse "chg-b-7d" with | .ok c => pure c | .error e => failTest (reprStr e)
     let unknownActor ← match ActorId.parse "v1-unknown-author" with | .ok a => pure a | .error e => failTest (reprStr e)
     match stB.ledger.changeAuthors.find? (fun p => p.1 == chgBId) with
     | some (_, authors) => requireEq "empty v1 authors maps to v1-unknown-author" authors.head unknownActor
     | none => failTest "missing chg-b-7d in rehydrated service-b authors"
+
+  let repoBDir := workDir ++ "/repo-b-stats"
+  initGitRepoWithRemote repoBDir "https://github.com/acme/service-b.git"
+  let statsBOut ← runVandv vandvBin #["stats", "--fv", "--repo", repoBDir, "--json"] liveHome
+  requireEq s!"stats --fv service-b exit (stderr={statsBOut.stderr})" statsBOut.exitCode 0
+  let statsBEs ← expectObj "statsB" (← expectJson "statsB" statsBOut.stdout)
+  let lifeBEs ← expectObj "statsB.lifetime" (← expectField "statsB" statsBEs "lifetime")
+  requireEq "statsB pass1_clean_changesets" (← expectNatField "statsB.lifetime" lifeBEs "pass1_clean_changesets") 1
+
+  let histOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--dry-run", "--as-of-ms", "1768800000000", "--json"] dryHome
+  requireEq s!"historical as-of-ms dry-run exit (err={histOut.stderr})" histOut.exitCode 0
+  let histEs ← expectObj "hist" (← expectJson "hist" histOut.stdout)
+  let histPerRepo ← expectArrField "hist" histEs "per_repo"
+  let histRepoA ← match histPerRepo with | r0 :: _ => expectObj "hist.repoA" r0 | [] => failTest "missing hist repoA"
+  let histAFv ← expectObj "hist.repoA.fv" (← expectField "hist.repoA" histRepoA "destination_fv")
+  checkWindowObj "hist.repoA.window_7d" (← expectField "hist.repoA.fv" histAFv "window_7d") 1 2 1 1 0 30000 30000
+  checkWindowObj "hist.repoA.window_30d" (← expectField "hist.repoA.fv" histAFv "window_30d") 1 2 1 1 0 30000 30000
+
+  let smallTsOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--dry-run", "--as-of-ms", "1000", "--json"] dryHome
+  requireEq s!"small as-of-ms dry-run exit (err={smallTsOut.stderr})" smallTsOut.exitCode 0
+  let smallEs ← expectObj "smallTs" (← expectJson "smallTs" smallTsOut.stdout)
+  let smallPerRepo ← expectArrField "smallTs" smallEs "per_repo"
+  for rj in smallPerRepo do
+    let res ← expectObj "smallTs.repo" rj
+    let rfv ← expectObj "smallTs.repo.fv" (← expectField "smallTs.repo" res "destination_fv")
+    let w7s ← expectObj "smallTs.w7" (← expectField "smallTs.fv" rfv "window_7d")
+    let w30s ← expectObj "smallTs.w30" (← expectField "smallTs.fv" rfv "window_30d")
+    requireEq "small as-of-ms excludes future changes from 7d" (← expectNatField "smallTs.w7" w7s "changes_entered") 0
+    requireEq "small as-of-ms excludes future changes from 30d" (← expectNatField "smallTs.w30" w30s "changes_entered") 0
+
+  let stageHome := workDir ++ "/home-stage-origin"
+  let stageOut ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/v1_fv_stage_origin.sqlite3", "--as-of-ms", asOfStr, "--json"] stageHome
+  requireEq s!"stage-origin migrate exit (out={stageOut.stdout}, err={stageOut.stderr})" stageOut.exitCode 0
+  let stageEs ← expectObj "stage" (← expectJson "stage" stageOut.stdout)
+  let stagePerRepo ← expectArrField "stage" stageEs "per_repo"
+  let stageRepo ← match stagePerRepo with | [r0] => expectObj "stage.repo" r0 | _ => failTest "expected 1 stage repo"
+  let stageFv ← expectObj "stage.fv" (← expectField "stage.repo" stageRepo "destination_fv")
+  checkWindowObj "stage.lifetime" (← expectField "stage.fv" stageFv "lifetime") 3 2 1 0 1 30000 10000
+  let stageRepoId ← match RepoId.parse "acme/stage-origin" with | .ok r => pure r | .error e => failTest (reprStr e)
+  let stageOwnersJson ← expectArrField "stage.repo" stageRepo "owners"
+  let stageOwnersStrs ← stageOwnersJson.mapM fun v =>
+    match v with | .str s => pure s | other => failTest s!"stage.owners expected str, got {renderJson other}"
+  let stageOwnersNel ← match decodeActorList "stage.owners" stageOwnersStrs with | .ok n => pure n | .error e => failTest (reprStr e)
+  match ← Store.withReadOnlyStore stageHome Store.defaultDbFileName (fun ro =>
+      Store.rehydrateRepoStateReadOnly ro { repo := stageRepoId, owners := stageOwnersNel, humanOnlyGovernance := false }) with
+  | .error e => failTest s!"rehydrate stage-origin failed: {reprStr e}"
+  | .ok stS =>
+    requireEq "stage-origin totalPassedChangeSets" stS.ledger.totalPassedChangeSets 2
+    requireEq "stage-origin pass1CleanChangeSets counts swept-only defect" stS.ledger.pass1CleanChangeSets 0
 
   let repoADir := workDir ++ "/repo-a-stats"
   initGitRepoWithRemote repoADir "https://github.com/acme/service-a.git"
@@ -358,10 +418,10 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   let walMkOut ← runProc fixtureBin #["--add-wal-marker", destDbPath]
   requireEq s!"add real uncheckpointed WAL marker failed: {walMkOut.stderr}" walMkOut.exitCode 0
   let preRerunBytes ← IO.FS.readBinFile (System.FilePath.mk destDbPath)
-  let preRerunSha := Migrate.sha256BytesHex preRerunBytes
+  let preRerunSha := Locks.sha256BytesHex preRerunBytes
   let preWalBytes ← IO.FS.readBinFile (System.FilePath.mk destWalPath)
   requireTrue "real destination SQLite WAL is non-empty" (preWalBytes.size > 0)
-  let preWalSha := Migrate.sha256BytesHex preWalBytes
+  let preWalSha := Locks.sha256BytesHex preWalBytes
 
   let rerunOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
   requireEq s!"idempotent rerun exit (out={rerunOut.stdout}, err={rerunOut.stderr})" rerunOut.exitCode 0
@@ -428,40 +488,43 @@ def testMigrateDbRefusalsAndRollback (vandvBin fixturesDir workDir : String) : I
   let symLink := workDir ++ "/sym-v1.sqlite3"
   makeSymlink validSrc symLink
   let symOut ← runVandv vandvBin #["migrate", "db", "--from", symLink, "--json"] refuseHome
-  requireTrue "symlink --from refused" (symOut.exitCode != 0)
+  requireJsonErrorContains "symlink --from refused" symOut "symlinkRefused"
 
   let dirOut ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir, "--json"] refuseHome
-  requireTrue "directory --from refused" (dirOut.exitCode != 0)
+  requireJsonErrorContains "directory --from refused" dirOut "modeMismatch"
 
   let missOut ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/does_not_exist.sqlite3", "--json"] refuseHome
-  requireTrue "missing --from refused" (missOut.exitCode != 0)
+  requireJsonErrorContains "missing --from refused" missOut "StoreError.notFound"
 
   let travOut ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/../fixtures/v1_valid.sqlite3", "--json"] refuseHome
-  requireTrue "traversal .. --from refused" (travOut.exitCode != 0)
+  requireJsonErrorContains "traversal .. --from refused" travOut "path traversal '..' refused"
 
   let walCopy := workDir ++ "/copy_with_sym_wal.sqlite3"
   IO.FS.writeBinFile (System.FilePath.mk walCopy) (← IO.FS.readBinFile (System.FilePath.mk validSrc))
   makeSymlink validSrc (walCopy ++ "-wal")
   let symWalOut ← runVandv vandvBin #["migrate", "db", "--from", walCopy, "--json"] refuseHome
-  requireTrue "symlink -wal sidecar refused" (symWalOut.exitCode != 0)
+  requireJsonErrorContains "symlink -wal sidecar refused" symWalOut "symlinkRefused"
 
-  let corruptNames : List String :=
-    [ "v1_missing_table.sqlite3"
-    , "v1_corrupt_sm1_state.sqlite3"
-    , "v1_corrupt_prose_reminder.sqlite3"
-    , "v1_corrupt_self_certified.sqlite3"
-    , "v1_corrupt_deferred_2occ.sqlite3"
-    , "v1_corrupt_attr_mismatch.sqlite3"
-    , "v1_corrupt_unpassed_escape.sqlite3"
-    , "v1_corrupt_synthetic_scope.sqlite3"
-    , "v1_corrupt_unscoped_unclassified.sqlite3"
-    , "v1_corrupt_older_cs_mode.sqlite3"
-    , "v1_corrupt_sm1_substate.sqlite3"
-    , "v1_corrupt_sm1_contradict_elim.sqlite3"
-    , "v1_corrupt_sm1_contradict_def.sqlite3" ]
-  for cname in corruptNames do
+  let corruptCases : List (String × String) :=
+    [ ("v1_missing_table.sqlite3", "missing required table 'domain_gate_escape_changes'")
+    , ("v1_corrupt_sm1_state.sqlite3", "unknown v1 SM1 state 'bogus-state'")
+    , ("v1_corrupt_prose_reminder.sqlite3", "forbidden or unknown elimination form: prose-reminder")
+    , ("v1_corrupt_self_certified.sqlite3", "sm1.eliminatedUpstream.certifiedBy: checker author/fixer conflict")
+    , ("v1_corrupt_deferred_2occ.sqlite3", "sm1.deferredActive violates deferral-expiry irreversibility")
+    , ("v1_corrupt_attr_mismatch.sqlite3", "emptyCollection \"v1.domain_change_defect_attributions (def-am-1)\"")
+    , ("v1_corrupt_unpassed_escape.sqlite3", "gate escape references unpassed ChangeSet in snapshot")
+    , ("v1_corrupt_synthetic_scope.sqlite3", "forbiddenSyntheticScope \"verify/test-verdict\"")
+    , ("v1_corrupt_unscoped_unclassified.sqlite3", "unscopedUnclassifiedSource")
+    , ("v1_corrupt_older_cs_mode.sqlite3", "unknown v1 changeset mode: bogus-mode")
+    , ("v1_corrupt_sm1_substate.sqlite3", "unknown elimination_state 'bogus-state'")
+    , ("v1_corrupt_sm1_contradict_elim.sqlite3", "elimination-falsified conflicts with non-falsified elimination_state")
+    , ("v1_corrupt_sm1_contradict_def.sqlite3", "deferred-expired conflicts with active deferral_state")
+    , ("v1_corrupt_untrimmed_repo.sqlite3", "untrimmed raw identifier ' acme/corrupt-demo '")
+    , ("v1_corrupt_untrimmed_cs.sqlite3", "untrimmed raw identifier ' cs-c-2 '")
+    , ("v1_corrupt_untrimmed_esc.sqlite3", "untrimmed raw identifier ' esc-c-1 '") ]
+  for (cname, expectedErr) in corruptCases do
     let cout ← runVandv vandvBin #["migrate", "db", "--from", fixturesDir ++ "/" ++ cname, "--json"] refuseHome
-    requireTrue s!"corrupt fixture {cname} must fail closed" (cout.exitCode != 0)
+    requireJsonErrorContains s!"corrupt fixture {cname}" cout expectedErr
 
   let postCorruptCounts ← match ← Store.probeMigratedTableCountsReadOnly refuseHome ["acme/service-a", "acme/service-b", "acme/corrupt-demo"] with
     | .ok c => pure c | .error e => failTest (reprStr e)
@@ -679,25 +742,64 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   requireEq "retired-only flags 2 retired keys" (← expectArrField "retired-only" retEs "retired").length 2
   validateYamlWithCore "" false
 
+  for tok in ["false", "NO", "off", "0", "DISABLED", "never"] do
+    let falsyDir := workDir ++ "/falsy-tok-" ++ tok
+    writeText (falsyDir ++ "/.no-mistakes.yaml")
+      s!"test:\n  allow_approve_over_failure: \"{tok}\"\n  no_surface_fast_path:\n    mode: off\n    require_reason: \"{tok}\"\n"
+    let fOut ← runVandv vandvBin #["migrate", "config", "--from", falsyDir, "--json"] home
+    requireEq s!"falsy token '{tok}' exit (out={fOut.stdout}, err={fOut.stderr})" fOut.exitCode 0
+    let fEs ← expectObj s!"falsy-{tok}" (← expectJson s!"falsy-{tok}" fOut.stdout)
+    let fYaml ← expectStrField s!"falsy-{tok}" fEs "canonical_yaml"
+    requireTrue s!"falsy '{tok}' maps allow_approve_over_failure to false"
+      (hasSubstr fYaml "allow_approve_over_failure: false")
+    requireTrue s!"falsy '{tok}' does not weaken allow_approve_over_failure to true"
+      (!(hasSubstr fYaml "allow_approve_over_failure: true"))
+    requireTrue s!"falsy '{tok}' under mode off drops require_reason"
+      (!(hasSubstr fYaml "require_reason:"))
+    validateYamlWithCore fYaml false
+
 def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit := do
   let home := workDir ++ "/home-cfg-refuse"
-  let badConfigs : List (String × String) :=
-    [ ("custom_gates", "gates:\n  - name: sec\n    command: make sec\n")
-    , ("autofix_gates", "auto_fix:\n  gates: 2\n")
-    , ("verify_fast_path", "review:\n  path_instructions:\n    - path: \"docs/**\"\n      instructions: \"Check links\"\n      verify_fast_path: true\n")
-    , ("unknown_key", "allow_secret_bypass: true\n")
-    , ("conflict_cmd", "commands:\n  test: make test\n  verify: make check\n")
-    , ("conflict_verify", "test:\n  no_surface: park\nverify:\n  no_surface: proceed\n")
-    , ("zero_fix_rounds", "review:\n  max_fix_rounds: 0\n")
-    , ("empty_required_mem", "heavy_steps:\n  verify:\n    memory: \"\"\n    limit: \"none\"\n")
-    , ("empty_required_path", "review:\n  path_instructions:\n    - path: \"\"\n      instructions: \"Check\"\n")
-    , ("bad_dur_zero", "test:\n  tests_as_evidence:\n    policy: forbid\n    list_timeout: 0s\n")
-    , ("bad_dur_order", "heavy_steps:\n  verify:\n    memory: 2GiB\n    limit: \"none\"\n    timeout: 30s1m\n") ]
-  for (name, yaml) in badConfigs do
+  let badConfigs : List (String × String × String) :=
+    [ ("custom_gates", "gates:\n  - name: sec\n    command: make sec\n",
+        "unsupported config key 'gates' refused fail-closed")
+    , ("autofix_gates", "auto_fix:\n  gates: 2\n",
+        "unsupported config key 'auto_fix.gates' refused fail-closed")
+    , ("verify_fast_path", "review:\n  path_instructions:\n    - path: \"docs/**\"\n      instructions: \"Check links\"\n      verify_fast_path: true\n",
+        "unsupported config key 'review.path_instructions[].verify_fast_path' refused fail-closed")
+    , ("unknown_key", "allow_secret_bypass: true\n",
+        "unsupported config key 'allow_secret_bypass' refused fail-closed")
+    , ("conflict_cmd", "commands:\n  test: make test\n  verify: make check\n",
+        "conflicting keys 'commands.test' and 'commands.verify'")
+    , ("conflict_verify", "test:\n  no_surface: park\nverify:\n  no_surface: proceed\n",
+        "conflicting top-level keys 'test' and 'verify'")
+    , ("zero_fix_rounds", "review:\n  max_fix_rounds: 0\n",
+        "invalidThreshold 0")
+    , ("empty_required_mem", "heavy_steps:\n  verify:\n    memory: \"\"\n    limit: \"none\"\n",
+        "emptyValue \"heavy_steps.verify.memory\"")
+    , ("empty_required_path", "review:\n  path_instructions:\n    - path: \"\"\n      instructions: \"Check\"\n",
+        "emptyValue \"review.path_instructions.path\"")
+    , ("bad_dur_zero", "test:\n  tests_as_evidence:\n    policy: forbid\n    list_timeout: 0s\n",
+        "duration must be positive for 'test.tests_as_evidence.list_timeout'")
+    , ("bad_dur_order", "heavy_steps:\n  verify:\n    memory: 2GiB\n    limit: \"none\"\n    timeout: 30s1m\n",
+        "out-of-order or duplicate minute unit in 'heavy_steps.verify.timeout'")
+    , ("fast_path_falsy_false", "test:\n  no_surface_fast_path:\n    mode: exhaustive-deterministic\n    allow_paths:\n      - \"docs/**\"\n    require_reason: \"false\"\n",
+        "require_reason cannot be false under exhaustive-deterministic mode")
+    , ("fast_path_falsy_off", "test:\n  no_surface_fast_path:\n    mode: exhaustive-deterministic\n    allow_paths:\n      - \"docs/**\"\n    require_reason: \"OFF\"\n",
+        "require_reason cannot be false under exhaustive-deterministic mode")
+    , ("dup_heavy_step_trim", "heavy_steps:\n  \" verify\":\n    memory: 2GiB\n    limit: \"none\"\n  verify:\n    memory: 4GiB\n    limit: \"none\"\n",
+        "duplicate heavy_steps key 'verify' after normalization")
+    , ("dup_heavy_step_test_trim", "heavy_steps:\n  \" test\":\n    memory: 2GiB\n    limit: \"none\"\n  test:\n    memory: 4GiB\n    limit: \"none\"\n",
+        "duplicate heavy_steps key 'verify' after normalization")
+    , ("empty_heavy_step_nulls", "heavy_steps:\n  verify:\n    memory: null\n    limit: null\n",
+        "heavy_steps.verify is missing required 'memory' and 'limit' fields")
+    , ("empty_heavy_step_timeout_only", "heavy_steps:\n  verify:\n    timeout: \"\"\n",
+        "heavy_steps.verify is missing required 'memory' and 'limit' fields") ]
+  for (name, yaml, expectedErr) in badConfigs do
     let d := workDir ++ "/bad-cfg-" ++ name
     writeText (d ++ "/.no-mistakes.yaml") yaml
     let out ← runVandv vandvBin #["migrate", "config", "--from", d, "--json"] home
-    requireTrue s!"bad config '{name}' must fail closed" (out.exitCode != 0)
+    requireJsonErrorContains s!"bad config '{name}'" out expectedErr
     requireTrue s!"bad config '{name}' wrote no .vandv.yaml" (!(← pathExists (d ++ "/.vandv.yaml")))
 
   let roCfgDir := workDir ++ "/ro-write-cfg-dir"
@@ -705,7 +807,7 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
   setDirReadOnly0500 roCfgDir
   try
     let roWriteOut ← runVandv vandvBin #["migrate", "config", "--from", roCfgDir, "--write", "--json"] home
-    requireTrue "write to 0500 dir fails closed" (roWriteOut.exitCode != 0)
+    requireJsonErrorContains "write to 0500 dir fails closed" roWriteOut "I/O error during migration: cannot create temp file"
     requireTrue "config write failure does not misreport backup failure"
       (!(hasSubstr (roWriteOut.stdout ++ roWriteOut.stderr) "pre-migration backup failed"))
   finally
@@ -715,21 +817,21 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
   writeText (symDir ++ "/real.yaml") "no_ci: true\n"
   makeSymlink (symDir ++ "/real.yaml") (symDir ++ "/.no-mistakes.yaml")
   let symSrcOut ← runVandv vandvBin #["migrate", "config", "--from", symDir, "--json"] home
-  requireTrue "symlink .no-mistakes.yaml refused" (symSrcOut.exitCode != 0)
+  requireJsonErrorContains "symlink .no-mistakes.yaml refused" symSrcOut "symlinkRefused"
 
   let realCfgDir := workDir ++ "/real-cfg-dir"
   writeText (realCfgDir ++ "/.no-mistakes.yaml") "no_ci: true\n"
   let symDirLink := workDir ++ "/sym-cfg-dir-link"
   makeSymlink realCfgDir symDirLink
   let symDirSlashOut ← runVandv vandvBin #["migrate", "config", "--from", symDirLink ++ "/", "--json"] home
-  requireTrue "symlink directory with trailing slash refused" (symDirSlashOut.exitCode != 0)
+  requireJsonErrorContains "symlink directory with trailing slash refused" symDirSlashOut "symlinkRefused"
 
   let symTgtDir := workDir ++ "/sym-tgt-dir"
   writeText (symTgtDir ++ "/.no-mistakes.yaml") "no_ci: true\n"
   writeText (symTgtDir ++ "/outside.yaml") "no_ci: false\n"
   makeSymlink (symTgtDir ++ "/outside.yaml") (symTgtDir ++ "/.vandv.yaml")
   let symTgtOut ← runVandv vandvBin #["migrate", "config", "--from", symTgtDir, "--write", "--json"] home
-  requireTrue "symlink target .vandv.yaml refused" (symTgtOut.exitCode != 0)
+  requireJsonErrorContains "symlink target .vandv.yaml refused" symTgtOut "symlinkRefused"
 
   let symTplDir := workDir ++ "/sym-tpl-dir"
   writeText (symTplDir ++ "/.no-mistakes.yaml") "pr:\n  template: .github/pull_request_template.md\n"
@@ -737,7 +839,7 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
   IO.FS.createDirAll (System.FilePath.mk (symTplDir ++ "/.github"))
   makeSymlink (symTplDir ++ "/real_tpl.md") (symTplDir ++ "/.github/pull_request_template.md")
   let symTplOut ← runVandv vandvBin #["migrate", "config", "--from", symTplDir, "--json"] home
-  requireTrue "symlink pr.template refused" (symTplOut.exitCode != 0)
+  requireJsonErrorContains "symlink pr.template refused" symTplOut "pr.template '.github/pull_request_template.md' must not be a symlink"
 
   let legacyOrigin := workDir ++ "/legacy-only-origin.git"
   IO.FS.createDirAll (System.FilePath.mk legacyOrigin)

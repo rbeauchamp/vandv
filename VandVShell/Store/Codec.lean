@@ -3156,7 +3156,7 @@ def allocateConserved (acc : List (ChangeId × Nat)) (targets : List ChangeId) (
 
 def computeV1PerChangeWindow
     (windowDays : Nat)
-    (cutoffMs : Option Nat)
+    (boundsMs : Option (Nat × Nat))
     (allChanges : List ChangeId)
     (activityMs : List (ChangeId × Nat))
     (defects : List ChangeDefect)
@@ -3167,9 +3167,12 @@ def computeV1PerChangeWindow
     (defectiveChanges : List ChangeId)
     (pass1DirtyChanges : List ChangeId) : V1PerChangeWindowStats :=
   let winChanges :=
-    match cutoffMs with
+    match boundsMs with
     | none => allChanges
-    | some c => allChanges.filter fun cid => lookupNatAssoc activityMs cid >= c
+    | some (lo, hi) =>
+      allChanges.filter fun cid =>
+        let ts := lookupNatAssoc activityMs cid
+        ts >= lo && ts <= hi
   let winDefects := defects.filter fun d =>
     d.attributedChanges.changes.toList.any fun cid => winChanges.contains cid
   let winEscapes := escapes.filter fun e =>
@@ -3231,7 +3234,10 @@ def computeV1RepoFVTelemetry
             if !sweptSet.contains cid then
               sweptSet := sweptSet ++ [cid]
             let isDefInGateRun := defectRows.any fun (_, d, originRuns) =>
-              (originRuns.any (fun orid => orid.value == sw.runId)) && d.attributedChanges.contains cid
+              (originRuns.any (fun orid =>
+                orid.value == sw.runId ||
+                v1GateRunMatchesPipelineRun orid.value run.id run.changeSetId sw.changeSetId exactRunIds)) &&
+              d.attributedChanges.contains cid
             if isDefInGateRun && !defSet.contains cid then
               defSet := defSet ++ [cid]
         | .error _ => pure ()
@@ -3265,9 +3271,9 @@ def computeV1RepoFVTelemetry
   let cutoff30d := asOfMs - 30 * millisPerDay
   let life := computeV1PerChangeWindow 0 none allChanges activityMs allDefects escapes
     repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
-  let w7 := computeV1PerChangeWindow 7 (some cutoff7d) allChanges activityMs allDefects escapes
+  let w7 := computeV1PerChangeWindow 7 (some (cutoff7d, asOfMs)) allChanges activityMs allDefects escapes
     repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
-  let w30 := computeV1PerChangeWindow 30 (some cutoff30d) allChanges activityMs allDefects escapes
+  let w30 := computeV1PerChangeWindow 30 (some (cutoff30d, asOfMs)) allChanges activityMs allDefects escapes
     repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
   { repo, totalChangeSets := csCount, lifetime := life, window7d := w7, window30d := w30 }
 
@@ -3425,6 +3431,14 @@ def buildV1SM1Record
   else
     .error (.invalidThreshold row.churnThreshold)
 
+def parseStrictCanonicalId {α : Type} (field : String) (parseFn : String → Except DecodeError α)
+    (valOf : α → String) (raw : String) : Except DecodeError α := do
+  let parsed ← parseFn raw
+  if raw != valOf parsed then
+    .error (.invalidIdentifier field s!"untrimmed raw identifier '{raw}'")
+  else
+    .ok parsed
+
 def decodeV1RepoDefects
     (hashHex : String → String)
     (repo : RepoId)
@@ -3434,20 +3448,24 @@ def decodeV1RepoDefects
     (knownChangeIds : List ChangeId) :
     Except DecodeError (List (V1ChangeDefectRow × ChangeDefect × List RunId)) := do
   let mut out : List (V1ChangeDefectRow × ChangeDefect × List RunId) := []
-  let defectIds := defectRows.map (·.id)
-  if defectIds.eraseDups.length != defectIds.length then
-    return ← .error (.duplicateIdentifier "v1.domain_change_defects" "duplicate defect id")
+  let mut parsedDefectIds : List DefectId := []
+  for row in defectRows do
+    let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
+    if parsedDefectIds.contains did then
+      return ← .error (.duplicateIdentifier "v1.domain_change_defects" s!"duplicate defect id '{did.value}'")
+    parsedDefectIds := parsedDefectIds ++ [did]
+  let defectIds := parsedDefectIds.map (·.value)
   for att in attrRows do
     if !defectIds.contains att.defectId then
       return ← .error (errMsg "v1.domain_change_defect_attributions" s!"orphan attribution for unknown defect '{att.defectId}'")
-    let cid ← ChangeId.parse att.changeId
+    let cid ← parseStrictCanonicalId "v1.domain_change_defect_attributions.change_id" ChangeId.parse (·.value) att.changeId
     if !knownChangeIds.contains cid then
       return ← .error (errMsg "v1.domain_change_defect_attributions" s!"attribution references unknown change '{att.changeId}'")
   for tpc in tpcRows do
     if !defectIds.contains tpc.defectId then
       return ← .error (errMsg "v1.domain_two_part_closures" s!"orphan two-part closure for unknown defect '{tpc.defectId}'")
   for row in defectRows do
-    let did ← DefectId.parse row.id
+    let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
     let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
     if src.repo != repo then
       return ← .error (.crossRepoAuthority repo.value src.repo.value)
@@ -3512,20 +3530,24 @@ def decodeV1RepoGateEscapes
     (escChangeRows : List V1GateEscapeChangeRow)
     (knownCsIds : List String)
     (knownChangeIds : List ChangeId) : Except DecodeError (List GateEscape) := do
-  let escIds := escapeRows.map (·.id)
-  if escIds.eraseDups.length != escIds.length then
-    return ← .error (.duplicateIdentifier "v1.domain_gate_escapes" "duplicate escape id")
+  let mut parsedEscIds : List DefectId := []
+  for row in escapeRows do
+    let eid ← parseStrictCanonicalId "v1.domain_gate_escapes.id" DefectId.parse (·.value) row.id
+    if parsedEscIds.contains eid then
+      return ← .error (.duplicateIdentifier "v1.domain_gate_escapes" s!"duplicate escape id '{eid.value}'")
+    parsedEscIds := parsedEscIds ++ [eid]
+  let escIds := parsedEscIds.map (·.value)
   for ec in escChangeRows do
     if !escIds.contains ec.escapeId then
       return ← .error (errMsg "v1.domain_gate_escape_changes" s!"orphan gate escape change for unknown escape '{ec.escapeId}'")
-    let cid ← ChangeId.parse ec.changeId
+    let cid ← parseStrictCanonicalId "v1.domain_gate_escape_changes.change_id" ChangeId.parse (·.value) ec.changeId
     if !knownChangeIds.contains cid then
       return ← .error (errMsg "v1.domain_gate_escape_changes" s!"gate escape references unknown change '{ec.changeId}'")
   let mut out : List GateEscape := []
   for row in escapeRows do
-    let eid ← DefectId.parse row.id
-    let csId ← ChangeSetId.parse row.changeSetId
-    if !knownCsIds.contains row.changeSetId then
+    let eid ← parseStrictCanonicalId "v1.domain_gate_escapes.id" DefectId.parse (·.value) row.id
+    let csId ← parseStrictCanonicalId "v1.domain_gate_escapes.changeset_id" ChangeSetId.parse (·.value) row.changeSetId
+    if !knownCsIds.contains csId.value then
       return ← .error (errMsg "v1.domain_gate_escapes" s!"gate escape '{row.id}' references unknown changeset '{row.changeSetId}'")
     let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
     if src.repo != repo then
@@ -3587,7 +3609,7 @@ def buildV1BranchRunStates
           (csRuns.mergeSort fun a b => if a.createdAt != b.createdAt then a.createdAt >= b.createdAt else a.id >= b.id).head?
         let rawRunId :=
           match latestRun? with
-          | some r => if !usedRunIds.any (fun u => u.value == r.id) then r.id else s!"v1-migrated-{latestCs.id}"
+          | some r => if !usedRunIds.any (fun u => u.value == trimStr r.id) then r.id else s!"v1-migrated-{latestCs.id}"
           | none => s!"v1-migrated-{latestCs.id}"
         let runId ← RunId.parse rawRunId
         usedRunIds := usedRunIds ++ [runId]
@@ -3659,19 +3681,24 @@ def decodeV1RepoChanges
     (changeRows : List V1ChangeRow) :
     Except String (List (V1ChangeRow × ChangeRecord) × List (ChangeId × NonEmptyList ActorId) × List (ChangeId × Nat)) := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
-  let chIdsRaw := changeRows.map (·.id)
-  if chIdsRaw.eraseDups.length != chIdsRaw.length then
-    return ← .error s!"duplicate change id in repo '{repo.value}'"
+  let mut seenChIds : List ChangeId := []
   let mut changePairs : List (V1ChangeRow × ChangeRecord) := []
   let mut changeAuthors : List (ChangeId × NonEmptyList ActorId) := []
   let mut changeTimestamps : List (ChangeId × Nat) := []
   for cr in changeRows do
-    let cid ← match ChangeId.parse cr.id with | .ok x => .ok x | .error e => .error (fmtDec e)
+    let cid ← match parseStrictCanonicalId "v1.domain_changes.id" ChangeId.parse (·.value) cr.id with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if seenChIds.contains cid then
+      return ← .error s!"duplicate change id '{cid.value}' in repo '{repo.value}'"
+    seenChIds := seenChIds ++ [cid]
     let intent ← match NonVacuousIntent.parse cr.intent with | .ok x => .ok x | .error e => .error (fmtDec e)
     let authors ← match decodeV1ActorListJson cr.authorsAndFixersJson with | .ok x => .ok x | .error e => .error (fmtDec e)
     if let some acs := cr.activeChangeSetId then
-      if !(trimStr acs).isEmpty && !csIds.contains acs then
-        return ← .error s!"change '{cr.id}' references unknown active_changeset_id '{acs}'"
+      if !(trimStr acs).isEmpty then
+        let acsId ← match parseStrictCanonicalId "v1.domain_changes.active_changeset_id" ChangeSetId.parse (·.value) acs with
+          | .ok x => .ok x | .error e => .error (fmtDec e)
+        if !csIds.contains acsId.value then
+          return ← .error s!"change '{cr.id}' references unknown active_changeset_id '{acs}'"
     let recCh : ChangeRecord := { changeId := cid, repo, intent, authorsAndFixers := authors }
     changePairs := changePairs ++ [(cr, recCh)]
     changeAuthors := changeAuthors ++ [(cid, authors)]
@@ -3741,7 +3768,9 @@ def computeV1PassedChangeSets
     (changePairs : List (V1ChangeRow × ChangeRecord))
     (allDefects : List ChangeDefect)
     (repoRuns : List V1RunRow)
-    (sweptRows : List V1RunSweptChangeRow) : Except String (List ChangeSetId × Nat) := do
+    (sweptRows : List V1RunSweptChangeRow)
+    (stepResults : List V1StepResultRow)
+    (stepRounds : List V1StepRoundRow) : Except String (List ChangeSetId × Nat) := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
   let mut passedCsIds : List ChangeSetId := []
   let mut pass1CleanCs : Nat := 0
@@ -3749,11 +3778,20 @@ def computeV1PassedChangeSets
     if v1ChangeSetPassedGate cs repoRuns sweptRows then
       let csid ← match ChangeSetId.parse cs.id with | .ok x => .ok x | .error e => .error (fmtDec e)
       passedCsIds := passedCsIds ++ [csid]
-      let csChangeIds :=
+      let activeCids :=
         (changePairs.filter fun (cr, _) => cr.activeChangeSetId == some cs.id).map (fun p => p.2.changeId)
+      let sweptIdsRaw :=
+        ((sweptRows.filter (fun s => s.changeSetId == cs.id)).map (·.changeId)).eraseDups
+      let sweptCids ← match mapExcept ChangeId.parse sweptIdsRaw with
+        | .ok xs => .ok xs | .error e => .error (fmtDec e)
+      let csChangeIds := (activeCids ++ sweptCids).eraseDups
       let hadDef := allDefects.any fun d =>
         d.attributedChanges.changes.toList.any (fun cid => csChangeIds.contains cid)
-      if !hadDef then
+      let csRuns := v1RunsForChangeSet cs repoRuns sweptRows
+      let hadRunPass1Defect := csRuns.any fun r =>
+        let rSteps := stepResults.filter (fun s => s.runId == r.id)
+        (evaluateV1RunTelemetry r rSteps stepRounds).pass1HadDefect
+      if !hadDef && !hadRunPass1Defect then
         pass1CleanCs := pass1CleanCs + 1
   .ok (passedCsIds, pass1CleanCs)
 
@@ -3765,7 +3803,8 @@ def buildV1RepoMigrationPlan
     (fallbackOwner : ActorId)
     (asOfMs : Nat) : Except String V1RepoMigrationPlan := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({rawRepoId}): {reprStr e}"
-  let repo ← match RepoId.parse rawRepoId with | .ok r => .ok r | .error e => .error (fmtDec e)
+  let repo ← match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepoId with
+    | .ok r => .ok r | .error e => .error (fmtDec e)
   let csRows := dump.changeSets.filter (fun r => r.repoId == rawRepoId)
   let changeRows := dump.changes.filter (fun r => r.repoId == rawRepoId)
   let sweptRows := dump.runSweptChanges.filter (fun r => r.repoId == rawRepoId)
@@ -3779,19 +3818,28 @@ def buildV1RepoMigrationPlan
   let escIds := escRows.map (·.id)
   let escChgRows := dump.gateEscapeChanges.filter (fun r => escIds.contains r.escapeId)
   let repoRuns := dump.runs.filter (fun r => r.repoId == rawRepoId)
-  let csIds := csRows.map (·.id)
-  if csIds.eraseDups.length != csIds.length then
-    return ← .error s!"duplicate changeset id in repo '{rawRepoId}'"
+  let mut parsedCsIds : List ChangeSetId := []
+  for cs in csRows do
+    let csid ← match parseStrictCanonicalId "v1.domain_changesets.id" ChangeSetId.parse (·.value) cs.id with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if parsedCsIds.contains csid then
+      return ← .error s!"duplicate changeset id '{csid.value}' in repo '{rawRepoId}'"
+    parsedCsIds := parsedCsIds ++ [csid]
+  let csIds := parsedCsIds.map (·.value)
   let (changePairs, changeAuthors, changeTimestamps) ← decodeV1RepoChanges repo csIds changeRows
   match validateAllV1ChangeSetRows csRows changePairs with
   | .ok () => pure ()
   | .error e => return ← .error (fmtDec e)
   let knownChangeIds := changeAuthors.map Prod.fst
   for sw in sweptRows do
-    if !csIds.contains sw.changeSetId then
+    let swCsId ← match parseStrictCanonicalId "v1.domain_run_swept_changes.changeset_id" ChangeSetId.parse (·.value) sw.changeSetId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if !csIds.contains swCsId.value then
       return ← .error s!"domain_run_swept_changes references unknown changeset '{sw.changeSetId}'"
-    let _ ← match RunId.parse sw.runId with | .ok x => .ok x | .error e => .error (fmtDec e)
-    let cid ← match ChangeId.parse sw.changeId with | .ok x => .ok x | .error e => .error (fmtDec e)
+    let _ ← match parseStrictCanonicalId "v1.domain_run_swept_changes.run_id" RunId.parse (·.value) sw.runId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    let cid ← match parseStrictCanonicalId "v1.domain_run_swept_changes.change_id" ChangeId.parse (·.value) sw.changeId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
     if !knownChangeIds.contains cid then
       return ← .error s!"domain_run_swept_changes references unknown change '{sw.changeId}'"
   let decodedDefects ← match decodeV1RepoDefects hashHex repo defectRows attrRows tpcRows knownChangeIds with
@@ -3805,6 +3853,7 @@ def buildV1RepoMigrationPlan
     | .ok pair => .ok pair | .error e => .error (fmtDec e)
   let (passedCsIds, pass1CleanCs) ←
     computeV1PassedChangeSets repo csRows changePairs allDefects repoRuns sweptRows
+      dump.stepResults dump.stepRounds
   let perChangeFV :=
     computeV1RepoFVTelemetry repo csRows.length changeRows changeTimestamps sweptRows
       decodedDefects escapes repoRuns dump.stepResults dump.stepRounds asOfMs
@@ -3866,6 +3915,14 @@ def collectDistinctV1RepoIds (dump : V1DatabaseDump) : Except String (List Strin
      dump.standingClosures.map (·.repoId) ++
      dump.churnWatermarks.map (·.repoId) ++
      dump.gateEscapes.map (·.repoId)).eraseDups
-  .ok (allRaw.mergeSort (· <= ·))
+  let mut parsedRepos : List RepoId := []
+  for rawRepo in allRaw do
+    match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepo with
+    | .error e => return ← .error s!"v1 decode error ({rawRepo}): {reprStr e}"
+    | .ok rid =>
+      if parsedRepos.contains rid then
+        return ← .error s!"duplicate canonical repo id '{rid.value}'"
+      parsedRepos := parsedRepos ++ [rid]
+  .ok ((parsedRepos.map (·.value)).mergeSort (· <= ·))
 
 end VandVShell.Store.Codec

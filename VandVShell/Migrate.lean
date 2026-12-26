@@ -40,74 +40,6 @@ def MigrateError.describe : MigrateError → String
 def maxBackupFileBytes : UInt64 := 268435456
 def maxConfigFileBytes : UInt64 := 1048576
 
-def sha256BytesHex (raw : ByteArray) : String := Id.run do
-  let origLen : Nat := raw.size
-  let bitLen : UInt64 := origLen.toUInt64 * 8
-  let mut buf := raw.push 0x80
-  let rem := (origLen + 1) % 64
-  let zeroPad := if rem <= 56 then 56 - rem else 120 - rem
-  for _ in [:zeroPad] do
-    buf := buf.push 0x00
-  for shift in #[56, 48, 40, 32, 24, 16, 8, 0] do
-    buf := buf.push ((bitLen >>> shift.toUInt64) &&& 0xFF).toUInt8
-  let mut h0 : UInt32 := 0x6a09e667
-  let mut h1 : UInt32 := 0xbb67ae85
-  let mut h2 : UInt32 := 0x3c6ef372
-  let mut h3 : UInt32 := 0xa54ff53a
-  let mut h4 : UInt32 := 0x510e527f
-  let mut h5 : UInt32 := 0x9b05688c
-  let mut h6 : UInt32 := 0x1f83d9ab
-  let mut h7 : UInt32 := 0x5be0cd19
-  let blocks := buf.size / 64
-  for blk in [:blocks] do
-    let base := blk * 64
-    let mut w : Array UInt32 := Array.replicate 64 0
-    for i in [:16] do
-      w := w.setIfInBounds i (Locks.readBeU32 buf (base + i * 4))
-    for i in [16:64] do
-      let w15 := w[i - 15]?.getD 0
-      let w2 := w[i - 2]?.getD 0
-      let w16 := w[i - 16]?.getD 0
-      let w7 := w[i - 7]?.getD 0
-      let s0 := (Locks.rotr32 w15 7) ^^^ (Locks.rotr32 w15 18) ^^^ (w15 >>> 3)
-      let s1 := (Locks.rotr32 w2 17) ^^^ (Locks.rotr32 w2 19) ^^^ (w2 >>> 10)
-      w := w.setIfInBounds i (w16 + s0 + w7 + s1)
-    let mut a := h0
-    let mut b := h1
-    let mut c := h2
-    let mut d := h3
-    let mut e := h4
-    let mut f := h5
-    let mut g := h6
-    let mut h := h7
-    for i in [:64] do
-      let s1 := (Locks.rotr32 e 6) ^^^ (Locks.rotr32 e 11) ^^^ (Locks.rotr32 e 25)
-      let ch := (e &&& f) ^^^ ((~~~e) &&& g)
-      let kI := Locks.sha256K[i]?.getD 0
-      let wI := w[i]?.getD 0
-      let temp1 := h + s1 + ch + kI + wI
-      let s0 := (Locks.rotr32 a 2) ^^^ (Locks.rotr32 a 13) ^^^ (Locks.rotr32 a 22)
-      let maj := (a &&& b) ^^^ (a &&& c) ^^^ (b &&& c)
-      let temp2 := s0 + maj
-      h := g
-      g := f
-      f := e
-      e := d + temp1
-      d := c
-      c := b
-      b := a
-      a := temp1 + temp2
-    h0 := h0 + a
-    h1 := h1 + b
-    h2 := h2 + c
-    h3 := h3 + d
-    h4 := h4 + e
-    h5 := h5 + f
-    h6 := h6 + g
-    h7 := h7 + h
-  Locks.u32ToHex h0 ++ Locks.u32ToHex h1 ++ Locks.u32ToHex h2 ++ Locks.u32ToHex h3 ++
-  Locks.u32ToHex h4 ++ Locks.u32ToHex h5 ++ Locks.u32ToHex h6 ++ Locks.u32ToHex h7
-
 structure DbBackupInfo where
   backupPath : String
   backupSha256 : String
@@ -161,7 +93,7 @@ def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
   let srcBytes ← match ← Git.readFileNoFollowBounded srcPath maxBackupFileBytes with
     | .ok bs => pure bs
     | .error e => return .error (.backupFailed s!"cannot read '{srcPath}': {reprStr e}")
-  let expectedSha := sha256BytesHex srcBytes
+  let expectedSha := Locks.sha256BytesHex srcBytes
   let pid ← getPid
   let rnd ← IO.rand 0 0xFFFFFF
   let tmpPath := joinPath backupsDir s!".{destName}.tmp.{pid}.{rnd}"
@@ -174,7 +106,7 @@ def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
       | .error e =>
         removeFileBestEffort tmpPath
         return .error (.backupFailed s!"read-back verification failed for '{tmpPath}': {reprStr e}")
-    if readBack != srcBytes || sha256BytesHex readBack != expectedSha then
+    if readBack != srcBytes || Locks.sha256BytesHex readBack != expectedSha then
       removeFileBestEffort tmpPath
       return .error (.backupFailed s!"byte-for-byte backup verification mismatch for '{destName}'")
     match ← lstatPath tmpPath with
@@ -317,11 +249,11 @@ def directDumpCounts (dump : V1DatabaseDump) : V1TableCounts :=
     domainGateEscapeChanges := dump.gateEscapeChanges.length }
 
 def fingerprintSourceBytes (dbBytes : ByteArray) (walBytes? : Option ByteArray) : String × String :=
-  let dbSha := sha256BytesHex dbBytes
+  let dbSha := Locks.sha256BytesHex dbBytes
   match walBytes? with
   | none => (dbSha, dbSha)
   | some walBytes =>
-    let walSha := sha256BytesHex walBytes
+    let walSha := Locks.sha256BytesHex walBytes
     (dbSha, Locks.sha256Hex (dbSha ++ ":" ++ walSha))
 
 def isCoordinatedLockFileName (nm : String) : Bool :=
@@ -378,11 +310,15 @@ def buildAllV1MigrationPlans
     | .ok rs => .ok rs
     | .error msg => .error (.corruptSource msg)
   let mut plans : List V1RepoMigrationPlan := []
+  let mut seenRepos : List RepoId := []
   let mut sumCounts : V1TableCounts := {}
   for rawRepoId in rawRepoIds do
     match buildV1RepoMigrationPlan Locks.sha256Hex dump rawRepoId extraOwners fallbackOwner asOfMs with
     | .error msg => return ← .error (.corruptSource msg)
     | .ok plan =>
+      if seenRepos.contains plan.repo then
+        return ← .error (.corruptSource s!"duplicate canonical repo id '{plan.repo.value}' across migration plans")
+      seenRepos := seenRepos ++ [plan.repo]
       plans := plans ++ [plan]
       sumCounts := V1TableCounts.add sumCounts plan.tableCounts
   let direct := directDumpCounts dump
@@ -765,6 +701,11 @@ def translateTestsAsEvidenceSection (prefixKey : String) (v : YamlValue) (acc : 
     .ok (if ordered.isEmpty then none else some (.map ordered), curAcc)
   | _ => .error (.configError s!"expected YAML mapping for '{prefixKey}'")
 
+def isExplicitFalsyPolicyToken (s : String) : Bool :=
+  match asciiLower (trimStr s) with
+  | "false" | "no" | "off" | "0" | "disabled" | "never" => true
+  | _ => false
+
 def translateFastPathSection (srcSection : String) (v : YamlValue) (acc : ConfigTranslateAcc) :
     Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
   match v with
@@ -801,6 +742,12 @@ def translateFastPathSection (srcSection : String) (v : YamlValue) (acc : Config
           if trimmed.isEmpty then
             if modeLower != "off" then
               return ← .error (.configError s!"{srcSection}.no_surface_fast_path.require_reason must not be empty under '{modeLower}' mode")
+          else if isExplicitFalsyPolicyToken trimmed then
+            if modeLower != "off" then
+              out := upsertMapEntry out "require_reason" (.bool false)
+            curAcc := curAcc.addRename (srcSection ++ ".no_surface_fast_path.require_reason")
+              "verify.no_surface_fast_path.require_reason"
+              s!"translated legacy falsy string '{trimmed}' to canonical boolean false"
           else
             out := upsertMapEntry out "require_reason" (.bool true)
             curAcc := curAcc.addRename (srcSection ++ ".no_surface_fast_path.require_reason")
@@ -856,7 +803,8 @@ def translateVerifySection (srcSection : String) (v : YamlValue) (acc : ConfigTr
         | .null => pure ()
         | .bool b => out := upsertMapEntry out "allow_approve_over_failure" (.bool b)
         | .str raw =>
-          let enabled := !(trimStr raw).isEmpty
+          let trimmed := trimStr raw
+          let enabled := !trimmed.isEmpty && !isExplicitFalsyPolicyToken trimmed
           out := upsertMapEntry out "allow_approve_over_failure" (.bool enabled)
           curAcc := curAcc.addRename (srcSection ++ ".allow_approve_over_failure")
             "verify.allow_approve_over_failure"
@@ -1020,11 +968,15 @@ def translateHeavyStepsSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     if hasOld && hasNew then
       return ← .error (.configError "conflicting keys 'heavy_steps.test' and 'heavy_steps.verify'")
     let mut out : List (String × YamlValue) := []
+    let mut seenSteps : List String := []
     let mut curAcc := acc
     for (rawStep, val) in entries do
       let step := trimStr rawStep
       let targetStep :=
         if step == "test" then "verify" else step
+      if seenSteps.contains targetStep then
+        return ← .error (.configError s!"duplicate heavy_steps key '{targetStep}' after normalization")
+      seenSteps := seenSteps ++ [targetStep]
       if step == "test" then
         curAcc := curAcc.addRename "heavy_steps.test" "heavy_steps.verify"
           "renamed legacy heavy_steps.test to canonical heavy_steps.verify"
@@ -1059,8 +1011,9 @@ def translateHeavyStepsSection (v : YamlValue) (acc : ConfigTranslateAcc) :
           | _ => pure ()
         let orderedStep := ["memory", "limit", "timeout"].filterMap fun sk =>
           (stepOut.find? (fun p => p.1 == sk)).map fun p => (sk, p.2)
-        if !orderedStep.isEmpty then
-          out := upsertMapEntry out targetStep (.map orderedStep)
+        if orderedStep.isEmpty then
+          return ← .error (.configError s!"heavy_steps.{step} is missing required 'memory' and 'limit' fields")
+        out := out ++ [(targetStep, .map orderedStep)]
       | _ =>
         return ← .error (.configError s!"expected YAML mapping for 'heavy_steps.{step}'")
     .ok (if out.isEmpty then none else some (.map out), curAcc)
