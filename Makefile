@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene check
+.PHONY: build lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -65,6 +65,17 @@ test-e2e:
 test-migrate:
 	./tests/migrate/run-migrate-tests.sh
 
+install:
+	@./scripts/install.sh preflight --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
+	lake build --wfail vandv
+	@./scripts/install.sh install --src ./.lake/build/bin/vandv --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
+
+uninstall:
+	@./scripts/install.sh uninstall --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
+
+test-install:
+	./scripts/test-install.sh
+
 check-sqlite-pin:
 	./scripts/check-hygiene.sh --check-sqlite-pin
 
@@ -75,6 +86,10 @@ check-specification:
 check-shell-boundaries:
 	./scripts/check-shell-boundaries.sh --self-test
 	./scripts/check-shell-boundaries.sh
+
+check-skill-drift:
+	./scripts/check-skill-drift.sh --self-test
+	./scripts/check-skill-drift.sh
 
 check-comments:
 	@set -eu; \
@@ -181,4 +196,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate check-sqlite-pin check-specification check-comments check-shell-boundaries check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene

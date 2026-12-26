@@ -24,7 +24,7 @@ Every pull request must uphold all seven invariants:
 2. **Proved core vs. tested shell:** Pure decision logic in `VandVCore/` is verified exclusively by machine-checked Lean 4 theorems (`VandVCore/Obligations.lean` and `VandVCore/Proofs/` covering `O1`–`O16` and `17` reachability witnesses) — never substitute unit, scenario, or property tests as correctness evidence inside `VandVCore/`. Cover `VandVShell/`, `VandVCLI/`, and `csrc/` with real OS, FFI, SQLite WAL, Git, Driver, and compiled-binary black-box CLI integration tests outside `VandVCore/`.
 3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `@[init]`, `IO`, `panic`, or `dbgTrace` in `VandVCore` (outside structurally verified compiler-generated `ctorIdx`/`_unsafe_rec` helpers), `{VandVCore, Init, Std}` root imports in `VandVCore`, and `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}` root imports across production shell/CLI targets.
 4. **Zero Lean comments (`rbeauchamp/lean-no-comments` `v0.7.1`):** `make check-comments` must report `0 comment(s), 0 line(s)` across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in tracked `.lean` files across both root and `specification/` (`.no-comments.json`) against `comment-ratchet.json` (`[]`). Place prose documentation in Markdown files.
-5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) with no root `plugin.json` (portable agent skill integration will live in planned `skills/vandv/SKILL.md`).
+5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) and portable coding-agent workflow guidance in [skills/vandv/SKILL.md](skills/vandv/SKILL.md) with no root `plugin.json`.
 6. **Formal specifications:** Keep `spec/` TLA+/TLC shell-protocol models (`bash spec/check.sh`) and isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, `make check-specification`, zero runtime dependency weight in `vandv`) synchronized with contract and shell changes.
 7. **Supply-chain, Git, and public-OSS hygiene:** GPG/SSH-signed commits, Conventional Commit PR titles (`type(scope)!: summary`), zero AI co-author trailers, zero hardcoded local home directory paths or private/org identifiers, single-line GitHub prose paragraphs and list items, all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md), 40-hex SHA-pinned GitHub Actions with `persist-credentials: false` and explicit minimal `permissions:`, and immutable signed-tag or SHA-256-pinned dependencies.
 
@@ -55,10 +55,14 @@ make test-driver            # end-to-end zero-logic Driver tests (clean pass, Tw
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite
 make test-migrate           # deterministic one-shot v1 SQLite 10-table custody, backup, parity, and .no-mistakes.yaml -> .vandv.yaml migration tests
+make install                # build and atomically install vandv to ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv with cold-RO verify & rollback
+make uninstall              # safely remove regular ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv (refusing symlinks, dirs, traversal)
+make test-install           # end-to-end install, DESTDIR/PREFIX/$HOME, zero-drain upgrade, rollback, symlink/traversal refusal, and uninstall tests
 make check-sqlite-pin       # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
 make check-specification    # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
 make check-comments         # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
+make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
 make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
@@ -95,4 +99,4 @@ To prevent prose duplication and drift, each document owns one authoritative sco
 | `SPEC.md` *(planned)* | Normative CLI/config schema (`.vandv.yaml`), execution mechanics, storage/locking protocol, and detailed TCB |
 | [spec/shell-contract.md](spec/shell-contract.md) & `spec/` | Hostile-repo thin imperative shell contract and TLA+/TLC shell-protocol models (`bash spec/check.sh`) |
 | [specification/README.md](specification/README.md) & `specification/` | Isolated `lean-intent` formal specification package, blind-case verdicts, and `spec-check` audit |
-| `skills/vandv/SKILL.md` *(planned)* | Portable multi-harness coding-agent skill workflow |
+| [skills/vandv/SKILL.md](skills/vandv/SKILL.md) | Portable multi-harness coding-agent skill workflow (drift-checked against the live binary via `make check-skill-drift`) |

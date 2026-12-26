@@ -1,0 +1,54 @@
+allow_repo_commands: true
+protected_paths:
+  - .github/workflows/**
+  - .vandv.yaml
+commands:
+  prepare: make deps
+  verify: make test
+  lint: make lint
+  format: make fmt
+review:
+  max_fix_rounds: 3
+  path_instructions:
+    - path: src/**
+      instructions: |
+        Check boundary validation, error handling, and intent fidelity.
+        Require targeted automated tests for bug fixes and new behavior paths.
+document:
+  instructions: |
+    Keep README.md and API documentation aligned with externally visible flags, configuration keys, and behavior changes.
+    Avoid duplicating prose owned by another document.
+verify:
+  instructions: |
+    Execute commands.verify and exercise live positive, boundary, and fail-closed error paths against the compiled artifact or test suite.
+    Report concrete observed command output for each live claim.
+  max_fix_rounds: 3
+  no_surface: park
+  no_surface_fast_path:
+    mode: exhaustive-deterministic
+    allow_paths:
+      - README.md
+      - docs/**
+    require_reason: true
+  open_claims: allow
+  tests_as_evidence:
+    policy: allow
+lint:
+  covered_by_verify: false
+pr:
+  publish_intent: true
+  appendix: full
+rebase:
+  strategy: rebase
+auto_fix:
+  review: 0
+  verify: 3
+  lint: 3
+  document: 3
+  ci: 3
+heavy_steps:
+  verify:
+    memory: 4GiB
+    limit: bounded parallel test suite memory
+    timeout: 10m
+chronic_churn_threshold: 3

@@ -1,0 +1,40 @@
+allow_repo_commands: true
+commands:
+  verify: make check
+review:
+  max_fix_rounds: 3
+  path_instructions:
+    - path: Core/**
+      instructions: |
+        Pure functional core only: prove invariants with machine-checked Lean 4 theorems.
+        Zero sorry, zero custom axioms, zero partial or unsafe escapes, and zero unit-test substitution.
+verify:
+  instructions: |
+    Run the full build, proof, linter, and static audit via commands.verify.
+    Report machine-checked claims for proved core modules; never accept unit or property tests as correctness evidence inside proved modules.
+  max_fix_rounds: 3
+  no_surface: park
+  open_claims: park
+  tests_as_evidence:
+    policy: forbid
+    list_command: git ls-files '*Test*.lean' '*Tests*.lean'
+    list_timeout_sec: 30
+lint:
+  covered_by_verify: true
+pr:
+  publish_intent: true
+  appendix: minimal
+rebase:
+  strategy: rebase
+auto_fix:
+  review: 0
+  verify: 3
+  lint: 3
+  document: 3
+  ci: 3
+heavy_steps:
+  verify:
+    memory: 8GiB
+    limit: Lean 4 build, lint, and audit memory bound
+    timeout: 15m
+chronic_churn_threshold: 3
