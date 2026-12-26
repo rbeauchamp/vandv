@@ -113,6 +113,18 @@ def runGate
     finally
       let _ ← store.close
 
+private def verifyBranchLeaseBinding
+    (state : KernelState)
+    (branch : BranchRef)
+    (runId : RunId) : Except DriverError (Option BranchRunState) :=
+  match findBranchRunByRunId? state runId with
+  | none => .ok none
+  | some br =>
+    if br.branch.branch != branch.branch then
+      .error (.domainRejection (.branchMismatch br.branch.branch branch.branch))
+    else
+      .ok (some br)
+
 def recoverAndDrive
     (cfg : DriverConfig)
     (expectedOwnership : RepoOwnership)
@@ -133,6 +145,10 @@ def recoverAndDrive
         | .error e => return .error (.storeError e)) with
         | .ok s => pure s
         | .error e => return .error e
+      let br ← match verifyBranchLeaseBinding state branch runId with
+        | .error e => return .error e
+        | .ok none => return .error (.missingRunState runId)
+        | .ok (some b) => pure b
       match projectPendingRecovery state runId with
       | .noneRequired =>
         return .ok (← buildDriverResult rt state runId)
@@ -145,16 +161,9 @@ def recoverAndDrive
           | .ok (s', nextCmds) =>
             driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
       | .probeWorktreeAndResume =>
-        let br ← match findBranchRunByRunId? state runId with
-          | some b => pure b
-          | none => return .error (.missingRunState runId)
-        let (_, rawWtDir) ← match requireRunWorktreeDir rt.paths br with
+        let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
           | .ok v => pure v
           | .error e => return .error e
-        let wtDir ← match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir false with
-          | .error e => return .error e
-          | .ok none => return .error (.missingWorktree runId)
-          | .ok (some d) => pure d
         let obsHead ← match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
           | .ok h => pure h
           | .error e => return .error (.gitError e)
@@ -207,13 +216,9 @@ private def buildOwnerDecisionFromPayload
     return .ok (.certifyOwnerElimination proof src forms sha ack)
   | .directRepair step fx ack => return .ok (.directRepair proof step fx ack)
   | .resumeAfterExternalFix fx ack =>
-    let (_, rawWtDir) ← match requireRunWorktreeDir rt.paths br with
+    let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
       | .ok v => pure v
       | .error e => return .error e
-    let wtDir ← match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir false with
-      | .error e => return .error e
-      | .ok none => return .error (.missingWorktree br.runId)
-      | .ok (some d) => pure d
     let newHead ← match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
       | .ok h => pure h
       | .error e => return .error (.gitError e)
@@ -251,6 +256,9 @@ def respondOwner
         | .error e => return .error (.storeError e)) with
         | .ok s => pure s
         | .error e => return .error e
+      let boundBr? ← match verifyBranchLeaseBinding state branch runId with
+        | .error e => return .error e
+        | .ok b? => pure b?
       let authEv ←
         match cfg.authProbe with
         | some probe => probe
@@ -266,7 +274,7 @@ def respondOwner
         | .ok (s', nextCmds) =>
           driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
       | _ =>
-        let br ← match findBranchRunByRunId? state runId with
+        let br ← match boundBr? with
           | some b => pure b
           | none => return .error (.missingRunState runId)
         let authors := collectAuthorsForOwnerPayload state br req.payload

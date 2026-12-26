@@ -1064,6 +1064,445 @@ def scenarioE2_PrBaseBranchAndSymlinkWorktree (env : TestHarnessEnv) : IO Unit :
   let pwnedExists ← (System.FilePath.mk (outsideTarget ++ "/pwned.marker")).pathExists
   requireTrue "scen-e3 commands.prepare never executed inside symlink target" (!pwnedExists)
 
+def mkSimpleReq (tag branchName : String) (sha : CommitSha) (intent : String) : RawGateEntryRequest :=
+  { repoId := "example-org/example-repo"
+    changeSetId := "cs-" ++ tag
+    runId := "run-" ++ tag
+    branch := branchName
+    defaultBranch := "main"
+    submittedHeadSha := sha.value
+    repoOwners := ["owner-alice"]
+    humanOnlyGovernance := false
+    changes :=
+      [ { changeId := "chg-" ++ tag
+          intent := intent
+          authorsAndFixers := ["author-" ++ tag] } ]
+    nestedGateContext := false }
+
+def scenarioF1_ConfinementBranchLeaseAndRecoveryDiff (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let ownerAlice ← expectOk "scen-f1 owner" (ActorId.parse "owner-alice")
+
+  let yamlSymVer :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"touch verify_pwned.marker\"\n" ++
+    "  lint: \"true\"\n"
+  let (remSv, srcSv, _) ← initBareAndWorkRepo env.workDir "scen-f1-symver" yamlSymVer
+  let shaSv ← checkoutNewBranchAndCommit srcSv "feat/f1-symver"
+    [("src/app.txt", "symver=true\n")] "feat: test active worktree symlink before verify"
+  let homeSv ← mkSubDir env.workDir "scen-f1-symver-home"
+  let ghSv ← mkSubDir env.workDir "scen-f1-symver-gh"
+  let outsideSv ← mkSubDir env.workDir "scen-f1-symver-outside"
+  let repoId ← expectOk "scen-f1 repo" (RepoId.parse "example-org/example-repo")
+  let runIdSv ← expectOk "scen-f1 runId sv" (RunId.parse "run-f1-symver")
+  let pathsSv ← expectOk "scen-f1 paths sv" (resolveDriverPaths homeSv repoId)
+  let wtNameSv ← expectOk "scen-f1 wtName sv" (worktreeNameForRun repoId runIdSv)
+  let wtPathSv := worktreeDirForId pathsSv wtNameSv
+  let swapToSymlink : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .runTrustedCommand _ .verify _ => do
+        let mvOut ← IO.Process.output { cmd := "mv", args := #[wtPathSv, wtPathSv ++ ".moved"] }
+        if mvOut.exitCode != 0 then
+          return .error (.ioError "mv" mvOut.stderr)
+        let lnOut ← IO.Process.output { cmd := "ln", args := #["-s", outsideSv, wtPathSv] }
+        if lnOut.exitCode != 0 then
+          return .error (.ioError "ln" lnOut.stderr)
+        return .ok ()
+      | _ => return .ok ()
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgSv ← mkTestDriverConfig env homeSv srcSv remSv ghSv (beforeHook := some swapToSymlink)
+  let errSv ← expectErr "scen-f1a mid-run symlink before verify refused"
+    (← runGate cfgSv (mkSimpleReq "f1-symver" "feat/f1-symver" shaSv "Refuse symlink active worktree on verify"))
+  match errSv with
+  | .posixError _ .symlinkRefused => pure ()
+  | other => failTest s!"scen-f1a expected symlinkRefused, got {other.describe}"
+  let verPwned ← (System.FilePath.mk (outsideSv ++ "/verify_pwned.marker")).pathExists
+  requireTrue "scen-f1a verify command never executed inside symlink target" (!verPwned)
+
+  let (remPr, srcPr, _) ← initBareAndWorkRepo env.workDir "scen-f1-prep" crashScenarioYaml
+  let shaPr ← checkoutNewBranchAndCommit srcPr "feat/f1-prep"
+    [("src/app.txt", "prep=true\n")] "feat: test prepareWorktree recovery verifyGitConfig"
+  let homePr ← mkSubDir env.workDir "scen-f1-prep-home"
+  let ghPr ← mkSubDir env.workDir "scen-f1-prep-gh"
+  let beforePrepFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .prepareWorktree _ _ _ _ => pure (.error (.faultInjected "crash-before-prepare"))
+      | _ => pure (.ok ())
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgPrCrash ← mkTestDriverConfig env homePr srcPr remPr ghPr (beforeHook := some beforePrepFault)
+  let _ ← expectErr "scen-f1b crash before prepareWorktree"
+    (← runGate cfgPrCrash (mkSimpleReq "f1-prep" "feat/f1-prep" shaPr "Verify prepareWorktree recovery checks git config"))
+  let runIdPr ← expectOk "scen-f1b runId" (RunId.parse "run-f1-prep")
+  let branchPr ← expectOk "scen-f1b branch" (BranchRef.parse "feat/f1-prep" "main")
+  let pathsPr ← expectOk "scen-f1b paths" (resolveDriverPaths homePr repoId)
+  let wtNamePr ← expectOk "scen-f1b wtName" (worktreeNameForRun repoId runIdPr)
+  let bogusWtPr := worktreeDirForId pathsPr wtNamePr
+  IO.FS.createDirAll (System.FilePath.mk bogusWtPr)
+  let initBogus ← IO.Process.output
+    { cmd := "git", args := #["init", "-q", "-b", "main", bogusWtPr]
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")] }
+  requireTrue "scen-f1b init unrelated repo at wtDir" (initBogus.exitCode == 0)
+  let cfgPrRec ← mkTestDriverConfig env homePr srcPr remPr ghPr
+  let errPrRec ← expectErr "scen-f1b prepareWorktree recovery refuses unrelated repo"
+    (← recoverAndDrive cfgPrRec ownership branchPr runIdPr)
+  match errPrRec with
+  | .gitError (.invalidGitDir _ _) => pure ()
+  | other => failTest s!"scen-f1b expected invalidGitDir from verifyGitConfig:=true, got {other.describe}"
+
+  let wrongBranch ← expectOk "scen-f1c wrong branch" (BranchRef.parse "feat/f1-wrong" "main")
+  let (stBeforeMismatch, _) ← loadRehydratedState homePr ownership
+  let errRecMis ← expectErr "scen-f1c recoverAndDrive branch mismatch"
+    (← recoverAndDrive cfgPrRec ownership wrongBranch runIdPr)
+  match errRecMis with
+  | .domainRejection (.branchMismatch "feat/f1-prep" "feat/f1-wrong") => pure ()
+  | other => failTest s!"scen-f1c expected branchMismatch on recoverAndDrive, got {other.describe}"
+  let errRespMis ← expectErr "scen-f1c respondOwner branch mismatch"
+    (← respondOwner cfgPrRec ownership wrongBranch runIdPr
+      { actor := ownerAlice, principal := .humanOwner, payload := .retryParkedStep })
+  match errRespMis with
+  | .domainRejection (.branchMismatch "feat/f1-prep" "feat/f1-wrong") => pure ()
+  | other => failTest s!"scen-f1c expected branchMismatch on respondOwner, got {other.describe}"
+  let errAbMis ← expectErr "scen-f1c abortOwner branch mismatch"
+    (← abortOwner cfgPrRec ownership wrongBranch runIdPr ownerAlice .humanOwner "mismatched abort")
+  match errAbMis with
+  | .domainRejection (.branchMismatch "feat/f1-prep" "feat/f1-wrong") => pure ()
+  | other => failTest s!"scen-f1c expected branchMismatch on abortOwner, got {other.describe}"
+  let (stAfterMismatch, _) ← loadRehydratedState homePr ownership
+  requireTrue "scen-f1c branchMismatch refusals did not advance seqNo"
+    (stAfterMismatch.seqNo == stBeforeMismatch.seqNo)
+
+  let yamlFix :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 2\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n" ++
+    "  lint: \"true\"\n"
+  let (remRd, srcRd, _) ← initBareAndWorkRepo env.workDir "scen-f1-recdiff" yamlFix
+  let shaRd ← checkoutNewBranchAndCommit srcRd "feat/f1-recdiff"
+    [("src/app.txt", "recdiff=true\n")] "feat: test recovery diff error propagation"
+  let homeRd ← mkSubDir env.workDir "scen-f1-recdiff-home"
+  let ghRd ← mkSubDir env.workDir "scen-f1-recdiff-gh"
+  let beforeFixFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .invokeNeutralizedAgent spec =>
+        match spec.turnKind with
+        | .fixerRepair _ _ => pure (.error (.faultInjected "crash-before-fixer"))
+        | _ => pure (.ok ())
+      | _ => pure (.ok ())
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgRdCrash ← mkTestDriverConfig env homeRd srcRd remRd ghRd (beforeHook := some beforeFixFault)
+  let _ ← expectErr "scen-f1d crash before fixerRepair"
+    (← runGate cfgRdCrash (mkSimpleReq "f1-recdiff" "feat/f1-recdiff" shaRd "Verify repair recovery propagates diff errors"))
+  let runIdRd ← expectOk "scen-f1d runId" (RunId.parse "run-f1-recdiff")
+  let branchRd ← expectOk "scen-f1d branch" (BranchRef.parse "feat/f1-recdiff" "main")
+  let pathsRd ← expectOk "scen-f1d paths" (resolveDriverPaths homeRd repoId)
+  let wtNameRd ← expectOk "scen-f1d wtName" (worktreeNameForRun repoId runIdRd)
+  let wtPathRd := worktreeDirForId pathsRd wtNameRd
+  for i in List.range 100 do
+    writeText (wtPathRd ++ s!"/bulk/long_diff_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt") "x\n"
+  let _ ← runGitSetup wtPathRd #["add", "-A"]
+  let _ ← runGitSetup wtPathRd #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "fix: bulk commit triggering diff limit"]
+  let cfgRdSmallOut ← mkTestDriverConfig env homeRd srcRd remRd ghRd
+  let cfgRdTight := { cfgRdSmallOut with gitConfig := { cfgRdSmallOut.gitConfig with maxOutputBytes := 4096 } }
+  let errRdRec ← expectErr "scen-f1d repair recovery propagates diffNamesBetween error"
+    (← recoverAndDrive cfgRdTight ownership branchRd runIdRd)
+  match errRdRec with
+  | .gitError (.outputTooLarge _ _) => pure ()
+  | other => failTest s!"scen-f1d expected outputTooLarge from repair recovery diff, got {other.describe}"
+
+  let (remRb, srcRb, _) ← initBareAndWorkRepo env.workDir "scen-f1-recreb" crashScenarioYaml
+  let shaRb ← checkoutNewBranchAndCommit srcRb "feat/f1-recreb"
+    [("src/app.txt", "recreb=true\n")] "feat: test rebase recovery diff error propagation"
+  let homeRb ← mkSubDir env.workDir "scen-f1-recreb-home"
+  let ghRb ← mkSubDir env.workDir "scen-f1-recreb-gh"
+  let beforeRebaseFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .runTrustedCommand _ .rebase _ => pure (.error (.faultInjected "crash-before-rebase"))
+      | _ => pure (.ok ())
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgRbCrash ← mkTestDriverConfig env homeRb srcRb remRb ghRb (beforeHook := some beforeRebaseFault)
+  let _ ← expectErr "scen-f1e crash before rebase"
+    (← runGate cfgRbCrash (mkSimpleReq "f1-recreb" "feat/f1-recreb" shaRb "Verify rebase recovery propagates diff errors"))
+  let runIdRb ← expectOk "scen-f1e runId" (RunId.parse "run-f1-recreb")
+  let branchRb ← expectOk "scen-f1e branch" (BranchRef.parse "feat/f1-recreb" "main")
+  let pathsRb ← expectOk "scen-f1e paths" (resolveDriverPaths homeRb repoId)
+  let wtNameRb ← expectOk "scen-f1e wtName" (worktreeNameForRun repoId runIdRb)
+  let wtPathRb := worktreeDirForId pathsRb wtNameRb
+  for i in List.range 100 do
+    writeText (wtPathRb ++ s!"/bulk/long_rebase_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt") "x\n"
+  let _ ← runGitSetup wtPathRb #["add", "-A"]
+  let _ ← runGitSetup wtPathRb #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "chore: rebase bulk commit"]
+  let cfgRbSmallOut ← mkTestDriverConfig env homeRb srcRb remRb ghRb
+  let cfgRbTight := { cfgRbSmallOut with gitConfig := { cfgRbSmallOut.gitConfig with maxOutputBytes := 4096 } }
+  let errRbRec ← expectErr "scen-f1e rebase recovery propagates diffNamesBetween error"
+    (← recoverAndDrive cfgRbTight ownership branchRb runIdRb)
+  match errRbRec with
+  | .gitError (.outputTooLarge _ _) => pure ()
+  | other => failTest s!"scen-f1e expected outputTooLarge from rebase recovery diff, got {other.describe}"
+
+def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let ownerAlice ← expectOk "scen-f2 owner" (ActorId.parse "owner-alice")
+  let repoId ← expectOk "scen-f2 repo" (RepoId.parse "example-org/example-repo")
+
+  let yamlDoc :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n" ++
+    "  lint: \"true\"\n"
+  let (remD, srcD, _) ← initBareAndWorkRepo env.workDir "scen-f2-doc" yamlDoc
+  let shaDw ← checkoutNewBranchAndCommit srcD "feat/f2-doc-wrong"
+    [("docs/guide.md", "# Guide\nwrong sha\n")] "docs: wrong head test"
+  let homeDw ← mkSubDir env.workDir "scen-f2-doc-wrong-home"
+  let ghDw ← mkSubDir env.workDir "scen-f2-doc-wrong-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-wrong-head"
+  let cfgDw ← mkTestDriverConfig env homeDw srcD remD ghDw
+  let errDw ← expectErr "scen-f2a document wrong head_sha rejected"
+    (← runGate cfgDw (mkSimpleReq "f2-dw" "feat/f2-doc-wrong" shaDw "Reject document mismatched head_sha"))
+  match errDw with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2a expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let shaD2 ← checkoutNewBranchAndCommit srcD "feat/f2-doc-two"
+    [("docs/guide.md", "# Guide\ntwo defects\n")] "docs: two defects test"
+  let homeD2 ← mkSubDir env.workDir "scen-f2-doc-two-home"
+  let ghD2 ← mkSubDir env.workDir "scen-f2-doc-two-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-two-defects"
+  let cfgD2 ← mkTestDriverConfig env homeD2 srcD remD ghD2
+  let errD2 ← expectErr "scen-f2b document >1 confirmed defects rejected"
+    (← runGate cfgD2 (mkSimpleReq "f2-d2" "feat/f2-doc-two" shaD2 "Reject >1 document confirmed defects"))
+  match errD2 with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2b expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let yamlLintAgent :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n"
+  let (remLa, srcLa, _) ← initBareAndWorkRepo env.workDir "scen-f2-lint" yamlLintAgent
+  let shaLw ← checkoutNewBranchAndCommit srcLa "feat/f2-lint-wrong"
+    [("src/app.txt", "lint_wrong=true\n")] "feat: lint wrong head_sha"
+  let homeLw ← mkSubDir env.workDir "scen-f2-lint-wrong-home"
+  let ghLw ← mkSubDir env.workDir "scen-f2-lint-wrong-gh"
+  resetFakeAgyDir env.fakeAgyDir "lint-wrong-head"
+  let cfgLw ← mkTestDriverConfig env homeLw srcLa remLa ghLw
+  let errLw ← expectErr "scen-f2c lint wrong head_sha rejected"
+    (← runGate cfgLw (mkSimpleReq "f2-lw" "feat/f2-lint-wrong" shaLw "Reject lint mismatched head_sha"))
+  match errLw with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2c expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let shaL2 ← checkoutNewBranchAndCommit srcLa "feat/f2-lint-two"
+    [("src/app.txt", "lint_two=true\n")] "feat: lint two defects"
+  let homeL2 ← mkSubDir env.workDir "scen-f2-lint-two-home"
+  let ghL2 ← mkSubDir env.workDir "scen-f2-lint-two-gh"
+  resetFakeAgyDir env.fakeAgyDir "lint-two-defects"
+  let cfgL2 ← mkTestDriverConfig env homeL2 srcLa remLa ghL2
+  let errL2 ← expectErr "scen-f2d lint >1 confirmed defects rejected"
+    (← runGate cfgL2 (mkSimpleReq "f2-l2" "feat/f2-lint-two" shaL2 "Reject >1 lint confirmed defects"))
+  match errL2 with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2d expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let shaRs ← checkoutNewBranchAndCommit srcD "feat/f2-rca-spoof"
+    [("src/app.txt", "rca_spoof=true\n")] "feat: rca fixer_actor spoof test"
+  let homeRs ← mkSubDir env.workDir "scen-f2-rca-spoof-home"
+  let ghRs ← mkSubDir env.workDir "scen-f2-rca-spoof-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-spoof-fixer"
+  let cfgRs ← mkTestDriverConfig env homeRs srcD remD ghRs
+  let errRs ← expectErr "scen-f2e RCA spoofed fixer_actor rejected"
+    (← runGate cfgRs (mkSimpleReq "f2-rs" "feat/f2-rca-spoof" shaRs "Reject spoofed fixer_actor in RCA"))
+  match errRs with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2e expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let shaRe ← checkoutNewBranchAndCommit srcD "feat/f2-rca-exc"
+    [("src/app.txt", "rca_exc=true\n")] "feat: rca unexpected fixer_actor on exception"
+  let homeRe ← mkSubDir env.workDir "scen-f2-rca-exc-home"
+  let ghRe ← mkSubDir env.workDir "scen-f2-rca-exc-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-unexpected-fixer-exc"
+  let cfgRe ← mkTestDriverConfig env homeRe srcD remD ghRe
+  let errRe ← expectErr "scen-f2f RCA unexpected fixer_actor on scoped exception rejected"
+    (← runGate cfgRe (mkSimpleReq "f2-re" "feat/f2-rca-exc" shaRe "Reject unexpected fixer_actor for scoped exception"))
+  match errRe with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-f2f expected malformedOutputAfterCorrection, got {other.describe}"
+
+  let yamlVerDirty :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo stray > stray_verify.txt'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remVd, srcVd, _) ← initBareAndWorkRepo env.workDir "scen-f2-verdirty" yamlVerDirty
+  let shaVd ← checkoutNewBranchAndCommit srcVd "feat/f2-verdirty"
+    [("src/app.txt", "verdirty=true\n")] "feat: verify leaves dirty file"
+  let homeVd ← mkSubDir env.workDir "scen-f2-verdirty-home"
+  let ghVd ← mkSubDir env.workDir "scen-f2-verdirty-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgVd ← mkTestDriverConfig env homeVd srcVd remVd ghVd
+  let errVd ← expectErr "scen-f2g dirty commands.verify fails closed"
+    (← runGate cfgVd (mkSimpleReq "f2-vd" "feat/f2-verdirty" shaVd "Fail closed when commands.verify dirties worktree"))
+  match errVd with
+  | .invalidConfig msg => requireTrue "scen-f2g mentions unclean" (Host.containsSubstr msg "unclean")
+  | other => failTest s!"scen-f2g expected invalidConfig, got {other.describe}"
+
+  let yamlFmtFailDirty :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n" ++
+    "  format: \"sh -c 'echo partial >> src/app.txt; exit 1'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remFf, srcFf, _) ← initBareAndWorkRepo env.workDir "scen-f2-fmtfail" yamlFmtFailDirty
+  let shaFf ← checkoutNewBranchAndCommit srcFf "feat/f2-fmtfail"
+    [("src/app.txt", "fmtfail=true\n")] "feat: failing format leaves dirty file"
+  let homeFf ← mkSubDir env.workDir "scen-f2-fmtfail-home"
+  let ghFf ← mkSubDir env.workDir "scen-f2-fmtfail-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgFf ← mkTestDriverConfig env homeFf srcFf remFf ghFf
+  let errFf ← expectErr "scen-f2h failed commands.format leaving dirty worktree fails closed"
+    (← runGate cfgFf (mkSimpleReq "f2-ff" "feat/f2-fmtfail" shaFf "Fail closed on failed dirty format"))
+  match errFf with
+  | .invalidConfig msg => requireTrue "scen-f2h mentions unclean" (Host.containsSubstr msg "unclean")
+  | other => failTest s!"scen-f2h expected invalidConfig, got {other.describe}"
+  requireTrue "scen-f2h lint agent not invoked on dirty failed format" ((← readCounterFile env.fakeAgyDir "lint") == 0)
+
+  let yamlVerCommit :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'git -c user.name=T -c user.email=t@e commit --no-gpg-sign --allow-empty -m rogue-verify'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remVc, srcVc, _) ← initBareAndWorkRepo env.workDir "scen-f2-vercommit" yamlVerCommit
+  let shaVc ← checkoutNewBranchAndCommit srcVc "feat/f2-vercommit"
+    [("src/app.txt", "vercommit=true\n")] "feat: verify commits directly"
+  let homeVc ← mkSubDir env.workDir "scen-f2-vercommit-home"
+  let ghVc ← mkSubDir env.workDir "scen-f2-vercommit-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgVc ← mkTestDriverConfig env homeVc srcVc remVc ghVc
+  let errVc ← expectErr "scen-f2g2 commands.verify direct commit fails closed"
+    (← runGate cfgVc (mkSimpleReq "f2-vc" "feat/f2-vercommit" shaVc "Fail closed when commands.verify moves HEAD"))
+  match errVc with
+  | .invalidConfig msg => requireTrue "scen-f2g2 mentions moved worktree HEAD" (Host.containsSubstr msg "moved worktree HEAD")
+  | other => failTest s!"scen-f2g2 expected invalidConfig, got {other.describe}"
+
+  let yamlFmtCommit :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n" ++
+    "  format: \"sh -c 'git -c user.name=T -c user.email=t@e commit --no-gpg-sign --allow-empty -m rogue-fmt'\"\n"
+  let (remFc, srcFc, _) ← initBareAndWorkRepo env.workDir "scen-f2-fmtcommit" yamlFmtCommit
+  let shaFc ← checkoutNewBranchAndCommit srcFc "feat/f2-fmtcommit"
+    [("src/app.txt", "fmtcommit=true\n")] "feat: format commits directly"
+  let homeFc ← mkSubDir env.workDir "scen-f2-fmtcommit-home"
+  let ghFc ← mkSubDir env.workDir "scen-f2-fmtcommit-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgFc ← mkTestDriverConfig env homeFc srcFc remFc ghFc
+  let errFc ← expectErr "scen-f2h2 commands.format direct commit fails closed"
+    (← runGate cfgFc (mkSimpleReq "f2-fc" "feat/f2-fmtcommit" shaFc "Fail closed when commands.format moves HEAD"))
+  match errFc with
+  | .invalidConfig msg => requireTrue "scen-f2h2 mentions moved worktree HEAD" (Host.containsSubstr msg "moved worktree HEAD")
+  | other => failTest s!"scen-f2h2 expected invalidConfig, got {other.describe}"
+
+  let yamlLintCommit :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"true\"\n" ++
+    "  lint: \"sh -c 'git -c user.name=T -c user.email=t@e commit --no-gpg-sign --allow-empty -m rogue'\"\n"
+  let (remLc, srcLc, _) ← initBareAndWorkRepo env.workDir "scen-f2-lintcommit" yamlLintCommit
+  let shaLc ← checkoutNewBranchAndCommit srcLc "feat/f2-lintcommit"
+    [("src/app.txt", "lintcommit=true\n")] "feat: lint commits directly"
+  let homeLc ← mkSubDir env.workDir "scen-f2-lintcommit-home"
+  let ghLc ← mkSubDir env.workDir "scen-f2-lintcommit-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgLc ← mkTestDriverConfig env homeLc srcLc remLc ghLc
+  let errLc ← expectErr "scen-f2i commands.lint direct commit fails closed"
+    (← runGate cfgLc (mkSimpleReq "f2-lc" "feat/f2-lintcommit" shaLc "Fail closed when commands.lint moves HEAD"))
+  match errLc with
+  | .invalidConfig msg => requireTrue "scen-f2i mentions moved worktree HEAD" (Host.containsSubstr msg "moved worktree HEAD")
+  | other => failTest s!"scen-f2i expected invalidConfig, got {other.describe}"
+
+  let (remPm, srcPm, _) ← initBareAndWorkRepo env.workDir "scen-f2-pubmis" yamlDoc
+  let shaPm ← checkoutNewBranchAndCommit srcPm "feat/f2-pubmis"
+    [("src/app.txt", "pubmis=true\n")] "feat: publish mismatch settles via effectFailed"
+  let homePm ← mkSubDir env.workDir "scen-f2-pubmis-home"
+  let ghPm ← mkSubDir env.workDir "scen-f2-pubmis-gh"
+  let stalePrJson := renderJson (.obj [
+    ("number", JsonValue.ofNat 77),
+    ("url", .str "https://github.com/example-org/example-repo/pull/77"),
+    ("state", .str "OPEN"),
+    ("headRefName", .str "feat/f2-pubmis"),
+    ("baseRefName", .str "main"),
+    ("headRefOid", .str "0000000000000000000000000000000000000000"),
+    ("title", .str "stale PR"),
+    ("body", .str "stale body without attestation")
+  ])
+  writeText (ghPm ++ "/pr_view_77_call_1.json") stalePrJson
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgPm ← mkTestDriverConfig env homePm srcPm remPm ghPm
+  let resPm ← expectOk "scen-f2j publishPr mismatch parks cleanly instead of DomainRejection"
+    (← runGate cfgPm (mkSimpleReq "f2-pm" "feat/f2-pubmis" shaPm "Settle publishPr mismatch via effectFailed"))
+  requireTrue "scen-f2j parked cleanly on resumePublish"
+    (resPm.status.liveness == .parked && resPm.status.parked && !resPm.receipt.passed)
+
+  let (remCl, srcCl, _) ← initBareAndWorkRepo env.workDir "scen-f2-clbrk" yamlDoc
+  let shaCl ← checkoutNewBranchAndCommit srcCl "feat/f2-clbrk"
+    [("src/app.txt", "clbrk=true\n")] "feat: broken worktree recovery during cleanupWorktree"
+  let homeCl ← mkSubDir env.workDir "scen-f2-clbrk-home"
+  let ghCl ← mkSubDir env.workDir "scen-f2-clbrk-gh"
+  let runIdCl ← expectOk "scen-f2k runId" (RunId.parse "run-f2-clbrk")
+  let branchCl ← expectOk "scen-f2k branch" (BranchRef.parse "feat/f2-clbrk" "main")
+  let pathsCl ← expectOk "scen-f2k paths" (resolveDriverPaths homeCl repoId)
+  let wtNameCl ← expectOk "scen-f2k wtName" (worktreeNameForRun repoId runIdCl)
+  let wtPathCl := worktreeDirForId pathsCl wtNameCl
+  let breakBeforeCleanup : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .cleanupWorktree _ _ => do
+        IO.FS.removeFile (System.FilePath.mk (wtPathCl ++ "/.git"))
+        return .error (.faultInjected "crash-mid-cleanup-broken-dir")
+      | _ => return .ok ()
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgClCrash ← mkTestDriverConfig env homeCl srcCl remCl ghCl (beforeHook := some breakBeforeCleanup)
+  let errClCrash ← expectErr "scen-f2k crash mid-cleanup with removed .git"
+    (← runGate cfgClCrash (mkSimpleReq "f2-clbrk" "feat/f2-clbrk" shaCl "Recover broken partial worktree during cleanup"))
+  match errClCrash with
+  | .faultInjected "crash-mid-cleanup-broken-dir" => pure ()
+  | other => failTest s!"scen-f2k expected faultInjected, got {other.describe}"
+  let cfgClRec ← mkTestDriverConfig env homeCl srcCl remCl ghCl
+  let resClPark ← expectOk "scen-f2k recoverAndDrive handles broken wtDir without invalidGitDir abort"
+    (← recoverAndDrive cfgClRec ownership branchCl runIdCl)
+  requireTrue "scen-f2k parked cleanly on resumeCleanup after broken wtDir retry failed"
+    (resClPark.status.liveness == .parked && resClPark.status.parked)
+  IO.FS.removeDirAll (System.FilePath.mk wtPathCl)
+  let resClDone ← expectOk "scen-f2k Owner retryCleanup finishes cleanly"
+    (← respondOwner cfgClRec ownership branchCl runIdCl
+      { actor := ownerAlice, principal := .humanOwner, payload := .retryCleanup })
+  requireTrue "scen-f2k terminal passed with cleaned worktree"
+    (resClDone.status.liveness == .terminal && resClDone.receipt.passed && resClDone.worktreeDir.isNone)
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -1079,7 +1518,9 @@ public def main (args : List String) : IO UInt32 := do
     scenarioD3_CrashBeforeReview env
     scenarioE_BlockerRegressions env
     scenarioE2_PrBaseBranchAndSymlinkWorktree env
-    IO.println "DriverTest: ALL 5 SCENARIO GROUPS PASSED"
+    scenarioF1_ConfinementBranchLeaseAndRecoveryDiff env
+    scenarioF2_DocLintRcaCommandsAndPublishCleanup env
+    IO.println "DriverTest: ALL 6 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

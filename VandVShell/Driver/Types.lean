@@ -180,17 +180,15 @@ structure DriverRuntime where
   paths : DriverPaths
   policyMetaRef : IO.Ref (Option PolicyRuntimeMeta)
   effectiveBaseShaRef : IO.Ref (Option CommitSha)
-  lastPushedHeadRef : IO.Ref (Option CommitSha)
   commandsExecutedRef : IO.Ref Nat
   ciPollCountRef : IO.Ref Nat
 
 def mkDriverRuntime (paths : DriverPaths) : IO DriverRuntime := do
   let policyMetaRef ← IO.mkRef none
   let effectiveBaseShaRef ← IO.mkRef none
-  let lastPushedHeadRef ← IO.mkRef none
   let commandsExecutedRef ← IO.mkRef 0
   let ciPollCountRef ← IO.mkRef 0
-  return { paths, policyMetaRef, effectiveBaseShaRef, lastPushedHeadRef, commandsExecutedRef, ciPollCountRef }
+  return { paths, policyMetaRef, effectiveBaseShaRef, commandsExecutedRef, ciPollCountRef }
 
 structure DriverResult where
   runId : RunId

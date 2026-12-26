@@ -83,32 +83,39 @@ case "$turn" in
       /^Matched path instructions:/{flag=0}
       flag && /^- /{sub(/^- /,""); print}
     ' "$prompt_file" | jq -R . | jq -s .)"
-    if [ "$scenario" = "review-defect-then-clean" ] && [ "$turn_n" -eq 1 ]; then
-      payload="$(jq -cn \
-        --arg sha "$head_sha" \
-        --arg rid "$run_id" \
-        --arg cid "$first_cid" \
-        --argjson paths "$req_paths_json" \
-        '{
-          head_sha: $sha,
-          reviewed_paths: $paths,
-          findings: [{
-            finding_id: "f-rev-1",
-            run_id: $rid,
-            category: "confirmed-defect",
-            description: "unvalidated boundary input in src/app.txt",
-            defect_class: "unvalidated-boundary-input",
-            scope: {kind: "repo-file", value: "src/app.txt"},
-            attributed_changes: [$cid],
-            root_causes: [{stage: "code", summary: "boundary validation omitted in handler"}],
-            content_key: "bounds-check-src-app",
-            repair_introduced: false,
-            rule_fix_target_repo: null,
-            flake_source: null,
-            carries_risk_accept: false,
-            carries_closure: false
-          }]
-        }')"
+    if [ "$scenario" = "review-defect-then-clean" ] || [ "$scenario" = "rca-spoof-fixer" ] || [ "$scenario" = "rca-unexpected-fixer-exc" ]; then
+      if [ "$turn_n" -eq 1 ]; then
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --arg rid "$run_id" \
+          --arg cid "$first_cid" \
+          --argjson paths "$req_paths_json" \
+          '{
+            head_sha: $sha,
+            reviewed_paths: $paths,
+            findings: [{
+              finding_id: "f-rev-1",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "unvalidated boundary input in src/app.txt",
+              defect_class: "unvalidated-boundary-input",
+              scope: {kind: "repo-file", value: "src/app.txt"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "code", summary: "boundary validation omitted in handler"}],
+              content_key: "bounds-check-src-app",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }]
+          }')"
+      else
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --argjson paths "$req_paths_json" \
+          '{head_sha: $sha, reviewed_paths: $paths, findings: []}')"
+      fi
     elif [ "$scenario" = "repeat-defect-expire" ] && [ "$turn_n" -eq 1 ]; then
       payload="$(jq -cn \
         --arg sha "$head_sha" \
@@ -195,6 +202,75 @@ case "$turn" in
           auto_edit_kind: "document-factual-defect",
           modified_paths: ["docs/guide.md"]
         }')"
+    elif [ "$scenario" = "doc-wrong-head" ]; then
+      payload="$(jq -cn \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          findings: [{
+            finding_id: "f-doc-wrong-sha",
+            run_id: $rid,
+            category: "confirmed-defect",
+            description: "wrong-head documentation finding",
+            defect_class: null,
+            scope: {kind: "repo-file", value: "docs/guide.md"},
+            attributed_changes: [$cid],
+            root_causes: [{stage: "spec", summary: "mismatched commit report"}],
+            content_key: "doc-wrong-sha",
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: null,
+            carries_risk_accept: false,
+            carries_closure: false
+          }],
+          auto_edit_kind: "document-factual-defect",
+          modified_paths: ["docs/guide.md"]
+        }')"
+    elif [ "$scenario" = "doc-two-defects" ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: $sha,
+          findings: [
+            {
+              finding_id: "f-doc-multi-1",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "first factual documentation defect in docs/guide.md",
+              defect_class: null,
+              scope: {kind: "repo-file", value: "docs/guide.md"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "spec", summary: "first omitted requirement"}],
+              content_key: "doc-multi-1",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            },
+            {
+              finding_id: "f-doc-multi-2",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "second factual documentation defect in docs/guide.md",
+              defect_class: null,
+              scope: {kind: "repo-file", value: "docs/guide.md"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "spec", summary: "second omitted requirement"}],
+              content_key: "doc-multi-2",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }
+          ],
+          auto_edit_kind: "document-factual-defect",
+          modified_paths: ["docs/guide.md"]
+        }')"
     else
       payload="$(jq -cn \
         --arg sha "$head_sha" \
@@ -253,9 +329,58 @@ case "$turn" in
     emit_stream_obj "$payload"
     ;;
   lint)
-    payload="$(jq -cn \
-      --arg sha "$head_sha" \
-      '{head_sha: $sha, findings: [], auto_edit_kind: null, modified_paths: []}')"
+    if [ "$scenario" = "lint-wrong-head" ]; then
+      payload="$(jq -cn \
+        '{head_sha: "0000000000000000000000000000000000000000", findings: [], auto_edit_kind: null, modified_paths: []}')"
+    elif [ "$scenario" = "lint-two-defects" ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: $sha,
+          findings: [
+            {
+              finding_id: "f-lint-multi-1",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "first confirmed lint defect in src/app.txt",
+              defect_class: null,
+              scope: {kind: "repo-file", value: "src/app.txt"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "code", summary: "first lint rule violation"}],
+              content_key: "lint-multi-1",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            },
+            {
+              finding_id: "f-lint-multi-2",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "second confirmed lint defect in src/app.txt",
+              defect_class: null,
+              scope: {kind: "repo-file", value: "src/app.txt"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "code", summary: "second lint rule violation"}],
+              content_key: "lint-multi-2",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }
+          ],
+          auto_edit_kind: "lint-factual-defect",
+          modified_paths: ["src/app.txt"]
+        }')"
+    else
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        '{head_sha: $sha, findings: [], auto_edit_kind: null, modified_paths: []}')"
+    fi
     emit_stream_obj "$payload"
     ;;
   rca)
@@ -269,21 +394,55 @@ case "$turn" in
         print s
       }
     ' "$prompt_file" | jq -R . | jq -s .)"
-    payload="$(jq -cn \
-      --argjson ids "$defect_ids_json" \
-      '{
-        proposals: ($ids | map({
-          defect_id: .,
-          instance_action: "fixed-before-landing",
-          instance_rationale: null,
-          systemic_action: "deferred-within-bounds",
-          forms: [],
-          landed_commit: null,
-          bounds: [{kind: "proportionality", tracking_ref: null}],
-          systemic_rationale: null,
-          fixer_actor: "fixer-indep"
-        }))
-      }')"
+    if [ "$scenario" = "rca-spoof-fixer" ]; then
+      payload="$(jq -cn \
+        --argjson ids "$defect_ids_json" \
+        '{
+          proposals: ($ids | map({
+            defect_id: .,
+            instance_action: "fixed-before-landing",
+            instance_rationale: null,
+            systemic_action: "deferred-within-bounds",
+            forms: [],
+            landed_commit: null,
+            bounds: [{kind: "proportionality", tracking_ref: null}],
+            systemic_rationale: null,
+            fixer_actor: "owner-coord"
+          }))
+        }')"
+    elif [ "$scenario" = "rca-unexpected-fixer-exc" ]; then
+      payload="$(jq -cn \
+        --argjson ids "$defect_ids_json" \
+        '{
+          proposals: ($ids | map({
+            defect_id: .,
+            instance_action: "scoped-shipped-exception",
+            instance_rationale: "Requesting scoped exception with unexpected fixer_actor field",
+            systemic_action: "deferred-within-bounds",
+            forms: [],
+            landed_commit: null,
+            bounds: [{kind: "proportionality", tracking_ref: null}],
+            systemic_rationale: null,
+            fixer_actor: "fixer-indep"
+          }))
+        }')"
+    else
+      payload="$(jq -cn \
+        --argjson ids "$defect_ids_json" \
+        '{
+          proposals: ($ids | map({
+            defect_id: .,
+            instance_action: "fixed-before-landing",
+            instance_rationale: null,
+            systemic_action: "deferred-within-bounds",
+            forms: [],
+            landed_commit: null,
+            bounds: [{kind: "proportionality", tracking_ref: null}],
+            systemic_rationale: null,
+            fixer_actor: "fixer-indep"
+          }))
+        }')"
+    fi
     emit_stream_obj "$payload"
     ;;
   fixer)

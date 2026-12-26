@@ -184,13 +184,25 @@ private def decodeRcaSingleProposal
       | some r => .ok (.requestOwnerAcceptedRisk (← NonVacuousRationale.parse r))
       | none => .error (.emptyValue "rca.proposal.systemic_rationale")
     | other => .error (.schemaViolation "rca.proposal.systemic_action" s!"unknown systemic_action: {other}")
+  let rawFixer? ← jsonOptString es "fixer_actor" "rca.proposal.fixer_actor"
   let fixerActor? : Option ActorId ←
-    match ← jsonOptString es "fixer_actor" "rca.proposal.fixer_actor" with
-    | some rawFx => .ok (some (← ActorId.parse rawFx))
-    | none =>
-      match instanceAction with
-      | .fixedBeforeLanding => .ok (some defaultFixer)
-      | .requestScopedShippedException _ => .ok none
+    match instanceAction with
+    | .fixedBeforeLanding =>
+      match rawFixer? with
+      | none => .ok (some defaultFixer)
+      | some rawFx =>
+        let parsedFx ← ActorId.parse rawFx
+        if parsedFx != defaultFixer then
+          .error (.schemaViolation "rca.proposal.fixer_actor"
+            s!"untrusted fixer_actor '{parsedFx.value}' does not match configured fixer '{defaultFixer.value}'")
+        else
+          .ok (some defaultFixer)
+    | .requestScopedShippedException _ =>
+      match rawFixer? with
+      | none => .ok none
+      | some rawFx =>
+        .error (.schemaViolation "rca.proposal.fixer_actor"
+          s!"unexpected fixer_actor '{rawFx}' for scoped-shipped-exception")
   let sourceWide : Bool :=
     match systemicAction with
     | .keepStanding => false

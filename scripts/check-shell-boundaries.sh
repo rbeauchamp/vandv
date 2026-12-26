@@ -37,12 +37,14 @@ check_regex_in_file() {
 
 check_multiline_phase_and_destructure() {
   cmp_file="$1"
-  cmp_out="$(awk '
-    function strip_strings(s,    out, i, c, in_str, esc) {
+  cmp_out="$(awk -v sq="'" '
+    function strip_literals(s, sq_ch,    out, i, len, c, prev, nxt, in_str, esc) {
       out = ""
       in_str = 0
       esc = 0
-      for (i = 1; i <= length(s); i++) {
+      prev = " "
+      len = length(s)
+      for (i = 1; i <= len; i++) {
         c = substr(s, i, 1)
         if (in_str) {
           if (esc) {
@@ -52,29 +54,108 @@ check_multiline_phase_and_destructure() {
           } else if (c == "\"") {
             in_str = 0
             out = out " "
+            prev = " "
           }
         } else {
           if (c == "\"") {
             in_str = 1
             out = out " "
+            prev = " "
+          } else if (c == sq_ch && prev !~ /[A-Za-z0-9_]/ && prev != sq_ch) {
+            nxt = substr(s, i + 1, 1)
+            if (nxt == "\\" && i + 3 <= len && substr(s, i + 3, 1) == sq_ch) {
+              out = out " "
+              i += 3
+              prev = " "
+            } else if (nxt != "" && nxt != sq_ch && i + 2 <= len && substr(s, i + 2, 1) == sq_ch) {
+              out = out " "
+              i += 2
+              prev = " "
+            } else {
+              out = out c
+              prev = c
+            }
           } else {
             out = out c
+            prev = c
           }
         }
       }
       return out
     }
-    BEGIN { in_match = 0; match_line = 0; err = 0 }
+    BEGIN {
+      in_match = 0
+      match_line = 0
+      brace_depth = 0
+      prev_delim = 0
+      after_assign = 0
+      pending_phase_assign = 0
+      pending_phase_pun = 0
+      pending_phase_line = 0
+      pending_phase_text = ""
+      err = 0
+    }
     {
-      clean = strip_strings($0)
-      if (clean ~ /(\{|,)[[:space:]]*phase[[:space:]]*(:=|[,}])/) {
-        printf "%d:%s\n", NR, $0
-        err = 1
+      clean = strip_literals($0, sq)
+      if (brace_depth > 0 && !after_assign) {
+        prev_delim = 1
       }
-      n = split(clean, toks, /[[:space:](),;{}[\]]+/)
+      tclean = clean
+      gsub(/\{/, " { ", tclean)
+      gsub(/\}/, " } ", tclean)
+      gsub(/,/, " , ", tclean)
+      gsub(/\(/, " ( ", tclean)
+      gsub(/\)/, " ) ", tclean)
+      gsub(/;/, " ; ", tclean)
+      gsub(/\[/, " [ ", tclean)
+      gsub(/\]/, " ] ", tclean)
+      gsub(/:=/, " := ", tclean)
+      n = split(tclean, toks, /[[:space:]]+/)
       for (i = 1; i <= n; i++) {
         t = toks[i]
         if (t == "") continue
+
+        if (pending_phase_assign && t == ":=") {
+          printf "%d:%s\n", pending_phase_line, pending_phase_text
+          err = 1
+        } else if (pending_phase_pun && (t == "," || t == "}")) {
+          printf "%d:%s\n", pending_phase_line, pending_phase_text
+          err = 1
+        }
+        pending_phase_assign = 0
+        pending_phase_pun = 0
+
+        if (t == "{") {
+          brace_depth++
+          prev_delim = 1
+          after_assign = 0
+        } else if (t == "}") {
+          if (brace_depth > 0) brace_depth--
+          prev_delim = 0
+          after_assign = 0
+        } else if (t == ",") {
+          prev_delim = 1
+          after_assign = 0
+        } else if (t == "with") {
+          if (brace_depth > 0) prev_delim = 1
+          after_assign = 0
+        } else if (t == ":=") {
+          prev_delim = 0
+          after_assign = 1
+        } else if (t == "phase" && brace_depth > 0) {
+          pending_phase_assign = 1
+          if (prev_delim) {
+            pending_phase_pun = 1
+          }
+          pending_phase_line = NR
+          pending_phase_text = $0
+          prev_delim = 0
+          after_assign = 0
+        } else {
+          prev_delim = 0
+          after_assign = 0
+        }
+
         if (t == "match") {
           in_match = 1
           match_line = NR
@@ -412,12 +493,39 @@ EOF
   st_case="${st_root}/case-phase-destructure"
   make_fixture_repo "$st_case"
   cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
-def badDestruct (br : Nat) : Bool :=
+def badDestruct (br : Nat) : Nat :=
   let { phase := p, .. } := br
-  p.isTerminal
+  p
 EOF
   git -C "$st_case" add VandVShell/Driver.lean
   expect_fail_in_repo "injected-phase-destructure" "$st_case" "phase destructuring" \
+    "$self_script"
+
+  st_case="${st_root}/case-multiline-phase-destructure"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badMultiDestruct (br : Nat) : Nat :=
+  let {
+    phase := p
+  } := br
+  p
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-multiline-phase-destructure" "$st_case" "phase destructuring" \
+    "$self_script"
+
+  st_case="${st_root}/case-multiline-phase-pun"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badMultiPun (br : Nat) : Nat :=
+  let {
+    branch,
+    phase
+  } := br
+  phase
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-multiline-phase-pun" "$st_case" "phase destructuring" \
     "$self_script"
 
   st_case="${st_root}/case-phase-pred"
@@ -441,6 +549,149 @@ def badMulti (phase : Nat) : Nat :=
 EOF
   git -C "$st_case" add VandVShell/Driver.lean
   expect_fail_in_repo "injected-multiline-match-phase" "$st_case" "multiline match on phase" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-phase-type"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliType (p : SM2Phase) : Nat := 0
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-phase-type" "$st_case" "BranchPhase/SM2Phase/SM1State reference" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-match-phase"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliMatch (phase : Nat) : Nat :=
+  match phase with
+  | 0 => 1
+  | _ => 2
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-match-phase" "$st_case" "shell-side match on phase" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-phase-field"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliField (br : Nat) : Nat := br.phase
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-phase-field" "$st_case" "direct .phase field inspection" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-phase-pred"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliPred (p : Nat) : Bool := p.isTerminal
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-phase-pred" "$st_case" "direct .isTerminal/.isGatePassed phase predicate" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-phase-ctor"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliCtor (x : Nat) : Bool := x == .parkedForOwner
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-phase-ctor" "$st_case" "SM2Phase/SM1State constructor switch" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-multiline-destructure"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliMultiDestruct (br : Nat) : Nat :=
+  let {
+    phase := p
+  } := br
+  p
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-multiline-destructure" "$st_case" "phase destructuring" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-sqlite-bypass"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+import VandVFFI.Sqlite
+def badCliSqlite : Nat := 0
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-sqlite-bypass" "$st_case" "direct VandVFFI.Sqlite bypass outside VandVShell/Store.lean" \
+    "$self_script"
+
+  st_case="${st_root}/case-cli-witness-ctor"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVCLI/Main.lean"
+def badCliWitness : Nat := PushSafetyWitness.mk 0
+EOF
+  git -C "$st_case" add VandVCLI/Main.lean
+  expect_fail_in_repo "injected-cli-witness-ctor" "$st_case" "VandVCore capability/witness constructor bypass" \
+    "$self_script"
+
+  st_case="${st_root}/case-allowlist-store-phase"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' >> "${st_case}/VandVShell/Store.lean"
+def badStorePhase (br : Nat) : Nat := br.phase
+EOF
+  git -C "$st_case" add VandVShell/Store.lean
+  expect_fail_in_repo "allowlist-store-phase" "$st_case" "direct .phase field inspection" \
+    "$self_script"
+
+  st_case="${st_root}/case-allowlist-codec-sqlite"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' >> "${st_case}/VandVShell/Store/Codec.lean"
+def badCodecSqlite : Nat := VandVFFI.Sqlite.exec
+EOF
+  git -C "$st_case" add VandVShell/Store/Codec.lean
+  expect_fail_in_repo "allowlist-codec-sqlite" "$st_case" "direct VandVFFI.Sqlite bypass outside VandVShell/Store.lean" \
+    "$self_script"
+
+  st_case="${st_root}/case-allowlist-codec-io-process"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' >> "${st_case}/VandVShell/Store/Codec.lean"
+def badCodecProc : IO Unit := do
+  let _ ← IO.Process.output { cmd := "true" }
+  pure ()
+EOF
+  git -C "$st_case" add VandVShell/Store/Codec.lean
+  expect_fail_in_repo "allowlist-codec-io-process" "$st_case" "IO.Process reference inside VandVShell" \
+    "$self_script"
+
+  st_case="${st_root}/case-scope-nested-shell-witness"
+  make_fixture_repo "$st_case"
+  mkdir -p "${st_case}/VandVShell/Sub"
+  cat <<'EOF' > "${st_case}/VandVShell/Sub/Helper.lean"
+def badNestedWitness : Nat := OwnerAuthorityProof.mk 0
+EOF
+  git -C "$st_case" add VandVShell/Sub/Helper.lean
+  expect_fail_in_repo "scope-nested-shell-witness" "$st_case" "VandVCore capability/witness constructor bypass" \
+    "$self_script"
+
+  st_case="${st_root}/case-scope-nested-shell-phase"
+  make_fixture_repo "$st_case"
+  mkdir -p "${st_case}/VandVShell/Sub"
+  cat <<'EOF' > "${st_case}/VandVShell/Sub/Helper.lean"
+def badNestedPhase (br : Nat) : Nat :=
+  let {
+    phase := p
+  } := br
+  p
+EOF
+  git -C "$st_case" add VandVShell/Sub/Helper.lean
+  expect_fail_in_repo "scope-nested-shell-phase" "$st_case" "phase destructuring" \
+    "$self_script"
+
+  st_case="${st_root}/case-scope-tests-witness"
+  make_fixture_repo "$st_case"
+  mkdir -p "${st_case}/tests"
+  cat <<'EOF' > "${st_case}/tests/Helper.lean"
+def badTestWitness : Nat := ValidatedRepoConfig.mk 0
+EOF
+  git -C "$st_case" add tests/Helper.lean
+  expect_fail_in_repo "scope-tests-witness" "$st_case" "VandVCore capability/witness constructor bypass" \
     "$self_script"
 
   st_case="${st_root}/case-symlink-lean"

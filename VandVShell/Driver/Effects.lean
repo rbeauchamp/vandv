@@ -21,7 +21,7 @@ def requireRunAndPolicy
     | none => .error (.missingPolicy runId)
   .ok (br, pol)
 
-def requireRunWorktreeDir
+private def requireRunWorktreeDir
     (paths : DriverPaths)
     (br : BranchRunState) : Except DriverError (String × String) :=
   match activeWorktreeId? br with
@@ -35,8 +35,8 @@ def requirePendingKey
   | .probePendingEffect pend => .ok pend.idempotencyKey
   | _ => .error (.missingPendingEffect runId)
 
-private def firstConfirmedDefect? (findings : List GateFinding) : Option ConfirmedDefectFinding :=
-  findings.findSome? fun
+private def confirmedDefectsOf (findings : List GateFinding) : List ConfirmedDefectFinding :=
+  findings.filterMap fun
     | .confirmedDefect f => some f
     | _ => none
 
@@ -45,7 +45,23 @@ private def firstInfrastructureFlake? (findings : List GateFinding) : Option Str
     | .infrastructureFlake _ _ src _ => some src
     | _ => none
 
-private def requireConfinedActiveWorktree
+private def decodeReadOnlyDocOrLintOutput
+    (boundary : String)
+    (pol : TrustedPolicySnapshot)
+    (expectedHead : CommitSha)
+    (pathExists : String → Bool)
+    (payload : BoundaryPayload) : Except DecodeError DocumentStepReport := do
+  let report ← decodeDocumentOutputJson pol pathExists payload
+  if report.headSha != expectedHead then
+    throw (.schemaViolation s!"{boundary}.head_sha"
+      s!"head_sha mismatch: expected {expectedHead.value}, got {report.headSha.value}")
+  let confirmed := confirmedDefectsOf report.findings
+  if confirmed.length > 1 then
+    throw (.schemaViolation s!"{boundary}.findings"
+      s!"expected at most 1 confirmed-defect finding per {boundary} report, got {confirmed.length}")
+  .ok report
+
+def requireConfinedActiveWorktree
     (cfg : DriverConfig)
     (paths : DriverPaths)
     (br : BranchRunState) : IO (Except DriverError (String × String)) := do
@@ -56,6 +72,31 @@ private def requireConfinedActiveWorktree
   | .error e => return .error e
   | .ok none => return .error (.missingWorktree br.runId)
   | .ok (some confinedDir) => return .ok (wtId, confinedDir)
+
+private def resolveConfinedUpstreamProbeDir
+    (cfg : DriverConfig)
+    (paths : DriverPaths)
+    (br : BranchRunState) : IO (Except DriverError String) := do
+  match activeWorktreeId? br with
+  | some _ =>
+    match ← requireConfinedActiveWorktree cfg paths br with
+    | .ok (_, wtDir) => return .ok wtDir
+    | .error e => return .error e
+  | none =>
+    match ← Posix.resolveConfined paths.reposDir paths.bareGateDir with
+    | .ok bareDir => return .ok bareDir
+    | .error e => return .error (.posixError s!"resolve bare gate repo {paths.bareGateDir}" e)
+
+private def probeWorktreeHeadAndCleanliness
+    (cfg : DriverConfig)
+    (wtDir : String) : IO (Except DriverError (CommitSha × WorktreeCleanliness)) := do
+  let headSha ← match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
+    | .ok h => pure h
+    | .error e => return .error (.gitError e)
+  let cl ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
+    | .ok c => pure c
+    | .error e => return .error (.gitError e)
+  return .ok (headSha, cl)
 
 private def sanitizeSingleLineTitle (raw : String) (fallback : String) : String :=
   let cleaned := trimStr (String.intercalate " " (splitWhitespaceFields raw))
@@ -199,7 +240,7 @@ def execFixerRepair
   let (br, pol) ← match requireRunAndPolicy state spec.runId with
     | .ok v => pure v
     | .error e => return .error e
-  let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+  let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
   let prompt := buildFixerPrompt step fixerActor spec.headSha br.defects spec.changeIntents
@@ -232,10 +273,9 @@ def execVerifyUpstreamCommit
   let br ← match findBranchRunByRunId? state runId with
     | some b => pure b
     | none => return .error (.missingRunState runId)
-  let probeDir :=
-    match activeWorktreeId? br with
-    | some wtId => worktreeDirForId rt.paths wtId
-    | none => rt.paths.bareGateDir
+  let probeDir ← match ← resolveConfinedUpstreamProbeDir cfg rt.paths br with
+    | .ok d => pure d
+    | .error e => return .error e
   match ← Git.verifyUpstreamCommit cfg.gitConfig probeDir landedCommit targetHead with
   | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
   | .ok probe =>
@@ -252,7 +292,7 @@ def execPreparePublishFacts
   let (br, _) ← match requireRunAndPolicy state runId with
     | .ok v => pure v
     | .error e => return .error e
-  let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+  let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
   let remoteUrl ← match ← resolveEffectiveRemote cfg with
@@ -264,8 +304,7 @@ def execPreparePublishFacts
   match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef headSha with
   | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
   | .ok () =>
-    let lastPushed ← rt.lastPushedHeadRef.get
-    match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead lastPushed archiveRef cfg.transports with
+    match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
     | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
     | .ok probeRes =>
       match ← cfg.host.findPullRequestByBranch branch with
@@ -301,7 +340,7 @@ def execPushWithSafety
   let (br, _) ← match requireRunAndPolicy state runId with
     | .ok v => pure v
     | .error e => return .error e
-  let (wtId, wtDir) ← match requireRunWorktreeDir rt.paths br with
+  let (wtId, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
   let remoteUrl ← match ← resolveEffectiveRemote cfg with
@@ -310,7 +349,6 @@ def execPushWithSafety
   match ← Custody.executeGuardedPush cfg.gitConfig wtDir wtId remoteUrl br.branch witness cfg.transports with
   | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
   | .ok (.pushed pushedHead _) =>
-    rt.lastPushedHeadRef.set (some pushedHead)
     return .ok (.effectCompleted key (.pushSucceeded pushedHead))
   | .ok (.casConflict _ _ (some evOutcome)) =>
     return .ok (.effectCompleted key evOutcome)
@@ -353,7 +391,7 @@ def execPublishPullRequest
       expectedPolicyDigest := some pol.digest
       requiredClosingRefs := closingRefs
       repoSlug := cfg.repoSlug }
-  match ← Host.observePullRequest cfg.host exp with
+  match ← Host.reconcilePullRequest cfg.host exp with
   | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
   | .ok report =>
     return .ok (.effectCompleted key report.toPullRequestPublishedOutcome)
@@ -435,23 +473,29 @@ def execReadOnlyDocument
       prompt := buildDocumentPrompt spec allChanged metaVal.documentInstructions
       timeoutMs := cfg.agentTimeoutMs
       tempRootOverride := cfg.tempRootOverride }
-  match ← Agent.invokeDocument cfg.harness req pol treeIdx.pathExists with
+  match Agent.validatePolicyReadOnlyRequest .readOnlyDocument pol req with
   | .error e => return .error (.agentError e)
-  | .ok decoded =>
-    match decoded.report.autoEditKind with
-    | some .lintFactualDefect | some .deterministicMechanicalFormat =>
-      return .error (.invalidConfig s!"document step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
-    | none | some .documentFactualDefect =>
-      match firstConfirmedDefect? decoded.report.findings with
-      | some defect =>
-        return .ok (.pass1AutoEditReported spec.runId .document .documentFactualDefect
-          decoded.report.headSha decoded.report.modifiedPaths (some cfg.docEditorActor) (some defect))
-      | none =>
-        match firstInfrastructureFlake? decoded.report.findings with
-        | some flakeSrc =>
-          return .error (.invalidConfig s!"document step reported unresolved infrastructure flake: {flakeSrc}")
-        | none =>
-          return .ok (.cleanStepCompleted spec.runId .document decoded.report.headSha)
+  | .ok () =>
+    match ← Agent.invokeReadOnlyDecoded cfg.harness req
+        (decodeReadOnlyDocOrLintOutput "document_output" pol spec.headSha treeIdx.pathExists) with
+    | .error e => return .error (.agentError e)
+    | .ok decoded =>
+      match decoded.report.autoEditKind with
+      | some .lintFactualDefect | some .deterministicMechanicalFormat =>
+        return .error (.invalidConfig s!"document step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
+      | none | some .documentFactualDefect =>
+        match confirmedDefectsOf decoded.report.findings with
+        | [defect] =>
+          return .ok (.pass1AutoEditReported spec.runId .document .documentFactualDefect
+            spec.headSha decoded.report.modifiedPaths (some cfg.docEditorActor) (some defect))
+        | [] =>
+          match firstInfrastructureFlake? decoded.report.findings with
+          | some flakeSrc =>
+            return .error (.invalidConfig s!"document step reported unresolved infrastructure flake: {flakeSrc}")
+          | none =>
+            return .ok (.cleanStepCompleted spec.runId .document spec.headSha)
+        | extra =>
+          return .error (.invalidConfig s!"document step emitted {extra.length} confirmed defects (max 1)")
 
 def execReadOnlyVerify
     (cfg : DriverConfig)
@@ -518,30 +562,36 @@ def execReadOnlyLintAgent
     { turnKind := .readOnlyLint
       disableProjectSettings := pol.disableProjectSettings
       targetWorktreePath := wtDir
-      prompt := buildLintPrompt spec allChanged lintCmdRecords overrideModifiedPaths
+      prompt := buildLintPrompt { spec with headSha := effHead } allChanged lintCmdRecords overrideModifiedPaths
       timeoutMs := cfg.agentTimeoutMs
       tempRootOverride := cfg.tempRootOverride }
-  match ← Agent.invokeReadOnlyDecoded cfg.harness req (decodeDocumentOutputJson pol treeIdx.pathExists) with
+  match Agent.validatePolicyReadOnlyRequest .readOnlyLint pol req with
   | .error e => return .error (.agentError e)
-  | .ok decoded =>
-    match decoded.report.autoEditKind with
-    | some .documentFactualDefect | some .deterministicMechanicalFormat =>
-      return .error (.invalidConfig s!"lint step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
-    | none | some .lintFactualDefect =>
-      match firstConfirmedDefect? decoded.report.findings with
-      | some defect =>
-        let modPaths :=
-          if overrideModifiedPaths.isEmpty then decoded.report.modifiedPaths else overrideModifiedPaths
-        return .ok (.pass1AutoEditReported spec.runId .lint .lintFactualDefect
-          effHead modPaths (some cfg.lintEditorActor) (some defect))
-      | none =>
-        if requireDefect then
-          return .error (.invalidConfig "trusted format/lint command failed, timed out, or modified files without emitting a confirmed defect")
-        match firstInfrastructureFlake? decoded.report.findings with
-        | some flakeSrc =>
-          return .error (.invalidConfig s!"lint step reported unresolved infrastructure flake: {flakeSrc}")
-        | none =>
-          return .ok (.cleanStepCompleted spec.runId .lint effHead)
+  | .ok () =>
+    match ← Agent.invokeReadOnlyDecoded cfg.harness req
+        (decodeReadOnlyDocOrLintOutput "lint_output" pol effHead treeIdx.pathExists) with
+    | .error e => return .error (.agentError e)
+    | .ok decoded =>
+      match decoded.report.autoEditKind with
+      | some .documentFactualDefect | some .deterministicMechanicalFormat =>
+        return .error (.invalidConfig s!"lint step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
+      | none | some .lintFactualDefect =>
+        match confirmedDefectsOf decoded.report.findings with
+        | [defect] =>
+          let modPaths :=
+            if overrideModifiedPaths.isEmpty then decoded.report.modifiedPaths else overrideModifiedPaths
+          return .ok (.pass1AutoEditReported spec.runId .lint .lintFactualDefect
+            effHead modPaths (some cfg.lintEditorActor) (some defect))
+        | [] =>
+          if requireDefect then
+            return .error (.invalidConfig "trusted format/lint command failed, timed out, or modified files without emitting a confirmed defect")
+          match firstInfrastructureFlake? decoded.report.findings with
+          | some flakeSrc =>
+            return .error (.invalidConfig s!"lint step reported unresolved infrastructure flake: {flakeSrc}")
+          | none =>
+            return .ok (.cleanStepCompleted spec.runId .lint effHead)
+        | extra =>
+          return .error (.invalidConfig s!"lint step emitted {extra.length} confirmed defects (max 1)")
 
 def execLintTrustedCommand
     (cfg : DriverConfig)
@@ -564,15 +614,20 @@ def execLintTrustedCommand
     let fmtRec ← match ← runTrustedRepoCommand cfg metaVal.resourceHints wtDir .lint "format" fmtCmd with
       | .ok r => pure r
       | .error e => return .error e
+    let (fmtHead, clFmt) ← match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+      | .ok v => pure v
+      | .error e => return .error e
+    if fmtHead != headSha then
+      return .error (.invalidConfig
+        s!"trusted commands.format moved worktree HEAD from {headSha.value} to {fmtHead.value}")
     if fmtRec.timedOut || fmtRec.exitCode != 0 then
+      if clFmt != .clean then
+        return .error (.invalidConfig s!"failed commands.format left worktree unclean: {reprStr clFmt}")
       let neut ← match resolveStepNeutralization pol .readOnlyLint wtId with
         | .ok n => pure n
         | .error e => return .error (.domainRejection e)
       return ← execReadOnlyLintAgent cfg rt state
         ⟨runId, .readOnlyLint, neut, headSha, changeIntentsOf br, false⟩ [fmtRec] none [] true
-    let clFmt ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
-      | .ok c => pure c
-      | .error e => return .error (.gitError e)
     if clFmt != .clean then
       let (newHead, clAfter, mods) ← match ← commitWorktreeChanges cfg wtDir headSha cfg.formatterActor "style(vandv): mechanical format normalization" with
         | .ok v => pure v
@@ -588,9 +643,14 @@ def execLintTrustedCommand
   let lintRec ← match ← runTrustedRepoCommand cfg metaVal.resourceHints wtDir .lint "lint" cmdStr with
     | .ok r => pure r
     | .error e => return .error e
-  let clAfterLint ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
-    | .ok c => pure c
-    | .error e => return .error (.gitError e)
+  let (lintHead, clAfterLint) ← match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+    | .ok v => pure v
+    | .error e => return .error e
+  if lintHead != headSha then
+    return .error (.invalidConfig
+      s!"trusted commands.lint moved worktree HEAD from {headSha.value} to {lintHead.value}")
+  if lintRec.timedOut && clAfterLint != .clean then
+    return .error (.invalidConfig s!"timed-out commands.lint left worktree unclean: {reprStr clAfterLint}")
   if !lintRec.timedOut && lintRec.exitCode == 0 && clAfterLint == .clean then
     return .ok (.cleanStepCompleted runId .lint headSha)
   let (effHead, modPaths) ←
@@ -619,7 +679,7 @@ def execReadOnlyRca
   let (br, pol) ← match requireRunAndPolicy state spec.runId with
     | .ok v => pure v
     | .error e => return .error e
-  let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+  let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
   let req : Agent.ReadOnlyTurnRequest :=
@@ -751,7 +811,7 @@ def executeCommandBatchLoop
       let (br, pol) ← match requireRunAndPolicy state rid with
         | .ok v => pure v
         | .error e => return .error e
-      let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+      let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
         | .ok v => pure v
         | .error e => return .error e
       let metaVal ← match ← ensurePolicyMeta cfg rt pol with
@@ -766,6 +826,16 @@ def executeCommandBatchLoop
       let rec ← match ← runTrustedRepoCommand cfg metaVal.resourceHints wtDir .verify stepLabel cmdStr timeoutOpt with
         | .ok r => pure r
         | .error e => return .error e
+      let expectedHead := currentHeadOfRun br
+      let (afterHead, clAfter) ← match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+        | .ok v => pure v
+        | .error e => return .error e
+      if afterHead != expectedHead then
+        return .error (.invalidConfig
+          s!"trusted {stepLabel} command moved worktree HEAD from {expectedHead.value} to {afterHead.value}")
+      if clAfter != .clean then
+        return .error (.invalidConfig
+          s!"trusted {stepLabel} command left worktree unclean: {reprStr clAfter}")
       match ← runHookIfSet cfg.afterExecuteEffect state (.runTrustedCommand rid .verify cmdStr) with
       | .error e => return .error e
       | .ok () =>
@@ -814,7 +884,7 @@ private def probeRebaseForRecovery
         | .error _ => pure false
       let mods ← match ← diffNamesBetween cfg.gitConfig wtDir baseHead curHead with
         | .ok ms => pure ms
-        | .error _ => pure []
+        | .error e => return .error e
       return .ok (.rebaseObserved curHead cl baseAnc custodyOk mods)
 
 private def probeRepairForRecovery
@@ -842,7 +912,7 @@ private def probeRepairForRecovery
         | .error e => return .error (.gitError e)
       let mods ← match ← diffNamesBetween cfg.gitConfig wtDir spec.headSha curHead with
         | .ok ms => pure ms
-        | .error _ => pure []
+        | .error e => return .error e
       return .ok (.repairCommitObserved curHead cl fixerOpt mods)
 
 private def probePublishFactsForRecovery
@@ -855,7 +925,7 @@ private def probePublishFactsForRecovery
   let (br, _) ← match requireRunAndPolicy state rid with
     | .ok v => pure v
     | .error e => return .error e
-  let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+  let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
   let remoteUrl ← match ← resolveEffectiveRemote cfg with
@@ -867,8 +937,7 @@ private def probePublishFactsForRecovery
   match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef headSha with
   | .error e => return .error (.custodyError e)
   | .ok () =>
-    let lastPushed ← rt.lastPushedHeadRef.get
-    let probeRes ← match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead lastPushed archiveRef cfg.transports with
+    let probeRes ← match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
       | .ok p => pure p
       | .error e => return .error (.custodyError e)
     let livePr ← match ← cfg.host.findPullRequestByBranch branch with
@@ -896,7 +965,7 @@ def probePendingEffectForRecovery
       | .ok w => pure w
       | .error e => return .error e
     let rawWtDir := worktreeDirForId rt.paths wtName
-    match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir false with
+    match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir true with
     | .error e => return .error e
     | .ok none => return .ok .worktreeMissing
     | .ok (some wtDir) =>
@@ -913,10 +982,9 @@ def probePendingEffectForRecovery
     let br ← match findBranchRunByRunId? state rid with
       | some b => pure b
       | none => return .error (.missingRunState rid)
-    let probeDir :=
-      match activeWorktreeId? br with
-      | some wtId => worktreeDirForId rt.paths wtId
-      | none => rt.paths.bareGateDir
+    let probeDir ← match ← resolveConfinedUpstreamProbeDir cfg rt.paths br with
+      | .ok d => pure d
+      | .error e => return .error e
     match ← Git.verifyUpstreamCommit cfg.gitConfig probeDir landedCommit targetHead with
     | .error e => return .error (.gitError e)
     | .ok probe => return .ok (.upstreamCommitObserved probe.landedCommit probe.commitExists probe.isAncestorOrPinned)
@@ -932,7 +1000,7 @@ def probePendingEffectForRecovery
     let (br, _) ← match requireRunAndPolicy state rid with
       | .ok v => pure v
       | .error e => return .error e
-    let (_, wtDir) ← match requireRunWorktreeDir rt.paths br with
+    let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
       | .ok v => pure v
       | .error e => return .error e
     let remoteUrl ← match ← resolveEffectiveRemote cfg with
@@ -959,19 +1027,23 @@ def probePendingEffectForRecovery
       match ← Host.observePullRequest cfg.host exp with
       | .error e => return .error (.hostError e)
       | .ok report => return .ok report.toObservedExternalFact
-  | .cleanupWorktree _ wtId =>
+  | .cleanupWorktree rid wtId =>
     let rawWtDir := worktreeDirForId rt.paths wtId
     match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir false with
     | .error e => return .error e
     | .ok none => return .ok .worktreeMissing
     | .ok (some wtDir) =>
-      let headSha ← match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
-        | .ok h => pure h
-        | .error e => return .error (.gitError e)
-      let cl ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
-        | .ok c => pure c
-        | .error e => return .error (.gitError e)
-      return .ok (.worktreeObserved wtId headSha cl)
+      match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
+      | .ok headSha =>
+        let cl ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
+          | .ok c => pure c
+          | .error _ => pure .unreadableStatus
+        return .ok (.worktreeObserved wtId headSha cl)
+      | .error _ =>
+        let br ← match findBranchRunByRunId? state rid with
+          | some b => pure b
+          | none => return .error (.missingRunState rid)
+        return .ok (.worktreeObserved wtId (currentHeadOfRun br) .unreadableStatus)
   | .runTrustedCommand _ _ _ | .pollForgeCI _ _ _ =>
     return .error (.invalidConfig "non-write-ahead command cannot be reconciled as pending effect")
 
