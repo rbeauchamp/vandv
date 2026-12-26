@@ -39,6 +39,7 @@ target sqlite3.o pkg : System.FilePath := do
   let traceArgs := #[
     "-O2",
     "-fPIC",
+    "-DSQLITE_DISABLE_LFS",
     "-DSQLITE_DQS=0",
     "-DSQLITE_DEFAULT_MEMSTATUS=0",
     "-DSQLITE_DEFAULT_FILE_PERMISSIONS=0600",

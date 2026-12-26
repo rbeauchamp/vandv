@@ -171,6 +171,10 @@ def testPermissionsAndSymlinks (base : String) : IO Unit := do
   requireTrue "wal is 0600 file" (walStat.kind == .file && walStat.mode == 0o600)
   let shmStat ← expectOk "lstat shm" (← lstatPath (store.dbPath ++ "-shm"))
   requireTrue "shm is 0600 file" (shmStat.kind == .file && shmStat.mode == 0o600)
+  let (lfsPacked, _, lfsRows) ← VandVFFI.Sqlite.query store.db
+    "SELECT sqlite_compileoption_used(?1)" #[2] #[0] #["DISABLE_LFS"]
+  requireTrue "libvandv_sqlite compiled with SQLITE_DISABLE_LFS"
+    (((lfsPacked >>> 32).toUInt32) == 0 && lfsRows == #[#[(1, (1, ""))]])
   let _ ← expectOk "close perm store" (← store.close)
 
   let symHome := base ++ "/sym-home"

@@ -86,6 +86,7 @@ static int single_int_cb(void *ctx, size_t ncols, const vv_sql_val_t *vals) {
 
 static void test_compile_options(void) {
   sqlite3 *uri_db = NULL;
+  CHECK(sqlite3_compileoption_used("DISABLE_LFS") == 1);
   CHECK(sqlite3_compileoption_used("DQS=0") == 1);
   CHECK(sqlite3_compileoption_used("DEFAULT_MEMSTATUS=0") == 1);
   CHECK(sqlite3_compileoption_used("DEFAULT_FILE_PERMISSIONS=0600") == 1);

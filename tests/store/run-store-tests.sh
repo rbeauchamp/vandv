@@ -27,6 +27,7 @@ mkdir -p "$c_test_dir" "$lean_test_dir"
   -fno-omit-frame-pointer \
   -fPIC \
   -fsanitize=address,undefined \
+  -DSQLITE_DISABLE_LFS \
   -DSQLITE_DQS=0 \
   -DSQLITE_DEFAULT_MEMSTATUS=0 \
   -DSQLITE_DEFAULT_FILE_PERMISSIONS=0600 \
