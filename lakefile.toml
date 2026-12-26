@@ -65,3 +65,13 @@ root = "AdmitTest"
 name = "vandv-agent-test"
 srcDir = "tests/agent"
 root = "AgentTest"
+
+[[lean_exe]]
+name = "vandv-git-test"
+srcDir = "tests/git"
+root = "GitTest"
+
+[[lean_exe]]
+name = "vandv-forge-test"
+srcDir = "tests/forge"
+root = "ForgeTest"
