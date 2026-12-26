@@ -13,7 +13,7 @@ The shell is strictly a mechanical driver that performs five operations:
    - on `.idempotentNoOp s`: **never append a journal row** and never advance `seqNo` (settled duplicate `effectCompleted` / `reconcilePendingEffect` delivery).
 5. Render pure core read-only projections (`projectRunStatus`, `projectBranchStatus`, `projectPendingObligations`, `projectPendingRecovery`, `projectFVMetrics`, `projectWindowFVMetrics`, `projectRollingFVMetrics`, `projectAuditReceipt`) without mutating state.
 
-**Hard shell prohibitions (enforceable by static lint and code review):**
+**Hard shell prohibitions (enforceable by [`scripts/check-shell-boundaries.sh`](../scripts/check-shell-boundaries.sh) via `make check-shell-boundaries` and code review; implemented in [`VandVShell/Driver.lean`](../VandVShell/Driver.lean) and `VandVShell/Driver/*.lean`):**
 
 - **Zero lifecycle logic:** Zero `switch state`, `switch phase`, or state-transition guards in shell code (including post-lint publish preparation, which is driven by core-emitted `EffectCommand.preparePublishFacts`).
 - **Zero shadow state:** Zero shell-side shadow maps or overloaded approval flags (`pendingRecheckSteps`, `waitingDomainParkingReasons`, `approvalCh`, or duplicated SM1/SM2 counters) — eliminates shadow-state drift by construction.

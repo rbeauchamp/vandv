@@ -50,12 +50,14 @@ make test-agent       # multi-process agent harness, env scrubbing, and Fork 4 O
 make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
 make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
 make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
-make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
-make check-sqlite-pin    # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
-make check-specification # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
-make check-comments      # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
-make check-spec          # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
-make check-hygiene       # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
+make test-locks             # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
+make test-driver            # end-to-end zero-logic Driver tests (clean pass, Two-Part Closure, Owner auth, crash recovery)
+make check-sqlite-pin       # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
+make check-specification    # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
+make check-comments         # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
+make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/ & non-core witness checks)
+make check-spec             # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
+make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
 
 `make check` runs `make check-specification` strictly before `make check-comments` (ensuring the isolated `specification/` workspace is built before dual-workspace comment scanning) and runs `make check-spec` (`bash spec/check.sh`, requiring `java` JDK 17+) automatically.

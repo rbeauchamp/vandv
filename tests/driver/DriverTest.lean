@@ -1,0 +1,888 @@
+module
+
+import VandVShell.Driver
+
+open VandVCore
+open VandVShell
+open VandVShell.Driver
+
+def failTest {α : Type} (msg : String) : IO α :=
+  throw (IO.userError s!"DriverTest FAILED: {msg}")
+
+def requireTrue (label : String) (cond : Bool) : IO Unit := do
+  if !cond then
+    failTest label
+
+def expectOk {α ε : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
+  match r with
+  | .ok v => pure v
+  | .error e => failTest s!"{label}: unexpected error {reprStr e}"
+
+def expectErr {α ε : Type} (label : String) (r : Except ε α) : IO ε :=
+  match r with
+  | .ok _ => failTest s!"{label}: expected error, got ok"
+  | .error e => pure e
+
+def writeText (path content : String) : IO Unit := do
+  let fp := System.FilePath.mk path
+  if let some parent := fp.parent then
+    IO.FS.createDirAll parent
+  IO.FS.writeFile fp content
+
+def readTextOrEmpty (path : String) : IO String := do
+  try
+    IO.FS.readFile (System.FilePath.mk path)
+  catch _ =>
+    return ""
+
+def readCounterFile (dir name : String) : IO Nat := do
+  let raw ← readTextOrEmpty (dir ++ "/count_" ++ name)
+  return (trimStr raw).toNat?.getD 0
+
+def mkSubDir (base label : String) : IO String := do
+  let dir := base ++ "/" ++ label
+  let _ ← expectOk s!"mkdir {label}" (← Posix.mkdir0700 dir true)
+  return dir
+
+def runGitSetup (dir : String) (args : Array String) : IO String := do
+  let out ← IO.Process.output
+    { cmd := "git"
+      args := #["-C", dir] ++ args
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"),
+               ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+               ("GIT_TERMINAL_PROMPT", some "0"),
+               ("GIT_DIR", none),
+               ("GIT_WORK_TREE", none),
+               ("GIT_SSH_COMMAND", none),
+               ("GIT_ASKPASS", none),
+               ("GIT_CONFIG_PARAMETERS", none),
+               ("GIT_CONFIG_COUNT", none),
+               ("GIT_EXTERNAL_DIFF", none),
+               ("GIT_EXEC_PATH", none),
+               ("LD_PRELOAD", none),
+               ("DYLD_INSERT_LIBRARIES", none)] }
+  if out.exitCode != 0 then
+    failTest s!"git {args} in {dir} failed ({out.exitCode}): {out.stderr}"
+  return trimStr out.stdout
+
+def initBareAndWorkRepo (base label : String) (yamlContent : String) :
+    IO (String × String × CommitSha) := do
+  let root ← mkSubDir base label
+  let remoteDir := root ++ "/origin.git"
+  let srcDir := root ++ "/src"
+  IO.FS.createDirAll (System.FilePath.mk remoteDir)
+  IO.FS.createDirAll (System.FilePath.mk srcDir)
+  let initBareOut ← IO.Process.output
+    { cmd := "git", args := #["init", "-q", "--bare", "-b", "main", remoteDir]
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")] }
+  requireTrue s!"{label} init bare" (initBareOut.exitCode == 0)
+  let initWorkOut ← IO.Process.output
+    { cmd := "git", args := #["init", "-q", "-b", "main", srcDir]
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")] }
+  requireTrue s!"{label} init work" (initWorkOut.exitCode == 0)
+  let _ ← runGitSetup srcDir #["config", "user.name", "Test Owner"]
+  let _ ← runGitSetup srcDir #["config", "user.email", "owner@example.invalid"]
+  let _ ← runGitSetup srcDir #["config", "commit.gpgsign", "false"]
+  let _ ← runGitSetup srcDir #["remote", "add", "origin", remoteDir]
+  writeText (srcDir ++ "/.vandv.yaml") yamlContent
+  writeText (srcDir ++ "/src/app.txt") "initial=true\n"
+  writeText (srcDir ++ "/docs/guide.md") "# Guide\n"
+  let _ ← runGitSetup srcDir #["add", "-A"]
+  let _ ← runGitSetup srcDir #["commit", "-q", "-m", "chore: initial repo config"]
+  let _ ← runGitSetup srcDir #["push", "-q", "-u", "origin", "main"]
+  let mainShaRaw ← runGitSetup srcDir #["rev-parse", "HEAD"]
+  let mainSha ← expectOk s!"{label} main sha" (CommitSha.parse mainShaRaw)
+  return (remoteDir, srcDir, mainSha)
+
+def checkoutNewBranchAndCommit
+    (srcDir branchName : String)
+    (files : List (String × String))
+    (msg : String) : IO CommitSha := do
+  let _ ← runGitSetup srcDir #["checkout", "-q", "main"]
+  let _ ← runGitSetup srcDir #["checkout", "-q", "-b", branchName]
+  for (rel, content) in files do
+    writeText (srcDir ++ "/" ++ rel) content
+  let _ ← runGitSetup srcDir #["add", "-A"]
+  let _ ← runGitSetup srcDir #["commit", "-q", "-m", msg]
+  let shaRaw ← runGitSetup srcDir #["rev-parse", "HEAD"]
+  expectOk s!"branch {branchName} sha" (CommitSha.parse shaRaw)
+
+def resetFakeAgyDir (fakeAgyDir scenario : String) : IO Unit := do
+  let entries ← (System.FilePath.mk fakeAgyDir).readDir
+  for e in entries do
+    try
+      IO.FS.removeFile e.path
+    catch _ =>
+      pure ()
+  writeText (fakeAgyDir ++ "/scenario") scenario
+
+def mkGraphQLRollupJson (nodes : List JsonValue) : String :=
+  renderJson (.obj [
+    ("data", .obj [
+      ("repository", .obj [
+        ("object", .obj [
+          ("statusCheckRollup", .obj [
+            ("contexts", .obj [
+              ("nodes", .arr nodes),
+              ("pageInfo", .obj [
+                ("hasNextPage", .bool false),
+                ("endCursor", .str "")
+              ])
+            ])
+          ])
+        ])
+      ])
+    ])
+  ])
+
+def mkCheckRunNode (name status : String) (conclusion? : Option String) : JsonValue :=
+  let concVal : JsonValue := match conclusion? with | some c => .str c | none => .null
+  .obj [
+    ("__typename", .str "CheckRun"),
+    ("name", .str name),
+    ("status", .str status),
+    ("conclusion", concVal),
+    ("checkSuite", .obj [("app", .obj [("slug", .str "github-actions")])])
+  ]
+
+def seedPendingThenPassingCI (ghStateDir : String) : IO Unit := do
+  writeText (ghStateDir ++ "/graphql_call_1.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "IN_PROGRESS" none])
+  writeText (ghStateDir ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS")])
+
+def seedImmediatePassingCI (ghStateDir : String) : IO Unit := do
+  writeText (ghStateDir ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS")])
+
+def seedExistingOpenPr
+    (ghStateDir : String)
+    (num : Nat)
+    (branchName baseBranch headSha : String) : IO Unit := do
+  let prUrl := s!"https://github.com/example-org/example-repo/pull/{num}"
+  let prJson := renderJson (.obj [
+    ("number", JsonValue.ofNat num),
+    ("url", .str prUrl),
+    ("state", .str "OPEN"),
+    ("headRefName", .str branchName),
+    ("baseRefName", .str baseBranch),
+    ("headRefOid", .str headSha),
+    ("title", .str s!"feat: existing PR for {branchName}"),
+    ("body", .str "Initial summary before gate update.")
+  ])
+  writeText (ghStateDir ++ s!"/pr_{num}.json") prJson
+  let listJson := renderJson (.arr [
+    .obj [
+      ("number", JsonValue.ofNat num),
+      ("url", .str prUrl),
+      ("baseRefName", .str baseBranch),
+      ("headRefName", .str branchName),
+      ("headRepositoryOwner", .obj [("login", .str "example-org")])
+    ]
+  ])
+  writeText (ghStateDir ++ "/pr_list.json") listJson
+
+structure TestHarnessEnv where
+  workDir : String
+  cleanDir : String
+  fakeAgy : String
+  fakeAgyDir : String
+  fakeDriverGh : String
+  fakeBaseGh : String
+
+def mkCleanInteractiveEvidence : Auth.OwnerAuthEvidence :=
+  { isStdinTty := true
+    hasControllingTty := true
+    selfPid := 5000
+    ancestry :=
+      [ { pid := 5000, ppid := 4000, command := "vandv-driver-test" }
+      , { pid := 4000, ppid := 1, command := "zsh" }
+      , { pid := 1, ppid := 0, command := "launchd" } ]
+    envMarkers := []
+    isSinglePathCommand := true }
+
+def mkTestDriverConfig
+    (env : TestHarnessEnv)
+    (vandvHome srcDir remoteDir ghStateDir : String)
+    (authProbe : IO Auth.OwnerAuthEvidence := pure mkCleanInteractiveEvidence)
+    (beforeHook : Option (KernelState → EffectCommand → IO (Except DriverError Unit)) := none)
+    (afterHook : Option (KernelState → EffectCommand → IO (Except DriverError Unit)) := none) :
+    IO DriverConfig := do
+  let checker ← expectOk "checker actor" (ActorId.parse "checker-indep")
+  let fixer ← expectOk "fixer actor" (ActorId.parse "fixer-indep")
+  let docEd ← expectOk "doc editor actor" (ActorId.parse "doc-editor-indep")
+  let lintEd ← expectOk "lint editor actor" (ActorId.parse "lint-editor-indep")
+  let fmtEd ← expectOk "formatter actor" (ActorId.parse "formatter-indep")
+  let ghCfg : GitHub.GitHubConfig :=
+    { ghExecutable := some env.fakeDriverGh
+      host := "github.com"
+      repoSlug := "example-org/example-repo"
+      workDir := ghStateDir
+      tempDir := some env.cleanDir
+      commandTimeoutMs := 15000
+      killGraceMs := 200
+      maxTransientRetries := 1
+      retryDelayMs := 1
+      extraEnv :=
+        [ ("FAKE_GH_STATE_DIR", ghStateDir)
+        , ("FAKE_DRIVER_REMOTE_REPO", remoteDir)
+        , ("FAKE_DRIVER_BASE_GH", env.fakeBaseGh) ] }
+  let host := GitHub.mkHost ghCfg (fun _ => pure ())
+  let harness := Agent.mkAgyHarness
+    { binPath := some env.fakeAgy
+      model := some "gemini-4-neon-xhigh" }
+  return
+    { vandvHome := vandvHome
+      sourceRepoDir := srcDir
+      remote := "origin"
+      repoSlug := "example-org/example-repo"
+      transports := [.file]
+      admitConfig :=
+        { vandvHome := vandvHome
+          reservePolicy := .fixedBytes (512 * 1024 * 1024)
+          physicalRamOverrideBytes := some (8 * 1024 * 1024 * 1024)
+          pollIntervalMs := 10 }
+      authProbe := authProbe
+      harness := harness
+      host := host
+      checkerActor := checker
+      fixerActor := fixer
+      docEditorActor := docEd
+      lintEditorActor := lintEd
+      formatterActor := fmtEd
+      ciPollIntervalMs := 0
+      repoCommandTimeoutMs := 30000
+      agentTimeoutMs := 30000
+      tempRootOverride := some env.cleanDir
+      sleepMs := fun _ => pure ()
+      beforeExecuteEffect := beforeHook
+      afterExecuteEffect := afterHook }
+
+def mkOwnership (repoStr : String) (owners : List String) : IO RepoOwnership := do
+  let repo ← expectOk "ownership repo" (RepoId.parse repoStr)
+  let parsed ← expectOk "ownership actors" (decodeActorList "owners" owners)
+  return { repo := repo, owners := parsed, humanOnlyGovernance := false }
+
+def loadRehydratedState (vandvHome : String) (ownership : RepoOwnership) :
+    IO (KernelState × List JournalEntry) := do
+  let store ← expectOk "open store ro" (← Store.openReadOnly vandvHome Store.defaultDbFileName)
+  try
+    let state ← expectOk "rehydrate" (← Store.rehydrateRepoStateReadOnly store ownership)
+    let entries ← expectOk "load journal" (← Store.loadJournalEntriesFromDb store.db ownership.repo 0)
+    return (state, entries)
+  finally
+    let _ ← store.close
+
+def assertConsecutiveJournal (label : String) (entries : List JournalEntry) (expectedMax : Nat) : IO Unit := do
+  requireTrue s!"{label} journal count == {expectedMax}" (entries.length == expectedMax)
+  let mut expected := 1
+  for e in entries do
+    requireTrue s!"{label} seqNo {e.seqNo} == {expected}" (e.seqNo == expected)
+    expected := expected + 1
+
+def scenarioA_CleanPassAndFeatures (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: false\n" ++
+    "ignore_patterns:\n" ++
+    "  - \"generated/**\"\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo VERIFY_PRIMARY_OK'\"\n" ++
+    "  lint: \"sh -c 'grep -q clean_formatted_line src/app.txt && echo LINT_OK'\"\n" ++
+    "  format: \"sh -c 'if grep -q TRAILING_SPACE src/app.txt; then printf clean_formatted_line\\\\n > src/app.txt; fi'\"\n" ++
+    "heavy_steps:\n" ++
+    "  verify:\n" ++
+    "    memory: \"128MiB\"\n" ++
+    "    limit: \"128MiB\"\n" ++
+    "review:\n" ++
+    "  path_instructions:\n" ++
+    "    - path: \"generated/**\"\n" ++
+    "      instructions: \"CHECK_GENERATED_RULE_42\"\n" ++
+    "pr:\n" ++
+    "  publish_intent: true\n"
+  let (remoteDir, srcDir, _) ← initBareAndWorkRepo env.workDir "scen-a" yaml
+  let headSha ← checkoutNewBranchAndCommit srcDir "feat/clean-a"
+    [ ("src/app.txt", "TRAILING_SPACE\n")
+    , ("generated/out.txt", "generated_payload=1\n") ]
+    "feat: add unformatted app file and generated output"
+  let vandvHome ← mkSubDir env.workDir "scen-a-home"
+  let ghState ← mkSubDir env.workDir "scen-a-gh"
+  seedPendingThenPassingCI ghState
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfg ← mkTestDriverConfig env vandvHome srcDir remoteDir ghState
+  let rawReq : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-clean-a"
+      runId := "run-clean-a"
+      branch := "feat/clean-a"
+      defaultBranch := "main"
+      submittedHeadSha := headSha.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-clean-a"
+            intent := "Add feature module and generated artifact cleanly"
+            authorsAndFixers := ["author-a"] } ]
+      nestedGateContext := false
+      closingRefs := ["#42"] }
+
+  let repoId ← expectOk "scen-a repoId" (RepoId.parse "example-org/example-repo")
+  let holdRunId ← expectOk "scen-a holdRunId" (RunId.parse "run-holder-a")
+  let contentionRef ← IO.mkRef false
+  let _ ← expectOk "scen-a acquire holding lock"
+    (← Locks.withBranchAndRunLease vandvHome repoId "feat/clean-a" holdRunId .failFastRun fun _ => do
+      match ← runGate cfg rawReq with
+      | .error (.lockError (.contentionRejected _ _)) =>
+        contentionRef.set true
+        return .ok ()
+      | .error other => return .error (.invalidPath s!"expected contentionRejected, got {other.describe}")
+      | .ok _ => return .error (.invalidPath "expected FailFast contention rejection"))
+  requireTrue "scen-a FailFast contention rejected overlapping run" (← contentionRef.get)
+
+  let res ← expectOk "scen-a runGate clean pass" (← runGate cfg rawReq)
+  requireTrue s!"scen-a terminal status (got liveness={res.status.liveness.wireName}, parked={res.status.parked}, reasons={reprStr res.status.parkingReasons})"
+    (res.status.liveness == .terminal && !res.status.parked)
+  requireTrue "scen-a receipt passed without override" (res.receipt.passed && !res.receipt.passedWithOverride)
+  requireTrue "scen-a prRef assigned" res.receipt.prRef.isSome
+  requireTrue "scen-a worktree cleaned" res.worktreeDir.isNone
+  requireTrue "scen-a head advanced by deterministic mechanical format"
+    (res.receipt.validatedHead != some headSha)
+  requireTrue "scen-a review ran twice (pre-format + post-format re-sweep)"
+    ((← readCounterFile env.fakeAgyDir "review") == 2)
+  let revPrompt ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_review_1.txt")
+  requireTrue "scen-a path_instructions matched unfiltered generated/out.txt"
+    (Host.containsSubstr revPrompt "CHECK_GENERATED_RULE_42")
+  let revLs ← readTextOrEmpty (env.fakeAgyDir ++ "/ls_review_1.txt")
+  requireTrue "scen-a isolated empty cwd under disable_project_settings"
+    ((trimStr revLs).isEmpty)
+  let verPrompt ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_verify_1.txt")
+  requireTrue "scen-a verify prompt received commands.verify output"
+    (Host.containsSubstr verPrompt "VERIFY_PRIMARY_OK")
+  requireTrue "scen-a heavy_steps.verify ran via admission control"
+    (Host.containsSubstr verPrompt "admitted: true")
+  requireTrue "scen-a fake-gh created exactly 1 PR"
+    ((← readCounterFile ghState "pr_create") == 1)
+  requireTrue "scen-a fake-gh polled CI at least twice (pending -> passed)"
+    ((← readCounterFile ghState "graphql") >= 2)
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let (st, entries) ← loadRehydratedState vandvHome ownership
+  requireTrue "scen-a zero confirmed defects (format exemption)"
+    (st.ledger.totalConfirmedDefectsObserved == 0)
+  requireTrue "scen-a pass1 clean count == 1"
+    (st.ledger.pass1CleanChangeSets == 1 && st.ledger.totalPassedChangeSets == 1)
+  assertConsecutiveJournal "scen-a" entries res.finalSeqNo
+
+def scenarioA2_LintCoveredAndForbidTests (env : TestHarnessEnv) : IO Unit := do
+  let yamlOk :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "rebase:\n" ++
+    "  strategy: merge\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo MACHINE_PROOF_OK'\"\n" ++
+    "verify:\n" ++
+    "  tests_as_evidence:\n" ++
+    "    policy: forbid\n" ++
+    "    list_command: \"true\"\n" ++
+    "lint:\n" ++
+    "  covered_by_verify: true\n"
+  let (remoteOk, srcOk, _) ← initBareAndWorkRepo env.workDir "scen-a2-ok" yamlOk
+  let shaOk ← checkoutNewBranchAndCommit srcOk "feat/cov-ok"
+    [("src/app.txt", "proved=true\n")] "feat: proved module"
+  let _ ← runGitSetup srcOk #["checkout", "-q", "main"]
+  writeText (srcOk ++ "/docs/upstream_note.md") "upstream main advance for merge strategy test\n"
+  let _ ← runGitSetup srcOk #["add", "-A"]
+  let _ ← runGitSetup srcOk #["commit", "-q", "-m", "chore: advance main for merge integration test"]
+  let _ ← runGitSetup srcOk #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcOk #["checkout", "-q", "feat/cov-ok"]
+  let homeOk ← mkSubDir env.workDir "scen-a2-ok-home"
+  let ghOk ← mkSubDir env.workDir "scen-a2-ok-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgOk ← mkTestDriverConfig env homeOk srcOk remoteOk ghOk
+  let reqOk : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-cov-ok"
+      runId := "run-cov-ok"
+      branch := "feat/cov-ok"
+      defaultBranch := "main"
+      submittedHeadSha := shaOk.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-cov-ok"
+            intent := "Verify lint.covered_by_verify skips lint and no_ci skips CI polling"
+            authorsAndFixers := ["author-a2"] } ]
+      nestedGateContext := false }
+  let resOk ← expectOk "scen-a2 covered_by_verify pass" (← runGate cfgOk reqOk)
+  requireTrue "scen-a2 passed cleanly" (resOk.receipt.passed && resOk.worktreeDir.isNone)
+  requireTrue "scen-a2 rebase.strategy=merge advanced head over diverged main"
+    (resOk.receipt.validatedHead != some shaOk)
+  requireTrue "scen-a2 lint step skipped" ((← readCounterFile env.fakeAgyDir "lint") == 0)
+  requireTrue "scen-a2 no_ci skipped graphql polling" ((← readCounterFile ghOk "graphql") == 0)
+
+  let yamlBad :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo MACHINE_PROOF_OK'\"\n" ++
+    "verify:\n" ++
+    "  tests_as_evidence:\n" ++
+    "    policy: forbid\n" ++
+    "    list_command: \"printf 'tests/forbidden_test.lean\\\\n'\"\n"
+  let (remoteBad, srcBad, _) ← initBareAndWorkRepo env.workDir "scen-a2-bad" yamlBad
+  let shaBad ← checkoutNewBranchAndCommit srcBad "feat/forbid-bad"
+    [("src/app.txt", "bad_tests=true\n")] "feat: introduces forbidden tests"
+  let homeBad ← mkSubDir env.workDir "scen-a2-bad-home"
+  let ghBad ← mkSubDir env.workDir "scen-a2-bad-gh"
+  resetFakeAgyDir env.fakeAgyDir "verify-forbid-try-go"
+  let cfgBad ← mkTestDriverConfig env homeBad srcBad remoteBad ghBad
+  let reqBad : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-forbid-bad"
+      runId := "run-forbid-bad"
+      branch := "feat/forbid-bad"
+      defaultBranch := "main"
+      submittedHeadSha := shaBad.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-forbid-bad"
+            intent := "Confirm go verdict fails closed when unexpected tests exist under forbid"
+            authorsAndFixers := ["author-a2"] } ]
+      nestedGateContext := false }
+  let errBad ← expectErr "scen-a2 forbid unexpected tests refuses go" (← runGate cfgBad reqBad)
+  match errBad with
+  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
+  | other => failTest s!"scen-a2 expected malformedOutputAfterCorrection, got {other.describe}"
+
+def scenarioB_DefectClosureAndDocDefect (env : TestHarnessEnv) : IO (String × String × String) := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: false\n" ++
+    "auto_fix:\n" ++
+    "  review: 2\n" ++
+    "  document: 2\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo VERIFY_B_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDir, srcDir, _) ← initBareAndWorkRepo env.workDir "scen-bc" yaml
+  let vandvHome ← mkSubDir env.workDir "scen-bc-home"
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice", "owner-coord"]
+
+  let shaB ← checkoutNewBranchAndCommit srcDir "feat/defect-b"
+    [("src/app.txt", "needs_validation=true\n")] "feat: initial implementation needing bounds check"
+  let _ ← runGitSetup srcDir #["push", "-q", "-u", "origin", "feat/defect-b"]
+  let ghB ← mkSubDir env.workDir "scen-b-gh"
+  seedExistingOpenPr ghB 42 "feat/defect-b" "main" shaB.value
+  seedImmediatePassingCI ghB
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgB ← mkTestDriverConfig env vandvHome srcDir remoteDir ghB
+  let reqB : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-defect-b"
+      runId := "run-defect-b"
+      branch := "feat/defect-b"
+      defaultBranch := "main"
+      submittedHeadSha := shaB.value
+      repoOwners := ["owner-alice", "owner-coord"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-defect-b"
+            intent := "Add handler with independent defect repair and pre-push attestation"
+            authorsAndFixers := ["author-b"] } ]
+      nestedGateContext := false }
+  let resB ← expectOk "scen-b runGate defect -> repair -> attest -> publish" (← runGate cfgB reqB)
+  requireTrue "scen-b terminal passedWithClosure" (resB.status.liveness == .terminal && resB.receipt.passed)
+  requireTrue "scen-b no override used" (!resB.receipt.passedWithOverride)
+  requireTrue "scen-b reused existing PR #42"
+    (resB.receipt.prRef.map (·.value) == some "https://github.com/example-org/example-repo/pull/42")
+  requireTrue "scen-b worktree cleaned" resB.worktreeDir.isNone
+  let revCnt ← readCounterFile env.fakeAgyDir "review"
+  let rcaCnt ← readCounterFile env.fakeAgyDir "rca"
+  let fixCnt ← readCounterFile env.fakeAgyDir "fixer"
+  let turnsLog ← readTextOrEmpty (env.fakeAgyDir ++ "/turns.log")
+  requireTrue s!"scen-b review==2, rca==1, fixer==1 (got rev={revCnt}, rca={rcaCnt}, fix={fixCnt}, turns={reprStr turnsLog})"
+    (revCnt == 2 && rcaCnt == 1 && fixCnt == 1)
+  requireTrue "scen-b zero pr create, >= 2 PATCHes (pre-push attest + PR update)"
+    ((← readCounterFile ghB "pr_create") == 0 && (← readCounterFile ghB "api_patch") >= 2)
+  let (stB, _) ← loadRehydratedState vandvHome ownership
+  requireTrue "scen-b recorded 1 confirmed defect and 1 fix rework round"
+    (stB.ledger.totalConfirmedDefectsObserved == 1 && stB.ledger.totalFixReworkRounds == 1)
+
+  let shaDoc ← checkoutNewBranchAndCommit srcDir "feat/doc-defect"
+    [("docs/guide.md", "# Guide\nmissing contract details\n")] "docs: draft guide update"
+  let ghDoc ← mkSubDir env.workDir "scen-doc-gh"
+  seedImmediatePassingCI ghDoc
+  resetFakeAgyDir env.fakeAgyDir "doc-factual-defect"
+  let cfgDoc ← mkTestDriverConfig env vandvHome srcDir remoteDir ghDoc
+  let reqDoc : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-doc-defect"
+      runId := "run-doc-defect"
+      branch := "feat/doc-defect"
+      defaultBranch := "main"
+      submittedHeadSha := shaDoc.value
+      repoOwners := ["owner-alice", "owner-coord"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-doc-defect"
+            intent := "Verify pass-1 factual documentation defect enters RCA and is never swallowed"
+            authorsAndFixers := ["author-doc"] } ]
+      nestedGateContext := false }
+  let resDoc ← expectOk "scen-b2 pass-1 document factual defect" (← runGate cfgDoc reqDoc)
+  requireTrue "scen-b2 passed after independent doc fix"
+    (resDoc.status.liveness == .terminal && resDoc.receipt.passed && resDoc.worktreeDir.isNone)
+  requireTrue "scen-b2 document ran twice, rca once, fixer once"
+    ((← readCounterFile env.fakeAgyDir "document") == 2 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1 &&
+     (← readCounterFile env.fakeAgyDir "fixer") == 1)
+  let (stDoc, _) ← loadRehydratedState vandvHome ownership
+  requireTrue "scen-b2 total defects == 2 and rework rounds == 2"
+    (stDoc.ledger.totalConfirmedDefectsObserved == 2 && stDoc.ledger.totalFixReworkRounds == 2)
+  return (vandvHome, srcDir, remoteDir)
+
+def scenarioC_OwnerAuthRespondAndAbort
+    (env : TestHarnessEnv)
+    (vandvHome srcDir remoteDir : String) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice", "owner-coord"]
+  let shaC ← checkoutNewBranchAndCommit srcDir "feat/owner-c"
+    [("src/app.txt", "second_change_missing_check=true\n")] "feat: second change hitting deferred source"
+  let ghC ← mkSubDir env.workDir "scen-c-gh"
+  seedImmediatePassingCI ghC
+  resetFakeAgyDir env.fakeAgyDir "repeat-defect-expire"
+  let cfgC ← mkTestDriverConfig env vandvHome srcDir remoteDir ghC
+  let reqC : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-owner-c"
+      runId := "run-owner-c"
+      branch := "feat/owner-c"
+      defaultBranch := "main"
+      submittedHeadSha := shaC.value
+      repoOwners := ["owner-alice", "owner-coord"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-owner-c"
+            intent := "Trigger deferred-source expiration and verify Owner auth and respond resume"
+            authorsAndFixers := ["author-c", "owner-coord"] } ]
+      nestedGateContext := false }
+  let resCPark ← expectOk "scen-c runGate parks on expired deferral" (← runGate cfgC reqC)
+  requireTrue "scen-c parked for Owner"
+    (resCPark.status.liveness == .parked && resCPark.status.parked && !resCPark.receipt.passed)
+  let hasExpiredReason := resCPark.status.parkingReasons.any fun
+    | .deferredExpired _ => true
+    | _ => false
+  requireTrue "scen-c parking reason includes deferredExpired" hasExpiredReason
+
+  let branchC ← expectOk "scen-c branch" (BranchRef.parse "feat/owner-c" "main")
+  let runIdC ← expectOk "scen-c runId" (RunId.parse "run-owner-c")
+  let ownerAlice ← expectOk "owner-alice" (ActorId.parse "owner-alice")
+  let ownerCoord ← expectOk "owner-coord" (ActorId.parse "owner-coord")
+  let authorC ← expectOk "author-c" (ActorId.parse "author-c")
+  let defClass ← expectOk "defectClass" (DefectClass.parse "unvalidated-boundary-input")
+  let defScope ← expectOk "scope" (SpecificScope.parseRepoFile "src/app.txt" true)
+  let defSource ← expectOk "defectSource" (DefectSource.construct ownership.repo (some defClass) (some defScope))
+  let riskRat ← expectOk "risk rationale"
+    (NonVacuousRationale.parse "Owner explicitly accepts residual systemic boundary risk while enforcing repair")
+
+  let seqBeforeRefusals := resCPark.finalSeqNo
+
+  let cfgAgentEnv ← mkTestDriverConfig env vandvHome srcDir remoteDir ghC
+    (authProbe := pure { mkCleanInteractiveEvidence with envMarkers := [("VANDV_AGENT_TURN", "1")] })
+  let errEnv ← expectErr "scen-c refuse VANDV_AGENT_TURN"
+    (← respondOwner cfgAgentEnv ownership branchC runIdC
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSource riskRat })
+  match errEnv with
+  | .authError (.nestedAgentEnvironment "VANDV_AGENT_TURN" "1") => pure ()
+  | other => failTest s!"scen-c expected nestedAgentEnvironment, got {other.describe}"
+
+  let cfgAgyAnc ← mkTestDriverConfig env vandvHome srcDir remoteDir ghC
+    (authProbe := pure
+      { mkCleanInteractiveEvidence with
+        ancestry :=
+          [ { pid := 5000, ppid := 4500, command := "vandv-driver-test" }
+          , { pid := 4500, ppid := 1, command := "/usr/local/bin/agy" }
+          , { pid := 1, ppid := 0, command := "launchd" } ] })
+  let errAnc ← expectErr "scen-c refuse agy ancestry"
+    (← respondOwner cfgAgyAnc ownership branchC runIdC
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSource riskRat })
+  match errAnc with
+  | .authError (.agentProcessAncestryDetected _ _ _) => pure ()
+  | other => failTest s!"scen-c expected agentProcessAncestryDetected, got {other.describe}"
+
+  let cfgNoTty ← mkTestDriverConfig env vandvHome srcDir remoteDir ghC
+    (authProbe := pure { mkCleanInteractiveEvidence with isStdinTty := false, hasControllingTty := false })
+  let errTty ← expectErr "scen-c refuse non-TTY"
+    (← respondOwner cfgNoTty ownership branchC runIdC
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSource riskRat })
+  match errTty with
+  | .authError (.nonInteractiveTtyRequired false false) => pure ()
+  | other => failTest s!"scen-c expected nonInteractiveTtyRequired, got {other.describe}"
+
+  let errUnauth ← expectErr "scen-c refuse unauthorized non-owner"
+    (← respondOwner cfgC ownership branchC runIdC
+      { actor := authorC, principal := .authorizedOwnerCoordinator, payload := .acceptSystemicRisk defSource riskRat })
+  match errUnauth with
+  | .authError (.authorityRejected (.unauthorizedPrincipal _)) => pure ()
+  | other => failTest s!"scen-c expected unauthorizedPrincipal, got {other.describe}"
+
+  let errSelfAuth ← expectErr "scen-c refuse coordinator author self-authorization"
+    (← respondOwner cfgC ownership branchC runIdC
+      { actor := ownerCoord, principal := .authorizedOwnerCoordinator, payload := .acceptSystemicRisk defSource riskRat })
+  match errSelfAuth with
+  | .authError (.authorityRejected (.authorFixerConflict _)) => pure ()
+  | other => failTest s!"scen-c expected authorFixerConflict, got {other.describe}"
+
+  let (stAfterRefusals, _) ← loadRehydratedState vandvHome ownership
+  requireTrue "scen-c refused owner calls did not advance journal seqNo"
+    (stAfterRefusals.seqNo == seqBeforeRefusals)
+
+  let (stBeforeOwner, _) ← loadRehydratedState vandvHome ownership
+  let defectIdC ← match (findBranchRunByRunId? stBeforeOwner runIdC).bind (fun b => b.defects.head?) with
+    | some d => pure d.defectId
+    | none => failTest "scen-c expected open defect on parked run"
+  let excRat ← expectOk "exception rationale"
+    (NonVacuousRationale.parse "Owner explicitly approves scoped shipped exception for this Change after risk review")
+
+  let resAccept ← expectOk "scen-c authenticated acceptSystemicRisk"
+    (← respondOwner cfgC ownership branchC runIdC
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSource riskRat })
+  requireTrue "scen-c parked awaiting instance closure after systemic accept"
+    (resAccept.status.liveness == .parked && resAccept.finalSeqNo > seqBeforeRefusals)
+
+  let resResumed ← expectOk "scen-c authenticated approveScopedShippedException resumes to pass"
+    (← respondOwner cfgC ownership branchC runIdC
+      { actor := ownerAlice, principal := .humanOwner, payload := .approveScopedShippedException defectIdC excRat })
+  requireTrue s!"scen-c resumed run completed cleanly (liveness={resResumed.status.liveness.wireName}, reasons={reprStr resResumed.status.parkingReasons})"
+    (resResumed.status.liveness == .terminal && resResumed.receipt.passed &&
+     resResumed.receipt.passedWithOverride && resResumed.worktreeDir.isNone)
+  requireTrue "scen-c created PR on resumed run"
+    ((← readCounterFile ghC "pr_create") == 1)
+
+def scenarioC2_AuthenticatedAbort (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let ownerAlice ← expectOk "owner-alice" (ActorId.parse "owner-alice")
+  let yamlAbort :=
+    "allow_repo_commands: false\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n"
+  let (remoteAb, srcAb, _) ← initBareAndWorkRepo env.workDir "scen-c-abort" yamlAbort
+  let shaAb ← checkoutNewBranchAndCommit srcAb "feat/abort-c"
+    [("src/app.txt", "abort_me=true\n")] "feat: branch to park and abort"
+  let homeAb ← mkSubDir env.workDir "scen-c-abort-home"
+  let ghAb ← mkSubDir env.workDir "scen-c-abort-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgAb ← mkTestDriverConfig env homeAb srcAb remoteAb ghAb
+  let reqAb : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-abort-c"
+      runId := "run-abort-c"
+      branch := "feat/abort-c"
+      defaultBranch := "main"
+      submittedHeadSha := shaAb.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-abort-c"
+            intent := "Verify authenticated abortOwner cancels parked run and cleans worktree"
+            authorsAndFixers := ["author-ab"] } ]
+      nestedGateContext := false }
+  let resAbPark ← expectOk "scen-c abort run parks" (← runGate cfgAb reqAb)
+  requireTrue "scen-c abort run is parked" (resAbPark.status.liveness == .parked)
+  let branchAb ← expectOk "scen-c abort branch" (BranchRef.parse "feat/abort-c" "main")
+  let runIdAb ← expectOk "scen-c abort runId" (RunId.parse "run-abort-c")
+  let resAborted ← expectOk "scen-c authenticated abortOwner"
+    (← abortOwner cfgAb ownership branchAb runIdAb ownerAlice .humanOwner "owner cancelled superseded branch")
+  requireTrue "scen-c aborted terminal with cleaned worktree"
+    (resAborted.status.liveness == .terminal && !resAborted.receipt.passed && resAborted.worktreeDir.isNone)
+
+def crashScenarioYaml : String :=
+  "allow_repo_commands: true\n" ++
+  "disable_project_settings: true\n" ++
+  "no_ci: false\n" ++
+  "commands:\n" ++
+  "  verify: \"sh -c 'echo CRASH_VERIFY_OK'\"\n" ++
+  "  lint: \"true\"\n"
+
+def scenarioD1_CrashAfterPublishPr (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let (remoteD1, srcD1, _) ← initBareAndWorkRepo env.workDir "scen-d1" crashScenarioYaml
+  let shaD1 ← checkoutNewBranchAndCommit srcD1 "feat/crash-d1"
+    [("src/app.txt", "crash_d1=true\n")] "feat: test crash after PR creation"
+  let homeD1 ← mkSubDir env.workDir "scen-d1-home"
+  let ghD1 ← mkSubDir env.workDir "scen-d1-gh"
+  seedImmediatePassingCI ghD1
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let afterPublishFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .publishPullRequest _ _ _ _ _ => pure (.error (.faultInjected "crash-after-publish-pr"))
+      | _ => pure (.ok ())
+  let cfgD1Crash ← mkTestDriverConfig env homeD1 srcD1 remoteD1 ghD1 (afterHook := some afterPublishFault)
+  let reqD1 : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-crash-d1"
+      runId := "run-crash-d1"
+      branch := "feat/crash-d1"
+      defaultBranch := "main"
+      submittedHeadSha := shaD1.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-crash-d1"
+            intent := "Verify post-PR-create crash reconciles without duplicate PR or journal entries"
+            authorsAndFixers := ["author-d1"] } ]
+      nestedGateContext := false
+      closingRefs := ["#77"] }
+  let errD1 ← expectErr "scen-d1 injected crash after publishPr" (← runGate cfgD1Crash reqD1)
+  match errD1 with
+  | .faultInjected "crash-after-publish-pr" => pure ()
+  | other => failTest s!"scen-d1 expected faultInjected, got {other.describe}"
+  requireTrue "scen-d1 PR was created once before crash" ((← readCounterFile ghD1 "pr_create") == 1)
+  let runIdD1 ← expectOk "scen-d1 runId" (RunId.parse "run-crash-d1")
+  let branchD1 ← expectOk "scen-d1 branch" (BranchRef.parse "feat/crash-d1" "main")
+  let (stD1Mid, _) ← loadRehydratedState homeD1 ownership
+  match projectPendingRecovery stD1Mid runIdD1 with
+  | .probePendingEffect pend =>
+    requireTrue "scen-d1 pending effect tag is publishPr" (pend.idempotencyKey.tag == .publishPr)
+  | other => failTest s!"scen-d1 expected probePendingEffect(publishPr), got {reprStr other}"
+  let cfgD1Rec ← mkTestDriverConfig env homeD1 srcD1 remoteD1 ghD1
+  let resD1 ← expectOk "scen-d1 recoverAndDrive" (← recoverAndDrive cfgD1Rec ownership branchD1 runIdD1)
+  requireTrue "scen-d1 recovered cleanly to terminal pass"
+    (resD1.status.liveness == .terminal && resD1.receipt.passed && resD1.worktreeDir.isNone)
+  requireTrue "scen-d1 zero duplicate PR created during recovery"
+    ((← readCounterFile ghD1 "pr_create") == 1)
+  let (_, entriesD1) ← loadRehydratedState homeD1 ownership
+  assertConsecutiveJournal "scen-d1" entriesD1 resD1.finalSeqNo
+  let resD1Idem ← expectOk "scen-d1 second recoverAndDrive is no-op"
+    (← recoverAndDrive cfgD1Rec ownership branchD1 runIdD1)
+  requireTrue "scen-d1 second recoverAndDrive did not advance seqNo"
+    (resD1Idem.finalSeqNo == resD1.finalSeqNo)
+
+def scenarioD2_CrashBeforePush (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let (remoteD2, srcD2, _) ← initBareAndWorkRepo env.workDir "scen-d2" crashScenarioYaml
+  let shaD2 ← checkoutNewBranchAndCommit srcD2 "feat/crash-d2"
+    [("src/app.txt", "crash_d2=true\n")] "feat: test crash before pushWithSafety"
+  let _ ← runGitSetup srcD2 #["checkout", "-q", "main"]
+  writeText (srcD2 ++ "/docs/rebase_note.md") "upstream main advance for rebase strategy test\n"
+  let _ ← runGitSetup srcD2 #["add", "-A"]
+  let _ ← runGitSetup srcD2 #["commit", "-q", "-m", "chore: advance main for rebase integration test"]
+  let _ ← runGitSetup srcD2 #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcD2 #["checkout", "-q", "feat/crash-d2"]
+  let homeD2 ← mkSubDir env.workDir "scen-d2-home"
+  let ghD2 ← mkSubDir env.workDir "scen-d2-gh"
+  seedImmediatePassingCI ghD2
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let beforePushFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .pushWithSafety _ _ => pure (.error (.faultInjected "crash-before-push"))
+      | _ => pure (.ok ())
+  let cfgD2Crash ← mkTestDriverConfig env homeD2 srcD2 remoteD2 ghD2 (beforeHook := some beforePushFault)
+  let reqD2 : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-crash-d2"
+      runId := "run-crash-d2"
+      branch := "feat/crash-d2"
+      defaultBranch := "main"
+      submittedHeadSha := shaD2.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-crash-d2"
+            intent := "Verify pre-push crash reconciles via ls-remote and retries CAS push"
+            authorsAndFixers := ["author-d2"] } ]
+      nestedGateContext := false }
+  let errD2 ← expectErr "scen-d2 injected crash before push" (← runGate cfgD2Crash reqD2)
+  match errD2 with
+  | .faultInjected "crash-before-push" => pure ()
+  | other => failTest s!"scen-d2 expected faultInjected, got {other.describe}"
+  let runIdD2 ← expectOk "scen-d2 runId" (RunId.parse "run-crash-d2")
+  let branchD2 ← expectOk "scen-d2 branch" (BranchRef.parse "feat/crash-d2" "main")
+  let (stD2Mid, _) ← loadRehydratedState homeD2 ownership
+  match projectPendingRecovery stD2Mid runIdD2 with
+  | .probePendingEffect pend =>
+    requireTrue "scen-d2 pending effect tag is pushSafety" (pend.idempotencyKey.tag == .pushSafety)
+  | other => failTest s!"scen-d2 expected probePendingEffect(pushSafety), got {reprStr other}"
+  let cfgD2Rec ← mkTestDriverConfig env homeD2 srcD2 remoteD2 ghD2
+  let resD2 ← expectOk "scen-d2 recoverAndDrive" (← recoverAndDrive cfgD2Rec ownership branchD2 runIdD2)
+  requireTrue "scen-d2 recovered push and completed cleanly"
+    (resD2.status.liveness == .terminal && resD2.receipt.passed && resD2.worktreeDir.isNone)
+  requireTrue "scen-d2 rebase.strategy=rebase advanced head over diverged main"
+    (resD2.receipt.validatedHead != some shaD2)
+  requireTrue "scen-d2 created PR once" ((← readCounterFile ghD2 "pr_create") == 1)
+  let (_, entriesD2) ← loadRehydratedState homeD2 ownership
+  assertConsecutiveJournal "scen-d2" entriesD2 resD2.finalSeqNo
+
+def scenarioD3_CrashBeforeReview (env : TestHarnessEnv) : IO Unit := do
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let (remoteD3, srcD3, _) ← initBareAndWorkRepo env.workDir "scen-d3" crashScenarioYaml
+  let shaD3 ← checkoutNewBranchAndCommit srcD3 "feat/crash-d3"
+    [("src/app.txt", "crash_d3=true\n")] "feat: test crash during read-only review turn"
+  let homeD3 ← mkSubDir env.workDir "scen-d3-home"
+  let ghD3 ← mkSubDir env.workDir "scen-d3-gh"
+  seedImmediatePassingCI ghD3
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let beforeReviewFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .invokeNeutralizedAgent spec =>
+        if spec.turnKind == .readOnlyReview then pure (.error (.faultInjected "crash-before-review"))
+        else pure (.ok ())
+      | _ => pure (.ok ())
+  let cfgD3Crash ← mkTestDriverConfig env homeD3 srcD3 remoteD3 ghD3 (beforeHook := some beforeReviewFault)
+  let reqD3 : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-crash-d3"
+      runId := "run-crash-d3"
+      branch := "feat/crash-d3"
+      defaultBranch := "main"
+      submittedHeadSha := shaD3.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-crash-d3"
+            intent := "Verify interrupted read-only check step resumes via probeWorktreeAndResume"
+            authorsAndFixers := ["author-d3"] } ]
+      nestedGateContext := false }
+  let errD3 ← expectErr "scen-d3 injected crash before review" (← runGate cfgD3Crash reqD3)
+  match errD3 with
+  | .faultInjected "crash-before-review" => pure ()
+  | other => failTest s!"scen-d3 expected faultInjected, got {other.describe}"
+  let runIdD3 ← expectOk "scen-d3 runId" (RunId.parse "run-crash-d3")
+  let branchD3 ← expectOk "scen-d3 branch" (BranchRef.parse "feat/crash-d3" "main")
+  let (stD3Mid, _) ← loadRehydratedState homeD3 ownership
+  match projectPendingRecovery stD3Mid runIdD3 with
+  | .probeWorktreeAndResume => pure ()
+  | other => failTest s!"scen-d3 expected probeWorktreeAndResume, got {reprStr other}"
+  let cfgD3Rec ← mkTestDriverConfig env homeD3 srcD3 remoteD3 ghD3
+  let resD3 ← expectOk "scen-d3 recoverAndDrive" (← recoverAndDrive cfgD3Rec ownership branchD3 runIdD3)
+  requireTrue "scen-d3 resumed review and completed cleanly"
+    (resD3.status.liveness == .terminal && resD3.receipt.passed && resD3.worktreeDir.isNone)
+  let (_, entriesD3) ← loadRehydratedState homeD3 ownership
+  assertConsecutiveJournal "scen-d3" entriesD3 resD3.finalSeqNo
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
+    let env : TestHarnessEnv :=
+      { workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh }
+    scenarioA_CleanPassAndFeatures env
+    scenarioA2_LintCoveredAndForbidTests env
+    let (bcHome, bcSrc, bcRemote) ← scenarioB_DefectClosureAndDocDefect env
+    scenarioC_OwnerAuthRespondAndAbort env bcHome bcSrc bcRemote
+    scenarioC2_AuthenticatedAbort env
+    scenarioD1_CrashAfterPublishPr env
+    scenarioD2_CrashBeforePush env
+    scenarioD3_CrashBeforeReview env
+    IO.println "DriverTest: ALL 4 SCENARIO GROUPS PASSED"
+    return 0
+  | _ =>
+    IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"
+    return 2
