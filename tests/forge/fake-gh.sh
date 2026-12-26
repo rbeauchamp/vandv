@@ -34,22 +34,60 @@ bump_counter() {
   printf '%s' "$cur"
 }
 
+resolve_repo_arg() {
+  repo_val="$1"
+  case "$repo_val" in
+    */*/*)
+      resolved_host="${repo_val%%/*}"
+      resolved_slug="${repo_val#*/}"
+      ;;
+    *)
+      resolved_host="${GH_HOST:-github.com}"
+      resolved_slug="$repo_val"
+      ;;
+  esac
+}
+
+record_and_check_host() {
+  op_name="$1"
+  eff_host="$2"
+  raw_repo="$3"
+  printf '%s host=%s repo=%s\n' "$op_name" "$eff_host" "$raw_repo" >> "${state_dir}/hosts.log"
+  if [ -f "${state_dir}/expected_host" ]; then
+    want_host="$(cat "${state_dir}/expected_host")"
+    if [ "$eff_host" != "$want_host" ]; then
+      echo "HTTP 404 Not Found: fake-gh host mismatch for ${op_name}: got '${eff_host}', expected '${want_host}' (repo='${raw_repo}', GH_HOST='${GH_HOST:-}')" >&2
+      exit 1
+    fi
+  fi
+}
+
 cmd1="${1:-}"
 shift || true
 
 case "$cmd1" in
   auth)
     cmd2="${1:-}"
+    shift || true
     if [ "$cmd2" != "status" ]; then
       echo "fake-gh: unexpected auth subcommand: $cmd2" >&2
       exit 2
     fi
+    auth_host=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --hostname) auth_host="$2"; shift 2 ;;
+        *) shift 1 ;;
+      esac
+    done
+    eff_host="${auth_host:-${GH_HOST:-github.com}}"
+    record_and_check_host "auth:status" "$eff_host" ""
     bump_counter "auth" >/dev/null
     if [ -f "${state_dir}/auth_fail" ]; then
       cat "${state_dir}/auth_fail" >&2
       exit 1
     fi
-    echo "Logged in to github.com as fake-user"
+    echo "Logged in to ${eff_host} as fake-user"
     exit 0
     ;;
   pr)
@@ -59,6 +97,8 @@ case "$cmd1" in
       list)
         n="$(bump_counter "pr_list")"
         expect_head=0
+        expect_repo=0
+        repo_arg=""
         for arg in "$@"; do
           if [ "$expect_head" -eq 1 ]; then
             expect_head=0
@@ -69,6 +109,10 @@ case "$cmd1" in
                 ;;
             esac
           fi
+          if [ "$expect_repo" -eq 1 ]; then
+            expect_repo=0
+            repo_arg="$arg"
+          fi
           if [ "$arg" = "--base" ]; then
             echo "fake-gh: forbidden --base flag passed to gh pr list" >&2
             exit 97
@@ -76,7 +120,12 @@ case "$cmd1" in
           if [ "$arg" = "--head" ]; then
             expect_head=1
           fi
+          if [ "$arg" = "--repo" ]; then
+            expect_repo=1
+          fi
         done
+        resolve_repo_arg "$repo_arg"
+        record_and_check_host "pr:list" "$resolved_host" "$repo_arg"
         if [ -f "${state_dir}/pr_list_fail_${n}" ]; then
           cat "${state_dir}/pr_list_fail_${n}" >&2
           exit 1
@@ -96,6 +145,19 @@ case "$cmd1" in
         pr_num="${1:-}"
         shift || true
         n="$(bump_counter "pr_view")"
+        expect_repo=0
+        repo_arg=""
+        for arg in "$@"; do
+          if [ "$expect_repo" -eq 1 ]; then
+            expect_repo=0
+            repo_arg="$arg"
+          fi
+          if [ "$arg" = "--repo" ]; then
+            expect_repo=1
+          fi
+        done
+        resolve_repo_arg "$repo_arg"
+        record_and_check_host "pr:view" "$resolved_host" "$repo_arg"
         if [ -f "${state_dir}/pr_view_fail_${n}" ]; then
           cat "${state_dir}/pr_view_fail_${n}" >&2
           exit 1
@@ -121,17 +183,20 @@ case "$cmd1" in
         base_arg=""
         title_arg=""
         body_file=""
+        repo_arg=""
         while [ "$#" -gt 0 ]; do
           case "$1" in
             --head) head_arg="$2"; shift 2 ;;
             --base) base_arg="$2"; shift 2 ;;
             --title) title_arg="$2"; shift 2 ;;
             --body-file) body_file="$2"; shift 2 ;;
-            --repo) shift 2 ;;
+            --repo) repo_arg="$2"; shift 2 ;;
             --draft) shift 1 ;;
             *) shift 1 ;;
           esac
         done
+        resolve_repo_arg "$repo_arg"
+        record_and_check_host "pr:create" "$resolved_host" "$repo_arg"
         if [ -z "$body_file" ] || [ ! -f "$body_file" ]; then
           echo "fake-gh: missing --body-file" >&2
           exit 2
@@ -149,7 +214,8 @@ case "$cmd1" in
           next_num="$(cat "${state_dir}/next_pr_num")"
         fi
         printf '%s' "$((next_num + 1))" > "${state_dir}/next_pr_num"
-        pr_url="https://github.com/example-org/example-repo/pull/${next_num}"
+        pr_slug="${resolved_slug:-example-org/example-repo}"
+        pr_url="https://${resolved_host}/${pr_slug}/pull/${next_num}"
         head_oid="1111111111111111111111111111111111111111"
         if [ -f "${state_dir}/default_head_oid" ]; then
           head_oid="$(cat "${state_dir}/default_head_oid")"
@@ -196,6 +262,7 @@ case "$cmd1" in
     esac
     ;;
   api)
+    api_host=""
     method=""
     endpoint=""
     input_file=""
@@ -204,7 +271,7 @@ case "$cmd1" in
     saw_typed_field=0
     while [ "$#" -gt 0 ]; do
       case "$1" in
-        --hostname) shift 2 ;;
+        --hostname) api_host="$2"; shift 2 ;;
         --method) method="$2"; shift 2 ;;
         --input) input_file="$2"; shift 2 ;;
         -f|--raw-field)
@@ -228,7 +295,9 @@ case "$cmd1" in
           ;;
       esac
     done
+    eff_api_host="${api_host:-${GH_HOST:-github.com}}"
     if [ "$is_graphql" -eq 1 ]; then
+      record_and_check_host "api:graphql" "$eff_api_host" ""
       if [ "$saw_typed_field" -eq 1 ]; then
         echo "fake-gh: forbidden -F/--field flag for GraphQL string variables (use -f/--raw-field)" >&2
         exit 95
@@ -255,6 +324,7 @@ case "$cmd1" in
       exit 1
     fi
     if [ "$method" = "PATCH" ]; then
+      record_and_check_host "api:patch" "$eff_api_host" ""
       n="$(bump_counter "api_patch")"
       if [ -f "${state_dir}/patch_fail_${n}" ]; then
         cat "${state_dir}/patch_fail_${n}" >&2

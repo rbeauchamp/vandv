@@ -23,6 +23,7 @@ fi
 lake build --wfail vandv-forge-test
 
 GH_TOKEN="fake-gh-auth-ok" \
+GH_HOST="ambient-ghes.example.invalid" \
 GH_DEBUG="api" \
 DEBUG="1" \
 GIT_DIR="/nonexistent/evil-git-dir" \

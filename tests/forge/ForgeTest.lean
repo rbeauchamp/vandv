@@ -1148,6 +1148,107 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
   requireTrue "s6h core classifies empty app failure as checksFailed, never reviewBotParked"
     (coreEmptyApp == .checksFailed sha (VandVCore.NonEmptyList.singleton "ci/test"))
 
+def testExplicitHostForwarding (base fakeGh : String) : IO Unit := do
+  requireTrue "repoFlagValue emits github.com/owner/repo for github.com"
+    (repoFlagValue { repoSlug := "example-org/example-repo", host := "github.com" } ==
+      "github.com/example-org/example-repo")
+  requireTrue "repoFlagValue lowercases mixed-case github.com host"
+    (repoFlagValue { repoSlug := "example-org/example-repo", host := "GitHub.COM" } ==
+      "github.com/example-org/example-repo")
+  requireTrue "repoFlagValue emits ghes host prefix"
+    (repoFlagValue { repoSlug := "example-org/example-repo", host := "ghes.example.invalid" } ==
+      "ghes.example.invalid/example-org/example-repo")
+  requireTrue "repoFlagValue omits prefix only when host is empty"
+    (repoFlagValue { repoSlug := "example-org/example-repo", host := "" } ==
+      "example-org/example-repo")
+
+  requireTrue "ambient GH_HOST witness points to non-github.com host"
+    ((← IO.getEnv "GH_HOST") == some "ambient-ghes.example.invalid")
+
+  let sha ← mkSha 'd'
+  let policyStrict ← mkPolicy (noCi := false)
+  let branch ← expectOk "host-fwd branch" (VandVCore.BranchRef.parse "feat/host-fwd" "main")
+  let content : PRContent := { title := "feat: explicit host forwarding", body := "Body text." }
+
+  let stateDotCom ← mkStateDir base "host-fwd-github-com"
+  writeText (stateDotCom ++ "/expected_host") "github.com"
+  writeText (stateDotCom ++ "/default_head_oid") sha.value
+  writeText (stateDotCom ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "ci/test" "COMPLETED" (some "SUCCESS") (some "github-actions")])
+  let dotComHost := mkHost (mkCfg fakeGh stateDotCom) noSleep
+  let _ ← expectOk "github.com checkAvailable under ambient GH_HOST" (← dotComHost.checkAvailable)
+  let dotComPr ← expectOk "github.com createPullRequest under ambient GH_HOST"
+    (← dotComHost.createPullRequest branch "main" content)
+  requireTrue "github.com createPullRequest produced github.com URL"
+    (dotComPr.prRef.value == "https://github.com/example-org/example-repo/pull/77")
+  let dotComFound? ← expectOk "github.com findPullRequestByBranch under ambient GH_HOST"
+    (← dotComHost.findPullRequestByBranch branch)
+  requireTrue "github.com findPullRequestByBranch found PR #77"
+    (dotComFound? == some dotComPr)
+  let dotComLive ← expectOk "github.com getLivePullRequest under ambient GH_HOST"
+    (← dotComHost.getLivePullRequest dotComPr.prRef)
+  requireTrue "github.com getLivePullRequest returned github.com URL"
+    (dotComLive.url == "https://github.com/example-org/example-repo/pull/77")
+  let _ ← expectOk "github.com updatePullRequest under ambient GH_HOST"
+    (← dotComHost.updatePullRequest dotComPr.prRef content)
+  let dotComCi ← expectOk "github.com awaitChecksPassed under ambient GH_HOST"
+    (← awaitChecksPassed dotComHost policyStrict dotComPr.prRef sha
+      { maxAttempts := 2, pollIntervalMs := 1, timeoutMs := 5000 } noSleep)
+  requireTrue "github.com awaitChecksPassed passed"
+    (dotComCi.outcome == .checksPassed sha)
+  let dotComHostsLog ← IO.FS.readFile (System.FilePath.mk (stateDotCom ++ "/hosts.log"))
+  for expectedLine in
+      [ "auth:status host=github.com repo=",
+        "pr:create host=github.com repo=github.com/example-org/example-repo",
+        "pr:list host=github.com repo=github.com/example-org/example-repo",
+        "pr:view host=github.com repo=github.com/example-org/example-repo",
+        "api:patch host=github.com repo=",
+        "api:graphql host=github.com repo=" ] do
+    requireTrue s!"github.com hosts.log contains {expectedLine}"
+      (containsSubstr dotComHostsLog expectedLine)
+
+  let stateGhes ← mkStateDir base "host-fwd-ghes"
+  writeText (stateGhes ++ "/expected_host") "ghes.example.invalid"
+  writeText (stateGhes ++ "/default_head_oid") sha.value
+  writeText (stateGhes ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "ci/test" "COMPLETED" (some "SUCCESS") (some "github-actions")])
+  let ghesBaseCfg := mkCfg fakeGh stateGhes
+  let ghesCfg : GitHubConfig :=
+    { ghesBaseCfg with
+      host := "GHES.Example.Invalid"
+      extraEnv := ghesBaseCfg.extraEnv ++ [("GH_HOST", "github.com")] }
+  let ghesHost := mkHost ghesCfg noSleep
+  let _ ← expectOk "ghes checkAvailable" (← ghesHost.checkAvailable)
+  let ghesPr ← expectOk "ghes createPullRequest"
+    (← ghesHost.createPullRequest branch "main" content)
+  requireTrue "ghes createPullRequest produced ghes URL"
+    (ghesPr.prRef.value == "https://ghes.example.invalid/example-org/example-repo/pull/77")
+  let ghesFound? ← expectOk "ghes findPullRequestByBranch"
+    (← ghesHost.findPullRequestByBranch branch)
+  requireTrue "ghes findPullRequestByBranch found PR #77"
+    (ghesFound? == some ghesPr)
+  let ghesLive ← expectOk "ghes getLivePullRequest"
+    (← ghesHost.getLivePullRequest ghesPr.prRef)
+  requireTrue "ghes getLivePullRequest returned ghes URL"
+    (ghesLive.url == "https://ghes.example.invalid/example-org/example-repo/pull/77")
+  let _ ← expectOk "ghes updatePullRequest"
+    (← ghesHost.updatePullRequest ghesPr.prRef content)
+  let ghesCi ← expectOk "ghes awaitChecksPassed"
+    (← awaitChecksPassed ghesHost policyStrict ghesPr.prRef sha
+      { maxAttempts := 2, pollIntervalMs := 1, timeoutMs := 5000 } noSleep)
+  requireTrue "ghes awaitChecksPassed passed"
+    (ghesCi.outcome == .checksPassed sha)
+  let ghesHostsLog ← IO.FS.readFile (System.FilePath.mk (stateGhes ++ "/hosts.log"))
+  for expectedLine in
+      [ "auth:status host=ghes.example.invalid repo=",
+        "pr:create host=ghes.example.invalid repo=ghes.example.invalid/example-org/example-repo",
+        "pr:list host=ghes.example.invalid repo=ghes.example.invalid/example-org/example-repo",
+        "pr:view host=ghes.example.invalid repo=ghes.example.invalid/example-org/example-repo",
+        "api:patch host=ghes.example.invalid repo=",
+        "api:graphql host=ghes.example.invalid repo=" ] do
+    requireTrue s!"ghes hosts.log contains {expectedLine}"
+      (containsSubstr ghesHostsLog expectedLine)
+
 public def main (args : List String) : IO UInt32 := do
   let (base, fakeGh) ← match args with
     | [dir, ghPath] => pure (dir, ghPath)
@@ -1155,6 +1256,7 @@ public def main (args : List String) : IO UInt32 := do
       IO.eprintln "Usage: vandv-forge-test <temp-dir> <fake-gh-path>"
       return 2
   testScenario1BranchLookupAndEnv base fakeGh
+  testExplicitHostForwarding base fakeGh
   testScenario2PrePushAttestation base fakeGh
   testScenario3Reconciliation base fakeGh
   testScenario4CIPolling base fakeGh

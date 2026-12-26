@@ -568,10 +568,13 @@ def splitOwnerRepo (slug : String) : Except HostError (String × String) :=
     else .error (.permanent none s!"invalid GitHub repository slug: {slug}")
   | _ => .error (.permanent none s!"expected owner/repo slug, got: {slug}")
 
+def normalizedHost (cfg : GitHubConfig) : String :=
+  VandVCore.asciiLower (VandVCore.trimStr cfg.host)
+
 def repoFlagValue (cfg : GitHubConfig) : String :=
-  let h := VandVCore.asciiLower (VandVCore.trimStr cfg.host)
+  let h := normalizedHost cfg
   let s := VandVCore.trimStr cfg.repoSlug
-  if h.isEmpty || h == "github.com" then s
+  if h.isEmpty then s
   else h ++ "/" ++ s
 
 def headRefValue (cfg : GitHubConfig) (branch : VandVCore.BranchRef) : String :=
@@ -1342,7 +1345,7 @@ def checkAvailableImpl (cfg : GitHubConfig) : IO (Except HostError Unit) := do
   let ghExe ← match ← resolveGhExecutable cfg.ghExecutable with
     | .ok p => pure p
     | .error err => return .error err
-  let h := VandVCore.trimStr cfg.host
+  let h := normalizedHost cfg
   let args : Array String :=
     if h.isEmpty then #["auth", "status"]
     else #["auth", "status", "--hostname", h]
@@ -1492,7 +1495,7 @@ def updatePullRequestImpl
       [("title", .str content.title), ("body", .str content.body)]
   let payloadJson := VandVCore.renderJson (.obj fields)
   let mut args : Array String := #["api"]
-  let h := VandVCore.trimStr cfg.host
+  let h := normalizedHost cfg
   if !h.isEmpty then
     args := args ++ #["--hostname", h]
   args := args ++ #["--method", "PATCH", s!"repos/{owner}/{repo}/pulls/{prNum}", "--input"]
@@ -1509,7 +1512,7 @@ def fetchCommitChecksLoop
   | 0 => pure (.error (.permanent none "GitHub GraphQL check-run pagination exceeded bounded page cap"))
   | remaining + 1 => do
     let mut args : Array String := #["api"]
-    let h := VandVCore.trimStr cfg.host
+    let h := normalizedHost cfg
     if !h.isEmpty then
       args := args ++ #["--hostname", h]
     args := args ++ #[
