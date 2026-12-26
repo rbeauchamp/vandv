@@ -2510,6 +2510,93 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
     (← probeWorktreeCleanliness cfg superWork)
   requireTrue "restored superWork is clean" (subCleanRestored == .clean)
 
+def testFetchRefmapIsolation (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let rmOrigin := base ++ "/refmap-origin.git"
+  let rmSeed := base ++ "/refmap-seed"
+  let rmWork := base ++ "/refmap-work"
+  initTestBareRepo rmOrigin "main"
+  initTestWorkRepo rmSeed "main"
+  let rmC1 ← commitFile rmSeed "rm.txt" "c1\n" "refmap c1"
+  let _ ← setupGit rmSeed #["remote", "add", "origin", rmOrigin]
+  let _ ← setupGit rmSeed #["push", "-q", "origin", "main"]
+  let _ ← runSetupCmd "git" #["clone", "-q", rmOrigin, rmWork]
+  let _ ← setupGit rmWork #["config", "user.name", "Test Author"]
+  let _ ← setupGit rmWork #["config", "user.email", "author@example.invalid"]
+  let _ ← setupGit rmWork #["config", "commit.gpgsign", "false"]
+  let _ ← setupGit rmWork #["checkout", "-q", "-b", "feat/refmap"]
+  let rmLocalFeat ← commitFile rmWork "feat.txt" "local-feat\n" "refmap local feat"
+  let _ ← setupGit rmWork #["branch", "local-victim", rmC1.value]
+  let _ ← setupGit rmWork #["update-ref", "refs/remotes/origin/feat/refmap", rmLocalFeat.value]
+  let rmMainArch := s!"refs/vandv/archive/main/refmap-run/{rmC1.value}"
+  let rmFeatBranch ← expectOk "BranchRef refmap" (VandVCore.BranchRef.parse "feat/refmap" "main")
+  let rmFeatArch ← expectOk "mkArchiveRef refmap" (mkArchiveRef rmFeatBranch "refmap-run" rmLocalFeat)
+  let _ ← expectOk "anchor rmMainArch" (← ensureArchiveRef cfg rmWork rmMainArch rmC1)
+  let _ ← expectOk "anchor rmFeatArch" (← ensureArchiveRef cfg rmWork rmFeatArch rmLocalFeat)
+
+  let rmMainC2 ← commitFile rmSeed "rm.txt" "c2\n" "refmap main c2"
+  let _ ← setupGit rmSeed #["push", "-q", "origin", "main"]
+  let _ ← setupGit rmSeed #["checkout", "-q", "-b", "feat/refmap"]
+  let rmRemoteFeatC2 ← commitFile rmSeed "feat-remote.txt" "remote-feat\n" "refmap remote feat c2"
+  let _ ← setupGit rmSeed #["push", "-q", "origin", "feat/refmap"]
+
+  let _ ← setupGit rmWork #["config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/heads/main"]
+  let _ ← setupGit rmWork #["config", "--add", "remote.origin.fetch", s!"+refs/heads/main:{rmMainArch}"]
+  let _ ← setupGit rmWork #["config", "--add", "remote.origin.fetch", "+refs/heads/feat/refmap:refs/heads/local-victim"]
+  let _ ← setupGit rmWork #["config", "--add", "remote.origin.fetch", s!"+refs/heads/feat/refmap:{rmFeatArch}"]
+
+  let rmFetchedMain ← expectOk "fetchTrustedDefaultBranch suppresses remote.origin.fetch refmap side effects"
+    (← fetchTrustedDefaultBranch cfg rmWork "origin" "main" [.file])
+  requireTrue "fetchTrustedDefaultBranch returned rmMainC2" (rmFetchedMain == rmMainC2)
+  requireTrue "fetchTrustedDefaultBranch did not clobber refs/heads/main"
+    ((← setupGit rmWork #["rev-parse", "refs/heads/main"]) == rmC1.value)
+  requireTrue "fetchTrustedDefaultBranch did not mutate refs/remotes/origin/main"
+    ((← setupGit rmWork #["rev-parse", "refs/remotes/origin/main"]) == rmC1.value)
+  requireTrue "fetchTrustedDefaultBranch did not clobber refs/vandv/archive main ref"
+    ((← setupGit rmWork #["rev-parse", rmMainArch]) == rmC1.value)
+
+  let _ ← expectOk "fetchRemoteCommitForProbe suppresses remote.origin.fetch refmap side effects"
+    (← fetchRemoteCommitForProbe cfg rmWork "origin" rmFeatBranch [.file])
+  let rmHasRemoteFeat ← expectOk "rmWork has fetched rmRemoteFeatC2 object"
+    (← commitObjectExists cfg rmWork rmRemoteFeatC2)
+  requireTrue "fetchRemoteCommitForProbe fetched rmRemoteFeatC2 object" rmHasRemoteFeat
+  requireTrue "fetchRemoteCommitForProbe did not clobber refs/heads/local-victim"
+    ((← setupGit rmWork #["rev-parse", "refs/heads/local-victim"]) == rmC1.value)
+  requireTrue "fetchRemoteCommitForProbe did not mutate refs/remotes/origin/feat/refmap"
+    ((← setupGit rmWork #["rev-parse", "refs/remotes/origin/feat/refmap"]) == rmLocalFeat.value)
+  requireTrue "fetchRemoteCommitForProbe did not clobber refs/vandv/archive feat ref"
+    ((← setupGit rmWork #["rev-parse", rmFeatArch]) == rmLocalFeat.value)
+
+  let rmLocalDst := base ++ "/refmap-local-dst.git"
+  initTestBareRepo rmLocalDst "main"
+  let _ ← expectOk "fetchCommitBetweenLocalRepos succeeds with --refmap="
+    (← fetchCommitBetweenLocalRepos cfg rmLocalDst rmSeed rmRemoteFeatC2 "refs/vandv/probe/refmap-local")
+  let rmDstHasObj ← expectOk "rmLocalDst has fetched rmRemoteFeatC2"
+    (← commitObjectExists cfg rmLocalDst rmRemoteFeatC2)
+  requireTrue "fetchCommitBetweenLocalRepos fetched commit cleanly" rmDstHasObj
+
+  let _ ← setupGit rmWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules",
+      "--", "origin", "+refs/heads/main:refs/vandv/tmp/refmap-wit-main"]
+  requireTrue "unneutralized fetch without --refmap= clobbers refs/heads/main (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", "refs/heads/main"]) == rmMainC2.value)
+  requireTrue "unneutralized fetch without --refmap= mutates refs/remotes/origin/main (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", "refs/remotes/origin/main"]) == rmMainC2.value)
+  requireTrue "unneutralized fetch without --refmap= clobbers refs/vandv/archive main ref (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", rmMainArch]) == rmMainC2.value)
+
+  let _ ← setupGit rmWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules",
+      "--", "origin", "+refs/heads/feat/refmap:refs/vandv/tmp/refmap-wit-feat"]
+  requireTrue "unneutralized fetch without --refmap= clobbers refs/heads/local-victim (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", "refs/heads/local-victim"]) == rmRemoteFeatC2.value)
+  requireTrue "unneutralized fetch without --refmap= mutates refs/remotes/origin/feat/refmap (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", "refs/remotes/origin/feat/refmap"]) == rmRemoteFeatC2.value)
+  requireTrue "unneutralized fetch without --refmap= clobbers refs/vandv/archive feat ref (reachability witness)"
+    ((← setupGit rmWork #["rev-parse", rmFeatArch]) == rmRemoteFeatC2.value)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -2523,6 +2610,7 @@ public def main (args : List String) : IO UInt32 := do
   testReplaceGraftsPromisorAndVcsIsolation base
   testMaintenanceBundleCommitGraphAndSubmoduleIsolation base
   testClosedAllowlistsAndSubmoduleScanning base
+  testFetchRefmapIsolation base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

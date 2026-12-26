@@ -1714,7 +1714,7 @@ def fetchTrustedDefaultBranch
   match ← scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
   | .ok () =>
-    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", remote, refspec] transports with
+    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", remote, refspec] transports with
     | .error e => return .error e
     | .ok _ =>
       let fetchedRes ← revParseCommit cfg repoDir localTrackingRef
