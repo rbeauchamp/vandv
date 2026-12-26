@@ -752,11 +752,159 @@ def readUtf8FileNoFollowBounded (path : String) (maxBytes : UInt64) : IO (Except
   | [] => false
   | first :: _ => isHorizSpace first || hasTrailingHorizSpace s
 
+inductive WorktreeTargetPolicy where
+  | forbidden
+  | exactDir (baseGitDir : String) (expectedWorktree : String)
+  | confinedUnderRoots (baseGitDir : String) (allowedRoots : List String)
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+@[expose] def commonRootFromCommonDir (commonDir : String) : Option String :=
+  let clean := stripTrailingSlashes commonDir
+  if clean.endsWith "/.git" && clean.length > 5 then
+    let parent := String.ofList (clean.toList.take (clean.length - 5))
+    if parent.startsWith "/" && parent != "/" then some parent else none
+  else
+    none
+
+def validateConfinedUnpopulatedWorktree
+    (configPath : String)
+    (lineNum : Nat)
+    (baseGitDir : String)
+    (allowedRoots : List String)
+    (wtVal : String) : IO (Except GitError Unit) := do
+  if allowedRoots.isEmpty then
+    return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+  if wtVal.isEmpty || hasNulChar wtVal || VandVCore.hasForbiddenControl wtVal false || hasLeadingOrTrailingHorizSpace wtVal then
+    return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+  let joined :=
+    if wtVal.startsWith "/" then wtVal else joinPath baseGitDir wtVal
+  let stripped := stripTrailingSlashes joined
+  if stripped.isEmpty || !stripped.startsWith "/" || stripped == "/" then
+    return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+  let rawSegs := (stripped.splitOn "/").filter (fun s => !s.isEmpty)
+  let mut cur := ""
+  let mut symStack : List Bool := []
+  let mut inMissing := false
+  let mut missingTailRev : List String := []
+  for seg in rawSegs do
+    if inMissing then
+      if seg == "." || seg == ".." || seg.toList.contains '\\' then
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+      missingTailRev := seg :: missingTailRev
+    else if seg == "." then
+      match symStack with
+      | true :: _ =>
+        return .error (.symlinkOrTraversalRefused wtVal "symlink component before '.' refused in unpopulated module core.worktree")
+      | _ =>
+        cur := if cur.isEmpty then "/." else cur ++ "/."
+    else if seg == ".." then
+      match symStack with
+      | true :: _ =>
+        return .error (.symlinkOrTraversalRefused wtVal "symlink traversal before '..' refused in unpopulated module core.worktree")
+      | false :: rest =>
+        symStack := rest
+        cur := if cur.isEmpty then "/.." else cur ++ "/.."
+      | [] =>
+        cur := if cur.isEmpty then "/.." else cur ++ "/.."
+    else
+      let cand := cur ++ "/" ++ seg
+      match ← Posix.lstatPath cand with
+      | .error .symlinkRefused =>
+        return .error (.symlinkOrTraversalRefused cand "symlink component refused in unpopulated module core.worktree")
+      | .error .notFound =>
+        match symStack with
+        | true :: _ =>
+          return .error (.symlinkOrTraversalRefused cand "symlink parent before missing tail refused in unpopulated module core.worktree")
+        | _ =>
+          inMissing := true
+          missingTailRev := [seg]
+      | .error _ =>
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+      | .ok st =>
+        if st.kind == .symlink then
+          if !wtVal.startsWith "/" then
+            return .error (.symlinkOrTraversalRefused cand "symlink component refused in unpopulated module core.worktree")
+          let symRealRes : Except GitError String ←
+            try
+              let rp ← IO.FS.realPath (System.FilePath.mk cand)
+              pure (.ok (stripTrailingSlashes rp.toString))
+            catch _ =>
+              pure (.error (.symlinkOrTraversalRefused cand "unresolvable symlink in unpopulated module core.worktree"))
+          match symRealRes with
+          | .error e => return .error e
+          | .ok symReal =>
+            let isRootAncestor := allowedRoots.any fun root =>
+              !symReal.isEmpty && symReal != "/" && root.startsWith (symReal ++ "/")
+            if !isRootAncestor then
+              return .error (.symlinkOrTraversalRefused cand "symlink component refused in unpopulated module core.worktree")
+        cur := cand
+        symStack := (st.kind == .symlink) :: symStack
+  if !inMissing then
+    match symStack with
+    | true :: _ =>
+      return .error (.symlinkOrTraversalRefused wtVal "symlinked target refused in unpopulated module core.worktree")
+    | _ => pure ()
+    let targetCheck := if cur.isEmpty then "/" else cur
+    match ← Posix.lstatPath targetCheck with
+    | .error .symlinkRefused =>
+      return .error (.symlinkOrTraversalRefused targetCheck "symlinked target refused in unpopulated module core.worktree")
+    | .error _ =>
+      return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+    | .ok st =>
+      if st.kind == .symlink then
+        return .error (.symlinkOrTraversalRefused targetCheck "symlinked target refused in unpopulated module core.worktree")
+      if st.kind != .dir then
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+    let realRes : Except GitError String ←
+      try
+        let rp ← IO.FS.realPath (System.FilePath.mk targetCheck)
+        pure (.ok (stripTrailingSlashes rp.toString))
+      catch _ =>
+        pure (.error (.dangerousConfigKey configPath "core.worktree" lineNum))
+    match realRes with
+    | .error e => return .error e
+    | .ok canonTarget =>
+      if allowedRoots.any (fun root => !root.isEmpty && root != "/" && canonTarget.startsWith (root ++ "/")) then
+        return .ok ()
+      else
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+  else
+    let existingPrefix := if cur.isEmpty then "/" else cur
+    match ← Posix.lstatPath existingPrefix with
+    | .error .symlinkRefused =>
+      return .error (.symlinkOrTraversalRefused existingPrefix "symlinked prefix refused in unpopulated module core.worktree")
+    | .error _ =>
+      return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+    | .ok st =>
+      if st.kind == .symlink then
+        return .error (.symlinkOrTraversalRefused existingPrefix "symlinked prefix refused in unpopulated module core.worktree")
+      if st.kind != .dir then
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+    let realRes : Except GitError String ←
+      try
+        let rp ← IO.FS.realPath (System.FilePath.mk existingPrefix)
+        pure (.ok (stripTrailingSlashes rp.toString))
+      catch _ =>
+        pure (.error (.dangerousConfigKey configPath "core.worktree" lineNum))
+    match realRes with
+    | .error e => return .error e
+    | .ok canonExisting =>
+      let missingTail := missingTailRev.reverse
+      let finalTarget := missingTail.foldl joinPath canonExisting
+      let confined := allowedRoots.any fun root =>
+        !root.isEmpty && root != "/" &&
+          (canonExisting == root || canonExisting.startsWith (root ++ "/")) &&
+          finalTarget.startsWith (root ++ "/")
+      if confined then
+        return .ok ()
+      else
+        return .error (.dangerousConfigKey configPath "core.worktree" lineNum)
+
 def scanConfigFileIfExists
     (path : String)
     (required : Bool)
     (maxBytes : UInt64)
-    (allowedWorktree? : Option (String × String) := none) :
+    (worktreePolicy : WorktreeTargetPolicy := .forbidden) :
     IO (Except GitError Unit) := do
   match ← Posix.lstatPath path with
   | .error .notFound =>
@@ -776,9 +924,9 @@ def scanConfigFileIfExists
     match ← readUtf8FileNoFollowBounded path maxBytes with
     | .error e => return .error e
     | .ok raw =>
-      match allowedWorktree? with
-      | none => return scanGitConfigContent path raw
-      | some (baseGitDir, expectedWorktree) =>
+      match worktreePolicy with
+      | .forbidden => return scanGitConfigContent path raw
+      | .exactDir baseGitDir expectedWorktree =>
         match scanGitConfigContentWithWorktrees path raw true with
         | .error e => return .error e
         | .ok wtEntries =>
@@ -793,6 +941,15 @@ def scanConfigFileIfExists
             | .ok resolvedWt =>
               if !isAllowedConfigKey "core" false "worktree" resolvedWt (some expectedWorktree) then
                 return .error (.dangerousConfigKey path "core.worktree" lineNum)
+          return .ok ()
+      | .confinedUnderRoots baseGitDir allowedRoots =>
+        match scanGitConfigContentWithWorktrees path raw true with
+        | .error e => return .error e
+        | .ok wtEntries =>
+          for (wtVal, lineNum) in wtEntries do
+            match ← validateConfinedUnpopulatedWorktree path lineNum baseGitDir allowedRoots wtVal with
+            | .error e => return .error e
+            | .ok () => pure ()
           return .ok ()
 
 @[expose] def parseGitDirPointer (dotGitPath : String) (raw : String) : Except GitError String :=
@@ -959,18 +1116,21 @@ def scanGitLayoutConfigAndLegacyRemotes
     (layout : GitLayout)
     (allowedWorktreeTarget? : Option String := none) :
     IO (Except GitError GitLayout) := do
-  let allowedWt? := allowedWorktreeTarget?.map (fun exp => (layout.gitDir, exp))
-  match ← scanConfigFileIfExists (joinPath layout.gitDir "config") (layout.commonDir == layout.gitDir) cfg.maxConfigBytes allowedWt? with
+  let wtPolicy : WorktreeTargetPolicy :=
+    match allowedWorktreeTarget? with
+    | some exp => .exactDir layout.gitDir exp
+    | none => .forbidden
+  match ← scanConfigFileIfExists (joinPath layout.gitDir "config") (layout.commonDir == layout.gitDir) cfg.maxConfigBytes wtPolicy with
   | .error e => return .error e
   | .ok () => pure ()
-  match ← scanConfigFileIfExists (joinPath layout.gitDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+  match ← scanConfigFileIfExists (joinPath layout.gitDir "config.worktree") false cfg.maxConfigBytes wtPolicy with
   | .error e => return .error e
   | .ok () => pure ()
   if layout.commonDir != layout.gitDir then
-    match ← scanConfigFileIfExists (joinPath layout.commonDir "config") true cfg.maxConfigBytes allowedWt? with
+    match ← scanConfigFileIfExists (joinPath layout.commonDir "config") true cfg.maxConfigBytes wtPolicy with
     | .error e => return .error e
     | .ok () => pure ()
-    match ← scanConfigFileIfExists (joinPath layout.commonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+    match ← scanConfigFileIfExists (joinPath layout.commonDir "config.worktree") false cfg.maxConfigBytes wtPolicy with
     | .error e => return .error e
     | .ok () => pure ()
   match ← scanLegacyRemoteDirEmpty (joinPath layout.commonDir "remotes") "legacy.remotes" with
@@ -2097,6 +2257,7 @@ def scanModulesDirRecursive
     (cfg : GitExecConfig)
     (dirPath : String)
     (allowedWorktrees : List (String × String))
+    (unpopulatedRoots : List String := [])
     (maxDepth : Nat := 8) : IO (Except GitError Unit) := do
   match ← Posix.lstatPath dirPath with
   | .error .notFound => return .ok ()
@@ -2122,12 +2283,16 @@ def scanModulesDirRecursive
         if nst.kind == .symlink then
           return .error (.symlinkOrTraversalRefused nestedDotGit "symlinked nested .git inside modules dir refused")
         return .error (.invalidGitDir canonDir "nested .git entry inside modules dir refused")
-      let expectedWt? := (allowedWorktrees.find? (fun p => p.1 == canonDir)).map (·.2)
-      let allowedWt? := expectedWt?.map (fun exp => (canonDir, exp))
-      match ← scanConfigFileIfExists (joinPath canonDir "config") false cfg.maxConfigBytes allowedWt? with
+      let wtPolicy : WorktreeTargetPolicy :=
+        match (allowedWorktrees.find? (fun p => p.1 == canonDir)).map (·.2) with
+        | some exp => .exactDir canonDir exp
+        | none =>
+          if unpopulatedRoots.isEmpty then .forbidden
+          else .confinedUnderRoots canonDir unpopulatedRoots
+      match ← scanConfigFileIfExists (joinPath canonDir "config") false cfg.maxConfigBytes wtPolicy with
       | .error e => return .error e
       | .ok () => pure ()
-      match ← scanConfigFileIfExists (joinPath canonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+      match ← scanConfigFileIfExists (joinPath canonDir "config.worktree") false cfg.maxConfigBytes wtPolicy with
       | .error e => return .error e
       | .ok () => pure ()
       match ← scanLegacyRemoteDirEmpty (joinPath canonDir "remotes") "legacy.remotes" with
@@ -2147,10 +2312,10 @@ def scanModulesDirRecursive
         | .error e => return .error e
         | .ok modCommonDir =>
           if modCommonDir != canonDir then
-            match ← scanConfigFileIfExists (joinPath modCommonDir "config") true cfg.maxConfigBytes allowedWt? with
+            match ← scanConfigFileIfExists (joinPath modCommonDir "config") true cfg.maxConfigBytes wtPolicy with
             | .error e => return .error e
             | .ok () => pure ()
-            match ← scanConfigFileIfExists (joinPath modCommonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+            match ← scanConfigFileIfExists (joinPath modCommonDir "config.worktree") false cfg.maxConfigBytes wtPolicy with
             | .error e => return .error e
             | .ok () => pure ()
             match ← scanLegacyRemoteDirEmpty (joinPath modCommonDir "remotes") "legacy.remotes" with
@@ -2244,10 +2409,25 @@ def scanPopulatedSubmodulesAndModules
             return .error (.invalidGitDir subDotGit "unexpected submodule .git file kind")
     return .ok (subPaths, allowedWts, extraModRoots)
   if layout.isBare then
-    match ← scanModulesDirRecursive cfg (joinPath layout.commonDir "modules") [] maxDepth with
+    match ← scanModulesDirRecursive cfg (joinPath layout.commonDir "modules") [] [] maxDepth with
     | .error e => return .error e
-    | .ok () => return .ok []
+    | .ok () =>
+      if layout.gitDir != layout.commonDir then
+        match ← scanModulesDirRecursive cfg (joinPath layout.gitDir "modules") [] [] maxDepth with
+        | .error e => return .error e
+        | .ok () => return .ok []
+      else
+        return .ok []
   else
+    let mut unpopRoots : List String := []
+    if layout.repoDir.startsWith "/" && layout.repoDir != "/" then
+      unpopRoots := [layout.repoDir]
+    if let some rawCommonRoot := commonRootFromCommonDir layout.commonDir then
+      match ← resolveKernelDirPath none rawCommonRoot "common superproject root" with
+      | .ok canonCommonRoot =>
+        if canonCommonRoot.startsWith "/" && canonCommonRoot != "/" && !unpopRoots.contains canonCommonRoot then
+          unpopRoots := unpopRoots ++ [canonCommonRoot]
+      | .error e => return .error e
     let (topSubPaths, allowedWts, extraModRoots) ← match ← scanTree layout maxDepth with
       | .ok v => pure v
       | .error e => return .error e
@@ -2257,7 +2437,7 @@ def scanPopulatedSubmodulesAndModules
       else
         [joinPath layout.commonDir "modules"]
     for modRoot in (rootMods ++ extraModRoots).eraseDups do
-      match ← scanModulesDirRecursive cfg modRoot allowedWts maxDepth with
+      match ← scanModulesDirRecursive cfg modRoot allowedWts unpopRoots maxDepth with
       | .error e => return .error e
       | .ok () => pure ()
     return .ok topSubPaths

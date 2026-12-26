@@ -2492,6 +2492,17 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
   expectErr "populated submodule hostile core.worktree rejected before diffNoExt"
     (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
     (← diffNoExt cfg superWork #[])
+  let decoyInsideWt := superWork ++ "/other-clean-dir"
+  IO.FS.createDirAll (System.FilePath.mk decoyInsideWt)
+  IO.FS.writeFile (System.FilePath.mk subModCfgPath)
+    (origSubModCfg ++ "\n[core]\n\tworktree = ../../../other-clean-dir\n")
+  expectErr "populated submodule core.worktree pointing to different subdir inside superproject still rejected"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  expectErr "populated submodule core.worktree pointing to different subdir inside superproject rejected by diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← diffNoExt cfg superWork #[])
+  IO.FS.removeDirAll (System.FilePath.mk decoyInsideWt)
   IO.FS.writeFile (System.FilePath.mk subModCfgPath) origSubModCfg
   IO.FS.removeFile (System.FilePath.mk (superWork ++ "/submod/.gitattributes"))
 
@@ -2499,16 +2510,118 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
   IO.FS.createDirAll (System.FilePath.mk rogueModDir)
   IO.FS.writeFile (System.FilePath.mk (rogueModDir ++ "/config"))
     s!"[core]\n\tworktree = {outsideWt}\n"
-  expectErr "rogue .git/modules entry with core.worktree rejected before probeWorktreeCleanliness"
+  expectErr "rogue .git/modules entry with external core.worktree rejected before probeWorktreeCleanliness"
     (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
     (← probeWorktreeCleanliness cfg superWork)
-  expectErr "rogue .git/modules entry with core.worktree rejected before diffNoExt"
+  expectErr "rogue .git/modules entry with external core.worktree rejected before diffNoExt"
     (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← diffNoExt cfg superWork #[])
+  IO.FS.writeFile (System.FilePath.mk (rogueModDir ++ "/config"))
+    "[core]\n\tworktree = ../../../nonexistent/../../outside\n"
+  expectErr "unpopulated module with .. after ENOENT rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  IO.FS.writeFile (System.FilePath.mk (rogueModDir ++ "/config"))
+    "[core]\n\tworktree = ../../..\n"
+  expectErr "unpopulated module pointing to superproject root itself rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  IO.FS.writeFile (System.FilePath.mk (rogueModDir ++ "/config"))
+    s!"[filter \"pwn\"]\n\tclean = {payloadScript}\n"
+  expectErr "unpopulated module with non-allowlisted [filter pwn] rejected before probeWorktreeCleanliness"
+    (fun | .dangerousConfigKey _ key _ => key == "filter.*.clean" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  expectErr "unpopulated module with non-allowlisted [filter pwn] rejected before diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "filter.*.clean" | _ => false)
     (← diffNoExt cfg superWork #[])
   IO.FS.removeDirAll (System.FilePath.mk rogueModDir)
   let subCleanRestored ← expectOk "clean superWork passes again after removing rogue module"
     (← probeWorktreeCleanliness cfg superWork)
   requireTrue "restored superWork is clean" (subCleanRestored == .clean)
+
+def testUnpopulatedModulesAndWorktrees (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let sentinel := base ++ "/unpop-sentinel"
+  let payloadScript := base ++ "/unpop-payload.sh"
+  IO.FS.writeFile (System.FilePath.mk payloadScript)
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", payloadScript]
+  let outsideWt := base ++ "/unpop-outside-wt"
+  IO.FS.createDirAll (System.FilePath.mk outsideWt)
+
+  let subSrcBare := base ++ "/unpop-sub-origin.git"
+  initTestBareRepo subSrcBare "main"
+  let subSeed := base ++ "/unpop-sub-seed"
+  initTestWorkRepo subSeed "main"
+  let _ ← commitFile subSeed "sub.txt" "s1\n" "sub s1"
+  let _ ← setupGit subSeed #["remote", "add", "origin", subSrcBare]
+  let _ ← setupGit subSeed #["push", "-q", "origin", "main"]
+
+  let superWork := base ++ "/unpop-super-work"
+  initTestWorkRepo superWork "main"
+  let _ ← commitFile superWork "base.txt" "base\n" "init base"
+  let _ ← setupGit superWork #["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrcBare, "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "add submod"]
+
+  let linkedWt := base ++ "/unpop-super-linked-wt"
+  let _ ← setupGit superWork #["worktree", "add", "-q", "--detach", linkedWt, "HEAD"]
+  let linkedClean ← expectOk "clean linked worktree of repo with main-worktree submodule passes probeWorktreeCleanliness"
+    (← probeWorktreeCleanliness cfg linkedWt)
+  requireTrue "linked worktree is clean" (linkedClean == .clean)
+  let _ ← expectOk "clean linked worktree of repo with main-worktree submodule passes diffNoExt"
+    (← diffNoExt cfg linkedWt #[])
+
+  let linkedGitDirMod := superWork ++ "/.git/worktrees/unpop-super-linked-wt/modules/evil-wt-mod"
+  IO.FS.createDirAll (System.FilePath.mk linkedGitDirMod)
+  IO.FS.writeFile (System.FilePath.mk (linkedGitDirMod ++ "/config"))
+    s!"[core]\n\tworktree = {outsideWt}\n"
+  expectErr "linked worktree <gitDir>/modules external core.worktree rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg linkedWt)
+  IO.FS.removeDirAll (System.FilePath.mk linkedGitDirMod)
+
+  let _ ← setupGit superWork #["worktree", "remove", "--force", linkedWt]
+
+  let deinitWork := base ++ "/unpop-deinit-work"
+  initTestWorkRepo deinitWork "main"
+  let _ ← commitFile deinitWork "base.txt" "base\n" "init base"
+  let _ ← setupGit deinitWork #["checkout", "-q", "-b", "with-sub"]
+  let _ ← setupGit deinitWork #["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrcBare, "submod"]
+  let _ ← setupGit deinitWork #["commit", "-q", "-m", "add submod for deinit test"]
+  let _ ← setupGit deinitWork #["checkout", "-q", "main"]
+  IO.FS.removeDirAll (System.FilePath.mk (deinitWork ++ "/submod"))
+  let enoentSubClean ← expectOk "branch switch leaving unpopulated module core.worktree ENOENT inside superproject passes probeWorktreeCleanliness"
+    (← probeWorktreeCleanliness cfg deinitWork)
+  requireTrue "branch without submodule is clean" (enoentSubClean == .clean)
+  let _ ← expectOk "branch switch leaving unpopulated module core.worktree ENOENT inside superproject passes diffNoExt"
+    (← diffNoExt cfg deinitWork #[])
+  let _ ← setupGit deinitWork #["checkout", "-q", "with-sub"]
+  let _ ← setupGit deinitWork #["-c", "protocol.file.allow=always", "submodule", "-q", "update", "--init", "submod"]
+  let _ ← setupGit deinitWork #["submodule", "-q", "deinit", "-f", "submod"]
+  let deinitClean ← expectOk "clean repo after git submodule deinit passes probeWorktreeCleanliness"
+    (← probeWorktreeCleanliness cfg deinitWork)
+  requireTrue "deinit repo is clean" (deinitClean == .clean)
+  let _ ← expectOk "clean repo after git submodule deinit passes diffNoExt"
+    (← diffNoExt cfg deinitWork #[])
+  runLnS outsideWt (deinitWork ++ "/sym-outside")
+  let _ ← setupGit deinitWork #["config", "-f", deinitWork ++ "/.git/modules/submod/config", "core.worktree", "../../../sym-outside/child"]
+  expectErr "deinit unpopulated module traversing symlink refused fail-closed"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← probeWorktreeCleanliness cfg deinitWork)
+  IO.FS.removeFile (System.FilePath.mk (deinitWork ++ "/sym-outside"))
+  let _ ← setupGit deinitWork #["config", "-f", deinitWork ++ "/.git/modules/submod/config", "core.worktree", outsideWt]
+  expectErr "deinit unpopulated module pointing core.worktree outside superproject rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg deinitWork)
+  expectErr "deinit unpopulated module pointing core.worktree outside superproject rejected by diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← diffNoExt cfg deinitWork #[])
+  let _ ← setupGit deinitWork #["config", "-f", deinitWork ++ "/.git/modules/submod/config", "--unset", "core.worktree"]
+  let _ ← setupGit deinitWork #["config", "-f", deinitWork ++ "/.git/modules/submod/config", "filter.pwn.clean", payloadScript]
+  expectErr "deinit unpopulated module with [filter pwn] rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "filter.*.clean" | _ => false)
+    (← probeWorktreeCleanliness cfg deinitWork)
+  requireTrue "unpopulated module sentinel NEVER created" (!(← pathExists sentinel))
 
 def testFetchRefmapIsolation (base : String) : IO Unit := do
   let cfg : GitExecConfig := {}
@@ -2610,6 +2723,7 @@ public def main (args : List String) : IO UInt32 := do
   testReplaceGraftsPromisorAndVcsIsolation base
   testMaintenanceBundleCommitGraphAndSubmoduleIsolation base
   testClosedAllowlistsAndSubmoduleScanning base
+  testUnpopulatedModulesAndWorktrees base
   testFetchRefmapIsolation base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
