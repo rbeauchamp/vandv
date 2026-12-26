@@ -271,5 +271,7 @@ jobs:
           ./scripts/check-hygiene.sh --self-test
           ./scripts/ci-hostile-tmpdir --self-test
           ./scripts/check-shell-boundaries.sh --self-test
+          ./scripts/check-release-contract.sh --self-test
           ./scripts/check-hygiene.sh
           ./scripts/check-shell-boundaries.sh
+          ./scripts/check-release-contract.sh

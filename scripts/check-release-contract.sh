@@ -1,0 +1,1797 @@
+#!/bin/sh
+# Deterministic release contract verifier and deterministic archive packager for vandv.
+# Runnable locally (make check-release-contract), in CI (.github/workflows/ci.yml),
+# and in signed-tag releases (.github/workflows/release.yml).
+set -eu
+
+MAX_BINARY_BYTES=10485760
+
+usage() {
+  cat >&2 <<EOF
+usage:
+  $0
+  $0 --self-test
+  $0 --verify-version <tag> [--repo-dir <dir>] [--binary <path>]
+  $0 --extract-notes <tag> [--changelog <path>] [--out <path>]
+  $0 --verify-binary <binary> <target> <tag>
+  $0 --package <binary> <target> <tag> <out-dir> [--repo-dir <dir>] [--source-date-epoch <epoch>]
+  $0 --verify-checksums <dist-dir> <tag> [--write]
+EOF
+}
+
+has_line_break() {
+  hlb_nl='
+'
+  hlb_cr="$(printf '\r')"
+  case "$1" in
+    *"$hlb_nl"*|*"$hlb_cr"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_semver_tag() {
+  vst_tag="$1"
+  if [ -z "$vst_tag" ] || has_line_break "$vst_tag"; then
+    echo "check-release-contract: invalid SemVer tag (empty or multiline): ${vst_tag}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vst_tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "check-release-contract: expected canonical SemVer tag v<MAJOR.MINOR.PATCH>, got '${vst_tag}'" >&2
+    return 1
+  fi
+  return 0
+}
+
+validate_target() {
+  case "$1" in
+    darwin-arm64|linux-x86_64) return 0 ;;
+    *)
+      echo "check-release-contract: unsupported release target '${1}' (expected darwin-arm64 or linux-x86_64)" >&2
+      return 1
+      ;;
+  esac
+}
+
+require_regular_file() {
+  rrf_label="$1"
+  rrf_path="$2"
+  if [ -L "$rrf_path" ]; then
+    echo "check-release-contract: refusing symlink ${rrf_label}: ${rrf_path}" >&2
+    return 1
+  fi
+  if [ ! -e "$rrf_path" ] || [ ! -f "$rrf_path" ]; then
+    echo "check-release-contract: missing or non-regular ${rrf_label}: ${rrf_path}" >&2
+    return 1
+  fi
+  return 0
+}
+
+require_regular_dir() {
+  rrd_label="$1"
+  rrd_path="$2"
+  if [ -L "$rrd_path" ]; then
+    echo "check-release-contract: refusing symlink ${rrd_label}: ${rrd_path}" >&2
+    return 1
+  fi
+  if [ ! -e "$rrd_path" ] || [ ! -d "$rrd_path" ]; then
+    echo "check-release-contract: missing or non-directory ${rrd_label}: ${rrd_path}" >&2
+    return 1
+  fi
+  return 0
+}
+
+sha256_of_file() {
+  sof_path="$1"
+  require_regular_file "checksum input" "$sof_path"
+  if [ "$(uname -s)" = "Linux" ]; then
+    sha256sum -- "$sof_path" | awk '{print $1}'
+  else
+    shasum -a 256 -- "$sof_path" | awk '{print $1}'
+  fi
+}
+
+verify_sha256_manifest() {
+  vsm_file="$1"
+  if [ "$(uname -s)" = "Linux" ]; then
+    sha256sum --check --strict "$vsm_file"
+  else
+    shasum -a 256 -c "$vsm_file"
+  fi
+}
+
+list_tar_entries() {
+  lte_archive="$1"
+  require_regular_file "archive" "$lte_archive"
+  if [ "$(uname -s)" = "Darwin" ]; then
+    pax -z -f "$lte_archive"
+  else
+    tar -tzf "$lte_archive"
+  fi
+}
+
+format_touch_utc_stamp() {
+  ftu_epoch="$1"
+  if ! printf '%s\n' "$ftu_epoch" | grep -Eq '^[0-9]+$'; then
+    echo "check-release-contract: invalid SOURCE_DATE_EPOCH '${ftu_epoch}'" >&2
+    return 1
+  fi
+  if [ "$(uname -s)" = "Darwin" ]; then
+    date -u -r "$ftu_epoch" '+%Y%m%d%H%M.%S'
+  else
+    date -u -d "@${ftu_epoch}" '+%Y%m%d%H%M.%S'
+  fi
+}
+
+extract_source_version() {
+  esv_file="$1"
+  require_regular_file "VandVCore/Version.lean" "$esv_file"
+  awk '
+    BEGIN { count = 0; ver = ""; bad = 0 }
+    /^def[[:space:]]+toolVersion([[:space:]:]|$)/ {
+      count++
+      if ($0 ~ /^def toolVersion : String := "[^"]*"$/) {
+        s = $0
+        sub(/^def toolVersion : String := "/, "", s)
+        sub(/"$/, "", s)
+        ver = s
+      } else {
+        bad = 1
+      }
+    }
+    END {
+      if (bad || count != 1 || ver == "") {
+        exit 1
+      }
+      print ver
+    }
+  ' "$esv_file" || {
+    echo "check-release-contract: expected single canonical toolVersion declaration in ${esv_file}" >&2
+    return 1
+  }
+}
+
+validate_notes_hygiene() {
+  vnh_file="$1"
+  require_regular_file "release notes" "$vnh_file"
+  if [ ! -s "$vnh_file" ]; then
+    echo "check-release-contract: release notes are empty" >&2
+    return 1
+  fi
+
+  vnh_p_users="Users"
+  vnh_p_home="home"
+  vnh_p_root="root"
+  vnh_home_re="/(${vnh_p_users}|${vnh_p_home}|${vnh_p_root})/"
+  if grep -Eq -- "$vnh_home_re" "$vnh_file"; then
+    echo "check-release-contract: forbidden machine-local home path in release notes" >&2
+    return 1
+  fi
+
+  ruby -e '
+    text = File.binread(ARGV.fetch(0))
+    if text.bytes.any? { |b| (b < 32 && b != 9 && b != 10) || b == 127 }
+      abort("check-release-contract: forbidden ASCII control character in release notes")
+    end
+    begin
+      utf8 = text.force_encoding(Encoding::UTF_8)
+      abort("check-release-contract: release notes are not valid UTF-8") unless utf8.valid_encoding?
+    end
+
+    in_fence = false
+    fence_char = nil
+    fence_len = 0
+
+    utf8.each_line.with_index(1) do |raw_line, lineno|
+      line = raw_line.chomp
+      if !in_fence
+        if (m = line.match(/\A {0,3}(`{3,}|~{3,})/))
+          in_fence = true
+          fence_char = m[1][0]
+          fence_len = m[1].length
+          next
+        end
+      else
+        if line.match?(/\A {0,3}#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
+          in_fence = false
+          fence_char = nil
+          fence_len = 0
+        end
+        next
+      end
+
+      # Strip inline backtick code spans before checking for raw HTML tags.
+      stripped = +""
+      i = 0
+      n = line.length
+      while i < n
+        if line[i] == "`"
+          j = i
+          j += 1 while j < n && line[j] == "`"
+          ticks = line[i...j]
+          close_idx = line.index(ticks, j)
+          if close_idx
+            stripped << " "
+            i = close_idx + ticks.length
+            next
+          end
+        end
+        stripped << line[i]
+        i += 1
+      end
+
+      if stripped.include?("<!--") || stripped.include?("-->")
+        abort("check-release-contract: forbidden raw HTML comment in release notes at line #{lineno}")
+      end
+      if stripped.match?(/\A[ \t]*<[A-Za-z\/!]/) && !stripped.match?(/\A[ \t]*<https?:\/\//i)
+        abort("check-release-contract: forbidden raw HTML opener in release notes at line #{lineno}")
+      end
+      stripped.scan(/<[^<>]+>/) do |tok|
+        next if tok.match?(/\A<https?:\/\/[^\s<>]+>\z/i)
+        if tok.match?(/\A<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?>\z/) || tok.match?(/\A<![^<>]+>\z/)
+          abort("check-release-contract: forbidden raw HTML tag in release notes at line #{lineno}: #{tok}")
+        end
+      end
+    end
+  ' "$vnh_file"
+}
+
+extract_changelog_notes() {
+  ecn_tag="$1"
+  ecn_changelog="$2"
+  ecn_out="$3"
+
+  validate_semver_tag "$ecn_tag"
+  require_regular_file "CHANGELOG.md" "$ecn_changelog"
+  ecn_ver="${ecn_tag#v}"
+
+  ecn_tmp="$(mktemp)"
+  ecn_err=0
+  awk -v target_ver="$ecn_ver" '
+    function is_leap_year(y) {
+      return ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))
+    }
+    function is_valid_date(d,    parts, y, m, day, maxd) {
+      if (d !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return 0
+      split(d, parts, "-")
+      y = parts[1] + 0
+      m = parts[2] + 0
+      day = parts[3] + 0
+      if (m < 1 || m > 12 || day < 1) return 0
+      if (m == 2) {
+        maxd = is_leap_year(y) ? 29 : 28
+      } else if (m == 4 || m == 6 || m == 9 || m == 11) {
+        maxd = 30
+      } else {
+        maxd = 31
+      }
+      return (day <= maxd)
+    }
+    BEGIN {
+      matches = 0
+      capturing = 0
+      bad_heading = 0
+      nlines = 0
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+    }
+    {
+      if (!in_fence) {
+        if (match($0, /^ {0,3}(`{3,}|~{3,})/)) {
+          f = substr($0, RSTART, RLENGTH)
+          sub(/^ */, "", f)
+          in_fence = 1
+          fence_char = substr(f, 1, 1)
+          fence_len = length(f)
+          if (capturing) {
+            lines[++nlines] = $0
+          }
+          next
+        }
+      } else {
+        if (capturing) {
+          lines[++nlines] = $0
+        }
+        tmp = $0
+        sub(/^ {0,3}/, "", tmp)
+        sub(/[ \t]*$/, "", tmp)
+        if (length(tmp) >= fence_len) {
+          all_fc = 1
+          for (fi = 1; fi <= length(tmp); fi++) {
+            if (substr(tmp, fi, 1) != fence_char) {
+              all_fc = 0
+              break
+            }
+          }
+          if (all_fc) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        next
+      }
+    }
+    /^## / {
+      if (capturing) {
+        capturing = 0
+      }
+      rest = substr($0, 4)
+      if (substr(rest, 1, 1) == "[") {
+        close_pos = index(rest, "]")
+        if (close_pos > 1) {
+          bracket_ver = substr(rest, 2, close_pos - 2)
+          norm_ver = bracket_ver
+          sub(/^v/, "", norm_ver)
+          if (norm_ver == target_ver) {
+            suffix = substr(rest, close_pos + 1)
+            if (suffix == "") {
+              ok_suffix = 1
+            } else if (substr(suffix, 1, 3) == " - ") {
+              ok_suffix = is_valid_date(substr(suffix, 4))
+            } else {
+              ok_suffix = 0
+            }
+            if (!ok_suffix) {
+              bad_heading = 1
+              exit 2
+            }
+            matches++
+            if (matches > 1) {
+              exit 3
+            }
+            capturing = 1
+            next
+          }
+        }
+      }
+    }
+    capturing {
+      if ($0 ~ /^\[[^]]+\]:[[:space:]]+https?:\/\//) {
+        capturing = 0
+        next
+      }
+      lines[++nlines] = $0
+    }
+    END {
+      if (bad_heading) exit 2
+      if (matches == 0) exit 4
+      if (matches > 1) exit 3
+      first = 1
+      while (first <= nlines && lines[first] ~ /^[[:space:]]*$/) first++
+      last = nlines
+      while (last >= first && lines[last] ~ /^[[:space:]]*$/) last--
+      if (first > last) exit 5
+      for (i = first; i <= last; i++) {
+        print lines[i]
+      }
+    }
+  ' "$ecn_changelog" > "$ecn_tmp" || ecn_err=$?
+
+  if [ "$ecn_err" -ne 0 ]; then
+    rm -f -- "$ecn_tmp"
+    case "$ecn_err" in
+      2) echo "check-release-contract: malformed CHANGELOG.md heading for ${ecn_tag} (expected ## [vX.Y.Z] or ## [X.Y.Z] with optional ' - YYYY-MM-DD')" >&2 ;;
+      3) echo "check-release-contract: duplicate CHANGELOG.md section for ${ecn_tag}" >&2 ;;
+      4) echo "check-release-contract: missing CHANGELOG.md section for ${ecn_tag}" >&2 ;;
+      5) echo "check-release-contract: empty CHANGELOG.md section for ${ecn_tag}" >&2 ;;
+      *) echo "check-release-contract: failed parsing ${ecn_changelog} for ${ecn_tag}" >&2 ;;
+    esac
+    return 1
+  fi
+
+  if ! validate_notes_hygiene "$ecn_tmp"; then
+    rm -f -- "$ecn_tmp"
+    return 1
+  fi
+
+  if [ -n "$ecn_out" ]; then
+    if [ -L "$ecn_out" ]; then
+      rm -f -- "$ecn_tmp"
+      echo "check-release-contract: refusing symlink notes output path: ${ecn_out}" >&2
+      return 1
+    fi
+    cp -- "$ecn_tmp" "$ecn_out"
+  else
+    cat -- "$ecn_tmp"
+  fi
+  rm -f -- "$ecn_tmp"
+  return 0
+}
+
+check_readme_badge_parity() {
+  crbp_tag="$1"
+  crbp_readme="$2"
+  require_regular_file "README.md" "$crbp_readme"
+  crbp_matches="$(grep -E 'https://img\.shields\.io/badge/release-' "$crbp_readme" || true)"
+  if [ -z "$crbp_matches" ]; then
+    return 0
+  fi
+  crbp_expected="https://img.shields.io/badge/release-${crbp_tag}-"
+  crbp_bad="$(printf '%s\n' "$crbp_matches" | grep -Fv -- "$crbp_expected" || true)"
+  if [ -n "$crbp_bad" ]; then
+    echo "check-release-contract: README.md static release badge does not match ${crbp_tag}" >&2
+    return 1
+  fi
+  return 0
+}
+
+verify_binary_version_and_caps() {
+  vbvc_bin="$1"
+  vbvc_expected_ver="$2"
+  require_regular_file "vandv binary" "$vbvc_bin"
+  if [ ! -x "$vbvc_bin" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${vbvc_bin}" >&2
+    return 1
+  fi
+
+  vbvc_ver_out="$("$vbvc_bin" --version)"
+  vbvc_expected_line="vandv ${vbvc_expected_ver}"
+  if [ "$vbvc_ver_out" != "$vbvc_expected_line" ]; then
+    echo "check-release-contract: binary --version '${vbvc_ver_out}' does not match expected '${vbvc_expected_line}'" >&2
+    return 1
+  fi
+
+  vbvc_caps_out="$("$vbvc_bin" capabilities --json)"
+  if [ -z "$vbvc_caps_out" ]; then
+    echo "check-release-contract: binary capabilities --json produced empty output" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vbvc_caps_out" | jq -e --arg ver "$vbvc_expected_ver" \
+    'type == "object" and .tool == "vandv" and .version == $ver and (.commands | type == "array" and length > 0)' >/dev/null 2>&1; then
+    echo "check-release-contract: binary capabilities --json failed contract check for version '${vbvc_expected_ver}'" >&2
+    return 1
+  fi
+  return 0
+}
+
+verify_version_parity() {
+  vvp_tag="$1"
+  vvp_repo_dir="$2"
+  vvp_binary="$3"
+
+  validate_semver_tag "$vvp_tag"
+  require_regular_dir "repository directory" "$vvp_repo_dir"
+  vvp_expected_ver="${vvp_tag#v}"
+
+  vvp_source_ver="$(extract_source_version "${vvp_repo_dir}/VandVCore/Version.lean")"
+  if [ "$vvp_source_ver" != "$vvp_expected_ver" ]; then
+    echo "check-release-contract: VandVCore/Version.lean toolVersion '${vvp_source_ver}' does not match tag '${vvp_expected_ver}'" >&2
+    return 1
+  fi
+
+  vvp_notes_tmp="$(mktemp)"
+  if ! extract_changelog_notes "$vvp_tag" "${vvp_repo_dir}/CHANGELOG.md" "$vvp_notes_tmp"; then
+    rm -f -- "$vvp_notes_tmp"
+    return 1
+  fi
+  rm -f -- "$vvp_notes_tmp"
+
+  check_readme_badge_parity "$vvp_tag" "${vvp_repo_dir}/README.md"
+
+  if [ -n "$vvp_binary" ]; then
+    verify_binary_version_and_caps "$vvp_binary" "$vvp_expected_ver"
+  fi
+  return 0
+}
+
+verify_binary_links() {
+  vbl_bin="$1"
+  vbl_target="$2"
+
+  vbl_os="$(uname -s)"
+  vbl_arch="$(uname -m)"
+  if [ "$vbl_target" = "darwin-arm64" ]; then
+    if [ "$vbl_os" != "Darwin" ] || [ "$vbl_arch" != "arm64" ]; then
+      echo "check-release-contract: host ${vbl_os}/${vbl_arch} does not match target ${vbl_target}" >&2
+      return 1
+    fi
+    vbl_out="$(otool -L "$vbl_bin")"
+    vbl_deps="$(printf '%s\n' "$vbl_out" | tail -n +2 | awk '{print $1}' | sed '/^$/d')"
+    if [ -z "$vbl_deps" ]; then
+      echo "check-release-contract: otool -L reported zero dynamic libraries for ${vbl_bin}" >&2
+      return 1
+    fi
+    vbl_bad=0
+    while IFS= read -r vbl_lib; do
+      [ -n "$vbl_lib" ] || continue
+      case "$vbl_lib" in
+        /usr/lib/libSystem.B.dylib|/usr/lib/libc++.dylib|/usr/lib/libc++.1.dylib|/usr/lib/libobjc.A.dylib|/usr/lib/libz.1.dylib|/usr/lib/libiconv.2.dylib)
+          ;;
+        *)
+          echo "check-release-contract: disallowed macOS dynamic library dependency: ${vbl_lib}" >&2
+          vbl_bad=1
+          ;;
+      esac
+    done <<EOF
+$vbl_deps
+EOF
+    [ "$vbl_bad" -eq 0 ] || return 1
+  elif [ "$vbl_target" = "linux-x86_64" ]; then
+    if [ "$vbl_os" != "Linux" ] || [ "$vbl_arch" != "x86_64" ]; then
+      echo "check-release-contract: host ${vbl_os}/${vbl_arch} does not match target ${vbl_target}" >&2
+      return 1
+    fi
+    vbl_out="$(ldd "$vbl_bin")"
+    if [ -z "$vbl_out" ]; then
+      echo "check-release-contract: ldd produced empty output for ${vbl_bin}" >&2
+      return 1
+    fi
+    if printf '%s\n' "$vbl_out" | grep -qi 'not found'; then
+      echo "check-release-contract: unresolved dynamic library reported by ldd for ${vbl_bin}" >&2
+      return 1
+    fi
+    vbl_count=0
+    vbl_bad=0
+    while IFS= read -r vbl_line; do
+      vbl_trimmed="$(printf '%s' "$vbl_line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      [ -n "$vbl_trimmed" ] || continue
+      vbl_count=$((vbl_count + 1))
+      case "$vbl_trimmed" in
+        *" => "*)
+          vbl_rhs="${vbl_trimmed#* => }"
+          vbl_resolved="$(printf '%s' "$vbl_rhs" | awk '{print $1}')"
+          case "$vbl_resolved" in
+            /lib/*|/lib64/*|/usr/lib/*) ;;
+            *)
+              echo "check-release-contract: disallowed Linux dynamic library path: ${vbl_resolved}" >&2
+              vbl_bad=1
+              continue
+              ;;
+          esac
+          vbl_base="$(basename -- "$vbl_resolved")"
+          ;;
+        *)
+          vbl_tok="$(printf '%s' "$vbl_trimmed" | awk '{print $1}')"
+          case "$vbl_tok" in
+            linux-vdso.so.1|/lib64/ld-linux-x86-64.so.2|/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2)
+              vbl_base="$(basename -- "$vbl_tok")"
+              ;;
+            *)
+              echo "check-release-contract: disallowed Linux dynamic library entry: ${vbl_trimmed}" >&2
+              vbl_bad=1
+              continue
+              ;;
+          esac
+          ;;
+      esac
+      case "$vbl_base" in
+        linux-vdso.so.1|ld-linux-x86-64.so.2|libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|libgcc_s.so.1|libstdc++.so.6|libc++.so.1|libc++abi.so.1|libatomic.so.1|libunwind.so.1|libunwind.so.8)
+          ;;
+        *)
+          echo "check-release-contract: disallowed Linux dynamic library dependency: ${vbl_base}" >&2
+          vbl_bad=1
+          ;;
+      esac
+    done <<EOF
+$vbl_out
+EOF
+    if [ "$vbl_count" -eq 0 ]; then
+      echo "check-release-contract: ldd reported zero dependency entries for ${vbl_bin}" >&2
+      return 1
+    fi
+    [ "$vbl_bad" -eq 0 ] || return 1
+  else
+    validate_target "$vbl_target"
+    return 1
+  fi
+  return 0
+}
+
+verify_binary_symbols() {
+  vbs_bin="$1"
+  vbs_raw="$(nm -g "$vbs_bin")" || {
+    echo "check-release-contract: nm -g failed for ${vbs_bin}" >&2
+    return 1
+  }
+  vbs_syms="$(printf '%s\n' "$vbs_raw" | awk '{print $NF}')"
+  if [ -z "$vbs_syms" ]; then
+    echo "check-release-contract: nm -g produced empty symbol output for ${vbs_bin}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_vandv_VandVCLI_Main$'; then
+    echo "check-release-contract: missing VandVCLI.Main module initializer symbol in ${vbs_bin}" >&2
+    return 1
+  fi
+  vbs_bad_inits="$(printf '%s\n' "$vbs_syms" \
+    | grep -E '^_?(runtime_|meta_)?initialize_' \
+    | grep -Ev '^_?(runtime_|meta_)?initialize_((Init|Std)(_|$)|vandv_(VandVCore|VandVShell|VandVCLI)(_|$)|vandv__ffi_VandVFFI(_|$))' \
+    || true)"
+  if [ -n "$vbs_bad_inits" ]; then
+    echo "check-release-contract: forbidden non-Init/Std module initializer symbol(s) in ${vbs_bin}:" >&2
+    printf '%s\n' "$vbs_bad_inits" | head -n 10 >&2
+    return 1
+  fi
+  vbs_bad_extra="$(printf '%s\n' "$vbs_syms" | grep -E '(^_?l_Lake_|_VandVAudit_)' || true)"
+  if [ -n "$vbs_bad_extra" ]; then
+    echo "check-release-contract: forbidden Lake/VandVAudit symbol(s) in ${vbs_bin}:" >&2
+    printf '%s\n' "$vbs_bad_extra" | head -n 10 >&2
+    return 1
+  fi
+  return 0
+}
+
+verify_release_binary() {
+  vrb_bin="$1"
+  vrb_target="$2"
+  vrb_tag="$3"
+
+  validate_target "$vrb_target"
+  validate_semver_tag "$vrb_tag"
+  require_regular_file "vandv binary" "$vrb_bin"
+  if [ ! -x "$vrb_bin" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${vrb_bin}" >&2
+    return 1
+  fi
+
+  vrb_size="$(wc -c < "$vrb_bin" | tr -d '[:space:]')"
+  if [ "$vrb_size" -le 0 ] || [ "$vrb_size" -gt "$MAX_BINARY_BYTES" ]; then
+    echo "check-release-contract: binary size ${vrb_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
+    return 1
+  fi
+
+  verify_binary_version_and_caps "$vrb_bin" "${vrb_tag#v}"
+  verify_binary_links "$vrb_bin" "$vrb_target"
+  verify_binary_symbols "$vrb_bin"
+  return 0
+}
+
+verify_archive_contents() {
+  vac_archive="$1"
+  require_regular_file "release archive" "$vac_archive"
+
+  vac_entries="$(list_tar_entries "$vac_archive")"
+  if printf '%s\n' "$vac_entries" | grep -Eq '(^|/)\._'; then
+    echo "check-release-contract: forbidden AppleDouble metadata entry in ${vac_archive}" >&2
+    return 1
+  fi
+
+  vac_expected="$(printf 'LICENSE\nREADME.md\nvandv')"
+  if [ "$vac_entries" != "$vac_expected" ]; then
+    echo "check-release-contract: unexpected archive entries in ${vac_archive}; expected LICENSE, README.md, vandv; got:" >&2
+    printf '%s\n' "$vac_entries" >&2
+    return 1
+  fi
+
+  vac_bin_size="$(tar -xOf "$vac_archive" vandv | wc -c | tr -d '[:space:]')"
+  if [ "$vac_bin_size" -le 0 ] || [ "$vac_bin_size" -gt "$MAX_BINARY_BYTES" ]; then
+    echo "check-release-contract: archived vandv binary size ${vac_bin_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
+    return 1
+  fi
+  return 0
+}
+
+package_release_archive() {
+  pra_bin="$1"
+  pra_target="$2"
+  pra_tag="$3"
+  pra_out_dir="$4"
+  pra_repo_dir="$5"
+  pra_epoch="$6"
+
+  validate_target "$pra_target"
+  validate_semver_tag "$pra_tag"
+  require_regular_file "vandv binary" "$pra_bin"
+  if [ ! -x "$pra_bin" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${pra_bin}" >&2
+    return 1
+  fi
+  pra_size="$(wc -c < "$pra_bin" | tr -d '[:space:]')"
+  if [ "$pra_size" -le 0 ] || [ "$pra_size" -gt "$MAX_BINARY_BYTES" ]; then
+    echo "check-release-contract: binary size ${pra_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
+    return 1
+  fi
+
+  require_regular_dir "repository directory" "$pra_repo_dir"
+  require_regular_file "LICENSE" "${pra_repo_dir}/LICENSE"
+  require_regular_file "README.md" "${pra_repo_dir}/README.md"
+
+  if [ -z "$pra_epoch" ]; then
+    pra_epoch="$(git -C "$pra_repo_dir" log -1 --format=%ct HEAD)"
+  fi
+  pra_stamp="$(format_touch_utc_stamp "$pra_epoch")"
+
+  if [ -L "$pra_out_dir" ]; then
+    echo "check-release-contract: refusing symlink output directory: ${pra_out_dir}" >&2
+    return 1
+  fi
+  mkdir -p -- "$pra_out_dir"
+
+  pra_stage="$(mktemp -d)"
+  pra_cleanup() {
+    rm -rf -- "$pra_stage"
+  }
+  trap pra_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  cp -- "${pra_repo_dir}/LICENSE" "${pra_stage}/LICENSE"
+  cp -- "${pra_repo_dir}/README.md" "${pra_stage}/README.md"
+  cp -- "$pra_bin" "${pra_stage}/vandv"
+  chmod 0644 "${pra_stage}/LICENSE" "${pra_stage}/README.md"
+  chmod 0755 "${pra_stage}/vandv"
+  TZ=UTC touch -t "$pra_stamp" "${pra_stage}/LICENSE" "${pra_stage}/README.md" "${pra_stage}/vandv"
+
+  pra_archive_name="vandv-${pra_tag}-${pra_target}.tar.gz"
+  pra_archive_path="${pra_out_dir}/${pra_archive_name}"
+  if [ -L "$pra_archive_path" ]; then
+    echo "check-release-contract: refusing symlink archive output: ${pra_archive_path}" >&2
+    return 1
+  fi
+
+  pra_tmp_archive="${pra_stage}/${pra_archive_name}"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C COPYFILE_DISABLE=1 tar \
+      --format=ustar \
+      --sort=name \
+      --numeric-owner \
+      --owner=0 \
+      --group=0 \
+      --mtime="@${pra_epoch}" \
+      -C "$pra_stage" \
+      -cf - \
+      LICENSE README.md vandv \
+      | gzip -n -9 > "$pra_tmp_archive"
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar \
+      --format ustar \
+      --no-xattrs \
+      --no-fflags \
+      --no-acls \
+      --numeric-owner \
+      --uid 0 \
+      --gid 0 \
+      --uname "" \
+      --gname "" \
+      -C "$pra_stage" \
+      -cf - \
+      LICENSE README.md vandv \
+      | gzip -n -9 > "$pra_tmp_archive"
+  fi
+
+  verify_archive_contents "$pra_tmp_archive"
+  mv -f -- "$pra_tmp_archive" "$pra_archive_path"
+
+  pra_sha="$(sha256_of_file "$pra_archive_path")"
+  if [ -L "${pra_archive_path}.sha256" ]; then
+    echo "check-release-contract: refusing symlink checksum output: ${pra_archive_path}.sha256" >&2
+    return 1
+  fi
+  printf '%s  %s\n' "$pra_sha" "$pra_archive_name" > "${pra_archive_path}.sha256"
+  (
+    cd "$pra_out_dir"
+    verify_sha256_manifest "${pra_archive_name}.sha256" >/dev/null
+  )
+
+  rm -rf -- "$pra_stage"
+  trap - EXIT INT TERM
+  return 0
+}
+
+verify_release_checksums() {
+  vrc_dist_dir="$1"
+  vrc_tag="$2"
+  vrc_write="$3"
+
+  validate_semver_tag "$vrc_tag"
+  require_regular_dir "dist directory" "$vrc_dist_dir"
+
+  vrc_darwin="vandv-${vrc_tag}-darwin-arm64.tar.gz"
+  vrc_linux="vandv-${vrc_tag}-linux-x86_64.tar.gz"
+
+  require_regular_file "darwin archive" "${vrc_dist_dir}/${vrc_darwin}"
+  require_regular_file "linux archive" "${vrc_dist_dir}/${vrc_linux}"
+  verify_archive_contents "${vrc_dist_dir}/${vrc_darwin}"
+  verify_archive_contents "${vrc_dist_dir}/${vrc_linux}"
+
+  if [ "$vrc_write" -eq 1 ]; then
+    for vrc_arch in "$vrc_darwin" "$vrc_linux"; do
+      if [ -e "${vrc_dist_dir}/${vrc_arch}.sha256" ] || [ -L "${vrc_dist_dir}/${vrc_arch}.sha256" ]; then
+        require_regular_file "per-target sha256" "${vrc_dist_dir}/${vrc_arch}.sha256"
+        (
+          cd "$vrc_dist_dir"
+          verify_sha256_manifest "${vrc_arch}.sha256" >/dev/null
+        )
+        rm -f -- "${vrc_dist_dir}/${vrc_arch}.sha256"
+      fi
+    done
+
+    if [ -L "${vrc_dist_dir}/SHA256SUMS.txt" ]; then
+      echo "check-release-contract: refusing symlink SHA256SUMS.txt" >&2
+      return 1
+    fi
+    vrc_darwin_sha="$(sha256_of_file "${vrc_dist_dir}/${vrc_darwin}")"
+    vrc_linux_sha="$(sha256_of_file "${vrc_dist_dir}/${vrc_linux}")"
+    {
+      printf '%s  %s\n' "$vrc_darwin_sha" "$vrc_darwin"
+      printf '%s  %s\n' "$vrc_linux_sha" "$vrc_linux"
+    } > "${vrc_dist_dir}/SHA256SUMS.txt"
+  fi
+
+  require_regular_file "SHA256SUMS.txt" "${vrc_dist_dir}/SHA256SUMS.txt"
+
+  vrc_dir_entries="$(
+    for vrc_item in "$vrc_dist_dir"/* "$vrc_dist_dir"/.[!.]* "$vrc_dist_dir"/..?*; do
+      if [ -e "$vrc_item" ] || [ -L "$vrc_item" ]; then
+        basename -- "$vrc_item"
+      fi
+    done | LC_ALL=C sort
+  )"
+  vrc_expected_dir="$(printf '%s\n%s\n%s' "SHA256SUMS.txt" "$vrc_darwin" "$vrc_linux" | LC_ALL=C sort)"
+  if [ "$vrc_dir_entries" != "$vrc_expected_dir" ]; then
+    echo "check-release-contract: unexpected files in release directory ${vrc_dist_dir}:" >&2
+    printf '%s\n' "$vrc_dir_entries" >&2
+    return 1
+  fi
+
+  vrc_line_count="$(wc -l < "${vrc_dist_dir}/SHA256SUMS.txt" | tr -d '[:space:]')"
+  if [ "$vrc_line_count" -ne 2 ]; then
+    echo "check-release-contract: expected exactly 2 entries in SHA256SUMS.txt, got ${vrc_line_count}" >&2
+    return 1
+  fi
+
+  vrc_line1="$(sed -n '1p' "${vrc_dist_dir}/SHA256SUMS.txt")"
+  vrc_line2="$(sed -n '2p' "${vrc_dist_dir}/SHA256SUMS.txt")"
+  if ! printf '%s\n' "$vrc_line1" | grep -Eq "^[0-9a-f]{64}  vandv-${vrc_tag}-darwin-arm64\\.tar\\.gz$"; then
+    echo "check-release-contract: invalid SHA256SUMS.txt line 1: ${vrc_line1}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vrc_line2" | grep -Eq "^[0-9a-f]{64}  vandv-${vrc_tag}-linux-x86_64\\.tar\\.gz$"; then
+    echo "check-release-contract: invalid SHA256SUMS.txt line 2: ${vrc_line2}" >&2
+    return 1
+  fi
+
+  (
+    cd "$vrc_dist_dir"
+    verify_sha256_manifest SHA256SUMS.txt
+  )
+  return 0
+}
+
+check_release_workflow() {
+  crw_path="$1"
+  require_regular_file "release workflow" "$crw_path"
+
+  ruby -ryaml -e '
+    path = ARGV.fetch(0)
+    raw = File.read(path)
+    doc = YAML.respond_to?(:safe_load_file) ? YAML.safe_load_file(path) : YAML.safe_load(raw)
+    abort("check-release-contract: release workflow must be a YAML mapping") unless doc.is_a?(Hash)
+
+    on_cfg = doc.key?("on") ? doc["on"] : doc[true]
+    unless on_cfg.is_a?(Hash) && on_cfg.keys == ["push"] &&
+           on_cfg["push"].is_a?(Hash) && on_cfg["push"].keys == ["tags"] &&
+           on_cfg["push"]["tags"] == ["v*"]
+      abort("check-release-contract: release.yml must trigger strictly on push.tags: [\"v*\"]")
+    end
+
+    unless doc.key?("permissions") && doc["permissions"].is_a?(Hash) && doc["permissions"].empty?
+      abort("check-release-contract: release.yml must declare top-level permissions: {}")
+    end
+
+    conc = doc["concurrency"]
+    unless conc.is_a?(Hash) && conc["cancel-in-progress"] == false
+      abort("check-release-contract: release.yml must set concurrency.cancel-in-progress: false")
+    end
+
+    jobs = doc["jobs"]
+    abort("check-release-contract: release.yml must define jobs") unless jobs.is_a?(Hash) && !jobs.empty?
+
+    sha_pin_re = /\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)?@[0-9a-f]{40}\z/
+    local_use_re = /\A\.\/\.github\/(?:workflows|actions)\/[A-Za-z0-9_.-]+(?:\.yml)?\z/
+
+    ci_job = nil
+    build_job = nil
+    publish_job = nil
+    attest_seen = false
+    release_create_seen = false
+    run_blocks = []
+
+    jobs.each do |job_id, job|
+      abort("check-release-contract: job #{job_id} must be a mapping") unless job.is_a?(Hash)
+      perms = job["permissions"]
+      abort("check-release-contract: job #{job_id} must declare explicit permissions") unless perms.is_a?(Hash)
+
+      if job.key?("uses")
+        uses_val = job["uses"]
+        unless uses_val.is_a?(String) && (uses_val.match?(sha_pin_re) || uses_val.match?(local_use_re))
+          abort("check-release-contract: job #{job_id} has unpinned uses: #{uses_val.inspect}")
+        end
+        if uses_val == "./.github/workflows/ci.yml"
+          unless perms == { "contents" => "read" }
+            abort("check-release-contract: CI workflow_call job must have permissions: { contents: read }")
+          end
+          ci_job = job_id
+        end
+        next
+      end
+
+      abort("check-release-contract: job #{job_id} must set timeout-minutes") unless job["timeout-minutes"].is_a?(Integer)
+
+      steps = job["steps"]
+      abort("check-release-contract: job #{job_id} must declare steps") unless steps.is_a?(Array) && !steps.empty?
+      steps.each_with_index do |step, idx|
+        abort("check-release-contract: job #{job_id} step #{idx} must be a mapping") unless step.is_a?(Hash)
+        if step.key?("uses")
+          uses_val = step["uses"]
+          unless uses_val.is_a?(String) && (uses_val.match?(sha_pin_re) || uses_val.match?(local_use_re))
+            abort("check-release-contract: job #{job_id} step #{idx} has unpinned uses: #{uses_val.inspect}")
+          end
+          if uses_val.start_with?("actions/checkout@")
+            with_cfg = step["with"]
+            unless with_cfg.is_a?(Hash) && with_cfg["persist-credentials"] == false
+              abort("check-release-contract: job #{job_id} step #{idx} actions/checkout must set persist-credentials: false")
+            end
+          end
+          if uses_val.start_with?("actions/attest-build-provenance@")
+            attest_seen = true
+            unless perms == { "contents" => "write", "id-token" => "write", "attestations" => "write" } ||
+                   perms == { "contents" => "read", "id-token" => "write", "attestations" => "write" }
+              abort("check-release-contract: attest-build-provenance job has unexpected permissions: #{perms.inspect}")
+            end
+          end
+        end
+        if step.key?("run")
+          run_str = step["run"].to_s
+          expr_open = "$" + "{{"
+          if run_str.include?(expr_open)
+            abort("check-release-contract: job #{job_id} step #{idx} interpolates expression inside run: block")
+          end
+          run_blocks << run_str
+          if run_str.include?("gh release create")
+            unless run_str.include?("--verify-tag")
+              abort("check-release-contract: gh release create must pass --verify-tag")
+            end
+            release_create_seen = true
+          end
+        end
+      end
+
+      strat = job["strategy"]
+      if strat.is_a?(Hash) && strat["matrix"].is_a?(Hash) && strat["matrix"]["include"].is_a?(Array)
+        inc = strat["matrix"]["include"]
+        targets = inc.map { |entry| entry["target"] }.compact.sort
+        oses = inc.map { |entry| entry["os"] }.compact.sort
+        if targets == ["darwin-arm64", "linux-x86_64"] && oses == ["macos-latest", "ubuntu-24.04"]
+          unless perms == { "contents" => "read" }
+            abort("check-release-contract: build job must scope permissions to { contents: read }")
+          end
+          build_job = job_id
+        end
+      end
+
+      if perms.key?("attestations") || perms["contents"] == "write"
+        unless perms == { "contents" => "write", "id-token" => "write", "attestations" => "write" }
+          abort("check-release-contract: publish job must scope permissions strictly to contents/id-token/attestations write")
+        end
+        unless job["runs-on"] == "ubuntu-24.04"
+          abort("check-release-contract: publish job must run on ubuntu-24.04")
+        end
+        publish_job = job_id
+      end
+    end
+
+    abort("check-release-contract: release.yml missing workflow_call job invoking ./.github/workflows/ci.yml") unless ci_job
+    abort("check-release-contract: release.yml missing darwin-arm64 + linux-x86_64 build job") unless build_job
+    abort("check-release-contract: release.yml missing publish job") unless publish_job
+    abort("check-release-contract: release.yml missing SHA-pinned actions/attest-build-provenance step") unless attest_seen
+    abort("check-release-contract: release.yml missing gh release create --verify-tag step") unless release_create_seen
+
+    build_needs = Array(jobs[build_job]["needs"])
+    abort("check-release-contract: build job must depend on CI job #{ci_job}") unless build_needs.include?(ci_job)
+    pub_needs = Array(jobs[publish_job]["needs"])
+    unless pub_needs.include?(ci_job) && pub_needs.include?(build_job)
+      abort("check-release-contract: publish job must depend on both #{ci_job} and #{build_job}")
+    end
+
+    all_runs = run_blocks.join("\n")
+    [
+      "check-release-contract.sh",
+      "--verify-version",
+      "--verify-binary",
+      "--package",
+      "--verify-checksums",
+      "--extract-notes",
+      "merge-base --is-ancestor",
+      "git cat-file -t",
+      ".verification.verified"
+    ].each do |needle|
+      unless all_runs.include?(needle)
+        abort("check-release-contract: release.yml run steps missing required check: #{needle}")
+      end
+    end
+  ' "$crw_path"
+}
+
+check_changelog_baseline() {
+  ccb_changelog="$1"
+  require_regular_file "CHANGELOG.md" "$ccb_changelog"
+  if ! head -n 1 "$ccb_changelog" | grep -Eq '^# Changelog$'; then
+    echo "check-release-contract: CHANGELOG.md must begin with '# Changelog'" >&2
+    return 1
+  fi
+  if ! grep -Eq '^## \[Unreleased\]$' "$ccb_changelog"; then
+    echo "check-release-contract: CHANGELOG.md must include '## [Unreleased]'" >&2
+    return 1
+  fi
+  ccb_dups="$(awk '
+    BEGIN {
+      in_fence = 0
+      fence_char = ""
+      fence_len = 0
+    }
+    {
+      if (!in_fence) {
+        if (match($0, /^ {0,3}(`{3,}|~{3,})/)) {
+          f = substr($0, RSTART, RLENGTH)
+          sub(/^ */, "", f)
+          in_fence = 1
+          fence_char = substr(f, 1, 1)
+          fence_len = length(f)
+          next
+        }
+      } else {
+        tmp = $0
+        sub(/^ {0,3}/, "", tmp)
+        sub(/[ \t]*$/, "", tmp)
+        if (length(tmp) >= fence_len) {
+          all_fc = 1
+          for (fi = 1; fi <= length(tmp); fi++) {
+            if (substr(tmp, fi, 1) != fence_char) {
+              all_fc = 0
+              break
+            }
+          }
+          if (all_fc) {
+            in_fence = 0
+            fence_char = ""
+            fence_len = 0
+          }
+        }
+        next
+      }
+    }
+    /^## \[/ {
+      rest = substr($0, 4)
+      close_pos = index(rest, "]")
+      if (close_pos > 1) {
+        tok = substr(rest, 2, close_pos - 2)
+        if (tok == "Unreleased") next
+        sub(/^v/, "", tok)
+        if (tok in seen) {
+          print tok
+        }
+        seen[tok] = 1
+      }
+    }
+  ' "$ccb_changelog")"
+  if [ -n "$ccb_dups" ]; then
+    echo "check-release-contract: duplicate version section(s) in CHANGELOG.md: ${ccb_dups}" >&2
+    return 1
+  fi
+  return 0
+}
+
+run_live_repo_check() {
+  repo_root="$(git rev-parse --show-toplevel)"
+  cd "$repo_root"
+
+  for req_tool in ruby jq awk grep sed tar gzip nm; do
+    if ! command -v "$req_tool" >/dev/null 2>&1; then
+      echo "check-release-contract: ${req_tool} is required on PATH" >&2
+      exit 1
+    fi
+  done
+
+  require_regular_file "LICENSE" "LICENSE"
+  require_regular_file "README.md" "README.md"
+  check_changelog_baseline "CHANGELOG.md"
+  check_release_workflow ".github/workflows/release.yml"
+
+  src_ver="$(extract_source_version "VandVCore/Version.lean")"
+  if [ "$src_ver" = "0.0.0-dev" ]; then
+    echo "check-release-contract: OK (pre-release toolVersion=${src_ver}, workflow and baseline contract verified)"
+    return 0
+  fi
+
+  if ! printf '%s\n' "$src_ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    echo "check-release-contract: VandVCore/Version.lean toolVersion '${src_ver}' must be 0.0.0-dev or canonical SemVer" >&2
+    return 1
+  fi
+
+  verify_version_parity "v${src_ver}" "$repo_root" ""
+  echo "check-release-contract: OK (release toolVersion=${src_ver}, CHANGELOG/README/workflow contract verified)"
+}
+
+run_self_tests() {
+  self_script="$(CDPATH='' cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")"
+  live_repo_root="$(CDPATH='' cd -- "$(dirname -- "$1")/.." && pwd)"
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
+
+  st_root="$(mktemp -d)"
+  st_cleanup() {
+    rm -rf -- "$st_root"
+  }
+  trap st_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  st_os="$(uname -s)"
+  st_arch="$(uname -m)"
+  if [ "$st_os" = "Darwin" ] && [ "$st_arch" = "arm64" ]; then
+    st_host_target="darwin-arm64"
+    st_other_target="linux-x86_64"
+  elif [ "$st_os" = "Linux" ] && [ "$st_arch" = "x86_64" ]; then
+    st_host_target="linux-x86_64"
+    st_other_target="darwin-arm64"
+  else
+    echo "check-release-contract --self-test: unsupported host platform ${st_os}/${st_arch}" >&2
+    exit 1
+  fi
+
+  make_fixture_repo() {
+    mfr_dir="$1"
+    mfr_ver="$2"
+    mkdir -p "${mfr_dir}/VandVCore" "${mfr_dir}/.github/workflows"
+    git init -q "$mfr_dir"
+    git -C "$mfr_dir" config user.name "Release Fixture"
+    git -C "$mfr_dir" config user.email "release-fixture@example.invalid"
+    git -C "$mfr_dir" config commit.gpgsign false
+    cat <<EOF > "${mfr_dir}/VandVCore/Version.lean"
+module
+
+@[expose] public section
+
+namespace VandVCore
+
+def toolName : String := "vandv"
+
+def toolVersion : String := "${mfr_ver}"
+
+end VandVCore
+EOF
+    cat <<'EOF' > "${mfr_dir}/LICENSE"
+MIT License
+EOF
+    cat <<'EOF' > "${mfr_dir}/README.md"
+# vandv
+
+Plain-English overview.
+EOF
+    cat <<'EOF' > "${mfr_dir}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+### Added
+
+- Upcoming changes.
+
+## [0.1.0] - 2026-12-26
+
+### Added
+
+- Signed cross-platform `vandv <command>` binaries and `SHA256SUMS.txt`.
+
+[0.1.0]: https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0
+EOF
+    cp -- "${live_repo_root}/.github/workflows/release.yml" "${mfr_dir}/.github/workflows/release.yml"
+    git -C "$mfr_dir" add -A
+    git -C "$mfr_dir" commit -q -m "chore: baseline release fixture"
+  }
+
+  expect_fail() {
+    ef_label="$1"
+    ef_expect="$2"
+    shift 2
+    ef_log="${st_root}/probe.log"
+    ef_rc=0
+    "$@" >"$ef_log" 2>&1 || ef_rc=$?
+    if [ "$ef_rc" -eq 0 ]; then
+      echo "check-release-contract --self-test FAILED (${ef_label}): expected non-zero exit" >&2
+      exit 1
+    fi
+    if [ -n "$ef_expect" ] && ! grep -Fq -- "$ef_expect" "$ef_log"; then
+      echo "check-release-contract --self-test FAILED (${ef_label}): expected '${ef_expect}', got:" >&2
+      cat "$ef_log" >&2
+      exit 1
+    fi
+  }
+
+  expect_fail_in_repo() {
+    efir_label="$1"
+    efir_repo="$2"
+    efir_expect="$3"
+    shift 3
+    efir_log="${st_root}/probe.log"
+    efir_rc=0
+    ( cd "$efir_repo" && "$@" ) >"$efir_log" 2>&1 || efir_rc=$?
+    if [ "$efir_rc" -eq 0 ]; then
+      echo "check-release-contract --self-test FAILED (${efir_label}): expected non-zero exit" >&2
+      exit 1
+    fi
+    if [ -n "$efir_expect" ] && ! grep -Fq -- "$efir_expect" "$efir_log"; then
+      echo "check-release-contract --self-test FAILED (${efir_label}): expected '${efir_expect}', got:" >&2
+      cat "$efir_log" >&2
+      exit 1
+    fi
+  }
+
+  # 1. Unknown CLI args fail closed.
+  expect_fail "unknown-flag" "usage:" "$self_script" --bogus-flag
+
+  # 2. Live-repo checks on pre-release and release-prep fixtures.
+  st_dev="${st_root}/repo-dev"
+  make_fixture_repo "$st_dev" "0.0.0-dev"
+  ( cd "$st_dev" && "$self_script" ) >/dev/null
+
+  st_rel="${st_root}/repo-rel"
+  make_fixture_repo "$st_rel" "0.1.0"
+  ( cd "$st_rel" && "$self_script" ) >/dev/null
+
+  # Missing CHANGELOG entry on release-prep version fails closed.
+  st_bad_cl="${st_root}/repo-missing-cl"
+  make_fixture_repo "$st_bad_cl" "0.2.0"
+  expect_fail_in_repo "live-missing-changelog" "$st_bad_cl" "missing CHANGELOG.md section for v0.2.0" \
+    "$self_script"
+
+  # Invalid toolVersion fails closed.
+  st_bad_ver="${st_root}/repo-bad-ver"
+  make_fixture_repo "$st_bad_ver" "not-semver"
+  expect_fail_in_repo "live-invalid-version" "$st_bad_ver" "must be 0.0.0-dev or canonical SemVer" \
+    "$self_script"
+
+  # Duplicate toolVersion fails closed.
+  st_dup_ver="${st_root}/repo-dup-ver"
+  make_fixture_repo "$st_dup_ver" "0.1.0"
+  printf 'def toolVersion : String := "0.1.0"\n' >> "${st_dup_ver}/VandVCore/Version.lean"
+  expect_fail_in_repo "live-dup-version" "$st_dup_ver" "expected single canonical toolVersion" \
+    "$self_script"
+
+  # Duplicate CHANGELOG version section fails closed.
+  st_dup_cl="${st_root}/repo-dup-cl"
+  make_fixture_repo "$st_dup_cl" "0.0.0-dev"
+  cat <<'EOF' >> "${st_dup_cl}/CHANGELOG.md"
+
+## [v0.1.0] - 2026-12-27
+
+- Duplicate entry.
+EOF
+  expect_fail_in_repo "live-dup-changelog" "$st_dup_cl" "duplicate version section(s) in CHANGELOG.md" \
+    "$self_script"
+
+  # 3. Workflow structural/security negative probes.
+  st_wf="${st_root}/repo-wf-trigger"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  sed 's/^  push:/  pull_request_target:/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-pull-request-target" "$st_wf" "must trigger strictly on push.tags" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-perms"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  awk '{ if ($0 == "permissions: {}") { print "permissions:"; print "  contents: read" } else { print } }' \
+    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-top-perms" "$st_wf" "must declare top-level permissions: {}" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-unpinned"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  sed 's/actions\/checkout@[0-9a-f]\{40\}/actions\/checkout@v7/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-unpinned-action" "$st_wf" "unpinned uses" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-persist-creds"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  sed 's/persist-credentials: false/persist-credentials: true/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-persist-creds" "$st_wf" "must set persist-credentials: false" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-inject"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  awk '{ print } /gh release create/ { print "          echo ${{ github.ref_name }}" }' \
+    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-run-interpolation" "$st_wf" "interpolates" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-no-ci"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  sed 's/\.\/\.github\/workflows\/ci\.yml/\.\/\.github\/workflows\/other\.yml/' \
+    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-missing-ci-call" "$st_wf" "missing workflow_call job invoking ./.github/workflows/ci.yml" \
+    "$self_script"
+
+  st_wf="${st_root}/repo-wf-no-annotated-tag"
+  make_fixture_repo "$st_wf" "0.0.0-dev"
+  sed 's/git cat-file -t/echo skipped-cat-file/' \
+    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
+  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
+  expect_fail_in_repo "wf-missing-annotated-tag-check" "$st_wf" "missing required check: git cat-file -t" \
+    "$self_script"
+
+  # 4. --verify-version positive & negative probes.
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel"
+
+  # v-prefixed CHANGELOG heading also accepted.
+  st_vcl="${st_root}/repo-v-heading"
+  make_fixture_repo "$st_vcl" "0.1.0"
+  sed 's/## \[0\.1\.0\]/## [v0.1.0]/' "${st_vcl}/CHANGELOG.md" > "${st_vcl}/cl.tmp"
+  mv "${st_vcl}/cl.tmp" "${st_vcl}/CHANGELOG.md"
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_vcl"
+
+  for bad_tag in "0.1.0" "v01.0.0" "v0.1" "v0.1.0-rc.1" "v0.1.0+meta" "v0.1.0 "; do
+    expect_fail "bad-semver-${bad_tag}" "expected canonical SemVer tag" \
+      "$self_script" --verify-version "$bad_tag" --repo-dir "$st_rel"
+  done
+  st_nl='
+'
+  expect_fail "bad-semver-newline" "invalid SemVer tag" \
+    "$self_script" --verify-version "v0.1.0${st_nl}extra" --repo-dir "$st_rel"
+
+  expect_fail "version-mismatch" "does not match tag '0.1.0'" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_dev"
+
+  st_empty_cl="${st_root}/repo-empty-cl"
+  make_fixture_repo "$st_empty_cl" "0.1.0"
+  cat <<'EOF' > "${st_empty_cl}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-26
+
+[0.1.0]: https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0
+EOF
+  expect_fail "empty-changelog-section" "empty CHANGELOG.md section for v0.1.0" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_empty_cl"
+
+  st_malformed_cl="${st_root}/repo-malformed-cl"
+  make_fixture_repo "$st_malformed_cl" "0.1.0"
+  sed 's/2026-12-26/TBD/' "${st_malformed_cl}/CHANGELOG.md" > "${st_malformed_cl}/cl.tmp"
+  mv "${st_malformed_cl}/cl.tmp" "${st_malformed_cl}/CHANGELOG.md"
+  expect_fail "malformed-changelog-heading" "malformed CHANGELOG.md heading" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_malformed_cl"
+
+  st_baddate_cl="${st_root}/repo-baddate-cl"
+  make_fixture_repo "$st_baddate_cl" "0.1.0"
+  sed 's/2026-12-26/2026-02-30/' "${st_baddate_cl}/CHANGELOG.md" > "${st_baddate_cl}/cl.tmp"
+  mv "${st_baddate_cl}/cl.tmp" "${st_baddate_cl}/CHANGELOG.md"
+  expect_fail "invalid-calendar-date-changelog" "malformed CHANGELOG.md heading" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_baddate_cl"
+
+  # Fenced code block containing ## [0.1.0] inside [Unreleased] is ignored.
+  st_fence_cl="${st_root}/repo-fence-cl"
+  make_fixture_repo "$st_fence_cl" "0.1.0"
+  cat <<'EOF' > "${st_fence_cl}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+```markdown
+## [0.1.0] - 2026-12-26
+```
+
+## [0.1.0] - 2026-12-26
+
+### Added
+
+- Real release entry.
+EOF
+  ( cd "$st_fence_cl" && "$self_script" ) >/dev/null
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_fence_cl"
+
+  # README static release badge parity (matching passes, stale fails).
+  st_badge="${st_root}/repo-badge"
+  make_fixture_repo "$st_badge" "0.1.0"
+  printf '[![Release](https://img.shields.io/badge/release-v0.1.0-blue)](https://github.com/rbeauchamp/vandv/releases/latest)\n' \
+    >> "${st_badge}/README.md"
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge"
+
+  sed 's/release-v0\.1\.0-blue/release-v0.0.9-blue/' "${st_badge}/README.md" > "${st_badge}/rm.tmp"
+  mv "${st_badge}/rm.tmp" "${st_badge}/README.md"
+  expect_fail "stale-readme-badge" "README.md static release badge does not match v0.1.0" \
+    "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge"
+
+  # 5. --extract-notes positive & negative probes.
+  st_notes="${st_root}/extracted-notes.md"
+  "$self_script" --extract-notes v0.1.0 --changelog "${st_rel}/CHANGELOG.md" --out "$st_notes"
+  grep -Fq "Signed cross-platform \`vandv <command>\` binaries" "$st_notes"
+  if grep -Fq '[0.1.0]: https://' "$st_notes"; then
+    echo "check-release-contract --self-test FAILED: link reference leaked into extracted notes" >&2
+    exit 1
+  fi
+
+  st_html_cl="${st_root}/html-changelog.md"
+  cat <<'EOF' > "$st_html_cl"
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-26
+
+<div>raw html</div>
+EOF
+  expect_fail "notes-raw-html" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_html_cl"
+
+  st_p_users="Users"
+  st_home_cl="${st_root}/home-changelog.md"
+  cat <<EOF > "$st_home_cl"
+# Changelog
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-26
+
+- Built under /${st_p_users}/alice/src
+EOF
+  expect_fail "notes-home-path" "forbidden machine-local home path" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_home_cl"
+
+  # 6. --verify-binary positive & negative probes (isolated tool shims on PATH).
+  st_bin_dir="${st_root}/fake-bin"
+  st_shim_ok="${st_root}/shim-ok"
+  mkdir -p "$st_bin_dir" "$st_shim_ok"
+  st_fake_vandv="${st_bin_dir}/vandv"
+  cat <<'EOF' > "$st_fake_vandv"
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  --version)
+    echo "vandv 0.1.0"
+    ;;
+  capabilities)
+    echo '{"tool":"vandv","version":"0.1.0","commands":["run","status"]}'
+    ;;
+  *)
+    exit 2
+    ;;
+esac
+EOF
+  chmod 0755 "$st_fake_vandv"
+
+  cat <<'EOF' > "${st_shim_ok}/otool"
+#!/bin/sh
+printf '%s:\n' "$2"
+printf '\t/usr/lib/libc++.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
+printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)\n'
+EOF
+  cat <<'EOF' > "${st_shim_ok}/ldd"
+#!/bin/sh
+printf '\tlinux-vdso.so.1 (0x00007ffc00000000)\n'
+printf '\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000000000)\n'
+printf '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000100000)\n'
+printf '\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000200000)\n'
+EOF
+  cat <<'EOF' > "${st_shim_ok}/nm"
+#!/bin/sh
+printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '0000000100000e40 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '000000010010a590 T _runtime_initialize_vandv__ffi_VandVFFI_Posix\n'
+printf '000000010034e444 T _runtime_initialize_Init\n'
+printf '0000000100350000 T _runtime_initialize_Std\n'
+EOF
+  chmod 0755 "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "${st_shim_ok}/nm"
+
+  PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary "$st_fake_vandv"
+
+  # Host/target mismatch fails closed.
+  expect_fail "binary-host-mismatch" "does not match target" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_other_target" v0.1.0
+
+  # Wrong binary --version fails closed.
+  expect_fail "binary-wrong-version" "does not match expected 'vandv 0.2.0'" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.2.0
+
+  # Oversized (> 10 MiB) binary fails closed.
+  st_big_bin="${st_bin_dir}/vandv-big"
+  dd if=/dev/zero of="$st_big_bin" bs=1 count=1 seek=10485760 >/dev/null 2>&1
+  chmod 0755 "$st_big_bin"
+  expect_fail "binary-oversize" "outside allowed range" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_big_bin" "$st_host_target" v0.1.0
+
+  # Disallowed dynamic library fails closed.
+  st_shim_badlib="${st_root}/shim-badlib"
+  mkdir -p "$st_shim_badlib"
+  cp -- "${st_shim_ok}/nm" "${st_shim_badlib}/nm"
+  cat <<'EOF' > "${st_shim_badlib}/otool"
+#!/bin/sh
+printf '%s:\n' "$2"
+printf '\t@rpath/libleanshared.dylib (compatibility version 0.0.0, current version 0.0.0)\n'
+EOF
+  cat <<'EOF' > "${st_shim_badlib}/ldd"
+#!/bin/sh
+printf '\tlibleanshared.so => /opt/lean/lib/libleanshared.so (0x00007f0000000000)\n'
+EOF
+  chmod 0755 "${st_shim_badlib}/otool" "${st_shim_badlib}/ldd"
+  expect_fail "binary-bad-dynlib" "disallowed" \
+    env PATH="${st_shim_badlib}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # Forbidden Lean initializer symbol fails closed.
+  st_shim_lean="${st_root}/shim-lean"
+  mkdir -p "$st_shim_lean"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lean/"
+  cat <<'EOF' > "${st_shim_lean}/nm"
+#!/bin/sh
+printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010031e450 T _initialize_Lean\n'
+EOF
+  chmod 0755 "${st_shim_lean}/nm"
+  expect_fail "binary-lean-symbol" "forbidden non-Init/Std module initializer" \
+    env PATH="${st_shim_lean}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # Forbidden Lake initializer symbol fails closed.
+  st_shim_lake="${st_root}/shim-lake"
+  mkdir -p "$st_shim_lake"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lake/"
+  cat <<'EOF' > "${st_shim_lake}/nm"
+#!/bin/sh
+printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010031e450 T _initialize_Lake\n'
+EOF
+  chmod 0755 "${st_shim_lake}/nm"
+  expect_fail "binary-lake-symbol" "forbidden non-Init/Std module initializer" \
+    env PATH="${st_shim_lake}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # Forbidden VandVAudit symbol fails closed.
+  st_shim_audit="${st_root}/shim-audit"
+  mkdir -p "$st_shim_audit"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_audit/"
+  cat <<'EOF' > "${st_shim_audit}/nm"
+#!/bin/sh
+printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010031e450 T _runtime_initialize_vandv_VandVAudit_Main\n'
+EOF
+  chmod 0755 "${st_shim_audit}/nm"
+  expect_fail "binary-audit-symbol" "forbidden non-Init/Std module initializer" \
+    env PATH="${st_shim_audit}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # Missing VandVCLI_Main symbol (anti-vacuous stripped check) fails closed.
+  st_shim_empty="${st_root}/shim-empty"
+  mkdir -p "$st_shim_empty"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_empty/"
+  cat <<'EOF' > "${st_shim_empty}/nm"
+#!/bin/sh
+printf '0000000100000000 T _main\n'
+EOF
+  chmod 0755 "${st_shim_empty}/nm"
+  expect_fail "binary-missing-main-init" "missing VandVCLI.Main module initializer" \
+    env PATH="${st_shim_empty}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # Non-zero nm failure fails closed even if nm emitted partial stdout.
+  st_shim_nmfail="${st_root}/shim-nmfail"
+  mkdir -p "$st_shim_nmfail"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_nmfail/"
+  cat <<'EOF' > "${st_shim_nmfail}/nm"
+#!/bin/sh
+printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+exit 1
+EOF
+  chmod 0755 "${st_shim_nmfail}/nm"
+  expect_fail "binary-nm-nonzero" "nm -g failed" \
+    env PATH="${st_shim_nmfail}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  # 7. --package determinism and --verify-checksums positive & negative probes.
+  st_dist1="${st_root}/dist1"
+  st_dist2="${st_root}/dist2"
+  st_epoch="1766707200"
+
+  "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "$st_dist1" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+  # Perturb source file mtimes before second packaging run to prove mtime clamping.
+  TZ=UTC touch -t 202501010000.00 "$st_fake_vandv" "${st_rel}/LICENSE" "${st_rel}/README.md"
+  "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "$st_dist2" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+
+  st_sha1="$(sha256_of_file "${st_dist1}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  st_sha2="$(sha256_of_file "${st_dist2}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  if [ "$st_sha1" != "$st_sha2" ]; then
+    echo "check-release-contract --self-test FAILED: tarball packaging not deterministic (${st_sha1} != ${st_sha2})" >&2
+    exit 1
+  fi
+
+  "$self_script" --package "$st_fake_vandv" linux-x86_64 v0.1.0 "$st_dist1" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+  "$self_script" --verify-checksums "$st_dist1" v0.1.0 --write >/dev/null
+  "$self_script" --verify-checksums "$st_dist1" v0.1.0 >/dev/null
+
+  # Tampered tarball fails checksum verification.
+  st_tamper="${st_root}/dist-tamper"
+  cp -R -- "$st_dist1" "$st_tamper"
+  printf 'x' >> "${st_tamper}/vandv-v0.1.0-linux-x86_64.tar.gz"
+  expect_fail "tampered-tarball" "" \
+    "$self_script" --verify-checksums "$st_tamper" v0.1.0
+
+  # Tampered SHA256SUMS.txt digest fails closed.
+  st_badsum="${st_root}/dist-badsum"
+  cp -R -- "$st_dist1" "$st_badsum"
+  sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
+    "${st_badsum}/SHA256SUMS.txt" > "${st_badsum}/s.tmp"
+  mv "${st_badsum}/s.tmp" "${st_badsum}/SHA256SUMS.txt"
+  expect_fail "tampered-sha256sums" "" \
+    "$self_script" --verify-checksums "$st_badsum" v0.1.0
+
+  # Missing sibling archive fails closed.
+  st_missing="${st_root}/dist-missing"
+  cp -R -- "$st_dist1" "$st_missing"
+  rm -f -- "${st_missing}/vandv-v0.1.0-linux-x86_64.tar.gz"
+  expect_fail "missing-linux-archive" "missing or non-regular linux archive" \
+    "$self_script" --verify-checksums "$st_missing" v0.1.0
+
+  # Stray unattested file in dist directory fails closed.
+  st_stray="${st_root}/dist-stray"
+  cp -R -- "$st_dist1" "$st_stray"
+  printf 'stray\n' > "${st_stray}/unexpected.txt"
+  expect_fail "stray-dist-file" "unexpected files in release directory" \
+    "$self_script" --verify-checksums "$st_stray" v0.1.0
+
+  # Archive containing unexpected file or AppleDouble entry fails closed.
+  st_extra="${st_root}/dist-extra-entry"
+  cp -R -- "$st_dist1" "$st_extra"
+  st_bad_stage="${st_root}/bad-archive-stage"
+  mkdir -p "$st_bad_stage"
+  printf 'MIT\n' > "${st_bad_stage}/LICENSE"
+  printf '# vandv\n' > "${st_bad_stage}/README.md"
+  printf '#!/bin/sh\n' > "${st_bad_stage}/vandv"
+  printf 'junk\n' > "${st_bad_stage}/._vandv"
+  tar -C "$st_bad_stage" -czf "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz" LICENSE README.md vandv ._vandv
+  expect_fail "appledouble-archive-entry" "AppleDouble metadata entry" \
+    "$self_script" --verify-checksums "$st_extra" v0.1.0 --write
+
+  # Symlink binary refused.
+  ln -s "$st_fake_vandv" "${st_bin_dir}/vandv-link"
+  expect_fail "symlink-binary" "refusing symlink vandv binary" \
+    "$self_script" --package "${st_bin_dir}/vandv-link" darwin-arm64 v0.1.0 "${st_root}/dist-sym" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+
+  echo "check-release-contract --self-test: OK"
+}
+
+if [ "$#" -eq 0 ]; then
+  run_live_repo_check
+  exit 0
+fi
+
+case "$1" in
+  --self-test)
+    if [ "$#" -ne 1 ]; then
+      usage
+      exit 2
+    fi
+    run_self_tests "$0"
+    ;;
+  --verify-version)
+    shift
+    if [ "$#" -lt 1 ]; then
+      usage
+      exit 2
+    fi
+    arg_tag="$1"
+    shift
+    arg_repo_dir="."
+    arg_binary=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --repo-dir)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_repo_dir="$2"
+          shift 2
+          ;;
+        --binary)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_binary="$2"
+          shift 2
+          ;;
+        *)
+          usage
+          exit 2
+          ;;
+      esac
+    done
+    verify_version_parity "$arg_tag" "$arg_repo_dir" "$arg_binary"
+    ;;
+  --extract-notes)
+    shift
+    if [ "$#" -lt 1 ]; then
+      usage
+      exit 2
+    fi
+    arg_tag="$1"
+    shift
+    arg_changelog="CHANGELOG.md"
+    arg_out=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --changelog)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_changelog="$2"
+          shift 2
+          ;;
+        --out)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_out="$2"
+          shift 2
+          ;;
+        *)
+          usage
+          exit 2
+          ;;
+      esac
+    done
+    extract_changelog_notes "$arg_tag" "$arg_changelog" "$arg_out"
+    ;;
+  --verify-binary)
+    if [ "$#" -ne 4 ]; then
+      usage
+      exit 2
+    fi
+    verify_release_binary "$2" "$3" "$4"
+    ;;
+  --package)
+    shift
+    if [ "$#" -lt 4 ]; then
+      usage
+      exit 2
+    fi
+    arg_bin="$1"
+    arg_target="$2"
+    arg_tag="$3"
+    arg_out_dir="$4"
+    shift 4
+    arg_repo_dir="."
+    arg_epoch=""
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --repo-dir)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_repo_dir="$2"
+          shift 2
+          ;;
+        --source-date-epoch)
+          [ "$#" -ge 2 ] || { usage; exit 2; }
+          arg_epoch="$2"
+          shift 2
+          ;;
+        *)
+          usage
+          exit 2
+          ;;
+      esac
+    done
+    package_release_archive "$arg_bin" "$arg_target" "$arg_tag" "$arg_out_dir" "$arg_repo_dir" "$arg_epoch"
+    ;;
+  --verify-checksums)
+    shift
+    if [ "$#" -lt 2 ]; then
+      usage
+      exit 2
+    fi
+    arg_dist="$1"
+    arg_tag="$2"
+    shift 2
+    arg_write=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --write)
+          arg_write=1
+          shift
+          ;;
+        *)
+          usage
+          exit 2
+          ;;
+      esac
+    done
+    verify_release_checksums "$arg_dist" "$arg_tag" "$arg_write"
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+esac

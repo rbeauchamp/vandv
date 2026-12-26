@@ -1,4 +1,4 @@
-.PHONY: build build-tests lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
+.PHONY: build build-tests lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -98,6 +98,10 @@ check-shell-boundaries:
 check-skill-drift:
 	./scripts/check-skill-drift.sh --self-test
 	./scripts/check-skill-drift.sh
+
+check-release-contract:
+	./scripts/check-release-contract.sh --self-test
+	./scripts/check-release-contract.sh
 
 check-comments:
 	@set -eu; \
@@ -223,7 +227,7 @@ check: build lint build-tests audit smoke test-supervisor test-install
 	trap 'exit 129' HUP; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
-	$(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-spec check-hygiene >"$$static_log" 2>&1 & \
+	$(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene >"$$static_log" 2>&1 & \
 	static_pid=$$!; \
 	tests_rc=0; \
 	$(MAKE) --no-print-directory test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate || tests_rc=$$?; \
