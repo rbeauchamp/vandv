@@ -103,6 +103,34 @@ def checkModulesImported (label : String) (mods : Array Name) (env : Environment
     unless (env.getModuleIdx? m).isSome do
       throw s!"{label} module {m} is not imported in environment"
 
+def checkExecutedReport
+    (expectedDelivs : List Name)
+    (expectedExes : List Name)
+    (reached : List (Name × Name × Implementation.Constant)) : Except String Unit := do
+  if expectedDelivs.isEmpty then
+    throw "expectedDelivs is empty"
+  unless expectedDelivs.Nodup do
+    throw "duplicate deliverable in expectedDelivs"
+  if expectedExes.isEmpty then
+    throw "expectedExecutedExes is empty"
+  unless expectedExes.Nodup do
+    throw "duplicate executable in expectedExecutedExes"
+  let pairs := reached.map fun (d, e, _) => (d, e)
+  unless pairs.Nodup do
+    throw "duplicate (deliverable, executable) pair in execution report"
+  for (deliv, exe, _) in reached do
+    unless expectedDelivs.contains deliv do
+      throw s!"unexpected deliverable in execution report: {deliv}"
+    unless expectedExes.contains exe do
+      throw s!"unexpected executable in execution report: {exe}"
+  for deliv in expectedDelivs do
+    for exe in expectedExes do
+      unless pairs.contains (deliv, exe) do
+        throw s!"executable {exe} did not reach deliverable {deliv}"
+  let expectedCount := expectedDelivs.length * expectedExes.length
+  unless reached.length == expectedCount do
+    throw s!"execution count mismatch: expected {expectedCount}, got {reached.length}"
+
 def dedupImports (modGroups : List (Array Name)) : Array Import := Id.run do
   let mut seen : Array Name := #[]
   let mut out : Array Import := #[]
@@ -252,11 +280,6 @@ def checkRequiredMembershipWith
         throwError "unexpected required theorem {thm} under {reqName}"
     unless foundThms.length == expectedThms.length do
       throwError "required theorem count mismatch under {reqName}: expected {expectedThms.length}, got {foundThms.length}"
-
-def checkRequiredMembership (built : Array Name)
-    (actual : List (Name × Implementation.Constant)) : MetaM Unit := do
-  let builtDelivs ← Confirmation.Read.declaredIn built ``LeanIntent.Deliverable
-  checkRequiredMembershipWith expectedRequired builtDelivs actual
 
 def specCheckTargets (env : Environment) : List Name :=
   env.constants.fold (init := []) fun acc n ci =>
@@ -475,6 +498,45 @@ def runScopeSelfTests
   expectExceptErr "mods-imported-empty" "zero modules" (checkModulesImported "Probe" #[] env)
   expectExceptErr "mods-imported-unimported" "is not imported in environment"
     (checkModulesImported "Probe" #[`VandVSpecification.UnimportedProbe] env)
+  if VandVSpecification.Cone.exemptExecutables.contains `vandv then
+    throwError "self-test failed (exemptExecutables): shipped vandv binary must not be exempt"
+  let expectedDelivs := [`d1, `d2]
+  let cStep : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.step⟩
+  let cReplay : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.replaySnapshot⟩
+  let goodReached :=
+    [ (`d1, `vandv, cStep)
+    , (`d2, `vandv, cReplay)
+    , (`d1, `«vandv-core-smoke», cStep)
+    , (`d2, `«vandv-core-smoke», cReplay) ]
+  let _ ← expectExceptOk "exec-report-ok"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes goodReached)
+  expectExceptErr "exec-report-empty-delivs" "expectedDelivs is empty"
+    (checkExecutedReport [] VandVSpecification.Cone.expectedExecutedExes [])
+  expectExceptErr "exec-report-dup-delivs" "duplicate deliverable"
+    (checkExecutedReport [`d1, `d1] VandVSpecification.Cone.expectedExecutedExes goodReached)
+  expectExceptErr "exec-report-empty-exes" "expectedExecutedExes is empty"
+    (checkExecutedReport expectedDelivs [] [])
+  expectExceptErr "exec-report-dup-exes" "duplicate executable"
+    (checkExecutedReport expectedDelivs [`vandv, `vandv] goodReached)
+  expectExceptErr "exec-report-missing-vandv" "did not reach deliverable"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes
+      [(`d1, `«vandv-core-smoke», cStep), (`d2, `«vandv-core-smoke», cReplay)])
+  expectExceptErr "exec-report-unexpected-exe" "unexpected executable"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes
+      [ (`d1, `vandv, cStep), (`d2, `vandv, cReplay)
+      , (`d1, `«vandv-core-smoke», cStep), (`d2, `rogue, cReplay) ])
+  expectExceptErr "exec-report-unexpected-deliv" "unexpected deliverable"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes
+      [ (`d1, `vandv, cStep), (`d3, `vandv, cReplay)
+      , (`d1, `«vandv-core-smoke», cStep), (`d2, `«vandv-core-smoke», cReplay) ])
+  expectExceptErr "exec-report-dup-pair-masks-missing" "duplicate (deliverable, executable) pair"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes
+      [ (`d1, `vandv, cStep), (`d1, `vandv, cStep)
+      , (`d1, `«vandv-core-smoke», cStep), (`d2, `«vandv-core-smoke», cReplay) ])
+  expectExceptErr "exec-report-missing-pair" "did not reach deliverable"
+    (checkExecutedReport expectedDelivs VandVSpecification.Cone.expectedExecutedExes
+      [ (`d1, `vandv, cStep)
+      , (`d1, `«vandv-core-smoke», cStep), (`d2, `«vandv-core-smoke», cReplay) ])
 
 def runGuardSelfTests (specPkg : Lake.Package) (built : Array Name) : MetaM Unit := do
   let env ← getEnv
@@ -785,16 +847,17 @@ public unsafe def main (args : List String) : IO Unit := do
       throwError "deliverables have unproved comparison directions: {repr required.unprovedComparisons}"
     unless required.casesComparisons.length == VandVSpecification.Cone.specRecordNames.length do
       throwError "expected {VandVSpecification.Cone.specRecordNames.length} concrete-cases blind comparisons, got {required.casesComparisons.length}"
-    checkRequiredMembership built required.theorems
+    let builtDelivs ← Confirmation.Read.declaredIn built ``LeanIntent.Deliverable
+    checkRequiredMembershipWith expectedRequired builtDelivs required.theorems
     let executed ← Execution.Read.checkStrict built exes VandVSpecification.Cone.exemptExecutables
     unless executed.findings.isEmpty do
       throwError "execution findings: {repr executed.findings}"
     unless executed.notRun.isEmpty do
       throwError "deliverables not claimed by any executable: {repr executed.notRun}"
-    unless executed.reached.length == VandVSpecification.Cone.specRecordNames.length do
-      throwError "execution count mismatch: expected {VandVSpecification.Cone.specRecordNames.length}, got {executed.reached.length}"
-    unless executed.reached.all (fun (_, exe, _) => exe == `«vandv-core-smoke») do
-      throwError "unexpected executable in execution report: {repr executed.reached}"
+    match checkExecutedReport builtDelivs.toList VandVSpecification.Cone.expectedExecutedExes
+        executed.reached with
+    | .ok () => pure ()
+    | .error msg => throwError "{msg}"
     let axCount ← checkAxioms built
     let prodAxCount ← checkProdAxioms
     pure (impl.length, auditTargets.length, axCount, prodAxCount,

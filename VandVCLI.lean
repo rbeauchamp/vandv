@@ -1,57 +1,27 @@
 module
 
-public import VandVShell
+public import VandVCLI.Commands
 
 @[expose] public section
 
 namespace VandVCLI
 
-inductive Command where
-  | version
-  | help
-  | capabilitiesJson
-  deriving @[expose] DecidableEq, @[expose] Repr
-
-def isPrintableAscii (c : Char) : Bool :=
-  32 ≤ c.toNat && c.toNat ≤ 126
-
-def sanitizeTerminalText (s : String) : String :=
-  String.ofList (s.toList.map fun c => if isPrintableAscii c then c else '?')
-
-def parseArgs : List String → Except String Command
-  | ["--version"] => .ok .version
-  | ["--help"] => .ok .help
-  | ["capabilities", "--json"] => .ok .capabilitiesJson
-  | [] => .error ("missing command (" ++ VandVCore.expectedCommandsHint ++ ")")
-  | args =>
-      let joined := String.intercalate " " (args.map sanitizeTerminalText)
-      .error ("unknown arguments '" ++ joined ++ "' (" ++ VandVCore.expectedCommandsHint ++ ")")
-
-theorem parseArgs_version : parseArgs ["--version"] = .ok .version := rfl
-
-theorem parseArgs_help : parseArgs ["--help"] = .ok .help := rfl
-
-theorem parseArgs_capabilitiesJson :
-    parseArgs ["capabilities", "--json"] = .ok .capabilitiesJson := rfl
-
-theorem parseArgs_empty_isError : (parseArgs []).isOk = false := rfl
-
-theorem parseArgs_unknown_isError : (parseArgs ["--unknown"]).isOk = false := rfl
-
 def run (args : List String) : IO UInt32 := do
+  let nofileLimit? ←
+    match ← VandVShell.Posix.raiseNofile 65536 with
+    | .ok lim => pure (some lim)
+    | .error _ => pure none
   match parseArgs args with
-  | .ok .version =>
-      VandVShell.printVersion
-      return 0
-  | .ok .help =>
-      VandVShell.printUsage
-      return 0
-  | .ok .capabilitiesJson =>
-      VandVShell.printCapabilitiesJson
-      return 0
+  | .ok cmd =>
+    try
+      Commands.dispatchCommand cmd nofileLimit?
+    catch ex =>
+      Format.emitError cmd.wantsJson nofileLimit? exitFailed (toString ex)
   | .error msg =>
-      VandVShell.printError msg
-      VandVShell.printUsageError
-      return 2
+    let wantJson := wantsJsonOnError args
+    let _ ← Format.emitError wantJson nofileLimit? exitUsage msg
+    if !wantJson then
+      IO.eprintln cliUsageText
+    return exitUsage
 
 end VandVCLI

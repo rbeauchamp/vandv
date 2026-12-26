@@ -689,10 +689,13 @@ def execReadOnlyRca
       prompt := buildRcaPrompt spec br.defects
       timeoutMs := cfg.agentTimeoutMs
       tempRootOverride := cfg.tempRootOverride }
-  let decode := decodeRcaProposalsJson state br cfg.checkerActor cfg.fixerActor
-  match ← Agent.invokeReadOnlyDecoded cfg.harness req decode with
+  match Agent.validatePolicyReadOnlyRequest .readOnlyRca pol req with
   | .error e => return .error (.agentError e)
-  | .ok decoded => return .ok (.submitClosureProposals spec.runId decoded.report)
+  | .ok () =>
+    let decode := decodeRcaProposalsJson state br cfg.checkerActor cfg.fixerActor
+    match ← Agent.invokeReadOnlyDecoded cfg.harness req decode with
+    | .error e => return .error (.agentError e)
+    | .ok decoded => return .ok (.submitClosureProposals spec.runId decoded.report)
 
 def execPollForgeCI
     (cfg : DriverConfig)
@@ -953,13 +956,15 @@ def probePendingEffectForRecovery
   let runId := pending.idempotencyKey.runId
   match pending.command with
   | .loadTrustedPolicy repo defaultBranch =>
-    let _ ← ensureBareGateRepo cfg rt.paths
-    let remoteUrl ← match ← resolveEffectiveRemote cfg with
-      | .ok u => pure u
-      | .error e => return .error e
-    match ← Git.loadTrustedRepoConfig cfg.gitConfig rt.paths.bareGateDir repo remoteUrl defaultBranch cfg.transports with
-    | .error e => return .error (.gitError e)
-    | .ok loaded => return .ok (.policyObserved loaded.decoded.policy)
+    match ← ensureBareGateRepo cfg rt.paths with
+    | .error e => return .error e
+    | .ok () =>
+      let remoteUrl ← match ← resolveEffectiveRemote cfg with
+        | .ok u => pure u
+        | .error e => return .error e
+      match ← Git.loadTrustedRepoConfig cfg.gitConfig rt.paths.bareGateDir repo remoteUrl defaultBranch cfg.transports with
+      | .error e => return .error (.gitError e)
+      | .ok loaded => return .ok (.policyObserved loaded.decoded.policy)
   | .prepareWorktree _ repo _ _ =>
     let wtName ← match worktreeNameForRun repo runId with
       | .ok w => pure w
