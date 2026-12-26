@@ -1,6 +1,6 @@
 # `vandv` Repository Instructions (`AGENTS.md`)
 
-`rbeauchamp/vandv` is a standalone, multi-harness CLI repository (no root `plugin.json`; a portable agent skill will live in planned `skills/vandv/SKILL.md`). Read [INTENT.md](INTENT.md), [docs/concepts/domain-model.md](docs/concepts/domain-model.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), and [SECURITY.md](SECURITY.md) before making architectural or contract changes.
+`rbeauchamp/vandv` is a standalone, multi-harness CLI repository (no root `plugin.json`; portable agent workflow instructions live in [skills/vandv/SKILL.md](skills/vandv/SKILL.md)). Read [INTENT.md](INTENT.md), [docs/concepts/domain-model.md](docs/concepts/domain-model.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), and [SECURITY.md](SECURITY.md) before making architectural or contract changes.
 
 ## Pure-Core / Dumb-Shell Architecture (Lean `v4.37.1`)
 
@@ -38,10 +38,14 @@ make test-driver            # end-to-end zero-logic Driver tests (clean pass, Tw
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite
 make test-migrate           # deterministic one-shot v1 SQLite 10-table custody, backup, parity, and .no-mistakes.yaml -> .vandv.yaml migration tests
+make install                # build and atomically install vandv to ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv with cold-RO verify & rollback
+make uninstall              # safely remove regular ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv (refusing symlinks, dirs, traversal)
+make test-install           # end-to-end install, DESTDIR/PREFIX/$HOME, zero-drain upgrade, rollback, symlink/traversal refusal, and uninstall tests
 make check-sqlite-pin       # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
 make check-specification    # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
 make check-comments         # SHA-256-verified no-comments check + 0-comment inventory across root and specification/
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
+make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
 make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
 make check                  # runs all checks above in order (check-specification strictly before check-comments)
