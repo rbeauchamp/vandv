@@ -432,7 +432,7 @@ def runScopeSelfTests
     (checkProdModuleCoverage prodMods VandVSpecification.Cone.prodAuditModules
       VandVSpecification.Cone.prodBarrelModules)
   expectExceptErr "prod-cov-unlisted-shell" "missing from prodAuditModules"
-    (checkProdModuleCoverage (prodMods.push `VandVShell.Driver)
+    (checkProdModuleCoverage (prodMods.push `VandVShell.Extra)
       VandVSpecification.Cone.prodAuditModules VandVSpecification.Cone.prodBarrelModules)
   expectExceptErr "prod-cov-unlisted-cli" "missing from prodAuditModules"
     (checkProdModuleCoverage (prodMods.push `VandVCLI.Extra)

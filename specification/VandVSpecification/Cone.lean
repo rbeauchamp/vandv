@@ -48,6 +48,11 @@ def prodAuditModules : List Lean.Name :=
   , `VandVShell.Store.Codec
   , `VandVShell.Locks
   , `VandVShell.GC
+  , `VandVShell.Driver
+  , `VandVShell.Driver.Types
+  , `VandVShell.Driver.Commands
+  , `VandVShell.Driver.Prompts
+  , `VandVShell.Driver.Effects
   , `VandVCLI
   , `VandVCLI.Main ]
 
@@ -63,7 +68,8 @@ def exemptExecutables : List Lean.Name :=
   , `«vandv-admit-test»
   , `«vandv-agent-test»
   , `«vandv-git-test»
-  , `«vandv-forge-test» ]
+  , `«vandv-forge-test»
+  , `«vandv-driver-test» ]
 
 def hasMatchComponent : Lean.Name → Bool
   | .anonymous => false

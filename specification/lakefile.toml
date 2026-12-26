@@ -51,5 +51,6 @@ needs = [
   "@vandv/vandv-agent-test",
   "@vandv/vandv-git-test",
   "@vandv/vandv-forge-test",
+  "@vandv/vandv-driver-test",
 ]
 supportInterpreter = true
