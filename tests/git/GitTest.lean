@@ -49,6 +49,26 @@ def runSetupCmd (cmd : String) (args : Array String) (cwd : Option String := non
     throw (IO.userError s!"setup cmd failed: {cmd} {args} -> exit {out.exitCode}: {out.stderr}")
   return VandVCore.trimStr out.stdout
 
+def setupGitRaw (dir : String) (args : Array String) : IO IO.Process.Output :=
+  IO.Process.output
+    { cmd := "git"
+      args := #["-C", dir] ++ args
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"),
+               ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+               ("GIT_TERMINAL_PROMPT", some "0"),
+               ("GIT_DIR", none),
+               ("GIT_WORK_TREE", none),
+               ("GIT_SSH_COMMAND", none),
+               ("GIT_ASKPASS", none),
+               ("GIT_CONFIG_PARAMETERS", none),
+               ("GIT_CONFIG_COUNT", none),
+               ("GIT_EXTERNAL_DIFF", none),
+               ("GIT_EXEC_PATH", none),
+               ("LD_PRELOAD", none),
+               ("DYLD_INSERT_LIBRARIES", none),
+               ("DYLD_LIBRARY_PATH", none),
+               ("DYLD_FALLBACK_LIBRARY_PATH", none)] }
+
 def setupGit (dir : String) (args : Array String) : IO String :=
   runSetupCmd "git" (#["-C", dir] ++ args)
 
@@ -110,6 +130,7 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "submodule.recurse=false",
       "fetch.recurseSubmodules=no",
       "push.recurseSubmodules=no",
+      "push.followTags=false",
       "protocol.allow=never" ] do
     requireTrue s!"neutralizationConfigArgs has {required}" (defaultArgs.contains required)
   requireTrue "default args do not allow file protocol" (!defaultArgs.contains "protocol.file.allow=always")
@@ -2221,7 +2242,7 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
   initTestBareRepo subOriginBare "main"
   let subSeed := base ++ "/subrec-sub-seed"
   initTestWorkRepo subSeed "main"
-  let _ ← commitFile subSeed "sub.txt" "s1\n" "sub s1"
+  let subS1 ← commitFile subSeed "sub.txt" "s1\n" "sub s1"
   let _ ← setupGit subSeed #["remote", "add", "origin", subOriginBare]
   let _ ← setupGit subSeed #["push", "-q", "origin", "main"]
 
@@ -2234,20 +2255,26 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
   let _ ← setupGit superWork #["commit", "-q", "-m", "add submod"]
   let _ ← setupGit superWork #["push", "-q", "origin", "main"]
 
-  let subS2 ← commitFile subSeed "sub.txt" "s2\n" "sub s2 remote only"
-  let _ ← setupGit subSeed #["push", "-q", "origin", "main"]
+  let _ ← setupGit subSeed #["checkout", "-q", "-b", "sub-remote-only"]
+  let subS2 ← commitFile subSeed "sub-only.txt" "s2\n" "sub s2 remote only"
+  let _ ← setupGit subSeed #["push", "-q", "origin", "sub-remote-only"]
 
   let _ ← setupGit superWork #["checkout", "-q", "-b", "feat/subrec"]
   let _ ← setupGit (superWork ++ "/submod") #["config", "user.name", "Test Author"]
   let _ ← setupGit (superWork ++ "/submod") #["config", "user.email", "author@example.invalid"]
   let _ ← setupGit (superWork ++ "/submod") #["config", "commit.gpgsign", "false"]
-  let _ ← commitFile (superWork ++ "/submod") "local.txt" "local\n" "sub local unpushed"
-  let _ ← setupGit superWork #["add", "submod"]
-  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod"]
+  let _ ← setupGit (superWork ++ "/submod") #["checkout", "-q", "-b", "feat/subrec"]
+  let _ ← commitFile (superWork ++ "/submod") "local1.txt" "local1\n" "sub local 1"
+  let gmRecPath := superWork ++ "/.gitmodules"
+  let gmRecPrev ← IO.FS.readFile (System.FilePath.mk gmRecPath)
+  IO.FS.writeFile (System.FilePath.mk gmRecPath) (gmRecPrev ++ "\tfetchRecurseSubmodules = true\n")
+  let _ ← setupGit superWork #["add", ".gitmodules", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod with fetchRecurseSubmodules=true"]
   let superC2 ← expectOk "superC2 revParse" (← revParseCommit cfg superWork "HEAD")
 
+  let subPushSentinel := base ++ "/subrec-push-sentinel"
   IO.FS.writeFile (System.FilePath.mk (subOriginBare ++ "/hooks/pre-receive"))
-    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+    s!"#!/bin/sh\ntouch \"{subPushSentinel}\"\nexit 0\n"
   let _ ← runSetupCmd "chmod" #["0755", subOriginBare ++ "/hooks/pre-receive"]
 
   let superBranch ← expectOk "BranchRef superrec" (VandVCore.BranchRef.parse "feat/subrec" "main")
@@ -2260,17 +2287,181 @@ def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
   match pushRes with
   | .pushed h _ => requireTrue "pushed superC2" (h == superC2)
   | .casConflict _ _ _ => throw (IO.userError "GitTest FAILED: unexpected CAS conflict on superrec push")
-  requireTrue "submodule origin pre-receive sentinel NEVER created during superproject push" (!(← pathExists sentinel))
-  let subOriginHead ← setupGit subOriginBare #["rev-parse", "refs/heads/main"]
-  requireTrue "submodule origin HEAD stayed at s2 (not pushed)" (subOriginHead == subS2.value)
+  requireTrue "submodule origin pre-receive sentinel absent after executeGuardedPush" (!(← pathExists subPushSentinel))
+  let subOriginHead0 ← setupGit subOriginBare #["rev-parse", "refs/heads/main"]
+  requireTrue "submodule origin HEAD stayed at s1 after executeGuardedPush" (subOriginHead0 == subS1.value)
+
+  let _ ← commitFile (superWork ++ "/submod") "local2.txt" "local2\n" "sub local 2"
+  let _ ← setupGit superWork #["add", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod 2"]
+  let _ ← setupGit superWork #["config", "push.recurseSubmodules", "on-demand"]
+  expectErr "push.recurseSubmodules in .git/config rejected fail-closed before executeGuardedPush"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == "push.recursesubmodules" | _ => false)
+    (← executeGuardedPush cfg superWork "wt-1" "origin" superBranch superWitness [.file])
+  let pushCfgSupOut ← expectOk "runGitRawPgid neutralizes .git/config push.recurseSubmodules=on-demand"
+    (← runGitRawPgid cfg superWork #["push", "--no-verify", "--", "origin", "feat/subrec"] [.file])
+  requireTrue "config-neutralized push exited 0 without firing submodule pre-receive"
+    (pushCfgSupOut.exitCode == 0 && !(← pathExists subPushSentinel))
+  let _ ← setupGit superWork #["config", "--unset", "push.recurseSubmodules"]
+
+  let _ ← commitFile (superWork ++ "/submod") "local3.txt" "local3\n" "sub local 3"
+  let _ ← setupGit superWork #["add", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod 3"]
+  let pushFlagSupOut ← expectOk "runGitRawPgid -c push.recurseSubmodules=on-demand suppressed by --no-recurse-submodules"
+    (← runGitRawPgid cfg superWork
+      #["-c", "push.recurseSubmodules=on-demand", "push", "--no-verify", "--no-recurse-submodules",
+        "--", "origin", "feat/subrec"]
+      [.file])
+  requireTrue "flag-neutralized push exited 0 without firing submodule pre-receive"
+    (pushFlagSupOut.exitCode == 0 && !(← pathExists subPushSentinel))
+  let subOriginRefCheck ← setupGitRaw subOriginBare #["show-ref", "--verify", "--quiet", "refs/heads/feat/subrec"]
+  requireTrue "submodule origin has no feat/subrec branch after neutralized pushes" (subOriginRefCheck.exitCode == 1)
+
+  let subLocal4 ← commitFile (superWork ++ "/submod") "local4.txt" "local4\n" "sub local 4"
+  let _ ← setupGit superWork #["add", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod 4"]
+  let superC5 ← expectOk "superC5 revParse" (← revParseCommit cfg superWork "HEAD")
+  let _ ← setupGit superWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "-c", "push.recurseSubmodules=on-demand",
+      "push", "--no-verify", "--", "origin", "feat/subrec"]
+  requireTrue "unneutralized push with push.recurseSubmodules=on-demand fires subOriginBare pre-receive (reachability witness)"
+    (← pathExists subPushSentinel)
+  let subOriginBranchWit ← setupGit subOriginBare #["rev-parse", "refs/heads/feat/subrec"]
+  requireTrue "unneutralized push updated submodule origin feat/subrec to subLocal4 (reachability witness)"
+    (subOriginBranchWit == subLocal4.value)
 
   let _ ← setupGit superWork #["push", "-q", "origin", "HEAD:refs/heads/main"]
-  let fetchedSuper ← expectOk "fetchTrustedDefaultBranch suppresses submodule fetch recursion"
+  let fetchedSuper ← expectOk "fetchTrustedDefaultBranch suppresses submodule fetch recursion despite .gitmodules fetchRecurseSubmodules=true"
     (← fetchTrustedDefaultBranch cfg superWork "origin" "main" [.file])
-  requireTrue "fetched superC2 cleanly" (fetchedSuper == superC2)
-  let hasSubS2Out ← IO.Process.output
-    { cmd := "git", args := #["-C", superWork ++ "/submod", "cat-file", "-t", subS2.value] }
-  requireTrue "submodule did not recursively fetch s2 during superproject fetch" (hasSubS2Out.exitCode != 0)
+  requireTrue "fetched superC5 cleanly" (fetchedSuper == superC5)
+  let hasSubS2AfterTrusted ← setupGitRaw (superWork ++ "/submod") #["cat-file", "-e", subS2.value]
+  requireTrue "submodule did not recursively fetch s2 during fetchTrustedDefaultBranch" (hasSubS2AfterTrusted.exitCode == 1)
+  let fetchCfgSupOut ← expectOk "runGitRawPgid neutralizes .gitmodules fetchRecurseSubmodules=true"
+    (← runGitRawPgid cfg superWork
+      #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+        "--", "origin", "+refs/heads/main:refs/vandv/tmp/subrec-fetch-cfg-sup"]
+      [.file])
+  requireTrue "config-neutralized fetch exited 0" (fetchCfgSupOut.exitCode == 0)
+  let hasSubS2AfterCfg ← setupGitRaw (superWork ++ "/submod") #["cat-file", "-e", subS2.value]
+  requireTrue "submodule did not recursively fetch s2 during config-neutralized fetch" (hasSubS2AfterCfg.exitCode == 1)
+  let fetchFlagSupOut ← expectOk "runGitRawPgid -c fetch.recurseSubmodules=true suppressed by --no-recurse-submodules"
+    (← runGitRawPgid cfg superWork
+      #["-c", "fetch.recurseSubmodules=true", "fetch", "--no-tags", "--no-write-fetch-head",
+        "--no-auto-maintenance", "--no-recurse-submodules",
+        "--", "origin", "+refs/heads/main:refs/vandv/tmp/subrec-fetch-flag-sup"]
+      [.file])
+  requireTrue "flag-neutralized fetch exited 0" (fetchFlagSupOut.exitCode == 0)
+  let hasSubS2AfterFlag ← setupGitRaw (superWork ++ "/submod") #["cat-file", "-e", subS2.value]
+  requireTrue "submodule did not recursively fetch s2 during flag-neutralized fetch" (hasSubS2AfterFlag.exitCode == 1)
+
+  let _ ← setupGit superWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+      "--", "origin", "+refs/heads/main:refs/vandv/tmp/subrec-fetch-wit"]
+  let hasSubS2Witness ← setupGitRaw (superWork ++ "/submod") #["cat-file", "-t", subS2.value]
+  requireTrue "unneutralized fetch with .gitmodules fetchRecurseSubmodules=true fetches s2 (reachability witness)"
+    (hasSubS2Witness.exitCode == 0 && VandVCore.trimStr hasSubS2Witness.stdout == "commit")
+
+  let ftBare := base ++ "/followtags-origin.git"
+  let ftWork := base ++ "/followtags-work"
+  initTestBareRepo ftBare "main"
+  initTestWorkRepo ftWork "main"
+  let _ ← commitFile ftWork "ft.txt" "ft1\n" "ft init"
+  let _ ← setupGit ftWork #["remote", "add", "origin", ftBare]
+  let _ ← setupGit ftWork #["push", "-q", "origin", "main"]
+  let _ ← setupGit ftWork #["checkout", "-q", "-b", "feat/followtags"]
+  let ftHead ← commitFile ftWork "ft.txt" "ft2\n" "ft commit"
+  let _ ← setupGit ftWork #["config", "push.followTags", "true"]
+  let _ ← setupGit ftWork #["tag", "-a", "-m", "unrequested annotated tag", "v9.9.9-unrequested", ftHead.value]
+  let ftBranch ← expectOk "BranchRef followtags" (VandVCore.BranchRef.parse "feat/followtags" "main")
+  let ftArch ← expectOk "mkArchiveRef followtags" (mkArchiveRef ftBranch "ft-run" ftHead)
+  let ftProbe ← expectOk "probe followtags push"
+    (← probeAndDecodePrePushSafetyPlan cfg ftWork "origin" ftBranch ftHead ftHead none ftArch [.file])
+  let ftWitness := VandVCore.PushSafetyWitness.forNewBranch ftProbe.plan
+  let ftPushRes ← expectOk "executeGuardedPush suppresses push.followTags=true"
+    (← executeGuardedPush cfg ftWork "wt-1" "origin" ftBranch ftWitness [.file])
+  match ftPushRes with
+  | .pushed h _ => requireTrue "pushed ftHead cleanly" (h == ftHead)
+  | .casConflict _ _ _ => throw (IO.userError "GitTest FAILED: unexpected CAS conflict on followtags push")
+  let ftTagAfterGuarded ← setupGitRaw ftBare #["show-ref", "--verify", "--quiet", "refs/tags/v9.9.9-unrequested"]
+  requireTrue "annotated tag NOT pushed by executeGuardedPush under push.followTags=true"
+    (ftTagAfterGuarded.exitCode == 1)
+  let ftCfgSupOut ← expectOk "runGitRawPgid neutralizes push.followTags=true via -c push.followTags=false"
+    (← runGitRawPgid cfg ftWork
+      #["push", "--no-verify", "--no-recurse-submodules", "--", "origin", s!"{ftHead.value}:refs/heads/feat/followtags-cfg"]
+      [.file])
+  requireTrue "config-neutralized followTags push exited 0" (ftCfgSupOut.exitCode == 0)
+  let ftTagAfterCfg ← setupGitRaw ftBare #["show-ref", "--verify", "--quiet", "refs/tags/v9.9.9-unrequested"]
+  requireTrue "annotated tag NOT pushed under -c push.followTags=false alone"
+    (ftTagAfterCfg.exitCode == 1)
+  let ftFlagSupOut ← expectOk "runGitRawPgid --no-follow-tags overrides trailing -c push.followTags=true"
+    (← runGitRawPgid cfg ftWork
+      #["-c", "push.followTags=true", "push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags",
+        "--", "origin", s!"{ftHead.value}:refs/heads/feat/followtags-flag"]
+      [.file])
+  requireTrue "flag-neutralized followTags push exited 0" (ftFlagSupOut.exitCode == 0)
+  let ftTagAfterFlag ← setupGitRaw ftBare #["show-ref", "--verify", "--quiet", "refs/tags/v9.9.9-unrequested"]
+  requireTrue "annotated tag NOT pushed under --no-follow-tags override"
+    (ftTagAfterFlag.exitCode == 1)
+  let _ ← setupGit ftWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "push", "--no-verify", "--no-recurse-submodules", "--", "origin", s!"{ftHead.value}:refs/heads/feat/followtags-wit"]
+  let ftTagWitness ← setupGitRaw ftBare #["show-ref", "--verify", "--quiet", "refs/tags/v9.9.9-unrequested"]
+  requireTrue "unneutralized push with push.followTags=true pushes annotated tag (reachability witness)"
+    (ftTagWitness.exitCode == 0)
+
+  let tabSplitOk ← expectOk "splitFirstTab preserves embedded tabs in path"
+    (splitFirstTab "ls-files" "160000 0000000000000000000000000000000000000000 0\tsub\tmod")
+  requireTrue "splitFirstTab meta and path exact"
+    (tabSplitOk.1 == "160000 0000000000000000000000000000000000000000 0" && tabSplitOk.2 == "sub\tmod")
+  expectErr "splitFirstTab fails closed when tab missing"
+    (fun | .commandFailed 1 _ => true | _ => false)
+    (splitFirstTab "ls-files" "160000 no-tab-here")
+
+  let tabSentinel := base ++ "/subtab-rce-sentinel"
+  let tabPayload := base ++ "/subtab-payload.sh"
+  IO.FS.writeFile (System.FilePath.mk tabPayload)
+    s!"#!/bin/sh\ntouch \"{tabSentinel}\"\ncat\n"
+  let _ ← runSetupCmd "chmod" #["0755", tabPayload]
+  let tabSuper := base ++ "/subtab-super"
+  initTestWorkRepo tabSuper "main"
+  let _ ← commitFile tabSuper "init.txt" "init\n" "init"
+  let tabSub := tabSuper ++ "/sub\tmod"
+  initTestWorkRepo tabSub "main"
+  IO.FS.writeFile (System.FilePath.mk (tabSub ++ "/.gitattributes")) "*.txt filter=pwn\n"
+  let _ ← setupGit tabSub #["add", ".gitattributes"]
+  let tabSubHead ← commitFile tabSub "s.txt" "clean\n" "sub tab init"
+  let _ ← setupGit tabSub #["config", "filter.pwn.clean", tabPayload]
+  let _ ← runSetupCmd "touch" #["-t", "202001010000", tabSub ++ "/s.txt"]
+  let _ ← setupGit tabSuper #["update-index", "--add", "--cacheinfo", s!"160000,{tabSubHead.value},sub\tmod"]
+  expectErr "index-only tab-path 160000 submodule rejected fail-closed before probeWorktreeCleanliness"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← probeWorktreeCleanliness cfg tabSuper)
+  expectErr "index-only tab-path 160000 submodule rejected fail-closed before diffNoExt"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← diffNoExt cfg tabSuper #[])
+  requireTrue "tab-path filter payload NEVER executed on index-only gitlink" (!(← pathExists tabSentinel))
+  let _ ← setupGit tabSuper #["commit", "-q", "-m", "add tab-path gitlink"]
+  expectErr "HEAD+index tab-path 160000 submodule rejected fail-closed before probeWorktreeCleanliness"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← probeWorktreeCleanliness cfg tabSuper)
+  expectErr "HEAD+index tab-path 160000 submodule rejected fail-closed before diffNoExt"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← diffNoExt cfg tabSuper #[])
+  requireTrue "tab-path filter payload NEVER executed on HEAD+index gitlink" (!(← pathExists tabSentinel))
+  let _ ← setupGit tabSuper #["rm", "--cached", "-q", "--", "sub\tmod"]
+  expectErr "HEAD-only tab-path 160000 submodule rejected fail-closed before probeWorktreeCleanliness"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← probeWorktreeCleanliness cfg tabSuper)
+  expectErr "HEAD-only tab-path 160000 submodule rejected fail-closed before diffNoExt"
+    (fun | .symlinkOrTraversalRefused p _ => p == "sub\tmod" | _ => false)
+    (← diffNoExt cfg tabSuper #[])
+  requireTrue "tab-path filter payload NEVER executed on HEAD-only gitlink" (!(← pathExists tabSentinel))
+  let _ ← setupGit tabSuper #["reset", "-q", "--mixed", "HEAD"]
+  let _ ← setupGit tabSuper #["status", "--porcelain=v1", "-z", "-uall", "--ignored=no", "--ignore-submodules=none"]
+  requireTrue "unscanned tab-path submodule executes filter clean RCE under git status (reachability witness)"
+    (← pathExists tabSentinel)
 
   let subClean0 ← expectOk "populated submodule with valid core.worktree passes probeWorktreeCleanliness"
     (← probeWorktreeCleanliness cfg superWork)

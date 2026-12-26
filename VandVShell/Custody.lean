@@ -270,7 +270,7 @@ def executeGuardedPush
     | some exp => s!"--force-with-lease={fullRef}:{exp.value}"
     | none => s!"--force-with-lease={fullRef}:"
   let refspec := s!"{witness.proposedHead.value}:{fullRef}"
-  match ← Git.runGitOnRepo cfg worktreeDir #["push", "--no-verify", "--no-recurse-submodules", leaseArg, "--", remote, refspec] transports with
+  match ← Git.runGitOnRepo cfg worktreeDir #["push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags", leaseArg, "--", remote, refspec] transports with
   | .error e => return .error (.gitError e)
   | .ok pushOut =>
     if pushOut.exitCode == 0 then

@@ -149,6 +149,7 @@ inductive RefTxnOp where
        "-c", "submodule.recurse=false",
        "-c", "fetch.recurseSubmodules=no",
        "-c", "push.recurseSubmodules=no",
+       "-c", "push.followTags=false",
        "-c", "core.untrackedCache=false",
        "-c", "core.ignorestat=false",
        "-c", "core.checkStat=default",
@@ -1995,6 +1996,14 @@ def hasInProgressSequencer (gitDir : String) : IO (Except GitError Bool) := do
     | .error e => return .error (.posixError e)
   return .ok false
 
+@[expose] def splitFirstTab (context : String) (recStr : String) :
+    Except GitError (String × String) :=
+  match recStr.splitOn "\t" with
+  | metaPart :: pathFirst :: pathRest =>
+    .ok (metaPart, String.intercalate "\t" (pathFirst :: pathRest))
+  | _ =>
+    .error (.commandFailed 1 s!"malformed {context} record (missing tab)")
+
 def listTrackedSubmodulePaths (cfg : GitExecConfig) (layout : GitLayout) :
     IO (Except GitError (List String)) := do
   let mut subs : List String := []
@@ -2010,11 +2019,11 @@ def listTrackedSubmodulePaths (cfg : GitExecConfig) (layout : GitLayout) :
         match String.fromUTF8? recBytes with
         | none => return .error (.invalidUtf8 "ls-files --stage")
         | some s =>
-          match s.splitOn "\t" with
-          | [metaPart, path] =>
+          match splitFirstTab "ls-files --stage" s with
+          | .error e => return .error e
+          | .ok (metaPart, path) =>
             if metaPart.startsWith "160000 " && !subs.contains path then
               subs := subs ++ [path]
-          | _ => pure ()
   match ← runGitOnVerifiedLayout cfg layout #["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"] with
   | .error e => return .error e
   | .ok headOut =>
@@ -2031,11 +2040,11 @@ def listTrackedSubmodulePaths (cfg : GitExecConfig) (layout : GitLayout) :
             match String.fromUTF8? recBytes with
             | none => return .error (.invalidUtf8 "ls-tree HEAD")
             | some s =>
-              match s.splitOn "\t" with
-              | [metaPart, path] =>
+              match splitFirstTab "ls-tree HEAD" s with
+              | .error e => return .error e
+              | .ok (metaPart, path) =>
                 if metaPart.startsWith "160000 " && !subs.contains path then
                   subs := subs ++ [path]
-              | _ => pure ()
   return .ok subs
 
 def probeConfinedSubmoduleDir (repoDir : String) (subRelPath : String) :
