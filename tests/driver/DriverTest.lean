@@ -1147,11 +1147,15 @@ def scenarioF1_ConfinementBranchLeaseAndRecoveryDiff (env : TestHarnessEnv) : IO
     { cmd := "git", args := #["init", "-q", "-b", "main", bogusWtPr]
       env := #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")] }
   requireTrue "scen-f1b init unrelated repo at wtDir" (initBogus.exitCode == 0)
+  writeText (bogusWtPr ++ "/unrelated.txt") "rogue\n"
+  let _ ← runGitSetup bogusWtPr #["add", "-A"]
+  let _ ← runGitSetup bogusWtPr #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "chore: unrelated repo commit"]
   let cfgPrRec ← mkTestDriverConfig env homePr srcPr remPr ghPr
   let errPrRec ← expectErr "scen-f1b prepareWorktree recovery refuses unrelated repo"
     (← recoverAndDrive cfgPrRec ownership branchPr runIdPr)
   match errPrRec with
-  | .gitError (.invalidGitDir _ _) => pure ()
+  | .gitError (.invalidGitDir _ reason) =>
+    requireTrue "scen-f1b invalidGitDir mentions commonDir" (Host.containsSubstr reason "commonDir")
   | other => failTest s!"scen-f1b expected invalidGitDir from verifyGitConfig:=true, got {other.describe}"
 
   let wrongBranch ← expectOk "scen-f1c wrong branch" (BranchRef.parse "feat/f1-wrong" "main")
@@ -1186,8 +1190,12 @@ def scenarioF1_ConfinementBranchLeaseAndRecoveryDiff (env : TestHarnessEnv) : IO
     "  verify: \"true\"\n" ++
     "  lint: \"true\"\n"
   let (remRd, srcRd, _) ← initBareAndWorkRepo env.workDir "scen-f1-recdiff" yamlFix
+  let bulkRdFiles :=
+    ("src/app.txt", "recdiff=true\n") ::
+    (List.range 100).map fun i =>
+      (s!"bulk/long_diff_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt", "x\n")
   let shaRd ← checkoutNewBranchAndCommit srcRd "feat/f1-recdiff"
-    [("src/app.txt", "recdiff=true\n")] "feat: test recovery diff error propagation"
+    bulkRdFiles "feat: test recovery diff error propagation"
   let homeRd ← mkSubDir env.workDir "scen-f1-recdiff-home"
   let ghRd ← mkSubDir env.workDir "scen-f1-recdiff-gh"
   let beforeFixFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
@@ -1207,21 +1215,26 @@ def scenarioF1_ConfinementBranchLeaseAndRecoveryDiff (env : TestHarnessEnv) : IO
   let pathsRd ← expectOk "scen-f1d paths" (resolveDriverPaths homeRd repoId)
   let wtNameRd ← expectOk "scen-f1d wtName" (worktreeNameForRun repoId runIdRd)
   let wtPathRd := worktreeDirForId pathsRd wtNameRd
-  for i in List.range 100 do
-    writeText (wtPathRd ++ s!"/bulk/long_diff_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt") "x\n"
-  let _ ← runGitSetup wtPathRd #["add", "-A"]
-  let _ ← runGitSetup wtPathRd #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "fix: bulk commit triggering diff limit"]
+  let _ ← runGitSetup wtPathRd #["rm", "-q", "-r", "bulk"]
+  let _ ← runGitSetup wtPathRd #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "fix: remove bulk files triggering diff limit"]
   let cfgRdSmallOut ← mkTestDriverConfig env homeRd srcRd remRd ghRd
   let cfgRdTight := { cfgRdSmallOut with gitConfig := { cfgRdSmallOut.gitConfig with maxOutputBytes := 4096 } }
+  let preCleanRd ← expectOk "scen-f1d probeWorktreeCleanliness succeeds under 4096 limit"
+    (← Git.probeWorktreeCleanliness cfgRdTight.gitConfig wtPathRd)
+  requireTrue "scen-f1d worktree is clean under 4096 limit" (preCleanRd == .clean)
   let errRdRec ← expectErr "scen-f1d repair recovery propagates diffNamesBetween error"
     (← recoverAndDrive cfgRdTight ownership branchRd runIdRd)
   match errRdRec with
-  | .gitError (.outputTooLarge _ _) => pure ()
-  | other => failTest s!"scen-f1d expected outputTooLarge from repair recovery diff, got {other.describe}"
+  | .gitError (.outputTooLarge _ 4096) => pure ()
+  | other => failTest s!"scen-f1d expected outputTooLarge(4096) from repair recovery diff, got {other.describe}"
 
   let (remRb, srcRb, _) ← initBareAndWorkRepo env.workDir "scen-f1-recreb" crashScenarioYaml
+  let bulkRbFiles :=
+    ("src/app.txt", "recreb=true\n") ::
+    (List.range 100).map fun i =>
+      (s!"bulk/long_rebase_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt", "x\n")
   let shaRb ← checkoutNewBranchAndCommit srcRb "feat/f1-recreb"
-    [("src/app.txt", "recreb=true\n")] "feat: test rebase recovery diff error propagation"
+    bulkRbFiles "feat: test rebase recovery diff error propagation"
   let homeRb ← mkSubDir env.workDir "scen-f1-recreb-home"
   let ghRb ← mkSubDir env.workDir "scen-f1-recreb-gh"
   let beforeRebaseFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
@@ -1238,17 +1251,18 @@ def scenarioF1_ConfinementBranchLeaseAndRecoveryDiff (env : TestHarnessEnv) : IO
   let pathsRb ← expectOk "scen-f1e paths" (resolveDriverPaths homeRb repoId)
   let wtNameRb ← expectOk "scen-f1e wtName" (worktreeNameForRun repoId runIdRb)
   let wtPathRb := worktreeDirForId pathsRb wtNameRb
-  for i in List.range 100 do
-    writeText (wtPathRb ++ s!"/bulk/long_rebase_path_entry_{i}_abcdefghijklmnopqrstuvwxyz_0123456789.txt") "x\n"
-  let _ ← runGitSetup wtPathRb #["add", "-A"]
-  let _ ← runGitSetup wtPathRb #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "chore: rebase bulk commit"]
+  let _ ← runGitSetup wtPathRb #["rm", "-q", "-r", "bulk"]
+  let _ ← runGitSetup wtPathRb #["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-q", "--no-gpg-sign", "-m", "chore: remove bulk files triggering rebase diff limit"]
   let cfgRbSmallOut ← mkTestDriverConfig env homeRb srcRb remRb ghRb
   let cfgRbTight := { cfgRbSmallOut with gitConfig := { cfgRbSmallOut.gitConfig with maxOutputBytes := 4096 } }
+  let preCleanRb ← expectOk "scen-f1e probeWorktreeCleanliness succeeds under 4096 limit"
+    (← Git.probeWorktreeCleanliness cfgRbTight.gitConfig wtPathRb)
+  requireTrue "scen-f1e worktree is clean under 4096 limit" (preCleanRb == .clean)
   let errRbRec ← expectErr "scen-f1e rebase recovery propagates diffNamesBetween error"
     (← recoverAndDrive cfgRbTight ownership branchRb runIdRb)
   match errRbRec with
-  | .gitError (.outputTooLarge _ _) => pure ()
-  | other => failTest s!"scen-f1e expected outputTooLarge from rebase recovery diff, got {other.describe}"
+  | .gitError (.outputTooLarge _ 4096) => pure ()
+  | other => failTest s!"scen-f1e expected outputTooLarge(4096) from rebase recovery diff, got {other.describe}"
 
 def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO Unit := do
   let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
@@ -1272,8 +1286,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errDw ← expectErr "scen-f2a document wrong head_sha rejected"
     (← runGate cfgDw (mkSimpleReq "f2-dw" "feat/f2-doc-wrong" shaDw "Reject document mismatched head_sha"))
   match errDw with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2a expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "document_output.head_sha" _) (.schemaViolation "document_output.head_sha" _) _) => pure ()
+  | other => failTest s!"scen-f2a expected document_output.head_sha schemaViolation, got {other.describe}"
 
   let shaD2 ← checkoutNewBranchAndCommit srcD "feat/f2-doc-two"
     [("docs/guide.md", "# Guide\ntwo defects\n")] "docs: two defects test"
@@ -1284,8 +1298,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errD2 ← expectErr "scen-f2b document >1 confirmed defects rejected"
     (← runGate cfgD2 (mkSimpleReq "f2-d2" "feat/f2-doc-two" shaD2 "Reject >1 document confirmed defects"))
   match errD2 with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2b expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "document_output.findings" _) (.schemaViolation "document_output.findings" _) _) => pure ()
+  | other => failTest s!"scen-f2b expected document_output.findings schemaViolation, got {other.describe}"
 
   let yamlLintAgent :=
     "allow_repo_commands: true\n" ++
@@ -1303,8 +1317,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errLw ← expectErr "scen-f2c lint wrong head_sha rejected"
     (← runGate cfgLw (mkSimpleReq "f2-lw" "feat/f2-lint-wrong" shaLw "Reject lint mismatched head_sha"))
   match errLw with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2c expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "lint_output.head_sha" _) (.schemaViolation "lint_output.head_sha" _) _) => pure ()
+  | other => failTest s!"scen-f2c expected lint_output.head_sha schemaViolation, got {other.describe}"
 
   let shaL2 ← checkoutNewBranchAndCommit srcLa "feat/f2-lint-two"
     [("src/app.txt", "lint_two=true\n")] "feat: lint two defects"
@@ -1315,8 +1329,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errL2 ← expectErr "scen-f2d lint >1 confirmed defects rejected"
     (← runGate cfgL2 (mkSimpleReq "f2-l2" "feat/f2-lint-two" shaL2 "Reject >1 lint confirmed defects"))
   match errL2 with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2d expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "lint_output.findings" _) (.schemaViolation "lint_output.findings" _) _) => pure ()
+  | other => failTest s!"scen-f2d expected lint_output.findings schemaViolation, got {other.describe}"
 
   let shaRs ← checkoutNewBranchAndCommit srcD "feat/f2-rca-spoof"
     [("src/app.txt", "rca_spoof=true\n")] "feat: rca fixer_actor spoof test"
@@ -1327,8 +1341,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errRs ← expectErr "scen-f2e RCA spoofed fixer_actor rejected"
     (← runGate cfgRs (mkSimpleReq "f2-rs" "feat/f2-rca-spoof" shaRs "Reject spoofed fixer_actor in RCA"))
   match errRs with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2e expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "rca.proposal.fixer_actor" _) (.schemaViolation "rca.proposal.fixer_actor" _) _) => pure ()
+  | other => failTest s!"scen-f2e expected rca.proposal.fixer_actor schemaViolation, got {other.describe}"
 
   let shaRe ← checkoutNewBranchAndCommit srcD "feat/f2-rca-exc"
     [("src/app.txt", "rca_exc=true\n")] "feat: rca unexpected fixer_actor on exception"
@@ -1339,8 +1353,8 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let errRe ← expectErr "scen-f2f RCA unexpected fixer_actor on scoped exception rejected"
     (← runGate cfgRe (mkSimpleReq "f2-re" "feat/f2-rca-exc" shaRe "Reject unexpected fixer_actor for scoped exception"))
   match errRe with
-  | .agentError (.malformedOutputAfterCorrection _ _ _) => pure ()
-  | other => failTest s!"scen-f2f expected malformedOutputAfterCorrection, got {other.describe}"
+  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "rca.proposal.fixer_actor" _) (.schemaViolation "rca.proposal.fixer_actor" _) _) => pure ()
+  | other => failTest s!"scen-f2f expected rca.proposal.fixer_actor schemaViolation, got {other.describe}"
 
   let yamlVerDirty :=
     "allow_repo_commands: true\n" ++
@@ -1455,7 +1469,7 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
     ("state", .str "OPEN"),
     ("headRefName", .str "feat/f2-pubmis"),
     ("baseRefName", .str "main"),
-    ("headRefOid", .str "0000000000000000000000000000000000000000"),
+    ("headRefOid", .str "cccccccccccccccccccccccccccccccccccccccc"),
     ("title", .str "stale PR"),
     ("body", .str "stale body without attestation")
   ])
@@ -1464,8 +1478,11 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let cfgPm ← mkTestDriverConfig env homePm srcPm remPm ghPm
   let resPm ← expectOk "scen-f2j publishPr mismatch parks cleanly instead of DomainRejection"
     (← runGate cfgPm (mkSimpleReq "f2-pm" "feat/f2-pubmis" shaPm "Settle publishPr mismatch via effectFailed"))
-  requireTrue "scen-f2j parked cleanly on resumePublish"
-    (resPm.status.liveness == .parked && resPm.status.parked && !resPm.receipt.passed)
+  let hasReconcilePark := resPm.status.parkingReasons.any fun
+    | .pushSafetyBlocked detail => Host.containsSubstr detail "live PR reconciliation failed"
+    | _ => false
+  requireTrue "scen-f2j parked cleanly on resumePublish with reconciliationMismatch"
+    (resPm.status.liveness == .parked && resPm.status.parked && !resPm.receipt.passed && hasReconcilePark)
 
   let (remCl, srcCl, _) ← initBareAndWorkRepo env.workDir "scen-f2-clbrk" yamlDoc
   let shaCl ← checkoutNewBranchAndCommit srcCl "feat/f2-clbrk"

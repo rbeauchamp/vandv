@@ -331,7 +331,7 @@ case "$turn" in
   lint)
     if [ "$scenario" = "lint-wrong-head" ]; then
       payload="$(jq -cn \
-        '{head_sha: "0000000000000000000000000000000000000000", findings: [], auto_edit_kind: null, modified_paths: []}')"
+        '{head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", findings: [], auto_edit_kind: null, modified_paths: []}')"
     elif [ "$scenario" = "lint-two-defects" ]; then
       payload="$(jq -cn \
         --arg sha "$head_sha" \
