@@ -128,6 +128,12 @@ inductive RefTxnOp where
        "-c", "core.gitProxy=",
        "-c", "core.alternateRefsCommand=",
        "-c", "core.useReplaceRefs=false",
+       "-c", "core.commitGraph=false",
+       "-c", "gc.auto=0",
+       "-c", "maintenance.auto=false",
+       "-c", "gc.recentObjectsHook=",
+       "-c", "fetch.bundleURI=",
+       "-c", "transfer.bundleURI=false",
        "-c", "promisor.acceptFromServer=none",
        "-c", "advice.graftFileDeprecated=false",
        "-c", "http.proxy=",
@@ -258,10 +264,15 @@ inductive RefTxnOp where
     if keyLower == "sshcommand" || keyLower == "askpass" || keyLower == "gitproxy" ||
        keyLower == "alternaterefscommand" || keyLower == "editor" || keyLower == "sequenceeditor" ||
        keyLower == "fsmonitor" || keyLower == "pager" || keyLower == "worktree" ||
-       keyLower == "usereplacerefs" then true
+       keyLower == "usereplacerefs" || keyLower == "commitgraph" then true
     else if keyLower == "hookspath" then
       hasSubsection || valueTrimmed != "/dev/null"
     else false
+  else if sectionLower == "gc" && keyLower == "recentobjectshook" then true
+  else if sectionLower == "maintenance" then true
+  else if sectionLower == "fetch" && keyLower == "bundleuri" then true
+  else if sectionLower == "transfer" && keyLower == "bundleuri" then true
+  else if sectionLower == "bundle" && keyLower == "uri" then true
   else if sectionLower == "http" && (keyLower == "proxy" || keyLower == "extraheader") then true
   else if sectionLower == "https" && (keyLower == "proxy" || keyLower == "extraheader") then true
   else if sectionLower == "url" && (keyLower == "insteadof" || keyLower == "pushinsteadof") then true
@@ -273,7 +284,7 @@ inductive RefTxnOp where
   else if sectionLower == "promisor" && keyLower == "acceptfromserver" then true
   else if sectionLower == "extensions" && keyLower == "partialclone" then true
   else if sectionLower == "protocol" && keyLower == "allow" then true
-  else if sectionLower == "submodule" && keyLower == "update" then true
+  else if sectionLower == "submodule" && (keyLower == "update" || keyLower == "ignore") then true
   else if sectionLower == "gpg" && (keyLower == "program" || keyLower == "defaultkeycommand") then true
   else if sectionLower == "alias" then true
   else false
@@ -1451,7 +1462,7 @@ def fetchTrustedDefaultBranch
   match ← scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
   | .ok () =>
-    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, refspec] transports with
+    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, refspec] transports with
     | .error e => return .error e
     | .ok _ =>
       let fetchedRes ← revParseCommit cfg repoDir localTrackingRef
@@ -1827,7 +1838,7 @@ def probeRawGitStatus (cfg : GitExecConfig) (worktreeDir : String) :
           hasUntracked := false
           hasAssumeUnchangedOrSkipWorktree := false
           hasDirtySubmodule := false }
-  let statusOut ← match ← runGitOnRepo cfg worktreeDir #["status", "--porcelain=v1", "-z", "-uall", "--ignored=no"] with
+  let statusOut ← match ← runGitOnRepo cfg worktreeDir #["status", "--porcelain=v1", "-z", "-uall", "--ignored=no", "--ignore-submodules=none"] with
     | .ok o => pure o
     | .error e => return .error e
   if statusOut.exitCode != 0 then
@@ -1912,7 +1923,7 @@ def probeWorktreeCleanliness (cfg : GitExecConfig) (worktreeDir : String) :
 
 def diffNoExt (cfg : GitExecConfig) (repoDir : String) (args : Array String) :
     IO (Except GitError String) :=
-  runGitOnRepoChecked cfg repoDir (#["diff", "--no-ext-diff", "--no-textconv"] ++ args)
+  runGitOnRepoChecked cfg repoDir (#["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"] ++ args)
 
 def currentBranchRef (cfg : GitExecConfig) (worktreeDir : String) :
     IO (Except GitError (Option String)) := do

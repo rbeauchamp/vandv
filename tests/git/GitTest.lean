@@ -90,6 +90,12 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "core.gitProxy=",
       "core.alternateRefsCommand=",
       "core.useReplaceRefs=false",
+      "core.commitGraph=false",
+      "gc.auto=0",
+      "maintenance.auto=false",
+      "gc.recentObjectsHook=",
+      "fetch.bundleURI=",
+      "transfer.bundleURI=false",
       "promisor.acceptFromServer=none",
       "advice.graftFileDeprecated=false",
       "http.proxy=",
@@ -281,6 +287,14 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
       ("empty-quote trailing space hooksPath", "[core]\n\thooksPath = /dev/null \"\"\n"),
       ("core.worktree escape", "[core]\n\tworktree = /tmp/outside-worktree\n"),
       ("core.useReplaceRefs", "[core]\n\tuseReplaceRefs = true\n"),
+      ("core.commitGraph", "[core]\n\tcommitGraph = true\n"),
+      ("gc.recentObjectsHook", "[gc]\n\trecentObjectsHook = /tmp/evil.sh\n"),
+      ("maintenance.auto", "[maintenance]\n\tauto = true\n"),
+      ("maintenance.strategy", "[maintenance]\n\tstrategy = incremental\n"),
+      ("fetch.bundleURI", "[fetch]\n\tbundleURI = https://127.0.0.1:1/exfil\n"),
+      ("transfer.bundleURI", "[transfer]\n\tbundleURI = true\n"),
+      ("bundle.*.uri", "[bundle \"evil\"]\n\turi = https://127.0.0.1:1/exfil\n"),
+      ("submodule.*.ignore", "[submodule \"sub\"]\n\tignore = all\n"),
       ("remote.*.vcs", "[remote \"origin\"]\n\tvcs = file\n"),
       ("remote.*.promisor", "[remote \"evil\"]\n\tpromisor = true\n"),
       ("promisor.acceptFromServer", "[promisor]\n\tacceptFromServer = all\n"),
@@ -322,6 +336,13 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
       ("httpExtraHeader", "[http \"https://example.invalid\"]\n\textraHeader = Authorization: Bearer leaked\n"),
       ("coreWorktree", s!"[core]\n\tworktree = {base}\n"),
       ("coreUseReplaceRefs", "[core]\n\tuseReplaceRefs = true\n"),
+      ("coreCommitGraph", "[core]\n\tcommitGraph = true\n"),
+      ("gcRecentObjectsHook", s!"[gc]\n\trecentObjectsHook = {payloadScript}\n"),
+      ("maintenanceAuto", "[maintenance]\n\tauto = true\n"),
+      ("fetchBundleURI", "[fetch]\n\tbundleURI = https://127.0.0.1:1/exfil\n"),
+      ("transferBundleURI", "[transfer]\n\tbundleURI = true\n"),
+      ("bundleUri", "[bundle \"evil\"]\n\turi = https://127.0.0.1:1/exfil\n"),
+      ("submoduleIgnore", "[submodule \"sub\"]\n\tignore = all\n"),
       ("remoteVcs", "[remote \"origin\"]\n\tvcs = file\n"),
       ("remotePromisor", "[remote \"evil\"]\n\tpromisor = true\n"),
       ("promisorAcceptFromServer", "[promisor]\n\tacceptFromServer = all\n"),
@@ -1754,6 +1775,329 @@ def testReplaceGraftsPromisorAndVcsIsolation (base : String) : IO Unit := do
     (← lsRemoteExact cfg promRepo "origin" "refs/heads/main" [.file])
   requireTrue "promisor/vcs sentinel NEVER created" (!(← pathExists promSentinel))
 
+def rotl32 (x n : UInt32) : UInt32 :=
+  (x <<< n) ||| (x >>> (32 - n))
+
+def readBeU32 (bs : ByteArray) (off : Nat) : UInt32 :=
+  let b0 := (bs.get! off).toUInt32
+  let b1 := (bs.get! (off + 1)).toUInt32
+  let b2 := (bs.get! (off + 2)).toUInt32
+  let b3 := (bs.get! (off + 3)).toUInt32
+  (b0 <<< 24) ||| (b1 <<< 16) ||| (b2 <<< 8) ||| b3
+
+def writeBeU32 (bs : ByteArray) (off : Nat) (v : UInt32) : ByteArray :=
+  bs
+    |>.set! off ((v >>> 24).toUInt8)
+    |>.set! (off + 1) ((v >>> 16).toUInt8)
+    |>.set! (off + 2) ((v >>> 8).toUInt8)
+    |>.set! (off + 3) (v.toUInt8)
+
+def sha1Bytes (msg : ByteArray) : ByteArray := Id.run do
+  let bitLen : UInt64 := msg.size.toUInt64 * 8
+  let mut padded := msg.push 0x80
+  while padded.size % 64 != 56 do
+    padded := padded.push 0
+  for shift in [56, 48, 40, 32, 24, 16, 8, 0] do
+    padded := padded.push ((bitLen >>> shift.toUInt64).toUInt8)
+  let mut h0 : UInt32 := 0x67452301
+  let mut h1 : UInt32 := 0xefcdab89
+  let mut h2 : UInt32 := 0x98badcfe
+  let mut h3 : UInt32 := 0x10325476
+  let mut h4 : UInt32 := 0xc3d2e1f0
+  let numBlocks := padded.size / 64
+  for blk in [:numBlocks] do
+    let baseOff := blk * 64
+    let mut w : Array UInt32 := Array.replicate 80 0
+    for i in [:16] do
+      w := w.set! i (readBeU32 padded (baseOff + i * 4))
+    for i in [16:80] do
+      let x := w.getD (i - 3) 0 ^^^ w.getD (i - 8) 0 ^^^ w.getD (i - 14) 0 ^^^ w.getD (i - 16) 0
+      w := w.set! i (rotl32 x 1)
+    let mut a := h0
+    let mut b := h1
+    let mut c := h2
+    let mut d := h3
+    let mut e := h4
+    for i in [:80] do
+      let (f, k) : UInt32 × UInt32 :=
+        if i < 20 then
+          ((b &&& c) ||| ((b ^^^ 0xffffffff) &&& d), 0x5a827999)
+        else if i < 40 then
+          (b ^^^ c ^^^ d, 0x6ed9eba1)
+        else if i < 60 then
+          ((b &&& c) ||| (b &&& d) ||| (c &&& d), 0x8f1bbcdc)
+        else
+          (b ^^^ c ^^^ d, 0xca62c1d6)
+      let tmp := rotl32 a 5 + f + e + k + w.getD i 0
+      e := d
+      d := c
+      c := rotl32 b 30
+      b := a
+      a := tmp
+    h0 := h0 + a
+    h1 := h1 + b
+    h2 := h2 + c
+    h3 := h3 + d
+    h4 := h4 + e
+  let mut out := ByteArray.emptyWithCapacity 20
+  for h in [h0, h1, h2, h3, h4] do
+    out := out
+      |>.push ((h >>> 24).toUInt8)
+      |>.push ((h >>> 16).toUInt8)
+      |>.push ((h >>> 8).toUInt8)
+      |>.push (h.toUInt8)
+  return out
+
+def hexNibble (c : Char) : IO UInt8 :=
+  if '0' <= c && c <= '9' then pure (c.toNat - '0'.toNat).toUInt8
+  else if 'a' <= c && c <= 'f' then pure (10 + c.toNat - 'a'.toNat).toUInt8
+  else throw (IO.userError s!"GitTest FAILED: bad hex char {c}")
+
+def hexToBytes20 (hex : String) : IO ByteArray := do
+  let cs := hex.toList
+  if cs.length != 40 then
+    throw (IO.userError s!"GitTest FAILED: expected 40-char hex, got {hex}")
+  let mut out := ByteArray.emptyWithCapacity 20
+  let rec go : List Char → ByteArray → IO ByteArray
+    | a :: b :: rest, acc => do
+      let hi ← hexNibble a
+      let lo ← hexNibble b
+      go rest (acc.push ((hi <<< 4) ||| lo))
+    | [], acc => pure acc
+    | _, _ => throw (IO.userError "GitTest FAILED: odd hex length")
+  go cs out
+
+def tamperCommitGraphAddParent (cg : ByteArray) (parentOid childOid : ByteArray) : IO ByteArray := do
+  if cg.size < 40 then
+    throw (IO.userError "GitTest FAILED: commit-graph too short")
+  let numChunks := (cg.get! 6).toNat
+  let mut oidlOff? : Option Nat := none
+  let mut oidlEnd? : Option Nat := none
+  let mut cdatOff? : Option Nat := none
+  let mut gda2Off? : Option Nat := none
+  for idx in [:numChunks] do
+    let entryOff := 8 + idx * 12
+    let tag := readBeU32 cg entryOff
+    let chunkOff := (readBeU32 cg (entryOff + 8)).toNat
+    let nextOff := (readBeU32 cg (entryOff + 20)).toNat
+    if tag == 0x4f49444c then
+      oidlOff? := some chunkOff
+      oidlEnd? := some nextOff
+    else if tag == 0x43444154 then
+      cdatOff? := some chunkOff
+    else if tag == 0x47444132 then
+      gda2Off? := some chunkOff
+  let oidlOff ← match oidlOff? with | some v => pure v | none => throw (IO.userError "missing OIDL")
+  let oidlEnd ← match oidlEnd? with | some v => pure v | none => throw (IO.userError "missing OIDL end")
+  let cdatOff ← match cdatOff? with | some v => pure v | none => throw (IO.userError "missing CDAT")
+  let count := (oidlEnd - oidlOff) / 20
+  let mut parentIdx? : Option Nat := none
+  let mut childIdx? : Option Nat := none
+  for i in [:count] do
+    let slice := cg.extract (oidlOff + i * 20) (oidlOff + (i + 1) * 20)
+    if slice == parentOid then
+      parentIdx? := some i
+    if slice == childOid then
+      childIdx? := some i
+  let parentIdx ← match parentIdx? with | some v => pure v | none => throw (IO.userError "parent OID not in OIDL")
+  let childIdx ← match childIdx? with | some v => pure v | none => throw (IO.userError "child OID not in OIDL")
+  let mut out := cg
+  let childCdat := cdatOff + childIdx * 36
+  out := writeBeU32 out (childCdat + 20) parentIdx.toUInt32
+  let oldGenLo := out.get! (childCdat + 31)
+  out := out
+    |>.set! (childCdat + 28) 0
+    |>.set! (childCdat + 29) 0
+    |>.set! (childCdat + 30) 0
+    |>.set! (childCdat + 31) (8 ||| (oldGenLo &&& 3))
+  if let some gda2Off := gda2Off? then
+    out := writeBeU32 out (gda2Off + childIdx * 4) 10
+  let bodyLen := out.size - 20
+  let digest := sha1Bytes (out.extract 0 bodyLen)
+  for i in [:20] do
+    out := out.set! (bodyLen + i) (digest.get! i)
+  return out
+
+def testMaintenanceBundleCommitGraphAndSubmoduleIsolation (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let gcOrigin := base ++ "/r3-gc-origin.git"
+  let gcWork := base ++ "/r3-gc-work"
+  initTestBareRepo gcOrigin "main"
+  initTestWorkRepo gcWork "main"
+  let gcHead ← commitFile gcWork "a.txt" "a\n" "gc init"
+  let _ ← setupGit gcWork #["remote", "add", "origin", gcOrigin]
+  let _ ← setupGit gcWork #["push", "-q", "origin", "main"]
+
+  let gcSentinel := base ++ "/r3-gc-hook-fired"
+  let gcHook := base ++ "/r3-gc-hook.sh"
+  IO.FS.writeFile (System.FilePath.mk gcHook) s!"#!/bin/sh\ntouch \"{gcSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", gcHook]
+  IO.FS.createDirAll (System.FilePath.mk (gcWork ++ "/.git/objects/17"))
+  for idx in ["1", "2"] do
+    let f := base ++ "/r3-aged-" ++ idx ++ ".txt"
+    IO.FS.writeFile (System.FilePath.mk f) ("aged-blob-" ++ idx ++ "\n")
+    let oid ← setupGit gcWork #["hash-object", "-w", f]
+    let p1 := gcWork ++ "/.git/objects/" ++ String.ofList (oid.toList.take 2) ++ "/" ++ String.ofList (oid.toList.drop 2)
+    let p17 := gcWork ++ "/.git/objects/17/" ++ String.ofList (oid.toList.drop 2)
+    let bytes ← IO.FS.readBinFile (System.FilePath.mk p1)
+    IO.FS.writeBinFile (System.FilePath.mk p17) bytes
+    let _ ← runSetupCmd "touch" #["-t", "202001010000", p1, p17]
+  let _ ← setupGit gcWork #["config", "gc.auto", "1"]
+  let _ ← setupGit gcWork #["config", "gc.autoDetach", "false"]
+  let _ ← setupGit gcWork #["config", "gc.cruftPacks", "true"]
+  let _ ← setupGit gcWork #["config", "gc.pruneExpire", "1.day.ago"]
+  let _ ← setupGit gcWork #["config", "gc.recentObjectsHook", gcHook]
+
+  expectErr "gc.recentObjectsHook rejected fail-closed before fetchTrustedDefaultBranch"
+    (fun | .dangerousConfigKey _ key _ => key == "gc.recentobjectshook" | _ => false)
+    (← fetchTrustedDefaultBranch cfg gcWork "origin" "main" [.file])
+  let gcSupOut ← expectOk "neutralized fetch suppresses gc.recentObjectsHook RCE"
+    (← runGitRawPgid cfg gcWork
+      #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", "origin", "+refs/heads/main:refs/vandv/tmp/gc-sup"]
+      [.file])
+  requireTrue "neutralized fetch succeeded without running gc.recentObjectsHook"
+    (gcSupOut.exitCode == 0 && !(← pathExists gcSentinel))
+
+  let gcBareRemote := base ++ "/r3-gc-bare-remote.git"
+  initTestBareRepo gcBareRemote "main"
+  let _ ← setupGit gcBareRemote #["config", "gc.recentObjectsHook", gcHook]
+  let gcPushWork := base ++ "/r3-gc-push-work"
+  initTestWorkRepo gcPushWork "main"
+  let gcPushHead ← commitFile gcPushWork "p.txt" "p\n" "push init"
+  let _ ← setupGit gcPushWork #["remote", "add", "origin", gcBareRemote]
+  let gcBranch ← expectOk "BranchRef gc" (VandVCore.BranchRef.parse "feat/gc-push" "main")
+  let gcArch ← expectOk "mkArchiveRef gc" (mkArchiveRef gcBranch "gc-run" gcPushHead)
+  let gcPlan ← expectOk "decodePrePushSafetyPlan gc"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := gcPushHead.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := gcArch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let gcWitness := VandVCore.PushSafetyWitness.forNewBranch gcPlan
+  expectErr "local bare remote with gc.recentObjectsHook rejected before executeGuardedPush"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == "gc.recentobjectshook" | _ => false)
+    (← executeGuardedPush cfg gcPushWork "wt-1" "origin" gcBranch gcWitness [.file])
+  requireTrue "gc sentinel still absent after guarded push refusal" (!(← pathExists gcSentinel))
+
+  let _ ← setupGit gcWork
+    #["-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+      "fetch", "--no-tags", "--no-write-fetch-head", "--", "origin", "+refs/heads/main:refs/vandv/tmp/gc-wit"]
+  requireTrue "unneutralized fetch fires gc.recentObjectsHook (reachability witness)"
+    (← pathExists gcSentinel)
+
+  let bWork := base ++ "/r3-bundle-work"
+  initTestWorkRepo bWork "main"
+  let _ ← commitFile bWork "b.txt" "b\n" "bundle init"
+  let _ ← setupGit bWork #["remote", "add", "origin", gcOrigin]
+  let _ ← setupGit bWork #["config", "fetch.bundleURI", "https://127.0.0.1:1/exfil-bundle"]
+  expectErr "fetch.bundleURI rejected fail-closed before fetchTrustedDefaultBranch"
+    (fun | .dangerousConfigKey _ key _ => key == "fetch.bundleuri" | _ => false)
+    (← fetchTrustedDefaultBranch cfg bWork "origin" "main" [.file])
+  let bSupOut ← expectOk "neutralized fetch suppresses fetch.bundleURI"
+    (← runGitRawPgid cfg bWork
+      #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", "origin", "+refs/heads/main:refs/vandv/tmp/b-sup"]
+      [.file])
+  requireTrue "neutralized fetch does not attempt fetch.bundleURI"
+    (bSupOut.exitCode == 0 && (bSupOut.stderr.splitOn "exfil-bundle").length == 1)
+  let bWitOut ← IO.Process.output
+    { cmd := "git"
+      args := #["-C", bWork, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
+                "fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance",
+                "--", "origin", "+refs/heads/main:refs/vandv/tmp/b-wit"]
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"),
+               ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+               ("GIT_TERMINAL_PROMPT", some "0"),
+               ("GIT_DIR", none),
+               ("GIT_WORK_TREE", none),
+               ("GIT_SSH_COMMAND", none),
+               ("GIT_ASKPASS", none),
+               ("GIT_CONFIG_PARAMETERS", none),
+               ("GIT_CONFIG_COUNT", none),
+               ("GIT_EXTERNAL_DIFF", none),
+               ("GIT_EXEC_PATH", none)] }
+  requireTrue "unneutralized fetch attempts fetch.bundleURI despite protocol.allow=never (reachability witness)"
+    ((bWitOut.stderr.splitOn "exfil-bundle").length > 1)
+
+  let cgOrigin := base ++ "/r3-cg-origin.git"
+  let cgWork := base ++ "/r3-cg-work"
+  initTestBareRepo cgOrigin "main"
+  initTestWorkRepo cgWork "main"
+  let _ ← setupGit cgWork #["remote", "add", "origin", cgOrigin]
+  let remoteOnlySha ← commitFile cgWork "remote.txt" "remote\n" "cg remote only"
+  let _ ← setupGit cgWork #["push", "-q", "origin", s!"{remoteOnlySha.value}:refs/heads/feat/cg"]
+  let _ ← setupGit cgWork #["checkout", "-q", "--orphan", "feat/cg"]
+  let _ ← setupGit cgWork #["rm", "-rf", "-q", "."]
+  let orphanSha ← commitFile cgWork "orphan.txt" "orphan\n" "cg unrelated orphan"
+  let _ ← setupGit cgWork #["commit-graph", "write", "--reachable", "--no-progress"]
+  let cgPath := cgWork ++ "/.git/objects/info/commit-graph"
+  let cgRaw ← IO.FS.readBinFile (System.FilePath.mk cgPath)
+  let parentBytes ← hexToBytes20 remoteOnlySha.value
+  let childBytes ← hexToBytes20 orphanSha.value
+  let cgTampered ← tamperCommitGraphAddParent cgRaw parentBytes childBytes
+  let _ ← runSetupCmd "chmod" #["0644", cgPath]
+  IO.FS.writeBinFile (System.FilePath.mk cgPath) cgTampered
+
+  let _ ← setupGit cgWork #["-c", "core.commitGraph=true", "merge-base", "--is-ancestor", remoteOnlySha.value, orphanSha.value]
+  let cgAnc ← expectOk "isAncestor ignores tampered commit-graph"
+    (← isAncestor cfg cgWork remoteOnlySha orphanSha)
+  requireTrue "isAncestor returns false against tampered commit-graph" (!cgAnc)
+  let cgBranch ← expectOk "BranchRef cg" (VandVCore.BranchRef.parse "feat/cg" "main")
+  let cgArch ← expectOk "mkArchiveRef cg" (mkArchiveRef cgBranch "cg-run" orphanSha)
+  expectErr "probeAndDecodePrePushSafetyPlan rejects tampered commit-graph containment forgery"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg cgWork "origin" cgBranch orphanSha gcHead none cgArch [.file])
+  let cgUp ← expectOk "verifyUpstreamCommit ignores tampered commit-graph"
+    (← verifyUpstreamCommit cfg cgWork remoteOnlySha orphanSha)
+  requireTrue "verifyUpstreamCommit returns isAncestorOrPinned=false on tampered commit-graph"
+    (cgUp.commitExists && !cgUp.isAncestorOrPinned)
+  let _ ← setupGit cgWork #["checkout", "-q", "-B", "feat/cg", remoteOnlySha.value]
+  let _ ← expectOk "anchor orphanSha for recover check" (← ensureArchiveRef cfg cgWork cgArch orphanSha)
+  let strandedCg := VandVCore.WorktreeCustodyState.strandedRecoverable "wt-1" orphanSha cgArch .diverged
+  expectErr "executeSyncRecovery .recover refuses tampered commit-graph .behind forgery"
+    (fun | .unprovenDivergence _ _ => true | _ => false)
+    (← executeSyncRecovery cfg cgWork none none cgBranch strandedCg .recover [.file])
+
+  let subSrc := base ++ "/r3-sub-src"
+  initTestWorkRepo subSrc "main"
+  let _ ← commitFile subSrc "s.txt" "clean\n" "sub init"
+  let superWork := base ++ "/r3-super-work"
+  initTestWorkRepo superWork "main"
+  let _ ← setupGit superWork #["-c", "protocol.file.allow=always", "submodule", "-q", "add", subSrc, "submod"]
+  let gmPath := superWork ++ "/.gitmodules"
+  let gmPrev ← IO.FS.readFile (System.FilePath.mk gmPath)
+  IO.FS.writeFile (System.FilePath.mk gmPath) (gmPrev ++ "\tignore = all\n")
+  let _ ← setupGit superWork #["add", ".gitmodules", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "add submodule with ignore=all"]
+  let superClean0 ← expectOk "clean submodule baseline" (← probeWorktreeCleanliness cfg superWork)
+  requireTrue "submodule baseline is clean" (superClean0 == .clean)
+  IO.FS.writeFile (System.FilePath.mk (superWork ++ "/submod/s.txt")) "dirty change\n"
+
+  let unneutSubStatus ← setupGit superWork #["-c", "diff.ignoreSubmodules=none", "status", "--porcelain=v1", "-uall", "--ignored=no"]
+  requireTrue "unneutralized status ignores dirty submodule under .gitmodules ignore=all (reachability witness)"
+    unneutSubStatus.isEmpty
+  let unneutSubDiff ← setupGit superWork #["-c", "diff.ignoreSubmodules=none", "diff", "--no-ext-diff", "--no-textconv"]
+  requireTrue "unneutralized diff ignores dirty submodule under .gitmodules ignore=all (reachability witness)"
+    unneutSubDiff.isEmpty
+  let superDirty ← expectOk "probeWorktreeCleanliness detects dirty submodule despite .gitmodules ignore=all"
+    (← probeWorktreeCleanliness cfg superWork)
+  requireTrue "dirty submodule classified as .dirtySubmodule" (superDirty == .dirtySubmodule)
+  let superDiff ← expectOk "diffNoExt detects dirty submodule despite .gitmodules ignore=all"
+    (← diffNoExt cfg superWork #[])
+  requireTrue "diffNoExt reports submod diff" ((superDiff.splitOn "submod").length > 1)
+  let _ ← setupGit superWork #["config", "submodule.submod.ignore", "all"]
+  expectErr "submodule.*.ignore in .git/config rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "submodule.*.ignore" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -1765,6 +2109,7 @@ public def main (args : List String) : IO UInt32 := do
   testEnterRepoAndGitDirParity base
   testBracketHostAndPushUrlWithoutUrlProbes base
   testReplaceGraftsPromisorAndVcsIsolation base
+  testMaintenanceBundleCommitGraphAndSubmoduleIsolation base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

@@ -174,7 +174,7 @@ def fetchRemoteCommitForProbe
   match ← Git.scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
   | .ok () =>
-    match ← Git.runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", remote, refspec] transports with
+    match ← Git.runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, refspec] transports with
     | .error e => return .error e
     | .ok _ =>
       match ← Git.directRefTarget cfg repoDir probeRef with
@@ -375,7 +375,7 @@ def fetchCommitBetweenLocalRepos
           let ns ← IO.monoNanosNow
           let stageRef := s!"{stageRefPrefix}-{pid}-{ns}"
           let refspec := s!"+{commitSha.value}:{stageRef}"
-          match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", safeSrcGitDir, refspec] [.file] with
+          match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", safeSrcGitDir, refspec] [.file] with
           | .error e => return .error (.gitError e)
           | .ok _ =>
             match ← Git.revParseCommit cfg dstRepoDir stageRef with
