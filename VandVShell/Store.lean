@@ -340,34 +340,32 @@ def openReadOnly
       match ← checkLocalFs vandvHome with
       | .error e => return .error (.posix e)
       | .ok () =>
-        let candidate := joinPath vandvHome dbRelName
-        match ← lstatPath candidate with
-        | .error .notFound => return .error .notFound
+        match ← resolveConfined vandvHome vandvHome with
         | .error e => return .error (.posix e)
-        | .ok fileSt =>
-          if fileSt.kind == .symlink then
-            return .error (.posix .symlinkRefused)
-          else if fileSt.kind != .file then
-            return .error (.posix .modeMismatch)
-          else
-            match ← resolveConfined vandvHome candidate with
-            | .error e => return .error (.posix e)
-            | .ok confinedDbPath =>
-              let (packed, msg, handle?) ← VandVFFI.Sqlite.openRo confinedDbPath
-              match decodeFfiStatus packed msg, handle? with
-              | .error e, _ => return .error e
-              | .ok (), none => return .error (.sqlite 9 0 "openRo returned empty handle")
-              | .ok (), some db =>
-                match ← verifySchemaMeta db with
-                | .error e =>
-                  let _ ← closeRawDb db
-                  return .error e
-                | .ok () =>
-                  match ← resolveConfined vandvHome vandvHome with
+        | .ok resolvedHome =>
+          let candidate := joinPath resolvedHome dbRelName
+          match ← lstatPath candidate with
+          | .error .notFound => return .error .notFound
+          | .error e => return .error (.posix e)
+          | .ok fileSt =>
+            if fileSt.kind == .symlink then
+              return .error (.posix .symlinkRefused)
+            else if fileSt.kind != .file then
+              return .error (.posix .modeMismatch)
+            else
+              match ← resolveConfined resolvedHome candidate with
+              | .error e => return .error (.posix e)
+              | .ok confinedDbPath =>
+                let (packed, msg, handle?) ← VandVFFI.Sqlite.openRo confinedDbPath
+                match decodeFfiStatus packed msg, handle? with
+                | .error e, _ => return .error e
+                | .ok (), none => return .error (.sqlite 9 0 "openRo returned empty handle")
+                | .ok (), some db =>
+                  match ← verifySchemaMeta db with
                   | .error e =>
                     let _ ← closeRawDb db
-                    return .error (.posix e)
-                  | .ok resolvedHome =>
+                    return .error e
+                  | .ok () =>
                     return .ok ⟨db, resolvedHome, confinedDbPath⟩
 
 def eventRunId? : PersistedEvent → Option RunId

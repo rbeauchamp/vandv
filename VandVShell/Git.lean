@@ -155,6 +155,8 @@ inductive RefTxnOp where
        "-c", "core.checkStat=default",
        "-c", "core.trustctime=true",
        "-c", "core.quotePath=false",
+       "-c", "core.protectHFS=true",
+       "-c", "core.protectNTFS=true",
        "-c", "protocol.allow=never" ]
   transports.eraseDups.foldl
     (fun acc t => acc.push "-c" |>.push s!"protocol.{t.protocolName}.allow=always")
@@ -272,8 +274,6 @@ inductive RefTxnOp where
     "symlinks",
     "quotepath",
     "longpaths",
-    "protecthfs",
-    "protectntfs",
     "untrackedcache",
     "splitindex",
     "preloadindex",
@@ -300,6 +300,8 @@ inductive RefTxnOp where
         valueTrimmed == "0" || valueTrimmed == "1"
       else if keyLower == "hookspath" then
         valueTrimmed == "/dev/null"
+      else if keyLower == "protecthfs" || keyLower == "protectntfs" then
+        valueTrimmed == "true"
       else if keyLower == "worktree" then
         match allowedWorktreeTarget? with
         | some expected => !expected.isEmpty && valueTrimmed == expected

@@ -1,0 +1,249 @@
+module
+
+public import VandVShell.Driver.Types
+
+open VandVCore
+
+public section
+
+namespace VandVShell.Driver
+
+def formatIntentsBlock (intents : List (ChangeId × NonVacuousIntent)) : String :=
+  String.intercalate "\n" (intents.map fun (cid, intent) => s!"- {cid.value}: {intent.text}")
+
+def formatPathListBlock (paths : List String) : String :=
+  if paths.isEmpty then "(none)"
+  else String.intercalate "\n" (paths.map fun p => s!"- {p}")
+
+def formatPathInstructionsBlock (rules : List PathInstructionRule) : String :=
+  if rules.isEmpty then "(none)"
+  else
+    String.intercalate "\n" (rules.map fun r => s!"- [{r.glob}] {r.instructions}")
+
+def formatDefectsBlock (defects : List ChangeDefect) : String :=
+  let openDefs := defects.filter fun d => !d.isClosed
+  if openDefs.isEmpty then "(none)"
+  else
+    String.intercalate "\n" (openDefs.map fun d =>
+      s!"- defect_id={d.defectId.value} source={d.source.render} changes={d.attributedChanges.render}: {d.description}")
+
+def formatCommandRecordsBlock (recs : List CommandExecRecord) : String :=
+  if recs.isEmpty then "(no commands executed)"
+  else
+    String.intercalate "\n\n" (recs.map fun r =>
+      s!"command: {r.command}\nexit_code: {r.exitCode}\ntimed_out: {r.timedOut}\nadmitted: {r.admitted}\nstdout:\n{r.stdoutSummary}\nstderr:\n{r.stderrSummary}")
+
+def buildReviewPrompt
+    (policy : TrustedPolicySnapshot)
+    (spec : AgentInvocationSpec)
+    (allChangedPaths : List String) : String :=
+  let reviewable := computeTrustedReviewablePaths policy allChangedPaths
+  let matchedRules := matchPathInstructions policy allChangedPaths
+  "Perform an independent read-only Verification and Validation review.\n" ++
+  s!"head_sha: {spec.headSha.value}\n" ++
+  s!"run_id: {spec.runId.value}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
+  "All changed paths (unfiltered):\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
+  "Required reviewable paths (must all appear in reviewed_paths):\n" ++ formatPathListBlock reviewable ++ "\n" ++
+  "Matched path instructions:\n" ++ formatPathInstructionsBlock matchedRules ++ "\n" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"reviewed_paths\": [...], \"findings\": [...]}.\n"
+
+def buildDocumentPrompt
+    (spec : AgentInvocationSpec)
+    (allChangedPaths : List String)
+    (docInstructions : Option String) : String :=
+  let instr := docInstructions.getD "(none)"
+  "Perform an independent read-only factual documentation check.\n" ++
+  s!"head_sha: {spec.headSha.value}\n" ++
+  s!"run_id: {spec.runId.value}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
+  "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
+  "Document instructions:\n" ++ instr ++ "\n" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"document-factual-defect\", \"modified_paths\": [...]}.\n"
+
+def buildVerifyPrompt
+    (policy : TrustedPolicySnapshot)
+    (spec : AgentInvocationSpec)
+    (allChangedPaths : List String)
+    (verifyInstructions : Option String)
+    (cmdRecords : List CommandExecRecord)
+    (unexpectedTestsDetected : Bool) : String :=
+  let instr := verifyInstructions.getD "(none)"
+  let taeLabel := match policy.testsAsEvidence with | .allow => "allow" | .forbid _ _ => "forbid"
+  let noSurfLabel := match policy.noSurface with | .park => "park" | .proceed => "proceed"
+  let openLabel := match policy.openClaims with | .allow => "allow" | .park => "park"
+  "Perform an independent read-only verification judgment resting on primary evidence.\n" ++
+  s!"head_sha: {spec.headSha.value}\n" ++
+  s!"run_id: {spec.runId.value}\n" ++
+  s!"tests_as_evidence: {taeLabel}\n" ++
+  s!"unexpected_tests_detected: {unexpectedTestsDetected}\n" ++
+  s!"no_surface_policy: {noSurfLabel}\n" ++
+  s!"no_surface_fast_path_allowed: {spec.fastPathAllowed}\n" ++
+  s!"open_claims_policy: {openLabel}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
+  "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
+  "Verify instructions:\n" ++ instr ++ "\n" ++
+  "Primary command outputs:\n" ++ formatCommandRecordsBlock cmdRecords ++ "\n" ++
+  "Never emit synthetic verdict scopes (verify/test-verdict, verify/test-command, verify/general).\n" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"verdict\": \"go\"|\"no-go\"|\"inconclusive\"|\"no-surface\", \"inconclusive_reason\": null|\"...\", \"claims\": [...], \"findings\": [...]}.\n"
+
+def buildLintPrompt
+    (spec : AgentInvocationSpec)
+    (allChangedPaths : List String)
+    (lintCmdRecords : List CommandExecRecord)
+    (modifiedPaths : List String := []) : String :=
+  "Perform an independent read-only lint classification.\n" ++
+  s!"head_sha: {spec.headSha.value}\n" ++
+  s!"run_id: {spec.runId.value}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
+  "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
+  "Auto-modified paths:\n" ++ formatPathListBlock modifiedPaths ++ "\n" ++
+  "Lint command outputs:\n" ++ formatCommandRecordsBlock lintCmdRecords ++ "\n" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"lint-factual-defect\", \"modified_paths\": [...]}.\n"
+
+def buildRcaPrompt
+    (spec : AgentInvocationSpec)
+    (defects : List ChangeDefect) : String :=
+  "Perform first-principles root-cause analysis and propose Two-Part Closure for every open defect.\n" ++
+  s!"head_sha: {spec.headSha.value}\n" ++
+  s!"run_id: {spec.runId.value}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
+  "Open confirmed defects:\n" ++ formatDefectsBlock defects ++ "\n" ++
+  "Respond with ONLY a strict JSON object: {\"proposals\": [{\"defect_id\": \"...\", \"instance_action\": \"fixed-before-landing\"|\"scoped-shipped-exception\", \"instance_rationale\": null|\"...\", \"systemic_action\": \"keep-standing\"|\"eliminated-upstream\"|\"deferred-within-bounds\"|\"owner-accepted-risk\", \"forms\": [...], \"landed_commit\": null|\"<sha40>\", \"bounds\": [...], \"systemic_rationale\": null|\"...\", \"fixer_actor\": null|\"...\"}]}.\n"
+
+def buildFixerPrompt
+    (step : CheckStep)
+    (fixerActor : ActorId)
+    (headSha : CommitSha)
+    (defects : List ChangeDefect)
+    (intents : List (ChangeId × NonVacuousIntent)) : String :=
+  "Apply an independent repair commit to resolve the confirmed defects.\n" ++
+  s!"step: {checkStepWireName step}\n" ++
+  s!"fixer_actor: {fixerActor.value}\n" ++
+  s!"head_sha: {headSha.value}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock intents ++ "\n" ++
+  "Confirmed defects to fix:\n" ++ formatDefectsBlock defects ++ "\n"
+
+private def decodeDeferralBoundJson (v : JsonValue) : Except DecodeError DeferralBound := do
+  let es ← jsonObjectStrict "rca.bound" v ["kind", "tracking_ref"]
+  let kind ← jsonReqString es "kind" "rca.bound.kind"
+  match asciiLower (trimStr kind) with
+  | "guard-bloat" => .ok .guardBloat
+  | "external-reality-limit" => .ok .externalRealityLimit
+  | "proportionality" => .ok .proportionality
+  | "pending-cross-repo-landing" =>
+    match ← jsonOptString es "tracking_ref" "rca.bound.tracking_ref" with
+    | some rawRef => .ok (.pendingCrossRepoLanding (← TrackingRef.parse rawRef))
+    | none => .error (.emptyValue "rca.bound.tracking_ref")
+  | other => .error (.schemaViolation "rca.bound.kind" s!"unknown deferral bound kind: {other}")
+
+private def decodeRcaSingleProposal
+    (state : KernelState)
+    (br : BranchRunState)
+    (checkerActor : ActorId)
+    (defaultFixer : ActorId)
+    (v : JsonValue) : Except DecodeError ClosureProposal := do
+  let es ← jsonObjectStrict "rca.proposal" v
+    [ "defect_id", "instance_action", "instance_rationale", "systemic_action",
+      "forms", "landed_commit", "bounds", "systemic_rationale", "fixer_actor" ]
+  let defectId ← DefectId.parse (← jsonReqString es "defect_id" "rca.proposal.defect_id")
+  let instRaw ← jsonReqString es "instance_action" "rca.proposal.instance_action"
+  let instRat? ← jsonOptString es "instance_rationale" "rca.proposal.instance_rationale"
+  let instanceAction : InstanceProposal ←
+    match asciiLower (trimStr instRaw) with
+    | "fixed-before-landing" => .ok .fixedBeforeLanding
+    | "scoped-shipped-exception" =>
+      match instRat? with
+      | some r => .ok (.requestScopedShippedException (← NonVacuousRationale.parse r))
+      | none => .error (.emptyValue "rca.proposal.instance_rationale")
+    | other => .error (.schemaViolation "rca.proposal.instance_action" s!"unknown instance_action: {other}")
+  let sysRaw ← jsonReqString es "systemic_action" "rca.proposal.systemic_action"
+  let sysRat? ← jsonOptString es "systemic_rationale" "rca.proposal.systemic_rationale"
+  let systemicAction : SystemicProposal ←
+    match asciiLower (trimStr sysRaw) with
+    | "keep-standing" => .ok .keepStanding
+    | "eliminated-upstream" =>
+      let formStrs ← jsonOptStringArray es "forms" "rca.proposal.forms"
+      let parsedForms ← mapExcept EliminationForm.parse formStrs
+      let formsNel ← match NonEmptyList.ofList? parsedForms with
+        | some nel => .ok nel
+        | none => .error (.emptyCollection "rca.proposal.forms")
+      match ← jsonOptString es "landed_commit" "rca.proposal.landed_commit" with
+      | some rawSha => .ok (.proposeEliminatedUpstream formsNel (← CommitSha.parse rawSha))
+      | none => .error (.emptyValue "rca.proposal.landed_commit")
+    | "deferred-within-bounds" =>
+      match jsonFindEntry es "bounds" with
+      | some (.arr boundVals) =>
+        let parsedBounds ← mapExcept decodeDeferralBoundJson boundVals
+        match NonEmptyList.ofList? parsedBounds with
+        | some nel => .ok (.proposeDeferredWithinBounds nel)
+        | none => .error (.emptyCollection "rca.proposal.bounds")
+      | _ => .error (.schemaViolation "rca.proposal.bounds" "expected JSON array for 'bounds'")
+    | "owner-accepted-risk" =>
+      match sysRat? with
+      | some r => .ok (.requestOwnerAcceptedRisk (← NonVacuousRationale.parse r))
+      | none => .error (.emptyValue "rca.proposal.systemic_rationale")
+    | other => .error (.schemaViolation "rca.proposal.systemic_action" s!"unknown systemic_action: {other}")
+  let rawFixer? ← jsonOptString es "fixer_actor" "rca.proposal.fixer_actor"
+  let fixerActor? : Option ActorId ←
+    match instanceAction with
+    | .fixedBeforeLanding =>
+      match rawFixer? with
+      | none => .ok (some defaultFixer)
+      | some rawFx =>
+        let parsedFx ← ActorId.parse rawFx
+        if parsedFx != defaultFixer then
+          .error (.schemaViolation "rca.proposal.fixer_actor"
+            s!"untrusted fixer_actor '{parsedFx.value}' does not match configured fixer '{defaultFixer.value}'")
+        else
+          .ok (some defaultFixer)
+    | .requestScopedShippedException _ =>
+      match rawFixer? with
+      | none => .ok none
+      | some rawFx =>
+        .error (.schemaViolation "rca.proposal.fixer_actor"
+          s!"unexpected fixer_actor '{rawFx}' for scoped-shipped-exception")
+  let sourceWide : Bool :=
+    match systemicAction with
+    | .keepStanding => false
+    | _ => true
+  let baseAuthors :=
+    match br.defects.find? (fun d => d.defectId == defectId) with
+    | some d =>
+      let occAuthors := activeAuthorsForOccurrence state.ledger br d.attributedChanges
+      if sourceWide then
+        (activeAuthorsForSourceAcrossRuns state.branchRuns state.ledger br br.defects d.source ++ occAuthors).eraseDups
+      else
+        occAuthors
+    | none => allActiveAuthorsForRun state.ledger br
+  let certAuthors :=
+    match fixerActor? with
+    | some fx => (fx :: baseAuthors).eraseDups
+    | none => baseAuthors
+  let checkerProof ← AuthorityProof.mintIndependentChecker
+    state.ledger.repo checkerActor .independentChecker .unattendedAutomation certAuthors
+  .ok
+    { defectId := defectId
+      instanceAction := instanceAction
+      systemicAction := systemicAction
+      certifier := .independentChecker checkerProof
+      fixerActor := fixerActor?
+      churnAck := none }
+
+def decodeRcaProposalsJson
+    (state : KernelState)
+    (br : BranchRunState)
+    (checkerActor : ActorId)
+    (defaultFixer : ActorId)
+    (payload : BoundaryPayload) : Except DecodeError (NonEmptyList ClosureProposal) := do
+  let val ← parseBoundaryJson "rca_output" payload
+  let es ← jsonObjectStrict "rca_output" val ["proposals"]
+  match jsonFindEntry es "proposals" with
+  | some (.arr items) =>
+    let decoded ← mapExcept (decodeRcaSingleProposal state br checkerActor defaultFixer) items
+    match NonEmptyList.ofList? decoded with
+    | some nel => .ok nel
+    | none => .error (.emptyCollection "rca_output.proposals")
+  | _ => .error (.schemaViolation "rca_output.proposals" "expected JSON array for 'proposals'")
+
+end VandVShell.Driver

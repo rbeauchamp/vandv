@@ -131,8 +131,18 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "fetch.recurseSubmodules=no",
       "push.recurseSubmodules=no",
       "push.followTags=false",
+      "core.protectHFS=true",
+      "core.protectNTFS=true",
       "protocol.allow=never" ] do
     requireTrue s!"neutralizationConfigArgs has {required}" (defaultArgs.contains required)
+  requireTrue "isAllowedConfigKey permits core.protectHFS=true"
+    (isAllowedConfigKey "core" false "protecthfs" "true")
+  requireTrue "isAllowedConfigKey rejects core.protectHFS=false"
+    (!isAllowedConfigKey "core" false "protecthfs" "false")
+  requireTrue "isAllowedConfigKey permits core.protectNTFS=true"
+    (isAllowedConfigKey "core" false "protectntfs" "true")
+  requireTrue "isAllowedConfigKey rejects core.protectNTFS=false"
+    (!isAllowedConfigKey "core" false "protectntfs" "false")
   requireTrue "default args do not allow file protocol" (!defaultArgs.contains "protocol.file.allow=always")
   let fileArgs := neutralizationConfigArgs [.file]
   requireTrue "file transport enables protocol.file.allow=always" (fileArgs.contains "protocol.file.allow=always")

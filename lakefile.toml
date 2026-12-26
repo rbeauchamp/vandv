@@ -85,3 +85,8 @@ root = "GitTest"
 name = "vandv-forge-test"
 srcDir = "tests/forge"
 root = "ForgeTest"
+
+[[lean_exe]]
+name = "vandv-driver-test"
+srcDir = "tests/driver"
+root = "DriverTest"

@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, test-locks, and check-sqlite-pin
+      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, test-locks, test-driver, check-sqlite-pin, and check-shell-boundaries
         timeout-minutes: 25
         shell: bash
         env:
@@ -114,7 +114,9 @@ jobs:
           make test-forge
           make test-store
           make test-locks
+          make test-driver
           make check-sqlite-pin
+          make check-shell-boundaries
 
       - name: Build and verify isolated specification sub-package
         timeout-minutes: 15
@@ -263,7 +265,9 @@ jobs:
           set -euo pipefail
           ./scripts/check-hygiene.sh --self-test
           ./scripts/ci-hostile-tmpdir --self-test
+          ./scripts/check-shell-boundaries.sh --self-test
           ./scripts/check-hygiene.sh
+          ./scripts/check-shell-boundaries.sh
 
       - name: Run SHA-256-verified gitleaks secret scan
         shell: bash

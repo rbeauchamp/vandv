@@ -1063,6 +1063,18 @@ structure StreamParseState where
     | none =>
       if !st.sawResult then
         throw (.providerError "stream-json output ended without terminal result event")
+      match pinnedModel with
+      | some pinned =>
+        let p := VandVCore.trimStr pinned
+        if !p.isEmpty then
+          match st.model with
+          | some reported =>
+            let r := VandVCore.trimStr reported
+            if r.isEmpty || r != p then
+              throw (.modelSwapDetected p (if r.isEmpty then "<empty>" else r))
+          | none =>
+            throw (.modelSwapDetected p "<missing>")
+      | none => pure ()
       let merged := maxRawUsage st.stepUsage st.resultUsage
       let normalizedInput :=
         match merged.inputTokens, merged.cacheReadTokens, merged.cacheCreationTokens with
