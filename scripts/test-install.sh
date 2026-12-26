@@ -360,6 +360,25 @@ expect_fail "install-prefix-root" "refusing PREFIX='/'" \
   make --no-print-directory install PREFIX="/"
 expect_fail "install-prefix-disallowed-char" "disallowed characters outside safe path allowlist" \
   make --no-print-directory install PREFIX="${tmp_root}/bad;inject"
+expect_fail "install-prefix-backslash-octal-a" "disallowed characters outside safe path allowlist" \
+  ./scripts/install.sh install --src "$real_bin" --prefix "${tmp_root}/foo\\141bar" --destdir ""
+if [ -e "${tmp_root}/fooabar" ]; then
+  echo "test-install: backslash octal escape silently expanded into ${tmp_root}/fooabar" >&2
+  exit 1
+fi
+expect_fail "install-prefix-backslash-octal-slash" "disallowed characters outside safe path allowlist" \
+  ./scripts/install.sh preflight --prefix "${tmp_root}/foo\\057bar" --destdir ""
+expect_fail "install-prefix-literal-backslash" "disallowed characters outside safe path allowlist" \
+  ./scripts/install.sh preflight --prefix "${tmp_root}/foo\\bar" --destdir ""
+expect_fail "install-destdir-backslash-octal" "disallowed characters outside safe path allowlist" \
+  ./scripts/install.sh preflight --prefix "/usr/local" --destdir "${tmp_root}/foo\\141bar"
+tab_char="$(printf '\t')"
+expect_fail "install-prefix-tab-char" "disallowed characters outside safe path allowlist" \
+  ./scripts/install.sh preflight --prefix "${tmp_root}/bad${tab_char}tab" --destdir ""
+nl_char='
+'
+expect_fail "install-prefix-newline" "must not contain control line breaks" \
+  ./scripts/install.sh preflight --prefix "${tmp_root}/bad${nl_char}line" --destdir ""
 expect_fail "install-destdir-dotdot" "must not contain '.' or '..' traversal segments" \
   make --no-print-directory install DESTDIR="${tmp_root}/a/../escape" PREFIX="/usr/local"
 expect_fail "install-destdir-relative" "must be an absolute path" \

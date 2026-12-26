@@ -120,19 +120,22 @@ extract_skill_invocations() {
     }
     function emit_segment(line_no, seg_len, seg_toks,    idx, subcmd, subsub, start_i, j, t, eqpos, fl, has_help) {
       idx = 1
-      while (idx <= seg_len && (is_shell_prefix(seg_toks[idx]) || is_env_assign(seg_toks[idx]))) {
-        idx++
-      }
-      if (idx <= seg_len && seg_toks[idx] == "env") {
-        idx++
-        while (idx <= seg_len) {
-          if (seg_toks[idx] == "-u" && idx + 1 <= seg_len) {
-            idx += 2
-          } else if (seg_toks[idx] ~ /^-/ || is_env_assign(seg_toks[idx])) {
-            idx++
-          } else {
-            break
+      while (idx <= seg_len) {
+        if (is_shell_prefix(seg_toks[idx]) || is_env_assign(seg_toks[idx])) {
+          idx++
+        } else if (seg_toks[idx] == "env") {
+          idx++
+          while (idx <= seg_len) {
+            if (seg_toks[idx] == "-u" && idx + 1 <= seg_len) {
+              idx += 2
+            } else if (seg_toks[idx] ~ /^-/ || is_env_assign(seg_toks[idx])) {
+              idx++
+            } else {
+              break
+            }
           }
+        } else {
+          break
         }
       }
       if (idx > seg_len || !is_vandv_exe(seg_toks[idx])) {
@@ -173,12 +176,78 @@ extract_skill_invocations() {
           if (fl ~ /^--[A-Za-z0-9][A-Za-z0-9-]*$/) {
             printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, fl
           }
-        } else if (t == "-V" || t == "-h") {
+        } else if (t ~ /^-[A-Za-z0-9?][A-Za-z0-9-]*$/) {
+          printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, t
+        } else if (subcmd == "--version" || subcmd == "-V" || subcmd == "--help" || subcmd == "-h") {
           printf "FLAG\t%d\t%s\t%s\t%s\n", line_no, subcmd, subsub, t
         }
       }
     }
-    function process_shell_line(text, line_no,    len, i, c, nextc, in_sq, in_dq, esc, cur, has_tok, seg_len, seg_toks) {
+    function find_dollar_paren_end(text, open_pos, len,    k, ch, depth, sq, dq, es, saved_dq) {
+      depth = 1
+      sq = 0
+      dq = 0
+      es = 0
+      for (k = open_pos + 1; k <= len; k++) {
+        ch = substr(text, k, 1)
+        if (sq) {
+          if (ch == "\047") sq = 0
+        } else if (dq) {
+          if (es) {
+            es = 0
+          } else if (ch == "\\") {
+            es = 1
+          } else if (ch == "\"") {
+            dq = 0
+          } else if (ch == "$" && k < len && substr(text, k + 1, 1) == "(") {
+            saved_dq[depth] = 1
+            depth++
+            dq = 0
+            k++
+          }
+        } else {
+          if (es) {
+            es = 0
+          } else if (ch == "\\") {
+            es = 1
+          } else if (ch == "\047") {
+            sq = 1
+          } else if (ch == "\"") {
+            dq = 1
+          } else if (ch == "(") {
+            saved_dq[depth] = 0
+            depth++
+          } else if (ch == ")") {
+            depth--
+            if (depth == 0) return k
+            dq = saved_dq[depth]
+          }
+        }
+      }
+      return 0
+    }
+    function find_backtick_end(text, open_pos, len,    k, ch, es) {
+      es = 0
+      for (k = open_pos + 1; k <= len; k++) {
+        ch = substr(text, k, 1)
+        if (es) {
+          es = 0
+        } else if (ch == "\\") {
+          es = 1
+        } else if (ch == "\140") {
+          return k
+        }
+      }
+      return 0
+    }
+    function enqueue_subst(inner, line_no) {
+      if (inner != "") {
+        subst_tail++
+        subst_text[subst_tail] = inner
+        subst_line[subst_tail] = line_no
+      }
+    }
+    function scan_shell_text(text, line_no,    len, i, c, nextc, end_pos, in_sq, in_dq, esc, cur, has_tok, seg_len, seg_toks) {
       len = length(text)
       in_sq = 0
       in_dq = 0
@@ -204,6 +273,26 @@ extract_skill_invocations() {
             esc = 1
           } else if (c == "\"") {
             in_dq = 0
+          } else if (c == "$" && i < len && substr(text, i + 1, 1) == "(") {
+            end_pos = find_dollar_paren_end(text, i + 1, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, i + 2, end_pos - i - 2), line_no)
+              i = end_pos
+              has_tok = 1
+            } else {
+              cur = cur c
+              has_tok = 1
+            }
+          } else if (c == "\140") {
+            end_pos = find_backtick_end(text, i, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, i + 1, end_pos - i - 1), line_no)
+              i = end_pos
+              has_tok = 1
+            } else {
+              cur = cur c
+              has_tok = 1
+            }
           } else {
             cur = cur c
             has_tok = 1
@@ -221,6 +310,26 @@ extract_skill_invocations() {
           } else if (c == "\"") {
             in_dq = 1
             has_tok = 1
+          } else if (c == "$" && i < len && substr(text, i + 1, 1) == "(") {
+            end_pos = find_dollar_paren_end(text, i + 1, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, i + 2, end_pos - i - 2), line_no)
+              i = end_pos
+              has_tok = 1
+            } else {
+              cur = cur c
+              has_tok = 1
+            }
+          } else if (c == "\140") {
+            end_pos = find_backtick_end(text, i, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, i + 1, end_pos - i - 1), line_no)
+              i = end_pos
+              has_tok = 1
+            } else {
+              cur = cur c
+              has_tok = 1
+            }
           } else if (c == "#" && !has_tok) {
             break
           } else if (is_space(c)) {
@@ -259,6 +368,19 @@ extract_skill_invocations() {
         emit_segment(line_no, seg_len, seg_toks)
       }
     }
+    function process_shell_line(text, line_no,    cur_txt, cur_ln) {
+      subst_head = 0
+      subst_tail = 0
+      enqueue_subst(text, line_no)
+      while (subst_head < subst_tail) {
+        subst_head++
+        cur_txt = subst_text[subst_head]
+        cur_ln = subst_line[subst_head]
+        delete subst_text[subst_head]
+        delete subst_line[subst_head]
+        scan_shell_text(cur_txt, cur_ln)
+      }
+    }
     function scan_inline_backticks(line, line_no,    rest, p1, p2, span, fl) {
       rest = line
       while (1) {
@@ -269,7 +391,7 @@ extract_skill_invocations() {
         if (p2 == 0) break
         span = substr(rest, 1, p2 - 1)
         rest = substr(rest, p2 + 1)
-        if (span ~ /^([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+[[:space:]]+)*([^[:space:]]*\/)?vandv[[:space:]]+/) {
+        if (span ~ /(^|[[:space:];|&(\/])vandv[[:space:]]+/) {
           process_shell_line(span, line_no)
         } else if (span ~ /^--[A-Za-z0-9][A-Za-z0-9-]*([[:space:]]|=|$)/) {
           fl = span
@@ -628,6 +750,13 @@ run_drift_check() {
 
   while IFS='	' read -r f_cmd f_sub f_flag; do
     [ -n "$f_cmd" ] || continue
+    case "$f_cmd" in
+      --version|-V|--help|-h|help)
+        echo "check-skill-drift: unexpected extra flag '${f_flag}' after top-level 'vandv ${f_cmd}' in ${rdc_skill}" >&2
+        rdc_failed=1
+        continue
+        ;;
+    esac
     if ! grep -Fxq -- "$f_cmd" "${rdc_tmp}/live_cmds.txt"; then
       rdc_failed=1
       continue
@@ -940,6 +1069,56 @@ run_self_tests() {
   grep -v '^allow_repo_commands:' "${st_case}/examples/vandv-lean-proved.yaml" > "${st_case}/ex.tmp"
   mv "${st_case}/ex.tmp" "${st_case}/examples/vandv-lean-proved.yaml"
   expect_fail_case "warning-example" "$st_case" "is not clean/zero-warning canonical config"
+
+  # Negative 19: unsupported single-dash flags in shell fences and inline backticks
+  st_case="${st_root}/case-short-flag-fence"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv run -z --intent "probe"\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "short-flag-fence" "$st_case" "unknown or retired flag '-z' for 'vandv run'"
+
+  st_case="${st_root}/case-short-flag-inline"
+  make_fixture_dir "$st_case"
+  printf '\nInspect via %svandv status -x%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "short-flag-inline" "$st_case" "unknown or retired flag '-x' for 'vandv status'"
+
+  # Negative 20: double-quoted $(...), nested $(...), and backtick command substitutions
+  dlr="$(printf '\044')"
+  st_case="${st_root}/case-dq-cmd-subst"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nout="%s(vandv bogus-subst --json)"\n%s\n' "$fence" "$dlr" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "dq-cmd-subst" "$st_case" "unknown or retired subcommand 'vandv bogus-subst'"
+
+  st_case="${st_root}/case-nested-cmd-subst"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nout="%s(echo "%s(vandv nested-subst --json)")"\n%s\n' "$fence" "$dlr" "$dlr" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "nested-cmd-subst" "$st_case" "unknown or retired subcommand 'vandv nested-subst'"
+
+  st_case="${st_root}/case-dq-backtick-subst"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nout="%svandv bogus-bt --json%s"\n%s\n' "$fence" "$bt" "$bt" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "dq-backtick-subst" "$st_case" "unknown or retired subcommand 'vandv bogus-bt'"
+
+  # Negative 21: inline backtick chains (&&, env prefix)
+  st_case="${st_root}/case-inline-and-chain"
+  make_fixture_dir "$st_case"
+  printf '\nRun %scd repo && vandv frobnicate%s to test.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "inline-and-chain" "$st_case" "unknown or retired subcommand 'vandv frobnicate'"
+
+  st_case="${st_root}/case-inline-env-prefix"
+  make_fixture_dir "$st_case"
+  printf '\nRun %senv VANDV_HOME=/tmp/x vandv frobnicate%s to test.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "inline-env-prefix" "$st_case" "unknown or retired subcommand 'vandv frobnicate'"
+
+  # Negative 22: extra flags or arguments after top-level --version / --help emit explicit diagnostics
+  st_case="${st_root}/case-top-level-extra-flag"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv --version --bogus-ver\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "top-level-extra-flag" "$st_case" "unexpected extra flag '--bogus-ver' after top-level 'vandv --version'"
+
+  st_case="${st_root}/case-top-level-extra-pos"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv --help extra-positional\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "top-level-extra-pos" "$st_case" "unexpected extra flag 'extra-positional' after top-level 'vandv --help'"
 
   echo "check-skill-drift --self-test: OK"
 }

@@ -48,7 +48,7 @@ validate_abs_path() {
       return 1
       ;;
   esac
-  if ! LC_ALL=C awk -v s="$vap_val" 'BEGIN { exit (s ~ /^[A-Za-z0-9\/._+@:~,= -]+$/ ? 0 : 1) }'; then
+  if ! VAP_VAL="$vap_val" LC_ALL=C awk 'BEGIN { s = ENVIRON["VAP_VAL"]; exit (s ~ /^[A-Za-z0-9\/._+@:~,= -]+$/ ? 0 : 1) }'; then
     echo "${cmd_label}: ${vap_label} contains disallowed characters outside safe path allowlist: ${vap_val}" >&2
     return 1
   fi
@@ -58,7 +58,7 @@ validate_abs_path() {
       return 1
       ;;
   esac
-  vap_val="$(LC_ALL=C awk -v s="$vap_val" 'BEGIN { gsub(/\/+/, "/", s); print s }')"
+  vap_val="$(VAP_VAL="$vap_val" LC_ALL=C awk 'BEGIN { s = ENVIRON["VAP_VAL"]; gsub(/\/+/, "/", s); print s }')"
   case "${vap_val}/" in
     */../*|*/./*)
       echo "${cmd_label}: ${vap_label} must not contain '.' or '..' traversal segments: ${vap_val}" >&2
