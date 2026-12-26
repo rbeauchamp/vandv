@@ -99,11 +99,17 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "promisor.acceptFromServer=none",
       "advice.graftFileDeprecated=false",
       "http.proxy=",
+      "http.curloptResolve=",
+      "http.sslVerify=true",
+      "http.cookieFile=",
+      "http.saveCookies=false",
       "credential.helper=",
       "diff.external=",
       "diff.ignoreSubmodules=none",
       "status.showUntrackedFiles=all",
       "submodule.recurse=false",
+      "fetch.recurseSubmodules=no",
+      "push.recurseSubmodules=no",
       "protocol.allow=never" ] do
     requireTrue s!"neutralizationConfigArgs has {required}" (defaultArgs.contains required)
   requireTrue "default args do not allow file protocol" (!defaultArgs.contains "protocol.file.allow=always")
@@ -1942,15 +1948,15 @@ def testMaintenanceBundleCommitGraphAndSubmoduleIsolation (base : String) : IO U
     let bytes ← IO.FS.readBinFile (System.FilePath.mk p1)
     IO.FS.writeBinFile (System.FilePath.mk p17) bytes
     let _ ← runSetupCmd "touch" #["-t", "202001010000", p1, p17]
-  let _ ← setupGit gcWork #["config", "gc.auto", "1"]
-  let _ ← setupGit gcWork #["config", "gc.autoDetach", "false"]
-  let _ ← setupGit gcWork #["config", "gc.cruftPacks", "true"]
-  let _ ← setupGit gcWork #["config", "gc.pruneExpire", "1.day.ago"]
   let _ ← setupGit gcWork #["config", "gc.recentObjectsHook", gcHook]
 
   expectErr "gc.recentObjectsHook rejected fail-closed before fetchTrustedDefaultBranch"
     (fun | .dangerousConfigKey _ key _ => key == "gc.recentobjectshook" | _ => false)
     (← fetchTrustedDefaultBranch cfg gcWork "origin" "main" [.file])
+  let _ ← setupGit gcWork #["config", "gc.auto", "1"]
+  let _ ← setupGit gcWork #["config", "gc.autoDetach", "false"]
+  let _ ← setupGit gcWork #["config", "gc.cruftPacks", "true"]
+  let _ ← setupGit gcWork #["config", "gc.pruneExpire", "1.day.ago"]
   let gcSupOut ← expectOk "neutralized fetch suppresses gc.recentObjectsHook RCE"
     (← runGitRawPgid cfg gcWork
       #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", "origin", "+refs/heads/main:refs/vandv/tmp/gc-sup"]
@@ -2098,6 +2104,221 @@ def testMaintenanceBundleCommitGraphAndSubmoduleIsolation (base : String) : IO U
     (fun | .dangerousConfigKey _ key _ => key == "submodule.*.ignore" | _ => false)
     (← probeWorktreeCleanliness cfg superWork)
 
+def testClosedAllowlistsAndSubmoduleScanning (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let sentinel := base ++ "/allowlist-sentinel"
+  let payloadScript := base ++ "/allowlist-payload.sh"
+  IO.FS.writeFile (System.FilePath.mk payloadScript)
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", payloadScript]
+
+  for (label, cfgText) in
+      [ ("http.curloptResolve", "[http]\n\tcurloptResolve = example.invalid:443:127.0.0.1\n"),
+        ("http.sslVerify", "[http]\n\tsslVerify = false\n"),
+        ("http.cookieFile", "[http]\n\tcookieFile = /tmp/cookies.txt\n"),
+        ("http.saveCookies", "[http]\n\tsaveCookies = true\n"),
+        ("unknown section key", "[mystery]\n\tfoo = bar\n"),
+        ("core.repositoryformatversion=2", "[core]\n\trepositoryformatversion = 2\n"),
+        ("core subsection forbidden", "[core \"sub\"]\n\tbare = false\n"),
+        ("remote without subsection forbidden", "[remote]\n\turl = https://example.invalid/a.git\n"),
+        ("gpg.format invalid", "[gpg]\n\tformat = x509\n"),
+        ("gpg.*.program", "[gpg \"ssh\"]\n\tprogram = /tmp/evil.sh\n"),
+        ("fetch.recurseSubmodules", "[fetch]\n\trecurseSubmodules = true\n"),
+        ("push.recurseSubmodules", "[push]\n\trecurseSubmodules = on-demand\n"),
+        ("submodule.fetchRecurseSubmodules", "[submodule \"s\"]\n\tfetchRecurseSubmodules = true\n"),
+        ("extensions.worktreeConfig invalid", "[extensions]\n\tworktreeConfig = maybe\n"),
+        ("extensions.objectFormat invalid", "[extensions]\n\tobjectFormat = md5\n"),
+        ("receive.fsckObjects", "[receive]\n\tfsckObjects = true\n"),
+        ("uploadpack.allowFilter", "[uploadpack]\n\tallowFilter = true\n") ] do
+    expectErr s!"closed config allowlist rejects {label}"
+      (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+      (scanGitConfigContent "allowlist-neg" cfgText)
+
+  let _ ← expectOk "closed config allowlist accepts full benign allowlisted config"
+    (scanGitConfigContent "allowlist-pos"
+      ("[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\thooksPath = /dev/null\n" ++
+       "[extensions]\n\tobjectformat = sha1\n\tworktreeconfig = true\n" ++
+       "[user]\n\tname = Owner\n\temail = owner@example.invalid\n\tsigningkey = key.pub\n" ++
+       "[commit]\n\tgpgsign = true\n[tag]\n\tgpgsign = true\n[gpg]\n\tformat = ssh\n" ++
+       "[init]\n\tdefaultbranch = main\n[pull]\n\trebase = false\n[push]\n\tdefault = simple\n" ++
+       "[fetch]\n\tprune = true\n[merge]\n\tff = only\n[rebase]\n\tautosquash = true\n[rerere]\n\tenabled = false\n" ++
+       "[remote \"origin\"]\n\turl = https://example.invalid/r.git\n\tpushurl = git@example.invalid:r.git\n" ++
+       "\tfetch = +refs/heads/*:refs/remotes/origin/*\n" ++
+       "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n" ++
+       "[submodule \"sub\"]\n\tactive = true\n\turl = https://example.invalid/sub.git\n"))
+
+  let httpCfgRepo := base ++ "/allowlist-http-cfg-repo"
+  initTestWorkRepo httpCfgRepo "main"
+  let _ ← commitFile httpCfgRepo "a.txt" "a\n" "init"
+  let _ ← setupGit httpCfgRepo #["config", "http.curloptResolve", "example.invalid:443:127.0.0.1"]
+  expectErr "live http.curloptResolve rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "http.curloptresolve" | _ => false)
+    (← revParseCommit cfg httpCfgRepo "HEAD")
+  let _ ← setupGit httpCfgRepo #["config", "--unset", "http.curloptResolve"]
+  let _ ← setupGit httpCfgRepo #["config", "http.sslVerify", "false"]
+  expectErr "live http.sslVerify rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "http.sslverify" | _ => false)
+    (← revParseCommit cfg httpCfgRepo "HEAD")
+  let _ ← setupGit httpCfgRepo #["config", "--unset", "http.sslVerify"]
+  let _ ← setupGit httpCfgRepo #["config", "http.cookieFile", "/tmp/c.txt"]
+  expectErr "live http.cookieFile rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "http.cookiefile" | _ => false)
+    (← revParseCommit cfg httpCfgRepo "HEAD")
+  let _ ← setupGit httpCfgRepo #["config", "--unset", "http.cookieFile"]
+  let _ ← setupGit httpCfgRepo #["config", "custom.unknownKey", "1"]
+  expectErr "live unknown config key rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "custom.unknownkey" | _ => false)
+    (← revParseCommit cfg httpCfgRepo "HEAD")
+
+  for badRemote in
+      [ "file::/tmp/evil.git",
+        "ssh::evil",
+        "https::https://example.invalid/repo.git",
+        "ext::sh -c touch /tmp/pwn",
+        "http://example.invalid/repo.git",
+        "git://example.invalid/repo.git",
+        "ftp://example.invalid/repo.git",
+        "ext://evil",
+        "https://",
+        "https:///abs/path",
+        "ssh://",
+        "ssh:///abs/path",
+        "ssh://bad host/repo",
+        "[/x]:evil.git",
+        "[foo]/evil.git",
+        "[::1]/evil.git",
+        "user@[::1]/evil.git",
+        "git@github.com:",
+        "@github.com:repo.git",
+        "-evilhost:repo.git" ] do
+    expectErr s!"closed remote URL allowlist rejects {badRemote}"
+      (fun | .invalidArgument _ => true | _ => false)
+      (classifyLocalRemotePath base badRemote)
+
+  for validRemote in
+      [ "[::1]:repo",
+        "[::1]:org/repo.git",
+        "user@[::1]:repo",
+        "user@[::1]:org/repo.git",
+        "git@github.com:org/repo.git",
+        "https://github.com/org/repo.git",
+        "HTTPS://github.com:443/org/repo.git",
+        "ssh://user@[::1]/org/repo.git",
+        "SSH://git@github.com:22/org/repo.git" ] do
+    let cls ← expectOk s!"closed remote URL allowlist accepts {validRemote}"
+      (classifyLocalRemotePath base validRemote)
+    requireTrue s!"remote {validRemote} classifies as non-local" cls.isNone
+
+  let subRecCleanWork := base ++ "/sub-rec-clean-work"
+  initTestWorkRepo subRecCleanWork "main"
+  let _ ← commitFile subRecCleanWork "r.txt" "r\n" "init"
+  for helperUrl in ["file::" ++ base ++ "/nope.git", "ssh::example.invalid/repo", "https::example.invalid/repo"] do
+    expectErr s!"lsRemoteExact rejects remote helper {helperUrl}"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← lsRemoteExact cfg subRecCleanWork helperUrl "refs/heads/main" [.file, .https, .ssh])
+
+  let subOriginBare := base ++ "/subrec-sub-origin.git"
+  initTestBareRepo subOriginBare "main"
+  let subSeed := base ++ "/subrec-sub-seed"
+  initTestWorkRepo subSeed "main"
+  let _ ← commitFile subSeed "sub.txt" "s1\n" "sub s1"
+  let _ ← setupGit subSeed #["remote", "add", "origin", subOriginBare]
+  let _ ← setupGit subSeed #["push", "-q", "origin", "main"]
+
+  let superOriginBare := base ++ "/subrec-super-origin.git"
+  initTestBareRepo superOriginBare "main"
+  let superWork := base ++ "/subrec-super-work"
+  initTestWorkRepo superWork "main"
+  let _ ← setupGit superWork #["remote", "add", "origin", superOriginBare]
+  let _ ← setupGit superWork #["-c", "protocol.file.allow=always", "submodule", "-q", "add", subOriginBare, "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "add submod"]
+  let _ ← setupGit superWork #["push", "-q", "origin", "main"]
+
+  let subS2 ← commitFile subSeed "sub.txt" "s2\n" "sub s2 remote only"
+  let _ ← setupGit subSeed #["push", "-q", "origin", "main"]
+
+  let _ ← setupGit superWork #["checkout", "-q", "-b", "feat/subrec"]
+  let _ ← setupGit (superWork ++ "/submod") #["config", "user.name", "Test Author"]
+  let _ ← setupGit (superWork ++ "/submod") #["config", "user.email", "author@example.invalid"]
+  let _ ← setupGit (superWork ++ "/submod") #["config", "commit.gpgsign", "false"]
+  let _ ← commitFile (superWork ++ "/submod") "local.txt" "local\n" "sub local unpushed"
+  let _ ← setupGit superWork #["add", "submod"]
+  let _ ← setupGit superWork #["commit", "-q", "-m", "bump submod"]
+  let superC2 ← expectOk "superC2 revParse" (← revParseCommit cfg superWork "HEAD")
+
+  IO.FS.writeFile (System.FilePath.mk (subOriginBare ++ "/hooks/pre-receive"))
+    s!"#!/bin/sh\ntouch \"{sentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", subOriginBare ++ "/hooks/pre-receive"]
+
+  let superBranch ← expectOk "BranchRef superrec" (VandVCore.BranchRef.parse "feat/subrec" "main")
+  let superArch ← expectOk "mkArchiveRef superrec" (mkArchiveRef superBranch "subrec-push" superC2)
+  let superProbe ← expectOk "probe superWork push"
+    (← probeAndDecodePrePushSafetyPlan cfg superWork "origin" superBranch superC2 superC2 none superArch [.file])
+  let superWitness := VandVCore.PushSafetyWitness.forNewBranch superProbe.plan
+  let pushRes ← expectOk "executeGuardedPush suppresses submodule push recursion"
+    (← executeGuardedPush cfg superWork "wt-1" "origin" superBranch superWitness [.file])
+  match pushRes with
+  | .pushed h _ => requireTrue "pushed superC2" (h == superC2)
+  | .casConflict _ _ _ => throw (IO.userError "GitTest FAILED: unexpected CAS conflict on superrec push")
+  requireTrue "submodule origin pre-receive sentinel NEVER created during superproject push" (!(← pathExists sentinel))
+  let subOriginHead ← setupGit subOriginBare #["rev-parse", "refs/heads/main"]
+  requireTrue "submodule origin HEAD stayed at s2 (not pushed)" (subOriginHead == subS2.value)
+
+  let _ ← setupGit superWork #["push", "-q", "origin", "HEAD:refs/heads/main"]
+  let fetchedSuper ← expectOk "fetchTrustedDefaultBranch suppresses submodule fetch recursion"
+    (← fetchTrustedDefaultBranch cfg superWork "origin" "main" [.file])
+  requireTrue "fetched superC2 cleanly" (fetchedSuper == superC2)
+  let hasSubS2Out ← IO.Process.output
+    { cmd := "git", args := #["-C", superWork ++ "/submod", "cat-file", "-t", subS2.value] }
+  requireTrue "submodule did not recursively fetch s2 during superproject fetch" (hasSubS2Out.exitCode != 0)
+
+  let subClean0 ← expectOk "populated submodule with valid core.worktree passes probeWorktreeCleanliness"
+    (← probeWorktreeCleanliness cfg superWork)
+  requireTrue "superWork baseline is clean" (subClean0 == .clean)
+  let _ ← expectOk "populated submodule with valid core.worktree passes diffNoExt"
+    (← diffNoExt cfg superWork #[])
+
+  let subModCfgPath := superWork ++ "/.git/modules/submod/config"
+  let origSubModCfg ← IO.FS.readFile (System.FilePath.mk subModCfgPath)
+  IO.FS.writeFile (System.FilePath.mk (superWork ++ "/submod/.gitattributes")) "*.txt filter=pwn\n"
+  IO.FS.writeFile (System.FilePath.mk subModCfgPath)
+    (origSubModCfg ++ s!"\n[filter \"pwn\"]\n\tclean = {payloadScript}\n")
+  expectErr "populated submodule [filter pwn] rejected before probeWorktreeCleanliness"
+    (fun | .dangerousConfigKey _ key _ => key == "filter.*.clean" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  expectErr "populated submodule [filter pwn] rejected before diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "filter.*.clean" | _ => false)
+    (← diffNoExt cfg superWork #[])
+  requireTrue "submodule filter clean payload NEVER executed" (!(← pathExists sentinel))
+
+  let outsideWt := base ++ "/submod-outside-wt"
+  IO.FS.createDirAll (System.FilePath.mk outsideWt)
+  IO.FS.writeFile (System.FilePath.mk subModCfgPath)
+    (origSubModCfg ++ s!"\n[core]\n\tworktree = {outsideWt}\n")
+  expectErr "populated submodule hostile core.worktree rejected before probeWorktreeCleanliness"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  expectErr "populated submodule hostile core.worktree rejected before diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← diffNoExt cfg superWork #[])
+  IO.FS.writeFile (System.FilePath.mk subModCfgPath) origSubModCfg
+  IO.FS.removeFile (System.FilePath.mk (superWork ++ "/submod/.gitattributes"))
+
+  let rogueModDir := superWork ++ "/.git/modules/rogue"
+  IO.FS.createDirAll (System.FilePath.mk rogueModDir)
+  IO.FS.writeFile (System.FilePath.mk (rogueModDir ++ "/config"))
+    s!"[core]\n\tworktree = {outsideWt}\n"
+  expectErr "rogue .git/modules entry with core.worktree rejected before probeWorktreeCleanliness"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← probeWorktreeCleanliness cfg superWork)
+  expectErr "rogue .git/modules entry with core.worktree rejected before diffNoExt"
+    (fun | .dangerousConfigKey _ key _ => key == "core.worktree" | _ => false)
+    (← diffNoExt cfg superWork #[])
+  IO.FS.removeDirAll (System.FilePath.mk rogueModDir)
+  let subCleanRestored ← expectOk "clean superWork passes again after removing rogue module"
+    (← probeWorktreeCleanliness cfg superWork)
+  requireTrue "restored superWork is clean" (subCleanRestored == .clean)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -2110,6 +2331,7 @@ public def main (args : List String) : IO UInt32 := do
   testBracketHostAndPushUrlWithoutUrlProbes base
   testReplaceGraftsPromisorAndVcsIsolation base
   testMaintenanceBundleCommitGraphAndSubmoduleIsolation base
+  testClosedAllowlistsAndSubmoduleScanning base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

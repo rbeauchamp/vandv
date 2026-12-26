@@ -138,11 +138,17 @@ inductive RefTxnOp where
        "-c", "advice.graftFileDeprecated=false",
        "-c", "http.proxy=",
        "-c", "https.proxy=",
+       "-c", "http.curloptResolve=",
+       "-c", "http.sslVerify=true",
+       "-c", "http.cookieFile=",
+       "-c", "http.saveCookies=false",
        "-c", "credential.helper=",
        "-c", "diff.external=",
        "-c", "diff.ignoreSubmodules=none",
        "-c", "status.showUntrackedFiles=all",
        "-c", "submodule.recurse=false",
+       "-c", "fetch.recurseSubmodules=no",
+       "-c", "push.recurseSubmodules=no",
        "-c", "core.untrackedCache=false",
        "-c", "core.ignorestat=false",
        "-c", "core.checkStat=default",
@@ -253,41 +259,100 @@ inductive RefTxnOp where
     env := env.push s!"{k}={v}"
   return env
 
+@[expose] def allowedNoSubsectionCoreKeys : List String :=
+  [ "filemode",
+    "bare",
+    "logallrefupdates",
+    "ignorecase",
+    "precomposeunicode",
+    "autocrlf",
+    "safecrlf",
+    "eol",
+    "symlinks",
+    "quotepath",
+    "longpaths",
+    "protecthfs",
+    "protectntfs",
+    "untrackedcache",
+    "splitindex",
+    "preloadindex",
+    "fscache",
+    "commentchar",
+    "abbrev",
+    "bigfilethreshold",
+    "compression",
+    "loosecompression",
+    "packedgitlimit",
+    "packedgitwindowsize",
+    "deltabasecachelimit" ]
+
+@[expose] def isAllowedConfigKey
+    (sectionLower : String)
+    (hasSubsection : Bool)
+    (keyLower : String)
+    (valueTrimmed : String)
+    (allowedWorktreeTarget? : Option String := none) : Bool :=
+  if !hasSubsection then
+    match sectionLower with
+    | "core" =>
+      if keyLower == "repositoryformatversion" then
+        valueTrimmed == "0" || valueTrimmed == "1"
+      else if keyLower == "hookspath" then
+        valueTrimmed == "/dev/null"
+      else if keyLower == "worktree" then
+        match allowedWorktreeTarget? with
+        | some expected => !expected.isEmpty && valueTrimmed == expected
+        | none => false
+      else
+        allowedNoSubsectionCoreKeys.contains keyLower
+    | "extensions" =>
+      if keyLower == "objectformat" then
+        valueTrimmed == "sha1" || valueTrimmed == "sha256"
+      else if keyLower == "worktreeconfig" then
+        valueTrimmed == "true" || valueTrimmed == "false"
+      else
+        false
+    | "user" =>
+      keyLower == "name" || keyLower == "email" || keyLower == "signingkey"
+    | "commit" =>
+      keyLower == "gpgsign" || keyLower == "verbose"
+    | "tag" =>
+      keyLower == "gpgsign" || keyLower == "forcesignannotated"
+    | "gpg" =>
+      keyLower == "format" && (valueTrimmed == "openpgp" || valueTrimmed == "ssh")
+    | "init" =>
+      keyLower == "defaultbranch"
+    | "pull" =>
+      keyLower == "rebase" || keyLower == "ff"
+    | "push" =>
+      keyLower == "default" || keyLower == "autosetupremote" || keyLower == "followtags"
+    | "fetch" =>
+      keyLower == "prune" || keyLower == "prunetags"
+    | "merge" =>
+      keyLower == "ff" || keyLower == "conflictstyle"
+    | "rebase" =>
+      keyLower == "autostash" || keyLower == "autosquash" || keyLower == "updaterefs"
+    | "rerere" =>
+      keyLower == "enabled"
+    | _ => false
+  else
+    match sectionLower with
+    | "remote" =>
+      [ "url", "pushurl", "fetch", "push", "tagopt", "prune", "prunetags",
+        "mirror", "skipfetchall", "skipdefaultupdate" ].contains keyLower
+    | "branch" =>
+      [ "remote", "merge", "rebase", "description", "pushremote" ].contains keyLower
+    | "submodule" =>
+      keyLower == "active" || keyLower == "url"
+    | _ => false
+
 @[expose] def isDangerousConfigKey
     (sectionLower : String)
     (hasSubsection : Bool)
     (keyLower : String)
-    (valueTrimmed : String) : Bool :=
-  if sectionLower == "include" && keyLower == "path" then true
-  else if sectionLower == "includeif" && keyLower == "path" then true
-  else if sectionLower == "core" then
-    if keyLower == "sshcommand" || keyLower == "askpass" || keyLower == "gitproxy" ||
-       keyLower == "alternaterefscommand" || keyLower == "editor" || keyLower == "sequenceeditor" ||
-       keyLower == "fsmonitor" || keyLower == "pager" || keyLower == "worktree" ||
-       keyLower == "usereplacerefs" || keyLower == "commitgraph" then true
-    else if keyLower == "hookspath" then
-      hasSubsection || valueTrimmed != "/dev/null"
-    else false
-  else if sectionLower == "gc" && keyLower == "recentobjectshook" then true
-  else if sectionLower == "maintenance" then true
-  else if sectionLower == "fetch" && keyLower == "bundleuri" then true
-  else if sectionLower == "transfer" && keyLower == "bundleuri" then true
-  else if sectionLower == "bundle" && keyLower == "uri" then true
-  else if sectionLower == "http" && (keyLower == "proxy" || keyLower == "extraheader") then true
-  else if sectionLower == "https" && (keyLower == "proxy" || keyLower == "extraheader") then true
-  else if sectionLower == "url" && (keyLower == "insteadof" || keyLower == "pushinsteadof") then true
-  else if sectionLower == "credential" && keyLower == "helper" then true
-  else if sectionLower == "diff" && (keyLower == "external" || keyLower == "textconv" || keyLower == "command") then true
-  else if sectionLower == "filter" && (keyLower == "clean" || keyLower == "smudge" || keyLower == "process") then true
-  else if sectionLower == "merge" && keyLower == "driver" then true
-  else if sectionLower == "remote" && (keyLower == "uploadpack" || keyLower == "receivepack" || keyLower == "proxy" || keyLower == "vcs" || keyLower == "promisor") then true
-  else if sectionLower == "promisor" && keyLower == "acceptfromserver" then true
-  else if sectionLower == "extensions" && keyLower == "partialclone" then true
-  else if sectionLower == "protocol" && keyLower == "allow" then true
-  else if sectionLower == "submodule" && (keyLower == "update" || keyLower == "ignore") then true
-  else if sectionLower == "gpg" && (keyLower == "program" || keyLower == "defaultkeycommand") then true
-  else if sectionLower == "alias" then true
-  else false
+    (valueTrimmed : String)
+    (allowedWorktreeTarget? : Option String := none) : Bool :=
+  !isAllowedConfigKey sectionLower hasSubsection keyLower valueTrimmed allowedWorktreeTarget?
 
 @[expose] def isSectionNameChar (c : Char) : Bool :=
   VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c || c == '-'
@@ -417,7 +482,10 @@ inductive RefTxnOp where
           go fuel' rest line inQuotes true [] (c :: (pendingSpaceRev ++ acc))
   go (cs.length + 2) cs startLine false false [] []
 
-@[expose] def scanGitConfigContent (configPath : String) (raw : String) : Except GitError Unit :=
+@[expose] def scanGitConfigContentWithWorktrees
+    (configPath : String)
+    (raw : String)
+    (collectWorktree : Bool := false) : Except GitError (List (String × Nat)) :=
   if hasNulChar raw then
     .error (.configUnreadable configPath "NUL byte forbidden in git config")
   else
@@ -431,23 +499,33 @@ inductive RefTxnOp where
         if isKeyNameChar c then readKey rest (c :: acc)
         else (acc.reverse, xs)
       | [] => (acc.reverse, [])
-    let rec loop (fuel : Nat) (xs : List Char) (line : Nat) (curSec : Option (String × Bool)) :
-        Except GitError Unit :=
+    let checkEntry (secLower : String) (hasSub : Bool) (keyLower : String) (valTrimmed : String)
+        (rendered : String) (line : Nat) (wtsRev : List (String × Nat)) :
+        Except GitError (List (String × Nat)) :=
+      if collectWorktree && secLower == "core" && !hasSub && keyLower == "worktree" then
+        .ok ((valTrimmed, line) :: wtsRev)
+      else if isDangerousConfigKey secLower hasSub keyLower valTrimmed none then
+        .error (.dangerousConfigKey configPath rendered line)
+      else
+        .ok wtsRev
+    let rec loop (fuel : Nat) (xs : List Char) (line : Nat) (curSec : Option (String × Bool))
+        (wtsRev : List (String × Nat)) :
+        Except GitError (List (String × Nat)) :=
       match fuel with
       | 0 => .error (.configUnreadable configPath s!"config scan fuel exhausted at line {line}")
       | fuel' + 1 =>
         match xs with
-        | [] => .ok ()
-        | '\r' :: '\n' :: rest => loop fuel' rest (line + 1) curSec
-        | '\n' :: rest => loop fuel' rest (line + 1) curSec
-        | '\r' :: rest => loop fuel' rest line curSec
-        | ' ' :: rest | '\t' :: rest => loop fuel' rest line curSec
-        | '#' :: rest | ';' :: rest => loop fuel' (skipCommentToEol rest) line curSec
+        | [] => .ok wtsRev.reverse
+        | '\r' :: '\n' :: rest => loop fuel' rest (line + 1) curSec wtsRev
+        | '\n' :: rest => loop fuel' rest (line + 1) curSec wtsRev
+        | '\r' :: rest => loop fuel' rest line curSec wtsRev
+        | ' ' :: rest | '\t' :: rest => loop fuel' rest line curSec wtsRev
+        | '#' :: rest | ';' :: rest => loop fuel' (skipCommentToEol rest) line curSec wtsRev
         | '[' :: rest =>
           match parseConfigSectionHeader configPath line rest with
           | .error e => .error e
           | .ok (secLower, hasSub, afterHeader) =>
-            loop fuel' afterHeader line (some (secLower, hasSub))
+            loop fuel' afterHeader line (some (secLower, hasSub)) wtsRev
         | c :: _ =>
           if !VandVCore.isAsciiLetter c then
             .error (.configUnreadable configPath s!"malformed git config syntax at line {line}")
@@ -463,36 +541,36 @@ inductive RefTxnOp where
               let afterSpace := afterKey.dropWhile isHorizSpace
               match afterSpace with
               | [] =>
-                if isDangerousConfigKey secLower hasSub keyLower "true" then
-                  .error (.dangerousConfigKey configPath rendered line)
-                else
-                  .ok ()
+                match checkEntry secLower hasSub keyLower "true" rendered line wtsRev with
+                | .error e => .error e
+                | .ok wts' => .ok wts'.reverse
               | '\r' :: '\n' :: rest =>
-                if isDangerousConfigKey secLower hasSub keyLower "true" then
-                  .error (.dangerousConfigKey configPath rendered line)
-                else
-                  loop fuel' rest (line + 1) curSec
+                match checkEntry secLower hasSub keyLower "true" rendered line wtsRev with
+                | .error e => .error e
+                | .ok wts' => loop fuel' rest (line + 1) curSec wts'
               | '\n' :: rest =>
-                if isDangerousConfigKey secLower hasSub keyLower "true" then
-                  .error (.dangerousConfigKey configPath rendered line)
-                else
-                  loop fuel' rest (line + 1) curSec
+                match checkEntry secLower hasSub keyLower "true" rendered line wtsRev with
+                | .error e => .error e
+                | .ok wts' => loop fuel' rest (line + 1) curSec wts'
               | '#' :: rest | ';' :: rest =>
-                if isDangerousConfigKey secLower hasSub keyLower "true" then
-                  .error (.dangerousConfigKey configPath rendered line)
-                else
-                  loop fuel' (skipCommentToEol rest) line curSec
+                match checkEntry secLower hasSub keyLower "true" rendered line wtsRev with
+                | .error e => .error e
+                | .ok wts' => loop fuel' (skipCommentToEol rest) line curSec wts'
               | '=' :: valStart =>
                 match parseConfigValue configPath line valStart with
                 | .error e => .error e
                 | .ok (valTrimmed, nextLine, restAfterVal) =>
-                  if isDangerousConfigKey secLower hasSub keyLower valTrimmed then
-                    .error (.dangerousConfigKey configPath rendered line)
-                  else
-                    loop fuel' restAfterVal nextLine curSec
+                  match checkEntry secLower hasSub keyLower valTrimmed rendered line wtsRev with
+                  | .error e => .error e
+                  | .ok wts' => loop fuel' restAfterVal nextLine curSec wts'
               | _ =>
                 .error (.configUnreadable configPath s!"malformed git config assignment at line {line}")
-    loop (chars0.length + 2) chars0 1 none
+    loop (chars0.length + 2) chars0 1 none []
+
+@[expose] def scanGitConfigContent (configPath : String) (raw : String) : Except GitError Unit :=
+  match scanGitConfigContentWithWorktrees configPath raw false with
+  | .ok _ => .ok ()
+  | .error e => .error e
 
 @[expose] def stripTrailingSlashes (p : String) : String :=
   let cs := p.toList.reverse.dropWhile (· == '/')
@@ -657,7 +735,27 @@ def readUtf8FileNoFollowBounded (path : String) (maxBytes : UInt64) : IO (Except
     | some s => return .ok s
     | none => return .error (.invalidUtf8 path)
 
-def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64) :
+@[expose] def stripSingleTrailingNewline (raw : String) : String :=
+  match raw.toList.reverse with
+  | '\n' :: '\r' :: rest => String.ofList rest.reverse
+  | '\n' :: rest => String.ofList rest.reverse
+  | _ => raw
+
+@[expose] def hasTrailingHorizSpace (s : String) : Bool :=
+  match s.toList.reverse with
+  | last :: _ => isHorizSpace last
+  | [] => false
+
+@[expose] def hasLeadingOrTrailingHorizSpace (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | first :: _ => isHorizSpace first || hasTrailingHorizSpace s
+
+def scanConfigFileIfExists
+    (path : String)
+    (required : Bool)
+    (maxBytes : UInt64)
+    (allowedWorktree? : Option (String × String) := none) :
     IO (Except GitError Unit) := do
   match ← Posix.lstatPath path with
   | .error .notFound =>
@@ -676,23 +774,25 @@ def scanConfigFileIfExists (path : String) (required : Bool) (maxBytes : UInt64)
       return .error (.configUnreadable path "git config path is not a regular file")
     match ← readUtf8FileNoFollowBounded path maxBytes with
     | .error e => return .error e
-    | .ok raw => return scanGitConfigContent path raw
-
-@[expose] def stripSingleTrailingNewline (raw : String) : String :=
-  match raw.toList.reverse with
-  | '\n' :: '\r' :: rest => String.ofList rest.reverse
-  | '\n' :: rest => String.ofList rest.reverse
-  | _ => raw
-
-@[expose] def hasTrailingHorizSpace (s : String) : Bool :=
-  match s.toList.reverse with
-  | last :: _ => isHorizSpace last
-  | [] => false
-
-@[expose] def hasLeadingOrTrailingHorizSpace (s : String) : Bool :=
-  match s.toList with
-  | [] => false
-  | first :: _ => isHorizSpace first || hasTrailingHorizSpace s
+    | .ok raw =>
+      match allowedWorktree? with
+      | none => return scanGitConfigContent path raw
+      | some (baseGitDir, expectedWorktree) =>
+        match scanGitConfigContentWithWorktrees path raw true with
+        | .error e => return .error e
+        | .ok wtEntries =>
+          for (wtVal, lineNum) in wtEntries do
+            if wtVal.isEmpty || hasNulChar wtVal || VandVCore.hasForbiddenControl wtVal false || hasLeadingOrTrailingHorizSpace wtVal then
+              return .error (.dangerousConfigKey path "core.worktree" lineNum)
+            match ← resolveKernelDirPath (some baseGitDir) wtVal "submodule core.worktree" with
+            | .error (.symlinkOrTraversalRefused p d) =>
+              return .error (.symlinkOrTraversalRefused p d)
+            | .error _ =>
+              return .error (.dangerousConfigKey path "core.worktree" lineNum)
+            | .ok resolvedWt =>
+              if !isAllowedConfigKey "core" false "worktree" resolvedWt (some expectedWorktree) then
+                return .error (.dangerousConfigKey path "core.worktree" lineNum)
+          return .ok ()
 
 @[expose] def parseGitDirPointer (dotGitPath : String) (raw : String) : Except GitError String :=
   if hasNulChar raw then
@@ -853,19 +953,23 @@ def scanLegacyRemoteDirEmpty (dirPath : String) (keyName : String) : IO (Except 
     | entry :: _ =>
       return .error (.dangerousConfigKey (joinPath dirPath entry.fileName) keyName 1)
 
-def scanGitLayoutConfigAndLegacyRemotes (cfg : GitExecConfig) (layout : GitLayout) :
+def scanGitLayoutConfigAndLegacyRemotes
+    (cfg : GitExecConfig)
+    (layout : GitLayout)
+    (allowedWorktreeTarget? : Option String := none) :
     IO (Except GitError GitLayout) := do
-  match ← scanConfigFileIfExists (joinPath layout.gitDir "config") (layout.commonDir == layout.gitDir) cfg.maxConfigBytes with
+  let allowedWt? := allowedWorktreeTarget?.map (fun exp => (layout.gitDir, exp))
+  match ← scanConfigFileIfExists (joinPath layout.gitDir "config") (layout.commonDir == layout.gitDir) cfg.maxConfigBytes allowedWt? with
   | .error e => return .error e
   | .ok () => pure ()
-  match ← scanConfigFileIfExists (joinPath layout.gitDir "config.worktree") false cfg.maxConfigBytes with
+  match ← scanConfigFileIfExists (joinPath layout.gitDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
   | .error e => return .error e
   | .ok () => pure ()
   if layout.commonDir != layout.gitDir then
-    match ← scanConfigFileIfExists (joinPath layout.commonDir "config") true cfg.maxConfigBytes with
+    match ← scanConfigFileIfExists (joinPath layout.commonDir "config") true cfg.maxConfigBytes allowedWt? with
     | .error e => return .error e
     | .ok () => pure ()
-    match ← scanConfigFileIfExists (joinPath layout.commonDir "config.worktree") false cfg.maxConfigBytes with
+    match ← scanConfigFileIfExists (joinPath layout.commonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
     | .error e => return .error e
     | .ok () => pure ()
   match ← scanLegacyRemoteDirEmpty (joinPath layout.commonDir "remotes") "legacy.remotes" with
@@ -887,7 +991,8 @@ def verifyAndScanGitDir
     (cfg : GitExecConfig)
     (repoDir : String)
     (gitDir : String)
-    (isBare : Bool) : IO (Except GitError GitLayout) := do
+    (isBare : Bool)
+    (allowedWorktreeTarget? : Option String := none) : IO (Except GitError GitLayout) := do
   let nestedDotGit := joinPath gitDir ".git"
   match ← Posix.lstatPath nestedDotGit with
   | .error .notFound => pure ()
@@ -913,15 +1018,19 @@ def verifyAndScanGitDir
         | .ok () =>
           scanGitLayoutConfigAndLegacyRemotes cfg
             { repoDir := repoDir, gitDir := gitDir, commonDir := commonDir, isBare := isBare }
+            allowedWorktreeTarget?
 
-def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except GitError GitLayout) := do
+def resolveAndScanRepoWithAllowedWorktree
+    (cfg : GitExecConfig)
+    (repoDir : String)
+    (allowedWorktreeTarget? : Option String := none) : IO (Except GitError GitLayout) := do
   let cleanRepo ← match ← resolveKernelDirPath none repoDir "repoDir" with
     | .ok p => pure p
     | .error e => return .error e
   let dotGit := joinPath cleanRepo ".git"
   match ← Posix.lstatPath dotGit with
   | .error .notFound =>
-    verifyAndScanGitDir cfg cleanRepo cleanRepo true
+    verifyAndScanGitDir cfg cleanRepo cleanRepo true allowedWorktreeTarget?
   | .error .symlinkRefused =>
     return .error (.symlinkOrTraversalRefused dotGit "symlinked .git refused")
   | .error e =>
@@ -930,7 +1039,7 @@ def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except Git
     if dst.kind == .symlink then
       return .error (.symlinkOrTraversalRefused dotGit "symlinked .git refused")
     else if dst.kind == .dir then
-      verifyAndScanGitDir cfg cleanRepo dotGit false
+      verifyAndScanGitDir cfg cleanRepo dotGit false allowedWorktreeTarget?
     else if dst.kind == .file then
       match ← readUtf8FileNoFollowBounded dotGit (min cfg.maxConfigBytes 8192) with
       | .error e => return .error e
@@ -941,9 +1050,12 @@ def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except Git
           match ← resolveKernelDirPath (some cleanRepo) target "linked gitdir" with
           | .error e => return .error e
           | .ok gitDir =>
-            verifyAndScanGitDir cfg cleanRepo gitDir false
+            verifyAndScanGitDir cfg cleanRepo gitDir false allowedWorktreeTarget?
     else
       return .error (.invalidGitDir dotGit "unexpected .git file kind")
+
+def resolveAndScanRepo (cfg : GitExecConfig) (repoDir : String) : IO (Except GitError GitLayout) :=
+  resolveAndScanRepoWithAllowedWorktree cfg repoDir none
 
 def isExecutableCandidate (path : String) : IO Bool := do
   if !path.startsWith "/" || hasNulChar path then
@@ -1150,6 +1262,117 @@ def runGitRawPgid
 @[expose] def hasBracketHostToken (s : String) : Bool :=
   (s.splitOn "@[").length > 1
 
+@[expose] def hasRemoteHelperPrefix (s : String) : Bool :=
+  match s.splitOn "::" with
+  | helper :: _ :: _ =>
+    !helper.isEmpty &&
+      helper.toList.all (fun c => c != '/' && c != '@' && c != '[' && c != ']' && c != ':')
+  | _ => false
+
+@[expose] def isValidIpv6HostChar (c : Char) : Bool :=
+  ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F') || c == ':' || c == '.'
+
+@[expose] def isValidIpv6Literal (s : String) : Bool :=
+  let cs := s.toList
+  !cs.isEmpty && cs.contains ':' && cs.all isValidIpv6HostChar
+
+@[expose] def isValidHostNameChar (c : Char) : Bool :=
+  VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c || c == '.' || c == '-' || c == '_'
+
+@[expose] def isValidHostName (s : String) : Bool :=
+  match s.toList with
+  | [] => false
+  | first :: _ =>
+    (VandVCore.isAsciiLetter first || VandVCore.isAsciiDigit first) &&
+      s.toList.all isValidHostNameChar
+
+@[expose] def isValidUserChar (c : Char) : Bool :=
+  !isHorizSpace c && c != '/' && c != ':' && c != '@' && c != '[' && c != ']' && c.val >= 33 && c.val != 127
+
+@[expose] def isValidUrlAuthority (afterScheme : String) : Bool :=
+  if afterScheme.isEmpty || afterScheme.startsWith "/" then
+    false
+  else
+    let authChars := afterScheme.toList.takeWhile (fun c => c != '/' && c != '?' && c != '#')
+    if authChars.isEmpty || authChars.any (fun c => isHorizSpace c || c.val < 33 || c.val == 127) then
+      false
+    else
+      let auth := String.ofList authChars
+      let hostPortOpt : Option String :=
+        match auth.splitOn "@" with
+        | [hp] => some hp
+        | [userInfo, hp] =>
+          if userInfo.isEmpty || userInfo.toList.any (fun c => c == '[' || c == ']') then none
+          else some hp
+        | _ => none
+      match hostPortOpt with
+      | none => false
+      | some hp =>
+        if hp.startsWith "[" then
+          match (String.ofList (hp.toList.drop 1)).splitOn "]" with
+          | [ipv6, tail] =>
+            if !isValidIpv6Literal ipv6 then false
+            else if tail.isEmpty then true
+            else if tail.startsWith ":" then
+              let port := String.ofList (tail.toList.drop 1)
+              !port.isEmpty && port.toList.all VandVCore.isAsciiDigit
+            else false
+          | _ => false
+        else
+          match hp.splitOn ":" with
+          | [host] => isValidHostName host
+          | [host, port] =>
+            isValidHostName host && !port.isEmpty && port.toList.all VandVCore.isAsciiDigit
+          | _ => false
+
+@[expose] def isValidScpSshRemote (r : String) : Bool :=
+  let rec splitOptionalUser (xs : List Char) (accRev : List Char) : Option (Option String × List Char) :=
+    match xs with
+    | [] => some (none, accRev.reverse)
+    | '@' :: rest =>
+      if accRev.isEmpty then none
+      else some (some (String.ofList accRev.reverse), rest)
+    | '/' :: _ => some (none, accRev.reverse ++ xs)
+    | ':' :: _ => some (none, accRev.reverse ++ xs)
+    | '[' :: _ => some (none, accRev.reverse ++ xs)
+    | c :: rest => splitOptionalUser rest (c :: accRev)
+  match splitOptionalUser r.toList [] with
+  | none => false
+  | some (user?, afterUser) =>
+    let userOk :=
+      match user? with
+      | none => true
+      | some u => !u.isEmpty && u.toList.all isValidUserChar
+    if !userOk then
+      false
+    else
+      match afterUser with
+      | '[' :: rest =>
+        let ipv6Chars := rest.takeWhile (· != ']')
+        match rest.dropWhile (· != ']') with
+        | ']' :: ':' :: pathChars =>
+          let pathStr := String.ofList pathChars
+          isValidIpv6Literal (String.ofList ipv6Chars) &&
+            !pathStr.isEmpty &&
+            !pathStr.startsWith ":" &&
+            !hasBracketHostToken pathStr &&
+            !hasNulChar pathStr &&
+            !VandVCore.hasForbiddenControl pathStr false
+        | _ => false
+      | _ =>
+        let hostChars := afterUser.takeWhile (· != ':')
+        match afterUser.dropWhile (· != ':') with
+        | ':' :: pathChars =>
+          let hostStr := String.ofList hostChars
+          let pathStr := String.ofList pathChars
+          isValidHostName hostStr &&
+            !pathStr.isEmpty &&
+            !pathStr.startsWith ":" &&
+            !hasBracketHostToken pathStr &&
+            !hasNulChar pathStr &&
+            !VandVCore.hasForbiddenControl pathStr false
+        | _ => false
+
 @[expose] def classifyLocalRemotePath (baseRepoDir : String) (rawRemote : String) :
     Except GitError (Option String) :=
   let r := rawRemote
@@ -1173,17 +1396,36 @@ def runGitRawPgid
         .ok (some rest)
       else
         .error (.invalidArgument s!"unsupported file:// remote host: {rawRemote}")
+  else if rLow.startsWith "https://" then
+    let afterScheme := String.ofList (r.toList.drop 8)
+    if isValidUrlAuthority afterScheme then
+      .ok none
+    else
+      .error (.invalidArgument s!"invalid https:// remote url: {rawRemote}")
+  else if rLow.startsWith "ssh://" then
+    let afterScheme := String.ofList (r.toList.drop 6)
+    if isValidUrlAuthority afterScheme then
+      .ok none
+    else
+      .error (.invalidArgument s!"invalid ssh:// remote url: {rawRemote}")
   else if (r.splitOn "://").length > 1 then
-    .ok none
+    .error (.invalidArgument s!"unsupported remote url scheme: {rawRemote}")
+  else if hasRemoteHelperPrefix r then
+    .error (.invalidArgument s!"remote helper syntax refused: {rawRemote}")
   else if r.startsWith "/" then
     if hasBracketHostToken r then
       .error (.invalidArgument s!"bracketed-host local remote path refused: {rawRemote}")
     else
       .ok (some r)
-  else if !r.startsWith "./" && !r.startsWith "../" && hasColonBeforeSlash r then
+  else if r.startsWith "./" || r.startsWith "../" then
+    if hasBracketHostToken r then
+      .error (.invalidArgument s!"bracketed-host local remote path refused: {rawRemote}")
+    else
+      .ok (some (joinPath baseRepoDir r))
+  else if isValidScpSshRemote r then
     .ok none
-  else if hasBracketHostToken r || r.startsWith "[" then
-    .error (.invalidArgument s!"bracketed-host local remote path refused: {rawRemote}")
+  else if hasBracketHostToken r || r.startsWith "[" || hasColonBeforeSlash r then
+    .error (.invalidArgument s!"unsupported or malformed remote url or path: {rawRemote}")
   else
     .ok (some (joinPath baseRepoDir r))
 
@@ -1241,6 +1483,20 @@ def scanLocalRemoteIfPath (cfg : GitExecConfig) (baseRepoDir : String) (remote :
     | .error e => return .error e
     | .ok layout => scanLayoutHooks layout
 
+def runGitOnVerifiedLayout
+    (cfg : GitExecConfig)
+    (layout : GitLayout)
+    (args : Array String)
+    (transports : List TrustedTransport := [])
+    (extraSafeEnv : List (String × String) := [])
+    (stdinPayload? : Option String := none) : IO (Except GitError GitOutput) :=
+  let scopedArgs :=
+    if layout.isBare then
+      #["--git-dir=" ++ layout.gitDir] ++ args
+    else
+      #["--git-dir=" ++ layout.gitDir, "--work-tree=" ++ layout.repoDir] ++ args
+  runGitRawPgid cfg layout.repoDir scopedArgs transports extraSafeEnv stdinPayload?
+
 def runGitOnRepo
     (cfg : GitExecConfig)
     (repoDir : String)
@@ -1251,12 +1507,7 @@ def runGitOnRepo
   let layout ← match ← resolveAndScanRepo cfg repoDir with
     | .ok l => pure l
     | .error e => return .error e
-  let scopedArgs :=
-    if layout.isBare then
-      #["--git-dir=" ++ layout.gitDir] ++ args
-    else
-      #["--git-dir=" ++ layout.gitDir, "--work-tree=" ++ layout.repoDir] ++ args
-  runGitRawPgid cfg layout.repoDir scopedArgs transports extraSafeEnv stdinPayload?
+  runGitOnVerifiedLayout cfg layout args transports extraSafeEnv stdinPayload?
 
 def runGitOnRepoChecked
     (cfg : GitExecConfig)
@@ -1462,7 +1713,7 @@ def fetchTrustedDefaultBranch
   match ← scanRemoteTargetIfLocal cfg repoDir remote with
   | .error e => return .error e
   | .ok () =>
-    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", remote, refspec] transports with
+    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--", remote, refspec] transports with
     | .error e => return .error e
     | .ok _ =>
       let fetchedRes ← revParseCommit cfg repoDir localTrackingRef
@@ -1744,27 +1995,263 @@ def hasInProgressSequencer (gitDir : String) : IO (Except GitError Bool) := do
     | .error e => return .error (.posixError e)
   return .ok false
 
-def listSubmodulePathsAtHead (cfg : GitExecConfig) (worktreeDir : String) :
+def listTrackedSubmodulePaths (cfg : GitExecConfig) (layout : GitLayout) :
     IO (Except GitError (List String)) := do
-  match ← runGitOnRepo cfg worktreeDir #["ls-tree", "-r", "-z", "HEAD"] with
+  let mut subs : List String := []
+  match ← runGitOnVerifiedLayout cfg layout #["ls-files", "--stage", "-z"] with
   | .error e => return .error e
-  | .ok out =>
-    if out.exitCode != 0 then
-      return .ok []
-    match splitNulBytes out.stdoutBytes with
+  | .ok stageOut =>
+    if stageOut.exitCode != 0 then
+      return .error (.commandFailed stageOut.exitCode (VandVCore.trimStr stageOut.stderr))
+    match splitNulBytes stageOut.stdoutBytes with
     | .error e => return .error e
     | .ok recs =>
-      let mut subs : List String := []
       for recBytes in recs do
         match String.fromUTF8? recBytes with
-        | none => return .error (.invalidUtf8 "ls-tree HEAD")
+        | none => return .error (.invalidUtf8 "ls-files --stage")
         | some s =>
           match s.splitOn "\t" with
           | [metaPart, path] =>
-            if metaPart.startsWith "160000 " then
+            if metaPart.startsWith "160000 " && !subs.contains path then
               subs := subs ++ [path]
           | _ => pure ()
-      return .ok subs
+  match ← runGitOnVerifiedLayout cfg layout #["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"] with
+  | .error e => return .error e
+  | .ok headOut =>
+    if headOut.exitCode == 0 then
+      match ← runGitOnVerifiedLayout cfg layout #["ls-tree", "-r", "-z", "HEAD"] with
+      | .error e => return .error e
+      | .ok treeOut =>
+        if treeOut.exitCode != 0 then
+          return .error (.commandFailed treeOut.exitCode (VandVCore.trimStr treeOut.stderr))
+        match splitNulBytes treeOut.stdoutBytes with
+        | .error e => return .error e
+        | .ok recs =>
+          for recBytes in recs do
+            match String.fromUTF8? recBytes with
+            | none => return .error (.invalidUtf8 "ls-tree HEAD")
+            | some s =>
+              match s.splitOn "\t" with
+              | [metaPart, path] =>
+                if metaPart.startsWith "160000 " && !subs.contains path then
+                  subs := subs ++ [path]
+              | _ => pure ()
+  return .ok subs
+
+def probeConfinedSubmoduleDir (repoDir : String) (subRelPath : String) :
+    IO (Except GitError (Option String)) := do
+  if subRelPath.isEmpty || subRelPath.startsWith "/" || hasNulChar subRelPath ||
+     VandVCore.hasForbiddenControl subRelPath false || subRelPath.toList.contains '\\' then
+    return .error (.symlinkOrTraversalRefused subRelPath "invalid submodule path")
+  let segs := subRelPath.splitOn "/"
+  if segs.isEmpty || segs.any (fun s => s.isEmpty || s == "." || s == "..") then
+    return .error (.symlinkOrTraversalRefused subRelPath "traversal segment in submodule path refused")
+  let cleanRoot := stripTrailingSlashes repoDir
+  let rec walk (cur : String) : List String → IO (Except GitError (Option String))
+    | [] => return .ok none
+    | [last] => do
+      let nextCur := joinPath cur last
+      match ← Posix.lstatPath nextCur with
+      | .error .notFound => return .ok none
+      | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused nextCur "symlinked submodule path refused")
+      | .error e => return .error (.posixError e)
+      | .ok st =>
+        if st.kind == .symlink then
+          return .error (.symlinkOrTraversalRefused nextCur "symlinked submodule path refused")
+        if st.kind != .dir then
+          return .ok none
+        match ← Posix.resolveConfined cleanRoot nextCur with
+        | .ok resolved =>
+          let cleanResolved := stripTrailingSlashes resolved
+          if cleanResolved.startsWith (cleanRoot ++ "/") then
+            return .ok (some cleanResolved)
+          else
+            return .error (.symlinkOrTraversalRefused nextCur "submodule escaped repo root")
+        | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused nextCur "symlink refused by resolveConfined")
+        | .error .outsideRoot => return .error (.symlinkOrTraversalRefused nextCur "submodule escaped repo root")
+        | .error e => return .error (.posixError e)
+    | seg :: rest => do
+      let nextCur := joinPath cur seg
+      match ← Posix.lstatPath nextCur with
+      | .error .notFound => return .ok none
+      | .error .symlinkRefused => return .error (.symlinkOrTraversalRefused nextCur "symlinked submodule parent refused")
+      | .error e => return .error (.posixError e)
+      | .ok st =>
+        if st.kind == .symlink then
+          return .error (.symlinkOrTraversalRefused nextCur "symlinked submodule parent refused")
+        if st.kind != .dir then
+          return .ok none
+        walk nextCur rest
+  walk cleanRoot segs
+
+def scanModulesDirRecursive
+    (cfg : GitExecConfig)
+    (dirPath : String)
+    (allowedWorktrees : List (String × String))
+    (maxDepth : Nat := 8) : IO (Except GitError Unit) := do
+  match ← Posix.lstatPath dirPath with
+  | .error .notFound => return .ok ()
+  | .error .symlinkRefused =>
+    return .error (.symlinkOrTraversalRefused dirPath "symlinked modules dir refused")
+  | .error e => return .error (.posixError e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.symlinkOrTraversalRefused dirPath "symlinked modules dir refused")
+    if st.kind != .dir then
+      return .error (.invalidGitDir dirPath "modules entry is not a directory")
+    let rec walkDir (curDir : String) (remDepth : Nat) : IO (Except GitError Unit) := do
+      let canonDir ← match ← resolveKernelDirPath none curDir "git modules dir" with
+        | .ok p => pure p
+        | .error e => return .error e
+      let nestedDotGit := joinPath canonDir ".git"
+      match ← Posix.lstatPath nestedDotGit with
+      | .error .notFound => pure ()
+      | .error .symlinkRefused =>
+        return .error (.symlinkOrTraversalRefused nestedDotGit "symlinked nested .git inside modules dir refused")
+      | .error e => return .error (.posixError e)
+      | .ok nst =>
+        if nst.kind == .symlink then
+          return .error (.symlinkOrTraversalRefused nestedDotGit "symlinked nested .git inside modules dir refused")
+        return .error (.invalidGitDir canonDir "nested .git entry inside modules dir refused")
+      let expectedWt? := (allowedWorktrees.find? (fun p => p.1 == canonDir)).map (·.2)
+      let allowedWt? := expectedWt?.map (fun exp => (canonDir, exp))
+      match ← scanConfigFileIfExists (joinPath canonDir "config") false cfg.maxConfigBytes allowedWt? with
+      | .error e => return .error e
+      | .ok () => pure ()
+      match ← scanConfigFileIfExists (joinPath canonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+      | .error e => return .error e
+      | .ok () => pure ()
+      match ← scanLegacyRemoteDirEmpty (joinPath canonDir "remotes") "legacy.remotes" with
+      | .error e => return .error e
+      | .ok () => pure ()
+      match ← scanLegacyRemoteDirEmpty (joinPath canonDir "branches") "legacy.branches" with
+      | .error e => return .error e
+      | .ok () => pure ()
+      let commonFile := joinPath canonDir "commondir"
+      match ← Posix.lstatPath commonFile with
+      | .error .notFound => pure ()
+      | .error .symlinkRefused =>
+        return .error (.symlinkOrTraversalRefused commonFile "symlinked commondir inside modules dir refused")
+      | .error e => return .error (.posixError e)
+      | .ok _ =>
+        match ← resolveCommonDir canonDir cfg.maxConfigBytes with
+        | .error e => return .error e
+        | .ok modCommonDir =>
+          if modCommonDir != canonDir then
+            match ← scanConfigFileIfExists (joinPath modCommonDir "config") true cfg.maxConfigBytes allowedWt? with
+            | .error e => return .error e
+            | .ok () => pure ()
+            match ← scanConfigFileIfExists (joinPath modCommonDir "config.worktree") false cfg.maxConfigBytes allowedWt? with
+            | .error e => return .error e
+            | .ok () => pure ()
+            match ← scanLegacyRemoteDirEmpty (joinPath modCommonDir "remotes") "legacy.remotes" with
+            | .error e => return .error e
+            | .ok () => pure ()
+            match ← scanLegacyRemoteDirEmpty (joinPath modCommonDir "branches") "legacy.branches" with
+            | .error e => return .error e
+            | .ok () => pure ()
+      let hasHead ← match ← Posix.lstatPath (joinPath canonDir "HEAD") with
+        | .ok _ => pure true
+        | .error .notFound => pure false
+        | .error .symlinkRefused =>
+          return .error (.symlinkOrTraversalRefused (joinPath canonDir "HEAD") "symlinked HEAD inside modules dir refused")
+        | .error e => return .error (.posixError e)
+      let hasConfig ← match ← Posix.lstatPath (joinPath canonDir "config") with
+        | .ok _ => pure true
+        | .error .notFound => pure false
+        | .error e => return .error (.posixError e)
+      let isModuleGitDir := hasHead || hasConfig
+      let entries ←
+        try
+          (System.FilePath.mk canonDir).readDir
+        catch e =>
+          return .error (.configUnreadable canonDir s!"unreadable modules dir: {e}")
+      let skipGitInternals : List String :=
+        ["objects", "refs", "logs", "info", "hooks", "branches", "remotes"]
+      for entry in entries do
+        let childPath := joinPath canonDir entry.fileName
+        match ← Posix.lstatPath childPath with
+        | .error .symlinkRefused =>
+          return .error (.symlinkOrTraversalRefused childPath "symlink inside git modules dir refused")
+        | .error e => return .error (.posixError e)
+        | .ok cst =>
+          if cst.kind == .symlink then
+            return .error (.symlinkOrTraversalRefused childPath "symlink inside git modules dir refused")
+          if cst.kind == .dir then
+            if !(isModuleGitDir && skipGitInternals.contains entry.fileName) then
+              match remDepth with
+              | 0 =>
+                return .error (.invalidGitDir childPath "git modules directory nesting depth exceeds limit")
+              | nextDepth + 1 =>
+                match ← walkDir childPath nextDepth with
+                | .error e => return .error e
+                | .ok () => pure ()
+      return .ok ()
+    walkDir dirPath maxDepth
+
+def scanPopulatedSubmodulesAndModules
+    (cfg : GitExecConfig)
+    (layout : GitLayout)
+    (maxDepth : Nat := 8) : IO (Except GitError (List String)) := do
+  let rec scanTree (curLayout : GitLayout) (remDepth : Nat) :
+      IO (Except GitError (List String × List (String × String) × List String)) := do
+    let subPaths ← match ← listTrackedSubmodulePaths cfg curLayout with
+      | .ok ps => pure ps
+      | .error e => return .error e
+    let mut allowedWts : List (String × String) := []
+    let mut extraModRoots : List String := []
+    for subRel in subPaths do
+      match ← probeConfinedSubmoduleDir curLayout.repoDir subRel with
+      | .error e => return .error e
+      | .ok none => pure ()
+      | .ok (some confinedSubDir) =>
+        let subDotGit := joinPath confinedSubDir ".git"
+        match ← Posix.lstatPath subDotGit with
+        | .error .notFound => pure ()
+        | .error .symlinkRefused =>
+          return .error (.symlinkOrTraversalRefused subDotGit "symlinked submodule .git refused")
+        | .error e => return .error (.posixError e)
+        | .ok dst =>
+          if dst.kind == .symlink then
+            return .error (.symlinkOrTraversalRefused subDotGit "symlinked submodule .git refused")
+          else if dst.kind == .dir || dst.kind == .file then
+            match remDepth with
+            | 0 =>
+              return .error (.invalidGitDir confinedSubDir "populated submodule nesting depth exceeds limit")
+            | nextDepth + 1 =>
+              let subLayout ← match ← resolveAndScanRepoWithAllowedWorktree cfg confinedSubDir (some confinedSubDir) with
+                | .ok l => pure l
+                | .error e => return .error e
+              allowedWts := allowedWts ++ [(subLayout.gitDir, confinedSubDir)]
+              extraModRoots := extraModRoots ++ [joinPath subLayout.commonDir "modules"]
+              if subLayout.gitDir != subLayout.commonDir then
+                extraModRoots := extraModRoots ++ [joinPath subLayout.gitDir "modules"]
+              match ← scanTree subLayout nextDepth with
+              | .error e => return .error e
+              | .ok (_, nestedWts, nestedMods) =>
+                allowedWts := allowedWts ++ nestedWts
+                extraModRoots := extraModRoots ++ nestedMods
+          else
+            return .error (.invalidGitDir subDotGit "unexpected submodule .git file kind")
+    return .ok (subPaths, allowedWts, extraModRoots)
+  if layout.isBare then
+    match ← scanModulesDirRecursive cfg (joinPath layout.commonDir "modules") [] maxDepth with
+    | .error e => return .error e
+    | .ok () => return .ok []
+  else
+    let (topSubPaths, allowedWts, extraModRoots) ← match ← scanTree layout maxDepth with
+      | .ok v => pure v
+      | .error e => return .error e
+    let rootMods :=
+      if layout.gitDir != layout.commonDir then
+        [joinPath layout.commonDir "modules", joinPath layout.gitDir "modules"]
+      else
+        [joinPath layout.commonDir "modules"]
+    for modRoot in (rootMods ++ extraModRoots).eraseDups do
+      match ← scanModulesDirRecursive cfg modRoot allowedWts maxDepth with
+      | .error e => return .error e
+      | .ok () => pure ()
+    return .ok topSubPaths
 
 @[expose] def parsePorcelainV1Z
     (recs : List ByteArray)
@@ -1828,6 +2315,9 @@ def probeRawGitStatus (cfg : GitExecConfig) (worktreeDir : String) :
     | .error e => return .error e
   if layout.isBare then
     return .error (.invalidGitDir worktreeDir "bare repository is not a worktree")
+  let subPaths ← match ← scanPopulatedSubmodulesAndModules cfg layout with
+    | .ok ps => pure ps
+    | .error e => return .error e
   let hasSeq ← match ← hasInProgressSequencer layout.gitDir with
     | .ok b => pure b
     | .error _ =>
@@ -1838,7 +2328,7 @@ def probeRawGitStatus (cfg : GitExecConfig) (worktreeDir : String) :
           hasUntracked := false
           hasAssumeUnchangedOrSkipWorktree := false
           hasDirtySubmodule := false }
-  let statusOut ← match ← runGitOnRepo cfg worktreeDir #["status", "--porcelain=v1", "-z", "-uall", "--ignored=no", "--ignore-submodules=none"] with
+  let statusOut ← match ← runGitOnVerifiedLayout cfg layout #["status", "--porcelain=v1", "-z", "-uall", "--ignored=no", "--ignore-submodules=none"] with
     | .ok o => pure o
     | .error e => return .error e
   if statusOut.exitCode != 0 then
@@ -1849,9 +2339,6 @@ def probeRawGitStatus (cfg : GitExecConfig) (worktreeDir : String) :
         hasUntracked := false
         hasAssumeUnchangedOrSkipWorktree := false
         hasDirtySubmodule := false }
-  let subPaths ← match ← listSubmodulePathsAtHead cfg worktreeDir with
-    | .ok ps => pure ps
-    | .error _ => pure []
   let statusRecs ← match splitNulBytes statusOut.stdoutBytes with
     | .ok rs => pure rs
     | .error _ =>
@@ -1873,7 +2360,7 @@ def probeRawGitStatus (cfg : GitExecConfig) (worktreeDir : String) :
           hasUntracked := false
           hasAssumeUnchangedOrSkipWorktree := false
           hasDirtySubmodule := false }
-  let lsFilesOut ← match ← runGitOnRepo cfg worktreeDir #["ls-files", "-v", "-z"] with
+  let lsFilesOut ← match ← runGitOnVerifiedLayout cfg layout #["ls-files", "-v", "-z"] with
     | .ok o => pure o
     | .error e => return .error e
   if lsFilesOut.exitCode != 0 then
@@ -1922,8 +2409,22 @@ def probeWorktreeCleanliness (cfg : GitExecConfig) (worktreeDir : String) :
     | .error e => return .error (.decodeError e)
 
 def diffNoExt (cfg : GitExecConfig) (repoDir : String) (args : Array String) :
-    IO (Except GitError String) :=
-  runGitOnRepoChecked cfg repoDir (#["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"] ++ args)
+    IO (Except GitError String) := do
+  let layout ← match ← resolveAndScanRepo cfg repoDir with
+    | .ok l => pure l
+    | .error e => return .error e
+  if !layout.isBare then
+    match ← scanPopulatedSubmodulesAndModules cfg layout with
+    | .error e => return .error e
+    | .ok _ => pure ()
+  match ← runGitOnVerifiedLayout cfg layout (#["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none"] ++ args) with
+  | .error e => return .error e
+  | .ok out =>
+    if out.exitCode != 0 then
+      return .error (.commandFailed out.exitCode (VandVCore.trimStr out.stderr))
+    match String.fromUTF8? out.stdoutBytes with
+    | some s => return .ok s
+    | none => return .error (.invalidUtf8 "git diff stdout")
 
 def currentBranchRef (cfg : GitExecConfig) (worktreeDir : String) :
     IO (Except GitError (Option String)) := do
