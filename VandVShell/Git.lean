@@ -1122,6 +1122,9 @@ def runGitRawPgid
     | _ :: rest => go rest
   go s.toList
 
+@[expose] def hasBracketHostToken (s : String) : Bool :=
+  (s.splitOn "@[").length > 1
+
 @[expose] def classifyLocalRemotePath (baseRepoDir : String) (rawRemote : String) :
     Except GitError (Option String) :=
   let r := rawRemote
@@ -1134,6 +1137,8 @@ def runGitRawPgid
     let afterScheme := String.ofList (r.toList.drop 7)
     if afterScheme.toList.contains '%' then
       .error (.invalidArgument s!"percent-encoded file:// remote refused: {rawRemote}")
+    else if hasBracketHostToken afterScheme then
+      .error (.invalidArgument s!"bracketed-host file:// remote refused: {rawRemote}")
     else if afterScheme.startsWith "/" then
       .ok (some afterScheme)
     else
@@ -1146,11 +1151,30 @@ def runGitRawPgid
   else if (r.splitOn "://").length > 1 then
     .ok none
   else if r.startsWith "/" then
-    .ok (some r)
+    if hasBracketHostToken r then
+      .error (.invalidArgument s!"bracketed-host local remote path refused: {rawRemote}")
+    else
+      .ok (some r)
   else if !r.startsWith "./" && !r.startsWith "../" && hasColonBeforeSlash r then
     .ok none
+  else if hasBracketHostToken r || r.startsWith "[" then
+    .error (.invalidArgument s!"bracketed-host local remote path refused: {rawRemote}")
   else
     .ok (some (joinPath baseRepoDir r))
+
+@[expose] def validateLocalRemotePathArg (path : String) : Except GitError String :=
+  if !path.startsWith "/" then
+    .error (.invalidArgument s!"absolute local remote path required: {path}")
+  else
+    match classifyLocalRemotePath "/" path with
+    | .error e => .error e
+    | .ok (some resolved) =>
+      if resolved == path then
+        .ok resolved
+      else
+        .error (.invalidArgument s!"ambiguous local remote path refused: {path}")
+    | .ok none =>
+      .error (.invalidArgument s!"non-local scheme syntax in local remote path refused: {path}")
 
 def scanHooksDirForActiveHooks (hooksDir : String) : IO (Except GitError Unit) := do
   match ← Posix.lstatPath hooksDir with
@@ -1263,8 +1287,17 @@ def readConfiguredRemoteUrls (cfg : GitExecConfig) (repoDir : String) (configKey
           | none => return .error (.invalidUtf8 configKey)
         return .ok urls
 
+@[expose] def isValidRemoteToken (remote : String) : Bool :=
+  !remote.isEmpty &&
+    !remote.startsWith "-" &&
+    !hasNulChar remote &&
+    !VandVCore.hasForbiddenControl remote false &&
+    !hasLeadingOrTrailingHorizSpace remote
+
 def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : String) :
     IO (Except GitError Unit) := do
+  if !isValidRemoteToken remote then
+    return .error (.invalidArgument s!"invalid remote: {remote}")
   let layout ← match ← resolveAndScanRepo cfg repoDir with
     | .ok l => pure l
     | .error e => return .error e
@@ -1274,22 +1307,18 @@ def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : S
   let pushUrls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.pushurl" with
     | .ok ps => pure ps
     | .error e => return .error e
-  let configured := urls ++ pushUrls
-  if !configured.isEmpty then
-    for rawUrl in configured do
-      match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
-      | .error e => return .error e
-      | .ok () => pure ()
-    return .ok ()
-  else
+  for rawUrl in urls do
+    match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
+    | .error e => return .error e
+    | .ok () => pure ()
+  for rawPushUrl in pushUrls do
+    match ← scanLocalRemoteIfPath cfg layout.repoDir rawPushUrl with
+    | .error e => return .error e
+    | .ok () => pure ()
+  if urls.isEmpty || remote.startsWith "/" then
     scanLocalRemoteIfPath cfg layout.repoDir remote
-
-@[expose] def isValidRemoteToken (remote : String) : Bool :=
-  !remote.isEmpty &&
-    !remote.startsWith "-" &&
-    !hasNulChar remote &&
-    !VandVCore.hasForbiddenControl remote false &&
-    !hasLeadingOrTrailingHorizSpace remote
+  else
+    return .ok ()
 
 @[expose] def parseLsRemoteExactOutput (raw : String) (fullRef : String) :
     Except GitError (Option VandVCore.CommitSha) := do

@@ -1420,6 +1420,164 @@ def testEnterRepoAndGitDirParity (base : String) : IO Unit := do
       (← lsRemoteExact cfg probeWork headPadDecoy "refs/heads/main" [.file])
   requireTrue "enter_repo parity sentinel NEVER created" (!(← pathExists sentinel))
 
+def testBracketHostAndPushUrlWithoutUrlProbes (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let bhSentinel := base ++ "/bh-pushurl-sentinel"
+  let payloadScript := base ++ "/bh-pushurl-payload.sh"
+  IO.FS.writeFile (System.FilePath.mk payloadScript)
+    s!"#!/bin/sh\ntouch \"{bhSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", payloadScript]
+
+  let makeHostileBare (dir : String) (withConfig : Bool) : IO Unit := do
+    initTestBareRepo dir "main"
+    IO.FS.writeFile (System.FilePath.mk (dir ++ "/hooks/pre-receive"))
+      s!"#!/bin/sh\ntouch \"{bhSentinel}\"\nexit 0\n"
+    let _ ← runSetupCmd "chmod" #["0755", dir ++ "/hooks/pre-receive"]
+    if withConfig then
+      let c ← IO.FS.readFile (System.FilePath.mk (dir ++ "/config"))
+      IO.FS.writeFile (System.FilePath.mk (dir ++ "/config"))
+        (c ++ s!"\n[core]\n\tfsmonitor = {payloadScript}\n")
+
+  for validIpv6 in ["ssh://user@[::1]/org/repo.git", "[::1]:org/repo.git", "user@[::1]:org/repo.git"] do
+    let cls ← expectOk s!"valid IPv6 SSH remote {validIpv6} stays non-local"
+      (classifyLocalRemotePath base validIpv6)
+    requireTrue s!"valid IPv6 SSH remote {validIpv6} classifies as none" cls.isNone
+
+  let bhEvilBare := base ++ "/bh-evil.git"
+  makeHostileBare bhEvilBare true
+
+  let bhWork := base ++ "/bh-work"
+  initTestWorkRepo bhWork "main"
+  let bhHead ← commitFile bhWork "b.txt" "b\n" "bh init"
+  let cleanOrigin := base ++ "/bh-clean-origin.git"
+  initTestBareRepo cleanOrigin "main"
+  let _ ← setupGit bhWork #["remote", "add", "origin", cleanOrigin]
+  let branch ← expectOk "BranchRef bh" (VandVCore.BranchRef.parse "feat/bh" "main")
+  let arch ← expectOk "mkArchiveRef bh" (mkArchiveRef branch "bh-run" bhHead)
+  let plan ← expectOk "decodePrePushSafetyPlan bh"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := bhHead.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := arch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let witness := VandVCore.PushSafetyWitness.forNewBranch plan
+
+  let bhFileDecoy := base ++ "/bh-decoy@[h]" ++ bhEvilBare
+  initTestBareRepo bhFileDecoy "main"
+  for fileUrl in ["file://" ++ bhFileDecoy, "file://localhost" ++ bhFileDecoy] do
+    expectErr s!"bracketed-host {fileUrl} rejected by lsRemoteExact"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← lsRemoteExact cfg bhWork fileUrl "refs/heads/main" [.file])
+    let _ ← setupGit bhWork #["remote", "set-url", "--push", "origin", fileUrl]
+    expectErr s!"bracketed-host pushurl {fileUrl} rejected before push"
+      (fun | .gitError (.invalidArgument _) => true | _ => false)
+      (← executeGuardedPush cfg bhWork "wt-1" "origin" branch witness [.file])
+
+  makeHostileBare (bhWork ++ "/]/evil.git") true
+  makeHostileBare (bhWork ++ "/]:evil.git") true
+  makeHostileBare (bhWork ++ "/]../evil.git") true
+
+  let bhAbsDecoy := base ++ "/bh-abs/u@[h]/evil.git"
+  initTestBareRepo bhAbsDecoy "main"
+  initTestBareRepo (bhWork ++ "/sub/u@[h]/evil.git") "main"
+  initTestBareRepo (base ++ "/bh-parent/u@[h]/evil.git") "main"
+  initTestBareRepo (bhWork ++ "/@[h]/evil.git") "main"
+  initTestBareRepo (bhWork ++ "/[foo]/evil.git") "main"
+  initTestBareRepo (bhWork ++ "/[]/evil.git") "main"
+  initTestBareRepo (bhWork ++ "/[/x]:evil.git") "main"
+  initTestBareRepo (bhWork ++ "/[foo]../evil.git") "main"
+
+  for badLocal in
+      [ bhAbsDecoy,
+        "./sub/u@[h]/evil.git",
+        "../bh-parent/u@[h]/evil.git",
+        "sub/u@[h]/evil.git",
+        "@[h]/evil.git",
+        "[foo]/evil.git",
+        "[]/evil.git",
+        "[/x]:evil.git",
+        "[foo]../evil.git" ] do
+    expectErr s!"bracketed-host local remote {badLocal} rejected by lsRemoteExact"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← lsRemoteExact cfg bhWork badLocal "refs/heads/main" [.file])
+    let _ ← setupGit bhWork #["remote", "set-url", "--push", "origin", badLocal]
+    expectErr s!"bracketed-host local pushurl {badLocal} rejected before push"
+      (fun | .gitError (.invalidArgument _) => true | _ => false)
+      (← executeGuardedPush cfg bhWork "wt-1" "origin" branch witness [.file])
+
+  let bhCustodySrc := base ++ "/custody-u@[h]/src"
+  initTestWorkRepo bhCustodySrc "main"
+  let bhSrcSha ← commitFile bhCustodySrc "c.txt" "c\n" "custody bh src"
+  let bhCustodyDst := base ++ "/custody-bh-dst.git"
+  initTestBareRepo bhCustodyDst "main"
+  makeHostileBare (bhCustodyDst ++ "/]/src/.git") true
+  expectErr "fetchCommitBetweenLocalRepos rejects srcLayout.gitDir containing @["
+    (fun | .gitError (.invalidArgument _) => true | _ => false)
+    (← fetchCommitBetweenLocalRepos cfg bhCustodyDst bhCustodySrc bhSrcSha "refs/vandv/probe/bh-custody")
+
+  let puNoUrlWork := base ++ "/pushurl-no-url-work"
+  initTestWorkRepo puNoUrlWork "main"
+  let puNoUrlHead ← commitFile puNoUrlWork "p.txt" "p\n" "pushurl no url init"
+  let _ ← setupGit puNoUrlWork #["config", "remote.origin.pushurl", "https://example.invalid/clean.git"]
+  makeHostileBare (puNoUrlWork ++ "/origin") true
+  let puNoUrlBranch ← expectOk "BranchRef puNoUrl" (VandVCore.BranchRef.parse "feat/pu-no-url" "main")
+  let puNoUrlArch ← expectOk "mkArchiveRef puNoUrl" (mkArchiveRef puNoUrlBranch "pu-no-url" puNoUrlHead)
+  let puNoUrlPlan ← expectOk "decodePrePushSafetyPlan puNoUrl"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := puNoUrlHead.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := puNoUrlArch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let puNoUrlWitness := VandVCore.PushSafetyWitness.forNewBranch puNoUrlPlan
+  expectErr "pushurl-without-url scans hostile <repoDir>/origin on lsRemoteExact"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg puNoUrlWork "origin" "refs/heads/main" [.file])
+  expectErr "pushurl-without-url scans hostile <repoDir>/origin on fetchTrustedDefaultBranch"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← fetchTrustedDefaultBranch cfg puNoUrlWork "origin" "main" [.file])
+  expectErr "pushurl-without-url scans hostile <repoDir>/origin on fetchRemoteCommitForProbe"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← fetchRemoteCommitForProbe cfg puNoUrlWork "origin" puNoUrlBranch [.file])
+  expectErr "pushurl-without-url scans hostile <repoDir>/origin on executeGuardedPush"
+    (fun | .gitError (.dangerousConfigKey _ _ _) => true | _ => false)
+    (← executeGuardedPush cfg puNoUrlWork "wt-1" "origin" puNoUrlBranch puNoUrlWitness [.file])
+
+  let puNoUrlHookWork := base ++ "/pushurl-no-url-hook-work"
+  initTestWorkRepo puNoUrlHookWork "main"
+  let _ ← commitFile puNoUrlHookWork "h.txt" "h\n" "pushurl no url hook init"
+  let _ ← setupGit puNoUrlHookWork #["config", "remote.origin.pushurl", "https://example.invalid/clean.git"]
+  makeHostileBare (puNoUrlHookWork ++ "/origin") false
+  expectErr "pushurl-without-url scans active hooks in <repoDir>/origin"
+    (fun | .dangerousConfigKey _ key _ => key == "hooks.active" | _ => false)
+    (← lsRemoteExact cfg puNoUrlHookWork "origin" "refs/heads/main" [.file])
+
+  let absOverrideHostile := base ++ "/abs-shorthand-hostile.git"
+  makeHostileBare absOverrideHostile true
+  let _ ← setupGit puNoUrlHookWork #["config", s!"remote.{absOverrideHostile}.url", "https://example.invalid/clean.git"]
+  expectErr "leading-slash remote shorthand config override still scans absolute local path"
+    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
+    (← lsRemoteExact cfg puNoUrlHookWork absOverrideHostile "refs/heads/main" [.file])
+
+  requireTrue "bracket-host and pushurl-without-url sentinel NEVER created" (!(← pathExists bhSentinel))
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -1429,6 +1587,7 @@ public def main (args : List String) : IO UInt32 := do
   testNeutralizationAndEnv base
   testAll27DangerousConfigKeys base
   testEnterRepoAndGitDirParity base
+  testBracketHostAndPushUrlWithoutUrlProbes base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

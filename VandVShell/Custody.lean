@@ -368,22 +368,25 @@ def fetchCommitBetweenLocalRepos
       match ← Git.scanLayoutHooks srcLayout with
       | .error e => return .error (.gitError e)
       | .ok () =>
-        let pid ← Posix.getPid
-        let ns ← IO.monoNanosNow
-        let stageRef := s!"{stageRefPrefix}-{pid}-{ns}"
-        let refspec := s!"+{commitSha.value}:{stageRef}"
-        match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", srcLayout.gitDir, refspec] [.file] with
+        match Git.validateLocalRemotePathArg srcLayout.gitDir with
         | .error e => return .error (.gitError e)
-        | .ok _ =>
-          match ← Git.revParseCommit cfg dstRepoDir stageRef with
-          | .error e =>
-            let _ ← Git.runGitOnRepo cfg dstRepoDir #["update-ref", "--no-deref", "-d", stageRef]
-            return .error (.gitError e)
-          | .ok fetched =>
-            let _ ← Git.deleteRefCas cfg dstRepoDir stageRef fetched
-            if fetched != commitSha then
-              return .error (.custodyStateRejected s!"fetched commit {fetched.value} != expected {commitSha.value}")
-            return .ok ()
+        | .ok safeSrcGitDir =>
+          let pid ← Posix.getPid
+          let ns ← IO.monoNanosNow
+          let stageRef := s!"{stageRefPrefix}-{pid}-{ns}"
+          let refspec := s!"+{commitSha.value}:{stageRef}"
+          match ← Git.runGitOnRepoChecked cfg dstRepoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--", safeSrcGitDir, refspec] [.file] with
+          | .error e => return .error (.gitError e)
+          | .ok _ =>
+            match ← Git.revParseCommit cfg dstRepoDir stageRef with
+            | .error e =>
+              let _ ← Git.runGitOnRepo cfg dstRepoDir #["update-ref", "--no-deref", "-d", stageRef]
+              return .error (.gitError e)
+            | .ok fetched =>
+              let _ ← Git.deleteRefCas cfg dstRepoDir stageRef fetched
+              if fetched != commitSha then
+                return .error (.custodyStateRejected s!"fetched commit {fetched.value} != expected {commitSha.value}")
+              return .ok ()
 
 def syncGateBranchToHead
     (cfg : Git.GitExecConfig)
