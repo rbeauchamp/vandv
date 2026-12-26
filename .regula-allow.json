@@ -204,6 +204,12 @@
       "module": "VandVShell",
       "imported": "VandVShell.Driver",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Driver for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVShell",
+      "imported": "VandVShell.Migrate",
+      "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Migrate for downstream Lean importers."
     }
   ]
 }

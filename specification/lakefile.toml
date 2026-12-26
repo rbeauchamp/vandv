@@ -54,5 +54,6 @@ needs = [
   "@vandv/vandv-driver-test",
   "@vandv/vandv-cli-test",
   "@vandv/vandv-e2e-test",
+  "@vandv/vandv-migrate-test",
 ]
 supportInterpreter = true

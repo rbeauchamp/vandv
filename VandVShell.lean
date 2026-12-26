@@ -13,3 +13,4 @@ public import VandVShell.Store
 public import VandVShell.Locks
 public import VandVShell.GC
 public import VandVShell.Driver
+public import VandVShell.Migrate

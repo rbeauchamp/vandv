@@ -9,6 +9,7 @@ tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
 work_dir="$(mktemp -d "${tmp_base}/vandv-migrate-test-XXXXXX")"
 cleanup() {
+  chmod -R u+w -- "$work_dir" 2>/dev/null || true
   rm -rf -- "$work_dir"
 }
 trap cleanup EXIT
@@ -17,9 +18,21 @@ trap 'exit 143' TERM
 
 sqlite_obj="${work_dir}/sqlite3_asan.o"
 fixture_bin="${work_dir}/mk_v1_fixtures"
+pty_runner="${work_dir}/pty_runner"
 fixtures_dir="${work_dir}/fixtures"
 run_dir="${work_dir}/run"
 mkdir -p "$fixtures_dir" "$run_dir"
+
+"$cc_bin" \
+  -std=c11 \
+  -O1 \
+  -Wall \
+  -Wextra \
+  -Werror \
+  -Wpedantic \
+  -o "$pty_runner" \
+  "${repo_root}/tests/cli/pty_runner.c"
+chmod 0755 "$pty_runner"
 
 "$cc_bin" \
   -O1 \
@@ -78,13 +91,19 @@ env \
   -u VANDV_AGENT_TURN \
   -u VANDV_REPO_COMMAND \
   -u NO_MISTAKES_GATE \
+  -u LD_PRELOAD \
+  -u DYLD_INSERT_LIBRARIES \
   -u GIT_DIR \
   -u GIT_WORK_TREE \
+  -u GIT_COMMON_DIR \
+  -u GIT_INDEX_FILE \
   -u GIT_OBJECT_DIRECTORY \
   -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
-  ./.lake/build/bin/vandv-migrate-test \
-    "${repo_root}/.lake/build/bin/vandv" \
-    "$fixtures_dir" \
-    "$run_dir" \
-    "$repo_root" \
-    "$fixture_bin"
+  "$pty_runner" \
+    --detach \
+    ./.lake/build/bin/vandv-migrate-test \
+      "${repo_root}/.lake/build/bin/vandv" \
+      "$fixtures_dir" \
+      "$run_dir" \
+      "$repo_root" \
+      "$fixture_bin"

@@ -2,7 +2,6 @@ module
 
 public import VandVCLI.Context
 public import VandVCLI.Format
-public import VandVShell.Migrate
 
 open VandVCore
 open VandVShell

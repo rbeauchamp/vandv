@@ -40,18 +40,27 @@ def cliUsageText : String :=
   "  vandv init [--repo <path>] [--remote <name>] [--upstream <name>] [--default-branch <name>] [--json]\n" ++
   "  vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] [--json]\n" ++
   "  vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]...\n" ++
-  "            [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>] [--json]\n" ++
+  "            [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>]\n" ++
+  "            [--author <actor>]... [--owner <actor>]... [--human-only] [--json]\n" ++
   "  vandv respond [--run <id>] [--branch <b|current>] [--action fix|approve|abort|retry]\n" ++
   "                [--two-part-proposal <json>]... [--two-part-proposals-file <path>]\n" ++
   "                [--owner-resolution <json>]... [--owner-resolutions-file <path>]\n" ++
-  "                [--reason <text>] [--repo <path>] [--json]\n" ++
+  "                [--reason <text>] [--fixer <actor>] [--external]\n" ++
+  "                [--actor <actor>] [--owner <actor>]... [--principal human-owner|authorized-owner-coordinator]\n" ++
+  "                [--human-only] [--repo <path>] [--remote <name>] [--default-branch <name>] [--json]\n" ++
   "  vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--json]\n" ++
   "  vandv logs [--run <id>] [--branch <b|current>] [--repo <path>] [--all] [--json]\n" ++
-  "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>] [--json]\n" ++
-  "  vandv abort [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>] [--json]\n" ++
-  "  vandv eject-change --change <id> [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>] [--json]\n" ++
+  "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>]\n" ++
+  "             [--remote <name>] [--default-branch <name>] [--owner <actor>]... [--human-only] [--json]\n" ++
+  "  vandv abort [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>]\n" ++
+  "              [--remote <name>] [--default-branch <name>] [--actor <actor>] [--owner <actor>]...\n" ++
+  "              [--principal human-owner|authorized-owner-coordinator] [--human-only] [--json]\n" ++
+  "  vandv eject-change --change <id> [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>]\n" ++
+  "                     [--remote <name>] [--default-branch <name>] [--actor <actor>] [--owner <actor>]...\n" ++
+  "                     [--principal human-owner|authorized-owner-coordinator] [--human-only] [--json]\n" ++
   "  vandv gate-escape --defect <id> --commit <sha> --reason <text> [--changeset <id>] [--change <id>]...\n" ++
-  "                    [--defect-class <class>] [--scope <kind:value>] [--repo <path>] [--json]\n" ++
+  "                    [--defect-class <class>] [--scope <kind:value>] [--repo <path>]\n" ++
+  "                    [--remote <name>] [--default-branch <name>] [--owner <actor>]... [--human-only] [--json]\n" ++
   "  vandv stats --fv [--repo <path>] [--json]\n" ++
   "  vandv doctor [--repo <path>] [--json]\n" ++
   "  vandv admit status [--json]\n" ++
@@ -664,18 +673,21 @@ def normalizeAdmitTimeoutMs : List String → Except String (List String)
         | .error e => .error e
         | .ok tail => .ok (arg :: tail)
 
+def scanAdmitHelpFlag : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | "--memory" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--limit" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--timeout" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--timeout-ms" :: _ :: rest => scanAdmitHelpFlag rest
+  | arg :: rest =>
+    if isHelpFlag arg then true
+    else scanAdmitHelpFlag rest
+
 def parseAdmitSubArgs (args : List String) : Except String Command :=
-  match args with
-  | [arg] =>
-    if isHelpFlag arg then .ok .help
-    else
-      match normalizeAdmitTimeoutMs args with
-      | .error e => .error e
-      | .ok norm =>
-        match VandVShell.Admit.parseAdmitArgs norm with
-        | .ok act => .ok (.admit act)
-        | .error e => .error e.format
-  | _ =>
+  if scanAdmitHelpFlag args then
+    .ok .help
+  else
     match normalizeAdmitTimeoutMs args with
     | .error e => .error e
     | .ok norm =>
@@ -855,5 +867,30 @@ theorem wantsJsonOnError_detectsFlagPosition :
 
 theorem parseOwnerPrincipal_shorthandRejected :
     (parseOwnerPrincipal "coordinator").isOk = false := rfl
+
+theorem parseArgs_admit_help : parseArgs ["admit", "--help"] = .ok .help := rfl
+
+theorem parseArgs_admit_statusHelp : parseArgs ["admit", "status", "--help"] = .ok .help := rfl
+
+theorem parseArgs_admit_midHelp : parseArgs ["admit", "--memory", "1GiB", "-h"] = .ok .help := rfl
+
+theorem scanAdmitHelpFlag_childHelpNotIntercepted :
+    scanAdmitHelpFlag ["--memory", "1MiB", "--limit", "1", "--", "echo", "--help"] = false := rfl
+
+theorem scanAdmitHelpFlag_optionValueNotIntercepted :
+    scanAdmitHelpFlag ["--memory", "--help", "--limit", "1", "--", "true"] = false := rfl
+
+theorem parseArgs_migrate_db_help :
+    parseArgs ["migrate", "db", "--from", "v1.db", "--help"] = .ok .help := rfl
+
+theorem parseArgs_migrate_db_inlineEq :
+    parseArgs ["migrate", "db", "--from=--json", "--dry-run"] =
+      .ok (.migrateDb { fromPath := some "--json", dryRun := true }) := rfl
+
+theorem wantsJsonOnError_migrate_ignoresOptionValue :
+    wantsJsonOnError ["migrate", "db", "--from", "--json", "--bad"] = false := rfl
+
+theorem wantsJsonOnError_migrate_detectsFlag :
+    wantsJsonOnError ["migrate", "config", "--from", ".", "--bad", "--json"] = true := rfl
 
 end VandVCLI

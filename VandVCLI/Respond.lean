@@ -310,10 +310,27 @@ def parseDeferralBoundCli (v : JsonValue) : Except String DeferralBound := do
     | none => .error "pending-cross-repo-landing requires tracking_ref"
   | other => .error s!"unknown deferral bound '{other}'"
 
-def parseOwnerClosureProposal
-    (ownerProof : OwnerAuthorityProof)
+structure ParsedOwnerClosureProposal where
+  defectId : DefectId
+  instanceAction : InstanceProposal
+  systemicAction : SystemicProposal
+  fixerActor : Option ActorId
+  churnAck : Option NonVacuousRationale
+  deriving @[expose] DecidableEq
+
+def ParsedOwnerClosureProposal.withOwnerProof
+    (p : ParsedOwnerClosureProposal)
+    (ownerProof : OwnerAuthorityProof) : ClosureProposal :=
+  { defectId := p.defectId
+    instanceAction := p.instanceAction
+    systemicAction := p.systemicAction
+    certifier := .owner ownerProof
+    fixerActor := p.fixerActor
+    churnAck := p.churnAck }
+
+def parseOwnerClosureProposalSchema
     (defaultFixer : ActorId)
-    (v : JsonValue) : Except String ClosureProposal := do
+    (v : JsonValue) : Except String ParsedOwnerClosureProposal := do
   let es ← match jsonObjectStrict "proposal" v
       [ "defect_id", "instance_action", "instance_rationale",
         "systemic_action", "forms", "landed_commit", "bounds",
@@ -408,9 +425,14 @@ def parseOwnerClosureProposal
     { defectId := did
       instanceAction := instanceAction
       systemicAction := systemicAction
-      certifier := .owner ownerProof
       fixerActor := fixerActor?
       churnAck := churnAck? }
+
+def parseOwnerClosureProposal
+    (ownerProof : OwnerAuthorityProof)
+    (defaultFixer : ActorId)
+    (v : JsonValue) : Except String ClosureProposal :=
+  (parseOwnerClosureProposalSchema defaultFixer v).map (·.withOwnerProof ownerProof)
 
 def driveCommandsToQuiescence
     (cfg : Driver.DriverConfig)
@@ -567,7 +589,7 @@ def submitOwnerProposalsAndDrive
     (runId : RunId)
     (actor : ActorId)
     (principal : Principal)
-    (proposalVals : List JsonValue) : IO (Except String Driver.DriverResult) := do
+    (parsedProposals : NonEmptyList ParsedOwnerClosureProposal) : IO (Except String Driver.DriverResult) := do
   let paths ← match Driver.resolveDriverPaths cfg.vandvHome ownership.repo with
     | .ok p => pure p
     | .error e => return .error e.describe
@@ -599,16 +621,7 @@ def submitOwnerProposalsAndDrive
         | .error e =>
           resRef.set (.error s!"owner authentication failed: {reprStr e}")
           return .ok ()
-      let parsedProps ← match mapExcept (parseOwnerClosureProposal ownerProof cfg.fixerActor) proposalVals with
-        | .ok ps => pure ps
-        | .error e =>
-          resRef.set (.error e)
-          return .ok ()
-      let propsNel ← match NonEmptyList.ofList? parsedProps with
-        | some nel => pure nel
-        | none =>
-          resRef.set (.error "two-part proposals list must not be empty")
-          return .ok ()
+      let propsNel := parsedProposals.map (·.withOwnerProof ownerProof)
       match ← Driver.applyEventAtomic cfg store runLease ownership (.submitClosureProposals runId propsNel) with
       | .error e =>
         resRef.set (.error e.describe)
@@ -746,27 +759,35 @@ def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt3
   let proposalVals ← match ← collectJsonPayloads opts.twoPartProposals opts.twoPartProposalsFile "proposals" with
     | .ok xs => pure xs
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
+  let parsedProposals ← match mapExcept (parseOwnerClosureProposalSchema drvCfg.fixerActor) proposalVals with
+    | .ok ps => pure ps
+    | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
   let resolutionVals ← match ← collectJsonPayloads opts.ownerResolutions opts.ownerResolutionsFile "resolutions" with
     | .ok xs => pure xs
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
-  let mut lastResult? : Option Driver.DriverResult := none
-  let mut isAbort := false
-  if !proposalVals.isEmpty then
-    match ← submitOwnerProposalsAndDrive drvCfg ownership branchRef runId actor principal proposalVals with
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-    | .ok r => lastResult? := some r
-  if !resolutionVals.isEmpty then
-    let treeIdx ← match ← loadTreeIndexForRespond vandvHome drvCfg.dbRelName ctx ownership branchRef runId defaultBranch with
-      | .ok idx => pure idx
-      | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-    let payloads ← match mapExcept (parseOwnerResolutionItem ctx.repoId drvCfg.fixerActor treeIdx.pathExists) resolutionVals with
+  let resolutionPayloads ←
+    if resolutionVals.isEmpty then
+      pure []
+    else
+      let treeIdx ← match ← loadTreeIndexForRespond vandvHome drvCfg.dbRelName ctx ownership branchRef runId defaultBranch with
+        | .ok idx => pure idx
+        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+      match mapExcept (parseOwnerResolutionItem ctx.repoId drvCfg.fixerActor treeIdx.pathExists) resolutionVals with
       | .ok ps => pure ps
       | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
-    for payload in payloads do
-      isAbort := isAbortPayload payload
-      match ← Driver.respondOwner drvCfg ownership branchRef runId { actor, principal, payload } with
-      | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed e.describe
-      | .ok r => lastResult? := some r
+  let mut lastResult? : Option Driver.DriverResult := none
+  let mut isAbort := false
+  match NonEmptyList.ofList? parsedProposals with
+  | some propsNel =>
+    match ← submitOwnerProposalsAndDrive drvCfg ownership branchRef runId actor principal propsNel with
+    | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    | .ok r => lastResult? := some r
+  | none => pure ()
+  for payload in resolutionPayloads do
+    isAbort := isAbortPayload payload
+    match ← Driver.respondOwner drvCfg ownership branchRef runId { actor, principal, payload } with
+    | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed e.describe
+    | .ok r => lastResult? := some r
   if opts.action.isSome && proposalVals.isEmpty && resolutionVals.isEmpty then
     if opts.action == some .retryAction && probe.observed == .dead then
       let authors ← match ← loadRunAuthorsReadOnly vandvHome drvCfg.dbRelName ownership runId with
