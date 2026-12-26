@@ -21,11 +21,11 @@ AI coding tools and agents are welcome when used responsibly under strict human 
 Every pull request must uphold all seven invariants:
 
 1. **Pure Lean 4 core / logic-free shell (`leanprover/lean4:v4.37.1`):** Production targets (`VandVCore`, `VandVShell`, `VandVCLI`, `VandVFFI`, `vandv`) depend strictly on `Init` and `Std` and never import `Lean` or `Lake` (`<= 10 MiB` binary, `< 20 ms` warm start). `VandVAudit` (`vandv-audit`) is dev-only.
-2. **Proved core vs. tested shell:** Pure decision logic in `VandVCore/` is verified exclusively by machine-checked Lean 4 theorems — never substitute unit, scenario, or property tests as correctness evidence inside `VandVCore/`. Cover `VandVShell/` and `csrc/` with real OS, FFI, SQLite WAL, Git, and end-to-end integration tests outside `VandVCore/`.
+2. **Proved core vs. tested shell:** Pure decision logic in `VandVCore/` is verified exclusively by machine-checked Lean 4 theorems (`VandVCore/Obligations.lean` and `VandVCore/Proofs/` covering `O1`–`O16` and `17` reachability witnesses) — never substitute unit, scenario, or property tests as correctness evidence inside `VandVCore/`. Cover `VandVShell/` and `csrc/` with real OS, FFI, SQLite WAL, Git, and end-to-end integration tests outside `VandVCore/`.
 3. **Strict `rbeauchamp/regula` linting and `vandv-audit`:** `lake build --wfail`, `env -u REGULA_FULL lake lint` (`regula` `v0.20.1`, `standard-logical`), and `vandv-audit --self-test && vandv-audit` must pass cleanly with zero `sorry`, custom axioms, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `@[init]`, `IO`, `panic`, or `dbgTrace` in `VandVCore` (outside structurally verified compiler-generated `ctorIdx`/`_unsafe_rec` helpers), `{VandVCore, Init, Std}` root imports in `VandVCore`, and `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}` root imports across production shell/CLI targets.
-4. **Zero Lean comments (`rbeauchamp/lean-no-comments` `v0.7.1`):** `make check-comments` must report `0 comment(s), 0 line(s)` across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in tracked `.lean` files against `comment-ratchet.json` (`[]`). Place prose documentation in Markdown files.
+4. **Zero Lean comments (`rbeauchamp/lean-no-comments` `v0.7.1`):** `make check-comments` must report `0 comment(s), 0 line(s)` across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in tracked `.lean` files across both root and `specification/` (`.no-comments.json`) against `comment-ratchet.json` (`[]`). Place prose documentation in Markdown files.
 5. **Standalone CLI layout and zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty. Keep repository-local agent instructions in root [AGENTS.md](AGENTS.md) with no root `plugin.json` (portable agent skill integration will live in planned `skills/vandv/SKILL.md`).
-6. **Formal specifications:** Keep `spec/` TLA+/TLC shell-protocol models (`bash spec/check.sh`) and planned isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, zero runtime dependency weight in `vandv`) synchronized with contract and shell changes.
+6. **Formal specifications:** Keep `spec/` TLA+/TLC shell-protocol models (`bash spec/check.sh`) and isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, `make check-specification`, zero runtime dependency weight in `vandv`) synchronized with contract and shell changes.
 7. **Supply-chain, Git, and public-OSS hygiene:** GPG/SSH-signed commits, Conventional Commit PR titles (`type(scope)!: summary`), zero AI co-author trailers, zero hardcoded local home directory paths or private/org identifiers, single-line GitHub prose paragraphs and list items, all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md), 40-hex SHA-pinned GitHub Actions with `persist-credentials: false` and explicit minimal `permissions:`, and immutable signed-tag or SHA-256-pinned dependencies.
 
 ## Local Verification Commands
@@ -51,13 +51,14 @@ make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and
 make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
 make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
 make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
-make check-sqlite-pin # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
-make check-comments   # SHA-256-verified no-comments check and 0-comment inventory
-make check-spec       # run spec/check.sh TLA+/TLC suite (requires java JDK 17+) and isolated specification/ checks when present
-make check-hygiene    # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
+make check-sqlite-pin    # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
+make check-specification # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
+make check-comments      # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
+make check-spec          # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
+make check-hygiene       # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
 
-`make check` runs `make check-spec` automatically, executing `bash spec/check.sh` (requiring `java` JDK 17+) now and isolated `specification/` checks once `specification/` lands in M2.
+`make check` runs `make check-specification` strictly before `make check-comments` (ensuring the isolated `specification/` workspace is built before dual-workspace comment scanning) and runs `make check-spec` (`bash spec/check.sh`, requiring `java` JDK 17+) automatically.
 
 ## Pull Requests, Peer Review, and Dependency Hygiene
 
@@ -88,5 +89,5 @@ To prevent prose duplication and drift, each document owns one authoritative sco
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog chronological release history and `[Unreleased]` changes |
 | `SPEC.md` *(planned)* | Normative CLI/config schema (`.vandv.yaml`), execution mechanics, storage/locking protocol, and detailed TCB |
 | [spec/shell-contract.md](spec/shell-contract.md) & `spec/` | Hostile-repo thin imperative shell contract and TLA+/TLC shell-protocol models (`bash spec/check.sh`) |
-| `specification/` *(planned)* | Isolated `lean-intent` formal specification package |
+| [specification/README.md](specification/README.md) & `specification/` | Isolated `lean-intent` formal specification package, blind-case verdicts, and `spec-check` audit |
 | `skills/vandv/SKILL.md` *(planned)* | Portable multi-harness coding-agent skill workflow |

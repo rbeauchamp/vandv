@@ -15,7 +15,7 @@ jobs:
   verify:
     name: verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 45
     permissions:
       contents: read
     strategy:
@@ -95,8 +95,8 @@ jobs:
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, test-locks, check-sqlite-pin, and check comments
-        timeout-minutes: 20
+      - name: Build, lint, audit, smoke-test, test-ffi, test-core-smoke, test-admit, test-agent, test-git, test-forge, test-store, test-locks, and check-sqlite-pin
+        timeout-minutes: 25
         shell: bash
         env:
           TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
@@ -115,24 +115,24 @@ jobs:
           make test-store
           make test-locks
           make check-sqlite-pin
-          make check-comments
 
-      - name: Build and verify isolated specification sub-package (when present)
+      - name: Build and verify isolated specification sub-package
         timeout-minutes: 15
         shell: bash
         env:
           TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
         run: |
           set -euo pipefail
-          if [ ! -f specification/lakefile.toml ]; then
-            echo "specification/lakefile.toml not present yet; skipping isolated specification check."
-            exit 0
-          fi
-          cd specification
-          lake build --wfail
-          env -u REGULA_FULL lake lint
-          lake build --wfail spec-check
-          lake exe spec-check
+          make check-specification
+
+      - name: Check zero Lean comments
+        timeout-minutes: 10
+        shell: bash
+        env:
+          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+        run: |
+          set -euo pipefail
+          make check-comments
 
       - name: Run TLA+/TLC specification check (when present)
         timeout-minutes: 15

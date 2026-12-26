@@ -244,7 +244,7 @@ def isValidArchiveRef (s : String) : Bool :=
   s.startsWith archiveRefPrefix &&
   s.length > archiveRefPrefix.length &&
   !s.toList.contains '\\' &&
-  let segs := s.splitOn "/"
+  let segs := (s.split '/').toList.map String.Slice.copy
   !segs.isEmpty && segs.all (fun seg => !seg.isEmpty && seg != "." && seg != "..")
 
 namespace Glob
@@ -1436,7 +1436,11 @@ instance : Repr BranchRef where
   reprPrec b _ := s!"BranchRef(branch={repr b.branch}, default={repr b.defaultBranch})"
 
 def stripHeadsPrefix (s : String) : String :=
-  (s.dropPrefix "refs/heads/").toString
+  let pfx := "refs/heads/".toList
+  if s.toList.take pfx.length == pfx then
+    String.ofList (s.toList.drop pfx.length)
+  else
+    s
 end BranchRef
 
 namespace NonVacuousIntent

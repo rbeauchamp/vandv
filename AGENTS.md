@@ -6,14 +6,14 @@
 
 - **Pinned toolchain:** `leanprover/lean4:v4.37.1` (`lean-toolchain`), compiled with `autoImplicit = false`, `relaxedAutoImplicit = false`, and `warningAsError = true`.
 - **Production `Init`/`Std`-only boundary:** `VandVCore`, `VandVShell`, `VandVCLI`, and the shipped `vandv` executable depend strictly on `Init` and `Std` and must **never** import `Lean` or `Lake` (`<= 10 MiB` binary footprint, `< 20 ms` warm start, `< 50 ms` read-only `status --json`).
-- **Proved pure core (`VandVCore/`):** All gate decisions, state machines, custody rules, decoders, and authority boundaries live here as pure, total, immutable functions proved by Lean 4 theorems. **Zero unit, scenario, or property tests may be substituted inside `VandVCore/`.**
+- **Proved pure core (`VandVCore/`):** All gate decisions, state machines, custody rules, decoders, and authority boundaries live here as pure, total, immutable functions proved by Lean 4 theorems (`VandVCore/Obligations.lean` and `VandVCore/Proofs/`, closing `O1`–`O16` and `17` reachability witnesses strictly on `[propext, Classical.choice, Quot.sound]`). **Zero unit, scenario, or property tests may be substituted inside `VandVCore/`.**
 - **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, `csrc/`):** Performs fail-closed decoding, POSIX C FFI (`csrc/vandv_posix.{h,c}`), vendored SQLite `3.55.0` WAL persistence and snapshot codecs (`csrc/sqlite3/`, `csrc/vandv_sqlite.{h,c}`, `csrc/VandVFFI/Sqlite.lean`, `VandVShell/{Store,Store/Codec}.lean`), zero-daemon `FailFast` leases, `O_RDONLY` status probes, and terminal-only GC (`VandVShell/{Locks,GC}.lean`), process-group execution, flock admission, Fork 4 auth, agent harness, hostile-repo Git/custody (`VandVShell/{Git,Custody}.lean`), and forge-neutral Host/GitHub (`VandVShell/{Host,GitHub}.lean`) adapters with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, locking, Git, forge, and end-to-end integration tests outside `VandVCore/`.
-- **Dev-only audit & specifications:** `VandVAudit` (`vandv-audit`) is the sole target permitted to `import Lean`; it verifies `VandVCore` root imports strictly within `{VandVCore, Init, Std}`, `VandVShell`/`VandVCLI` root imports strictly within `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}`, and rejects custom axioms, `sorryAx`, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`/`BaseIO`/`EIO`/`EST`, `panic`/`*!`, and `dbgTrace`. `spec/` (TLA+/TLC `bash spec/check.sh`) and planned isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, M2) must add zero dependency weight to shipped `vandv`.
+- **Dev-only audit & specifications:** `VandVAudit` (`vandv-audit`) is the sole root-package target permitted to `import Lean`; it verifies `VandVCore` root imports strictly within `{VandVCore, Init, Std}`, `VandVShell`/`VandVCLI` root imports strictly within `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}`, and rejects custom axioms, `sorryAx`, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`/`BaseIO`/`EIO`/`EST`, `panic`/`*!`, and `dbgTrace`. `spec/` (TLA+/TLC `bash spec/check.sh`) and isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, `make check-specification`) add zero dependency weight to shipped `vandv`.
 
 ## Mandatory Static Hygiene & Verification Tools
 
 - **`rbeauchamp/regula` (`v0.20.1`):** Run `env -u REGULA_FULL lake lint` (`standard-logical`); keep `.regula-allow.json` empty or strictly justified.
-- **`rbeauchamp/lean-no-comments` (`v0.7.1`):** Maintain `0` comments and `0` comment lines across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in every tracked `.lean` file against `comment-ratchet.json` (`[]`). Write explanations in Markdown docs, never in `.lean` files.
+- **`rbeauchamp/lean-no-comments` (`v0.7.1`):** Maintain `0` comments and `0` comment lines across all four Lean comment forms (`--`, `/- -/`, `/-- -/`, `/-! -/`) in every tracked `.lean` file across root and `specification/` (`.no-comments.json`) against `comment-ratchet.json` (`[]`). Write explanations in Markdown docs, never in `.lean` files.
 - **`vandv-audit`:** Run both `vandv-audit --self-test` (positive and negative soundness probes) and `vandv-audit` against `VandVCore` and production targets.
 - **Zero tracked Python:** Keep `git ls-files ':(icase)*.py'` empty; the repository ships Lean 4, minimal POSIX C (`csrc/`), POSIX `sh`, and Markdown/YAML/JSON only.
 
@@ -34,10 +34,12 @@ make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and
 make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
 make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
 make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
-make check-sqlite-pin # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
-make check-comments   # SHA-256-verified no-comments check + 0-comment inventory
-make check-hygiene    # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check            # runs all checks above plus conditional check-spec
+make check-sqlite-pin    # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
+make check-specification # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
+make check-comments      # SHA-256-verified no-comments check + 0-comment inventory across root and specification/
+make check-spec          # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
+make check-hygiene       # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
+make check               # runs all checks above in order (check-specification strictly before check-comments)
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene

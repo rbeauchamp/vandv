@@ -544,7 +544,7 @@ def allCore : List CheckStep :=
 end CheckStep
 
 def normalizeCheckSteps (steps : List CheckStep) : List CheckStep :=
-  (steps.mergeSort (fun a b => a.rank <= b.rank)).eraseDups
+  CheckStep.allCore.filter (fun s => steps.contains s)
 
 inductive TerminalOutcomeKind where
   | cleanPass (publishedHead : CommitSha) (prRef : Option PullRequestRef)

@@ -1,0 +1,55 @@
+name = "vandv_specification"
+defaultTargets = ["VandVSpecification"]
+lintDriver = "regula/lint"
+lintDriverArgs = ["standard-logical"]
+
+[[require]]
+name = "lean-intent"
+git = "https://github.com/rbeauchamp/lean-intent"
+rev = "v0.9.0"
+
+[[require]]
+name = "regula"
+git = "https://github.com/rbeauchamp/regula"
+rev = "v0.20.1"
+
+[[require]]
+name = "vandv"
+path = ".."
+
+[leanOptions]
+autoImplicit = false
+relaxedAutoImplicit = false
+warningAsError = true
+linter.redundantVisibility = true
+linter.omit = true
+linter.extra.dupNamespace = true
+linter.extra.unnecessarySeqFocus = true
+linter.extra.unreachableTactic = true
+linter.unusedVariables.analyzeTactics = true
+
+[[lean_lib]]
+name = "VandVSpecification"
+roots = ["VandVSpecification"]
+globs = ["VandVSpecification.*"]
+
+[[lean_exe]]
+name = "spec-check"
+root = "tools.check"
+needs = [
+  "VandVSpecification",
+  "@vandv/VandVCore",
+  "@vandv/VandVShell",
+  "@vandv/VandVCLI",
+  "@vandv/vandv",
+  "@vandv/vandv-audit",
+  "@vandv/vandv-core-smoke",
+  "@vandv/vandv-posix-test",
+  "@vandv/vandv-store-test",
+  "@vandv/vandv-locks-test",
+  "@vandv/vandv-admit-test",
+  "@vandv/vandv-agent-test",
+  "@vandv/vandv-git-test",
+  "@vandv/vandv-forge-test",
+]
+supportInterpreter = true
