@@ -28,6 +28,7 @@ def unifiedSubcommands : List String :=
     "doctor",
     "admit",
     "gc",
+    "migrate",
     "capabilities" ]
 
 def cliUsageText : String :=
@@ -39,23 +40,34 @@ def cliUsageText : String :=
   "  vandv init [--repo <path>] [--remote <name>] [--upstream <name>] [--default-branch <name>] [--json]\n" ++
   "  vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] [--json]\n" ++
   "  vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]...\n" ++
-  "            [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>] [--json]\n" ++
+  "            [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>]\n" ++
+  "            [--author <actor>]... [--owner <actor>]... [--human-only] [--json]\n" ++
   "  vandv respond [--run <id>] [--branch <b|current>] [--action fix|approve|abort|retry]\n" ++
   "                [--two-part-proposal <json>]... [--two-part-proposals-file <path>]\n" ++
   "                [--owner-resolution <json>]... [--owner-resolutions-file <path>]\n" ++
-  "                [--reason <text>] [--repo <path>] [--json]\n" ++
+  "                [--reason <text>] [--fixer <actor>] [--external]\n" ++
+  "                [--actor <actor>] [--owner <actor>]... [--principal human-owner|authorized-owner-coordinator]\n" ++
+  "                [--human-only] [--repo <path>] [--remote <name>] [--default-branch <name>] [--json]\n" ++
   "  vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--json]\n" ++
   "  vandv logs [--run <id>] [--branch <b|current>] [--repo <path>] [--all] [--json]\n" ++
-  "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>] [--json]\n" ++
-  "  vandv abort [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>] [--json]\n" ++
-  "  vandv eject-change --change <id> [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>] [--json]\n" ++
+  "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>]\n" ++
+  "             [--remote <name>] [--default-branch <name>] [--owner <actor>]... [--human-only] [--json]\n" ++
+  "  vandv abort [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>]\n" ++
+  "              [--remote <name>] [--default-branch <name>] [--actor <actor>] [--owner <actor>]...\n" ++
+  "              [--principal human-owner|authorized-owner-coordinator] [--human-only] [--json]\n" ++
+  "  vandv eject-change --change <id> [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>]\n" ++
+  "                     [--remote <name>] [--default-branch <name>] [--actor <actor>] [--owner <actor>]...\n" ++
+  "                     [--principal human-owner|authorized-owner-coordinator] [--human-only] [--json]\n" ++
   "  vandv gate-escape --defect <id> --commit <sha> --reason <text> [--changeset <id>] [--change <id>]...\n" ++
-  "                    [--defect-class <class>] [--scope <kind:value>] [--repo <path>] [--json]\n" ++
+  "                    [--defect-class <class>] [--scope <kind:value>] [--repo <path>]\n" ++
+  "                    [--remote <name>] [--default-branch <name>] [--owner <actor>]... [--human-only] [--json]\n" ++
   "  vandv stats --fv [--repo <path>] [--json]\n" ++
   "  vandv doctor [--repo <path>] [--json]\n" ++
   "  vandv admit status [--json]\n" ++
   "  vandv admit --memory <size> --limit <policy> [--timeout-ms <ms> | --timeout <dur>] -- <cmd...>\n" ++
-  "  vandv gc [--retention-ms <ms>] [--json]"
+  "  vandv gc [--retention-ms <ms>] [--json]\n" ++
+  "  vandv migrate db --from <v1-db> [--dry-run] [--owner <actor>]... [--as-of-ms <ms>] [--json]\n" ++
+  "  vandv migrate config --from <repo-or-file> [--write] [--json]"
 
 def isPrintableAscii (c : Char) : Bool :=
   32 ≤ c.toNat && c.toNat ≤ 126
@@ -213,6 +225,20 @@ structure GcOptions where
   json : Bool := false
   deriving @[expose] DecidableEq
 
+structure MigrateDbOptions where
+  fromPath : Option String := none
+  dryRun : Bool := false
+  owners : List String := []
+  asOfMs : Option Nat := none
+  json : Bool := false
+  deriving @[expose] DecidableEq
+
+structure MigrateConfigOptions where
+  fromPath : Option String := none
+  write : Bool := false
+  json : Bool := false
+  deriving @[expose] DecidableEq
+
 inductive Command where
   | version
   | help
@@ -231,6 +257,8 @@ inductive Command where
   | doctor (opts : DoctorOptions)
   | admit (action : VandVShell.Admit.AdmitCliAction)
   | gc (opts : GcOptions)
+  | migrateDb (opts : MigrateDbOptions)
+  | migrateConfig (opts : MigrateConfigOptions)
   deriving @[expose] DecidableEq
 
 def Command.wantsJson : Command → Bool
@@ -251,6 +279,8 @@ def Command.wantsJson : Command → Bool
   | .admit (.status j) => j
   | .admit (.run _ _ _ _ _) => false
   | .gc o => o.json
+  | .migrateDb o => o.json
+  | .migrateConfig o => o.json
 
 def isHelpFlag (s : String) : Bool :=
   s == "--help" || s == "-h"
@@ -552,6 +582,55 @@ def classifyGcFlag : String → Option (FlagKind GcOptions)
       | .ok ms => .ok { o with retentionMs := some ms })
   | _ => none
 
+def classifyMigrateDbFlag : String → Option (FlagKind MigrateDbOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--dry-run" => some (.boolFlag fun o => .ok { o with dryRun := true })
+  | "--from" => some (.valueFlag "a v1 SQLite database path" fun o v =>
+      if o.fromPath.isSome then .error "duplicate --from flag for migrate db"
+      else .ok { o with fromPath := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v =>
+      .ok { o with owners := o.owners ++ [v] })
+  | "--as-of-ms" => some (.valueFlag "epoch milliseconds" fun o v =>
+      if o.asOfMs.isSome then .error "duplicate --as-of-ms flag for migrate db"
+      else match parseStrictNatArg "--as-of-ms" v with
+        | .error e => .error e
+        | .ok ms => .ok { o with asOfMs := some ms })
+  | _ => none
+
+def classifyMigrateConfigFlag : String → Option (FlagKind MigrateConfigOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--write" => some (.boolFlag fun o => .ok { o with write := true })
+  | "--from" => some (.valueFlag "a repository directory or config file path" fun o v =>
+      if o.fromPath.isSome then .error "duplicate --from flag for migrate config"
+      else .ok { o with fromPath := some v })
+  | _ => none
+
+def parseMigrateArgs : List String → Except String Command
+  | [] => .error "migrate requires a subcommand ('db' or 'config')"
+  | "db" :: rest =>
+    parseFlagLoop "migrate db" classifyMigrateDbFlag
+      (fun opts =>
+        match opts.fromPath with
+        | none => .error "migrate db requires --from <v1-db>"
+        | some p =>
+          if (VandVCore.trimStr p).isEmpty then .error "migrate db requires non-empty --from <v1-db>"
+          else .ok (.migrateDb opts))
+      rest {}
+  | "config" :: rest =>
+    parseFlagLoop "migrate config" classifyMigrateConfigFlag
+      (fun opts =>
+        match opts.fromPath with
+        | none => .error "migrate config requires --from <repo-or-file>"
+        | some p =>
+          if (VandVCore.trimStr p).isEmpty then .error "migrate config requires non-empty --from <repo-or-file>"
+          else .ok (.migrateConfig opts))
+      rest {}
+  | arg :: _ =>
+    if isHelpFlag arg then .ok .help
+    else match checkForbiddenFlag arg with
+      | .error msg => .error msg
+      | .ok () => .error s!"unknown migrate subcommand '{sanitizeTerminalText arg}' (expected 'db' or 'config')"
+
 def normalizeAdmitTimeoutMs : List String → Except String (List String)
   | [] => .ok []
   | "--" :: rest => .ok ("--" :: rest)
@@ -594,18 +673,21 @@ def normalizeAdmitTimeoutMs : List String → Except String (List String)
         | .error e => .error e
         | .ok tail => .ok (arg :: tail)
 
+def scanAdmitHelpFlag : List String → Bool
+  | [] => false
+  | "--" :: _ => false
+  | "--memory" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--limit" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--timeout" :: _ :: rest => scanAdmitHelpFlag rest
+  | "--timeout-ms" :: _ :: rest => scanAdmitHelpFlag rest
+  | arg :: rest =>
+    if isHelpFlag arg then true
+    else scanAdmitHelpFlag rest
+
 def parseAdmitSubArgs (args : List String) : Except String Command :=
-  match args with
-  | [arg] =>
-    if isHelpFlag arg then .ok .help
-    else
-      match normalizeAdmitTimeoutMs args with
-      | .error e => .error e
-      | .ok norm =>
-        match VandVShell.Admit.parseAdmitArgs norm with
-        | .ok act => .ok (.admit act)
-        | .error e => .error e.format
-  | _ =>
+  if scanAdmitHelpFlag args then
+    .ok .help
+  else
     match normalizeAdmitTimeoutMs args with
     | .error e => .error e
     | .ok norm =>
@@ -644,6 +726,9 @@ def wantsJsonOnError : List String → Bool
   | "stats" :: rest => scanJsonFlagWith classifyStatsFlag rest
   | "doctor" :: rest => scanJsonFlagWith classifyDoctorFlag rest
   | "gc" :: rest => scanJsonFlagWith classifyGcFlag rest
+  | "migrate" :: "db" :: rest => scanJsonFlagWith classifyMigrateDbFlag rest
+  | "migrate" :: "config" :: rest => scanJsonFlagWith classifyMigrateConfigFlag rest
+  | "migrate" :: rest => scanJsonBeforeDashDash rest
   | "admit" :: rest => scanJsonFlagAdmit rest
   | args => scanJsonBeforeDashDash args
 
@@ -714,6 +799,7 @@ def parseArgs : List String → Except String Command
   | "admit" :: rest => parseAdmitSubArgs rest
   | "gc" :: rest =>
     parseFlagLoop "gc" classifyGcFlag (fun o => .ok (.gc o)) rest {}
+  | "migrate" :: rest => parseMigrateArgs rest
   | "axi" :: _ =>
     .error "subcommand 'axi' does not exist; vandv uses one unified CLI with '--json' for structured output"
   | "daemon" :: _ | "update" :: _ | "tui" :: _ | "wizard" :: _ =>
@@ -781,5 +867,30 @@ theorem wantsJsonOnError_detectsFlagPosition :
 
 theorem parseOwnerPrincipal_shorthandRejected :
     (parseOwnerPrincipal "coordinator").isOk = false := rfl
+
+theorem parseArgs_admit_help : parseArgs ["admit", "--help"] = .ok .help := rfl
+
+theorem parseArgs_admit_statusHelp : parseArgs ["admit", "status", "--help"] = .ok .help := rfl
+
+theorem parseArgs_admit_midHelp : parseArgs ["admit", "--memory", "1GiB", "-h"] = .ok .help := rfl
+
+theorem scanAdmitHelpFlag_childHelpNotIntercepted :
+    scanAdmitHelpFlag ["--memory", "1MiB", "--limit", "1", "--", "echo", "--help"] = false := rfl
+
+theorem scanAdmitHelpFlag_optionValueNotIntercepted :
+    scanAdmitHelpFlag ["--memory", "--help", "--limit", "1", "--", "true"] = false := rfl
+
+theorem parseArgs_migrate_db_help :
+    parseArgs ["migrate", "db", "--from", "v1.db", "--help"] = .ok .help := rfl
+
+theorem parseArgs_migrate_db_inlineEq :
+    parseArgs ["migrate", "db", "--from=--json", "--dry-run"] =
+      .ok (.migrateDb { fromPath := some "--json", dryRun := true }) := rfl
+
+theorem wantsJsonOnError_migrate_ignoresOptionValue :
+    wantsJsonOnError ["migrate", "db", "--from", "--json", "--bad"] = false := rfl
+
+theorem wantsJsonOnError_migrate_detectsFlag :
+    wantsJsonOnError ["migrate", "config", "--from", ".", "--bad", "--json"] = true := rfl
 
 end VandVCLI

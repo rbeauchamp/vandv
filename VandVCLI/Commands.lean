@@ -2,6 +2,7 @@ module
 
 public import VandVCLI.Doctor
 public import VandVCLI.Hook
+public import VandVCLI.Migrate
 public import VandVCLI.Respond
 
 open VandVCore
@@ -602,9 +603,17 @@ def runStatsCmd (opts : StatsOptions) (nofileLimit? : Option UInt64) : IO UInt32
       return exitOk
     | .ok (some summary, entries) =>
       let rolling : RollingFVMetricsView :=
-        { lifetime := summary.lifetime
-          window7d := projectWindowFVMetrics entries nowMs 7
-          window30d := projectWindowFVMetrics entries nowMs 30 }
+        if entries.isEmpty then
+          match summary.rolling with
+          | some r => r
+          | none =>
+            { lifetime := summary.lifetime
+              window7d := projectWindowFVMetrics entries nowMs 7
+              window30d := projectWindowFVMetrics entries nowMs 30 }
+        else
+          { lifetime := summary.lifetime
+            window7d := projectWindowFVMetrics entries nowMs 7
+            window30d := projectWindowFVMetrics entries nowMs 30 }
       Format.emitView opts.json (Store.Codec.encodeRollingFVMetricsView rolling)
       return exitOk
 
@@ -691,5 +700,7 @@ def dispatchCommand (cmd : Command) (nofileLimit? : Option UInt64) : IO UInt32 :
   | .doctor opts => Doctor.runDoctor opts nofileLimit?
   | .admit act => runAdmitCmd act nofileLimit?
   | .gc opts => runGcCmd opts nofileLimit?
+  | .migrateDb opts => Migrate.runMigrateDbCmd opts nofileLimit?
+  | .migrateConfig opts => Migrate.runMigrateConfigCmd opts nofileLimit?
 
 end VandVCLI.Commands

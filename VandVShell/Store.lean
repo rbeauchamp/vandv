@@ -990,4 +990,875 @@ def probeFVMetricsReadOnly
     (dbRelName : String := defaultDbFileName) : IO (Except StoreError (Option PersistedFVSummary)) :=
   withReadOnlyStore vandvHome dbRelName fun ro => ro.probeFVMetrics repo
 
+def cellOptNat (label : String) (row : Array SqlCell) (idx : Nat) : Except StoreError (Option Nat) :=
+  match row[idx]? with
+  | some .null => .ok none
+  | some (.int n) =>
+    if n.toInt >= 0 then .ok (some n.toInt.toNat)
+    else .error (.schemaMismatch s!"negative INTEGER column at index {idx} for {label}")
+  | _ => .error (.schemaMismatch s!"expected nullable INTEGER column at index {idx} for {label}")
+
+def cellOptInt64 (label : String) (row : Array SqlCell) (idx : Nat) : Except StoreError (Option Int64) :=
+  match row[idx]? with
+  | some .null => .ok none
+  | some (.int n) => .ok (some n)
+  | _ => .error (.schemaMismatch s!"expected nullable INTEGER column at index {idx} for {label}")
+
+def cellBoolInt (label : String) (row : Array SqlCell) (idx : Nat) : Except StoreError Bool :=
+  match row[idx]? with
+  | some (.int n) => .ok (n != 0)
+  | _ => .error (.schemaMismatch s!"expected INTEGER boolean column at index {idx} for {label}")
+
+def v1RequiredDomainTables : List String :=
+  [ "domain_changesets"
+  , "domain_changes"
+  , "domain_run_swept_changes"
+  , "domain_change_defects"
+  , "domain_change_defect_attributions"
+  , "domain_two_part_closures"
+  , "domain_standing_closures"
+  , "domain_churn_watermarks"
+  , "domain_gate_escapes"
+  , "domain_gate_escape_changes" ]
+
+def v1MigrateDdlStatements : List String :=
+  [ "CREATE TABLE IF NOT EXISTS migrated_domain_changesets (id TEXT PRIMARY KEY NOT NULL, repo_id TEXT NOT NULL, branch TEXT NOT NULL, default_branch TEXT NOT NULL, mode TEXT NOT NULL, pull_request TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_changes (id TEXT PRIMARY KEY NOT NULL, repo_id TEXT NOT NULL, intent TEXT NOT NULL, authors_and_fixers_json TEXT NOT NULL, active_changeset_id TEXT, bundle_order INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_run_swept_changes (run_id TEXT NOT NULL, changeset_id TEXT NOT NULL, repo_id TEXT NOT NULL, change_id TEXT NOT NULL, PRIMARY KEY (run_id, change_id)) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_change_defects (id TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL, repo_id TEXT NOT NULL, defect_class TEXT NOT NULL, defect_scope TEXT NOT NULL, attributed_changes_json TEXT NOT NULL, origin_run_ids_json TEXT NOT NULL, root_causes_json TEXT NOT NULL, content_key TEXT NOT NULL, repair_introduced INTEGER NOT NULL, instance_closure_json TEXT, systemic_closure_json TEXT, settled INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_change_defect_attributions (defect_id TEXT NOT NULL, change_id TEXT NOT NULL, repo_id TEXT NOT NULL, PRIMARY KEY (defect_id, change_id)) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_two_part_closures (defect_id TEXT PRIMARY KEY NOT NULL, repo_id TEXT NOT NULL, defect_class TEXT NOT NULL, defect_scope TEXT NOT NULL, instance_closure_json TEXT NOT NULL, systemic_closure_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_standing_closures (repo_id TEXT NOT NULL, defect_class TEXT NOT NULL, defect_scope TEXT NOT NULL, state TEXT NOT NULL, closure_json TEXT, seen_occurrences_json TEXT NOT NULL, watermark_json TEXT, churn_threshold INTEGER NOT NULL, clean_verifications INTEGER NOT NULL, last_reopen_rationale TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_id, defect_class, defect_scope)) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_churn_watermarks (repo_id TEXT NOT NULL, defect_class TEXT NOT NULL, defect_scope TEXT NOT NULL, acknowledged_count INTEGER NOT NULL, acknowledged_by TEXT NOT NULL, rationale TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (repo_id, defect_class, defect_scope)) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_gate_escapes (id TEXT PRIMARY KEY NOT NULL, seq INTEGER NOT NULL, repo_id TEXT NOT NULL, changeset_id TEXT NOT NULL, defect_class TEXT NOT NULL, defect_scope TEXT NOT NULL, description TEXT NOT NULL, recorded_at INTEGER NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_domain_gate_escape_changes (escape_id TEXT NOT NULL, change_id TEXT NOT NULL, repo_id TEXT NOT NULL, PRIMARY KEY (escape_id, change_id)) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_v1_fv_telemetry (repo TEXT PRIMARY KEY NOT NULL, computed_at_ms INTEGER NOT NULL, dropped_yaml_blobs INTEGER NOT NULL, telemetry_json TEXT NOT NULL) WITHOUT ROWID"
+  , "CREATE TABLE IF NOT EXISTS migrated_v1_receipts (source_fingerprint TEXT PRIMARY KEY NOT NULL, migrated_at_ms INTEGER NOT NULL, repo_count INTEGER NOT NULL, counts_json TEXT NOT NULL) WITHOUT ROWID" ]
+
+def checkOptionalRoSidecar (path : String) : IO (Except StoreError Unit) := do
+  match ← lstatPath path with
+  | .error .notFound => return .ok ()
+  | .error e => return .error (.posix e)
+  | .ok st =>
+    if st.kind == .symlink then return .error (.posix .symlinkRefused)
+    else if st.kind != .file then return .error (.posix .modeMismatch)
+    else return .ok ()
+
+def validateV1SourceDbPath (rawPath : String) : IO (Except StoreError String) := do
+  if rawPath.isEmpty || rawPath.endsWith "/" ||
+     rawPath.toList.contains (Char.ofNat 0) || hasForbiddenControl rawPath false then
+    return .error (.invalidArg s!"unsafe v1 source database path '{rawPath}'")
+  if (rawPath.splitOn "/").contains ".." then
+    return .error (.invalidArg s!"path traversal '..' refused in v1 source path '{rawPath}'")
+  match ← lstatPath rawPath with
+  | .error .notFound => return .error .notFound
+  | .error e => return .error (.posix e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.posix .symlinkRefused)
+    else if st.kind != .file then
+      return .error (.posix .modeMismatch)
+    else
+      let parent := parentDirOf rawPath
+      match ← lstatPath parent with
+      | .error e => return .error (.posix e)
+      | .ok pSt =>
+        if pSt.kind == .symlink then
+          return .error (.posix .symlinkRefused)
+        else if pSt.kind != .dir then
+          return .error (.posix .modeMismatch)
+        else
+          match ← resolveConfined parent rawPath with
+          | .error e => return .error (.posix e)
+          | .ok confined =>
+            match ← checkOptionalRoSidecar (confined ++ "-wal") with
+            | .error e => return .error e
+            | .ok () =>
+              match ← checkOptionalRoSidecar (confined ++ "-shm") with
+              | .error e => return .error e
+              | .ok () => return .ok confined
+
+def v1TableExists (db : VandVFFI.Sqlite.DbHandle) (tableName : String) : IO (Except StoreError Bool) := do
+  match ← querySql db "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1" #[.text tableName] with
+  | .error e => return .error e
+  | .ok rows => return .ok (!rows.isEmpty)
+
+def v1TableColumns (db : VandVFFI.Sqlite.DbHandle) (tableName : String) : IO (Except StoreError (List String)) := do
+  match ← querySql db ("PRAGMA table_info(" ++ tableName ++ ")") #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut cols : List String := []
+    for row in rows do
+      match cellText (tableName ++ ".col") row 1 with
+      | .ok name => cols := cols ++ [name]
+      | .error e => return .error e
+    return .ok cols
+
+def v1OptColExpr (cols : List String) (colName presentExpr missingExpr : String) : String :=
+  if cols.contains colName then presentExpr else missingExpr ++ " AS " ++ colName
+
+def loadV1ChangeSetsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1ChangeSetRow)) := do
+  match ← querySql db
+      "SELECT id, repo_id, branch, default_branch, mode, pull_request, created_at, updated_at FROM domain_changesets ORDER BY repo_id ASC, created_at ASC, id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1ChangeSetRow := []
+    for r in rows do
+      match cellText "cs.id" r 0, cellText "cs.repo_id" r 1, cellText "cs.branch" r 2,
+            cellText "cs.default_branch" r 3, cellText "cs.mode" r 4, cellOptText "cs.pull_request" r 5,
+            cellNat "cs.created_at" r 6, cellNat "cs.updated_at" r 7 with
+      | .ok id, .ok repoId, .ok branch, .ok defaultBranch, .ok mode, .ok pullRequest, .ok createdAt, .ok updatedAt =>
+        out := out ++ [{ id, repoId, branch, defaultBranch, mode, pullRequest, createdAt, updatedAt }]
+      | .error e, _, _, _, _, _, _, _ | _, .error e, _, _, _, _, _, _
+      | _, _, .error e, _, _, _, _, _ | _, _, _, .error e, _, _, _, _
+      | _, _, _, _, .error e, _, _, _ | _, _, _, _, _, .error e, _, _
+      | _, _, _, _, _, _, .error e, _ | _, _, _, _, _, _, _, .error e => return .error e
+    return .ok out
+
+def loadV1ChangesDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1ChangeRow)) := do
+  match ← querySql db
+      "SELECT id, repo_id, intent, authors_and_fixers_json, active_changeset_id, bundle_order, created_at, updated_at FROM domain_changes ORDER BY repo_id ASC, created_at ASC, id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1ChangeRow := []
+    for r in rows do
+      match cellText "ch.id" r 0, cellText "ch.repo_id" r 1, cellText "ch.intent" r 2,
+            cellText "ch.authors" r 3, cellOptText "ch.active_cs" r 4, cellNat "ch.bundle_order" r 5,
+            cellNat "ch.created_at" r 6, cellNat "ch.updated_at" r 7 with
+      | .ok id, .ok repoId, .ok intent, .ok authorsAndFixersJson, .ok activeChangeSetId, .ok bundleOrder, .ok createdAt, .ok updatedAt =>
+        out := out ++ [{ id, repoId, intent, authorsAndFixersJson, activeChangeSetId, bundleOrder, createdAt, updatedAt }]
+      | .error e, _, _, _, _, _, _, _ | _, .error e, _, _, _, _, _, _
+      | _, _, .error e, _, _, _, _, _ | _, _, _, .error e, _, _, _, _
+      | _, _, _, _, .error e, _, _, _ | _, _, _, _, _, .error e, _, _
+      | _, _, _, _, _, _, .error e, _ | _, _, _, _, _, _, _, .error e => return .error e
+    return .ok out
+
+def loadV1RunSweptChangesDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1RunSweptChangeRow)) := do
+  match ← querySql db
+      "SELECT run_id, changeset_id, repo_id, change_id FROM domain_run_swept_changes ORDER BY repo_id ASC, run_id ASC, change_id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1RunSweptChangeRow := []
+    for r in rows do
+      match cellText "sw.run_id" r 0, cellText "sw.changeset_id" r 1, cellText "sw.repo_id" r 2, cellText "sw.change_id" r 3 with
+      | .ok runId, .ok changeSetId, .ok repoId, .ok changeId =>
+        out := out ++ [{ runId, changeSetId, repoId, changeId }]
+      | .error e, _, _, _ | _, .error e, _, _ | _, _, .error e, _ | _, _, _, .error e => return .error e
+    return .ok out
+
+def decodeV1DefectRowCells (r : Array SqlCell) : Except StoreError V1ChangeDefectRow := do
+  let seq ← cellNat "def.seq" r 0
+  let id ← cellText "def.id" r 1
+  let repoId ← cellText "def.repo_id" r 2
+  let defectClass ← cellText "def.defect_class" r 3
+  let defectScope ← cellText "def.defect_scope" r 4
+  let attributedChangesJson ← cellText "def.attributed_changes_json" r 5
+  let originRunIdsJson ← cellText "def.origin_run_ids_json" r 6
+  let rootCausesJson ← cellText "def.root_causes_json" r 7
+  let contentKey ← cellText "def.content_key" r 8
+  let repairIntroduced ← cellBoolInt "def.repair_introduced" r 9
+  let instanceClosureJson ← cellOptText "def.instance_closure_json" r 10
+  let systemicClosureJson ← cellOptText "def.systemic_closure_json" r 11
+  let settled ← cellBoolInt "def.settled" r 12
+  let createdAt ← cellNat "def.created_at" r 13
+  let updatedAt ← cellNat "def.updated_at" r 14
+  .ok
+    { seq, id, repoId, defectClass, defectScope, attributedChangesJson, originRunIdsJson,
+      rootCausesJson, contentKey, repairIntroduced, instanceClosureJson, systemicClosureJson,
+      settled, createdAt, updatedAt }
+
+def loadV1ChangeDefectsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1ChangeDefectRow)) := do
+  match ← querySql db
+      "SELECT seq, id, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at FROM domain_change_defects ORDER BY repo_id ASC, seq ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1ChangeDefectRow := []
+    for r in rows do
+      match decodeV1DefectRowCells r with
+      | .ok item => out := out ++ [item]
+      | .error e => return .error e
+    return .ok out
+
+def loadV1DefectAttributionsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1DefectAttributionRow)) := do
+  match ← querySql db
+      "SELECT defect_id, change_id FROM domain_change_defect_attributions ORDER BY defect_id ASC, change_id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1DefectAttributionRow := []
+    for r in rows do
+      match cellText "att.defect_id" r 0, cellText "att.change_id" r 1 with
+      | .ok defectId, .ok changeId => out := out ++ [{ defectId, changeId }]
+      | .error e, _ | _, .error e => return .error e
+    return .ok out
+
+def loadV1TwoPartClosuresDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1TwoPartClosureRow)) := do
+  match ← querySql db
+      "SELECT defect_id, repo_id, defect_class, defect_scope, instance_closure_json, systemic_closure_json, created_at, updated_at FROM domain_two_part_closures ORDER BY repo_id ASC, defect_id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1TwoPartClosureRow := []
+    for r in rows do
+      match cellText "tpc.defect_id" r 0, cellText "tpc.repo_id" r 1, cellText "tpc.defect_class" r 2,
+            cellText "tpc.defect_scope" r 3, cellText "tpc.ic" r 4, cellText "tpc.sc" r 5,
+            cellNat "tpc.created_at" r 6, cellNat "tpc.updated_at" r 7 with
+      | .ok defectId, .ok repoId, .ok defectClass, .ok defectScope, .ok instanceClosureJson, .ok systemicClosureJson, .ok createdAt, .ok updatedAt =>
+        out := out ++ [{ defectId, repoId, defectClass, defectScope, instanceClosureJson, systemicClosureJson, createdAt, updatedAt }]
+      | .error e, _, _, _, _, _, _, _ | _, .error e, _, _, _, _, _, _
+      | _, _, .error e, _, _, _, _, _ | _, _, _, .error e, _, _, _, _
+      | _, _, _, _, .error e, _, _, _ | _, _, _, _, _, .error e, _, _
+      | _, _, _, _, _, _, .error e, _ | _, _, _, _, _, _, _, .error e => return .error e
+    return .ok out
+
+def decodeV1StandingRowCells (r : Array SqlCell) : Except StoreError V1StandingClosureRow := do
+  let repoId ← cellText "sc.repo_id" r 0
+  let defectClass ← cellText "sc.defect_class" r 1
+  let defectScope ← cellText "sc.defect_scope" r 2
+  let state ← cellText "sc.state" r 3
+  let closureJson ← cellOptText "sc.closure_json" r 4
+  let seenOccurrencesJson ← cellText "sc.seen_occurrences_json" r 5
+  let watermarkJson ← cellOptText "sc.watermark_json" r 6
+  let churnThreshold ← cellNat "sc.churn_threshold" r 7
+  let cleanVerifications ← cellNat "sc.clean_verifications" r 8
+  let lastReopenRationale ← cellOptText "sc.last_reopen_rationale" r 9
+  let updatedAt ← cellNat "sc.updated_at" r 10
+  .ok
+    { repoId, defectClass, defectScope, state, closureJson, seenOccurrencesJson,
+      watermarkJson, churnThreshold, cleanVerifications, lastReopenRationale, updatedAt }
+
+def loadV1StandingClosuresDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1StandingClosureRow)) := do
+  match ← querySql db
+      "SELECT repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at FROM domain_standing_closures ORDER BY repo_id ASC, defect_class ASC, defect_scope ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1StandingClosureRow := []
+    for r in rows do
+      match decodeV1StandingRowCells r with
+      | .ok item => out := out ++ [item]
+      | .error e => return .error e
+    return .ok out
+
+def loadV1ChurnWatermarksDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1ChurnWatermarkRow)) := do
+  match ← querySql db
+      "SELECT repo_id, defect_class, defect_scope, acknowledged_count, acknowledged_by, rationale, updated_at FROM domain_churn_watermarks ORDER BY repo_id ASC, defect_class ASC, defect_scope ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1ChurnWatermarkRow := []
+    for r in rows do
+      match cellText "wm.repo_id" r 0, cellText "wm.defect_class" r 1, cellText "wm.defect_scope" r 2,
+            cellNat "wm.acknowledged_count" r 3, cellText "wm.acknowledged_by" r 4,
+            cellText "wm.rationale" r 5, cellNat "wm.updated_at" r 6 with
+      | .ok repoId, .ok defectClass, .ok defectScope, .ok acknowledgedCount, .ok acknowledgedBy, .ok rationale, .ok updatedAt =>
+        out := out ++ [{ repoId, defectClass, defectScope, acknowledgedCount, acknowledgedBy, rationale, updatedAt }]
+      | .error e, _, _, _, _, _, _ | _, .error e, _, _, _, _, _
+      | _, _, .error e, _, _, _, _ | _, _, _, .error e, _, _, _
+      | _, _, _, _, .error e, _, _ | _, _, _, _, _, .error e, _
+      | _, _, _, _, _, _, .error e => return .error e
+    return .ok out
+
+def loadV1GateEscapesDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1GateEscapeRow)) := do
+  match ← querySql db
+      "SELECT seq, id, repo_id, changeset_id, defect_class, defect_scope, description, recorded_at FROM domain_gate_escapes ORDER BY repo_id ASC, recorded_at ASC, seq ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1GateEscapeRow := []
+    for r in rows do
+      match cellNat "ge.seq" r 0, cellText "ge.id" r 1, cellText "ge.repo_id" r 2,
+            cellText "ge.changeset_id" r 3, cellText "ge.defect_class" r 4, cellText "ge.defect_scope" r 5,
+            cellText "ge.description" r 6, cellNat "ge.recorded_at" r 7 with
+      | .ok seq, .ok id, .ok repoId, .ok changeSetId, .ok defectClass, .ok defectScope, .ok description, .ok recordedAt =>
+        out := out ++ [{ seq, id, repoId, changeSetId, defectClass, defectScope, description, recordedAt }]
+      | .error e, _, _, _, _, _, _, _ | _, .error e, _, _, _, _, _, _
+      | _, _, .error e, _, _, _, _, _ | _, _, _, .error e, _, _, _, _
+      | _, _, _, _, .error e, _, _, _ | _, _, _, _, _, .error e, _, _
+      | _, _, _, _, _, _, .error e, _ | _, _, _, _, _, _, _, .error e => return .error e
+    return .ok out
+
+def loadV1GateEscapeChangesDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1GateEscapeChangeRow)) := do
+  match ← querySql db
+      "SELECT escape_id, change_id FROM domain_gate_escape_changes ORDER BY escape_id ASC, change_id ASC" #[] with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List V1GateEscapeChangeRow := []
+    for r in rows do
+      match cellText "gec.escape_id" r 0, cellText "gec.change_id" r 1 with
+      | .ok escapeId, .ok changeId => out := out ++ [{ escapeId, changeId }]
+      | .error e, _ | _, .error e => return .error e
+    return .ok out
+
+def loadV1OptionalReposDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1RepoRow)) := do
+  match ← v1TableExists db "repos" with
+  | .error e => return .error e
+  | .ok false => return .ok []
+  | .ok true =>
+    match ← querySql db
+        "SELECT id, working_path, upstream_url, default_branch, created_at FROM repos ORDER BY id ASC" #[] with
+    | .error e => return .error e
+    | .ok rows =>
+      let mut out : List V1RepoRow := []
+      for r in rows do
+        match cellText "repos.id" r 0, cellText "repos.working_path" r 1, cellText "repos.upstream_url" r 2,
+              cellText "repos.default_branch" r 3, cellNat "repos.created_at" r 4 with
+        | .ok id, .ok workingPath, .ok upstreamUrl, .ok defaultBranch, .ok createdAt =>
+          out := out ++ [{ id, workingPath, upstreamUrl, defaultBranch, createdAt }]
+        | .error e, _, _, _, _ | _, .error e, _, _, _ | _, _, .error e, _, _ | _, _, _, .error e, _ | _, _, _, _, .error e =>
+          return .error e
+      return .ok out
+
+def decodeV1RunRowCells (r : Array SqlCell) : Except StoreError V1RunRow := do
+  let id ← cellText "runs.id" r 0
+  let repoId ← cellText "runs.repo_id" r 1
+  let branch ← cellText "runs.branch" r 2
+  let headSha ← cellText "runs.head_sha" r 3
+  let submittedHeadSha ← cellOptText "runs.submitted_head_sha" r 4
+  let status ← cellText "runs.status" r 5
+  let prUrl ← cellOptText "runs.pr_url" r 6
+  let prState ← cellOptText "runs.pr_state" r 7
+  let ciReadyAt ← cellOptNat "runs.ci_ready_at" r 8
+  let parkedMs ← cellNat "runs.parked_ms" r 9
+  let localOnly ← cellBoolInt "runs.local_only" r 10
+  let changeSetId ← cellOptText "runs.changeset_id" r 11
+  let createdAt ← cellNat "runs.created_at" r 12
+  let updatedAt ← cellNat "runs.updated_at" r 13
+  .ok
+    { id, repoId, branch, headSha, submittedHeadSha, status, prUrl, prState,
+      ciReadyAt, parkedMs, localOnly, changeSetId, createdAt, updatedAt }
+
+def loadV1OptionalRunsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1RunRow)) := do
+  match ← v1TableExists db "runs" with
+  | .error e => return .error e
+  | .ok false => return .ok []
+  | .ok true =>
+    let cols ← match ← v1TableColumns db "runs" with | .ok c => pure c | .error e => return .error e
+    let sql :=
+      "SELECT id, repo_id, branch, head_sha, " ++
+      v1OptColExpr cols "submitted_head_sha" "submitted_head_sha" "NULL" ++ ", status, " ++
+      v1OptColExpr cols "pr_url" "pr_url" "NULL" ++ ", " ++
+      v1OptColExpr cols "pr_state" "pr_state" "NULL" ++ ", " ++
+      v1OptColExpr cols "ci_ready_at" "ci_ready_at" "NULL" ++ ", " ++
+      v1OptColExpr cols "parked_ms" "COALESCE(parked_ms, 0)" "0" ++ ", " ++
+      v1OptColExpr cols "local_only" "COALESCE(local_only, 0)" "0" ++ ", " ++
+      v1OptColExpr cols "changeset_id" "changeset_id" "NULL" ++
+      ", created_at, updated_at FROM runs ORDER BY repo_id ASC, created_at ASC, id ASC"
+    match ← querySql db sql #[] with
+    | .error e => return .error e
+    | .ok rows =>
+      let mut out : List V1RunRow := []
+      for r in rows do
+        match decodeV1RunRowCells r with
+        | .ok item => out := out ++ [item]
+        | .error e => return .error e
+      return .ok out
+
+def loadV1OptionalStepResultsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1StepResultRow)) := do
+  match ← v1TableExists db "step_results" with
+  | .error e => return .error e
+  | .ok false => return .ok []
+  | .ok true =>
+    let cols ← match ← v1TableColumns db "step_results" with | .ok c => pure c | .error e => return .error e
+    let sql :=
+      "SELECT id, run_id, step_name, step_order, status, exit_code, duration_ms, findings_json, " ++
+      v1OptColExpr cols "carried_from" "carried_from" "NULL" ++
+      " FROM step_results ORDER BY run_id ASC, step_order ASC, id ASC"
+    match ← querySql db sql #[] with
+    | .error e => return .error e
+    | .ok rows =>
+      let mut out : List V1StepResultRow := []
+      for r in rows do
+        match cellText "sr.id" r 0, cellText "sr.run_id" r 1, cellText "sr.step_name" r 2,
+              cellNat "sr.step_order" r 3, cellText "sr.status" r 4, cellOptInt64 "sr.exit_code" r 5,
+              cellOptNat "sr.duration_ms" r 6, cellOptText "sr.findings_json" r 7, cellOptText "sr.carried_from" r 8 with
+        | .ok id, .ok runId, .ok stepName, .ok stepOrder, .ok status, .ok exitCode, .ok durationMs, .ok findingsJson, .ok carriedFrom =>
+          out := out ++ [{ id, runId, stepName, stepOrder, status, exitCode, durationMs, findingsJson, carriedFrom }]
+        | .error e, _, _, _, _, _, _, _, _ | _, .error e, _, _, _, _, _, _, _
+        | _, _, .error e, _, _, _, _, _, _ | _, _, _, .error e, _, _, _, _, _
+        | _, _, _, _, .error e, _, _, _, _ | _, _, _, _, _, .error e, _, _, _
+        | _, _, _, _, _, _, .error e, _, _ | _, _, _, _, _, _, _, .error e, _
+        | _, _, _, _, _, _, _, _, .error e => return .error e
+      return .ok out
+
+def loadV1OptionalStepRoundsDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError (List V1StepRoundRow × Nat)) := do
+  match ← v1TableExists db "step_rounds" with
+  | .error e => return .error e
+  | .ok false => return .ok ([], 0)
+  | .ok true =>
+    let cols ← match ← v1TableColumns db "step_rounds" with | .ok c => pure c | .error e => return .error e
+    let sql :=
+      "SELECT step_result_id, round, trigger_type, findings_json, " ++
+      v1OptColExpr cols "fix_summary" "fix_summary" "NULL" ++
+      ", duration_ms FROM step_rounds ORDER BY step_result_id ASC, round ASC"
+    let rounds ← match ← querySql db sql #[] with
+      | .error e => return .error e
+      | .ok rows =>
+        let mut out : List V1StepRoundRow := []
+        for r in rows do
+          match cellText "rnd.step_result_id" r 0, cellNat "rnd.round" r 1, cellText "rnd.trigger_type" r 2,
+                cellOptText "rnd.findings_json" r 3, cellOptText "rnd.fix_summary" r 4, cellNat "rnd.duration_ms" r 5 with
+          | .ok stepResultId, .ok round, .ok triggerType, .ok findingsJson, .ok fixSummary, .ok durationMs =>
+            out := out ++ [{ stepResultId, round, triggerType, findingsJson, fixSummary, durationMs }]
+          | .error e, _, _, _, _, _ | _, .error e, _, _, _, _ | _, _, .error e, _, _, _
+          | _, _, _, .error e, _, _ | _, _, _, _, .error e, _ | _, _, _, _, _, .error e =>
+            return .error e
+        pure out
+    let hasGlobal := cols.contains "global_config_yaml"
+    let hasRepo := cols.contains "repo_config_yaml"
+    let blobCount ←
+      if hasGlobal || hasRepo then
+        let whereClause :=
+          if hasGlobal && hasRepo then "global_config_yaml IS NOT NULL OR repo_config_yaml IS NOT NULL"
+          else if hasGlobal then "global_config_yaml IS NOT NULL"
+          else "repo_config_yaml IS NOT NULL"
+        match ← querySql db ("SELECT COUNT(*) FROM step_rounds WHERE " ++ whereClause) #[] with
+        | .error e => return .error e
+        | .ok rs =>
+          match rs[0]? with
+          | none => pure 0
+          | some row =>
+            match cellNat "step_rounds.blob_count" row 0 with
+            | .ok n => pure n
+            | .error e => return .error e
+      else
+        pure 0
+    return .ok (rounds, blobCount)
+
+def v1MaxStageFileBytes : UInt64 := 268435456
+
+def readRegularBytesNoFollowBounded (path : String) (maxBytes : UInt64) :
+    IO (Except StoreError ByteArray) := do
+  match ← lstatPath path with
+  | .error .notFound => return .error .notFound
+  | .error e => return .error (.posix e)
+  | .ok stBefore =>
+    if stBefore.kind == .symlink then return .error (.posix .symlinkRefused)
+    else if stBefore.kind != .file then return .error (.posix .modeMismatch)
+    else if stBefore.size > maxBytes then
+      return .error (.invalidArg s!"file '{path}' exceeds max migration size ({maxBytes} bytes)")
+    else
+      match ← openReadOnlyNoFollow path with
+      | .error e => return .error (.posix e)
+      | .ok fd =>
+        try
+          match ← verifyFdInode fd path with
+          | .error e => return .error (.posix e)
+          | .ok () =>
+            let readRes : Except StoreError ByteArray ←
+              try
+                let bs ← IO.FS.readBinFile (System.FilePath.mk path)
+                pure (.ok bs)
+              catch e =>
+                pure (.error (.invalidArg s!"failed reading '{path}': {e}"))
+            match readRes with
+            | .error e => return .error e
+            | .ok bytes =>
+              match ← verifyFdInode fd path with
+              | .error e => return .error (.posix e)
+              | .ok () =>
+                if bytes.size.toUInt64 > maxBytes then
+                  return .error (.invalidArg s!"file '{path}' exceeds max migration size ({maxBytes} bytes)")
+                return .ok bytes
+        finally
+          let _ ← closeFd fd
+
+def writeStagedFile0600 (path : String) (bytes : ByteArray) : IO (Except StoreError Unit) := do
+  match ← openFile0600 path true true with
+  | .error e => return .error (.posix e)
+  | .ok fd =>
+    try
+      let wRes : Except StoreError Unit ←
+        try
+          IO.FS.writeBinFile (System.FilePath.mk path) bytes
+          pure (.ok ())
+        catch e =>
+          pure (.error (.invalidArg s!"failed writing staged copy '{path}': {e}"))
+      match wRes with
+      | .error e => return .error e
+      | .ok () =>
+        match ← verifyFdInode fd path with
+        | .error e => return .error (.posix e)
+        | .ok () => return .ok ()
+    finally
+      let _ ← closeFd fd
+
+def validateStageTmpBase (raw? : Option String) : Except StoreError String :=
+  match raw? with
+  | none => .ok "/tmp"
+  | some raw =>
+    if raw.isEmpty then
+      .ok "/tmp"
+    else if raw.toList.contains (Char.ofNat 0) || hasForbiddenControl raw false || !raw.startsWith "/" then
+      .error (.invalidArg "invalid TMPDIR: must be an absolute control-free path")
+    else
+      let cleanBase :=
+        let rev := raw.toList.reverse.dropWhile (· == '/')
+        if rev.isEmpty then "/" else String.ofList rev.reverse
+      if cleanBase == "/" || (cleanBase.splitOn "/").contains ".." then
+        .error (.invalidArg "invalid TMPDIR: must not be '/' or contain '..' segments")
+      else
+        .ok cleanBase
+
+def createEphemeralV1StageDir : IO (Except StoreError String) := do
+  let cleanBase ← match validateStageTmpBase (← IO.getEnv "TMPDIR") with
+    | .ok b => pure b
+    | .error e => return .error e
+  let pid ← getPid
+  let rnd ← IO.rand 0 0xFFFFFF
+  let stageDir := joinPath cleanBase s!"vandv-v1-stage-{pid}-{rnd}"
+  match ← mkdir0700 stageDir false with
+  | .error e => return .error (.posix e)
+  | .ok () =>
+    match ← checkLocalFs stageDir with
+    | .error e =>
+      try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+      return .error (.posix e)
+    | .ok () =>
+      match ← resolveConfined stageDir stageDir with
+      | .error e =>
+        try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+        return .error (.posix e)
+      | .ok resolved => return .ok resolved
+
+def loadV1DumpFromHandle (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreError V1DatabaseDump) :=
+  withReadTx db do
+    for tbl in v1RequiredDomainTables do
+      match ← v1TableExists db tbl with
+      | .error e => return .error e
+      | .ok false => return .error (.schemaMismatch s!"source v1 database is missing required table '{tbl}'")
+      | .ok true => pure ()
+    let changeSets ← match ← loadV1ChangeSetsDb db with | .ok x => pure x | .error e => return .error e
+    let changes ← match ← loadV1ChangesDb db with | .ok x => pure x | .error e => return .error e
+    let runSweptChanges ← match ← loadV1RunSweptChangesDb db with | .ok x => pure x | .error e => return .error e
+    let changeDefects ← match ← loadV1ChangeDefectsDb db with | .ok x => pure x | .error e => return .error e
+    let defectAttributions ← match ← loadV1DefectAttributionsDb db with | .ok x => pure x | .error e => return .error e
+    let twoPartClosures ← match ← loadV1TwoPartClosuresDb db with | .ok x => pure x | .error e => return .error e
+    let standingClosures ← match ← loadV1StandingClosuresDb db with | .ok x => pure x | .error e => return .error e
+    let churnWatermarks ← match ← loadV1ChurnWatermarksDb db with | .ok x => pure x | .error e => return .error e
+    let gateEscapes ← match ← loadV1GateEscapesDb db with | .ok x => pure x | .error e => return .error e
+    let gateEscapeChanges ← match ← loadV1GateEscapeChangesDb db with | .ok x => pure x | .error e => return .error e
+    let repos ← match ← loadV1OptionalReposDb db with | .ok x => pure x | .error e => return .error e
+    let runs ← match ← loadV1OptionalRunsDb db with | .ok x => pure x | .error e => return .error e
+    let stepResults ← match ← loadV1OptionalStepResultsDb db with | .ok x => pure x | .error e => return .error e
+    let (stepRounds, droppedYamlBlobCount) ← match ← loadV1OptionalStepRoundsDb db with
+      | .ok x => pure x | .error e => return .error e
+    return .ok
+      { repos, changeSets, changes, runSweptChanges, changeDefects, defectAttributions,
+        twoPartClosures, standingClosures, churnWatermarks, gateEscapes, gateEscapeChanges,
+        runs, stepResults, stepRounds, droppedYamlBlobCount }
+
+def loadV1DatabaseWithBytesReadOnly (sourceDbPath : String) :
+    IO (Except StoreError (String × V1DatabaseDump × ByteArray × Option ByteArray)) := do
+  let confinedPath ← match ← validateV1SourceDbPath sourceDbPath with
+    | .ok p => pure p
+    | .error e => return .error e
+  let dbBytes ← match ← readRegularBytesNoFollowBounded confinedPath v1MaxStageFileBytes with
+    | .ok bs => pure bs
+    | .error e => return .error e
+  let walPath := confinedPath ++ "-wal"
+  let walBytes? ← match ← lstatPath walPath with
+    | .error .notFound => pure none
+    | .error e => return .error (.posix e)
+    | .ok wst =>
+      if wst.kind == .symlink then return .error (.posix .symlinkRefused)
+      else if wst.kind != .file then return .error (.posix .modeMismatch)
+      else if wst.size == 0 then pure none
+      else
+        match ← readRegularBytesNoFollowBounded walPath v1MaxStageFileBytes with
+        | .ok wbs => pure (some wbs)
+        | .error e => return .error e
+  let stageDir ← match ← createEphemeralV1StageDir with
+    | .ok d => pure d
+    | .error e => return .error e
+  try
+    let stagedDb := joinPath stageDir "source.sqlite3"
+    match ← writeStagedFile0600 stagedDb dbBytes with
+    | .error e => return .error e
+    | .ok () => pure ()
+    if let some wbs := walBytes? then
+      match ← writeStagedFile0600 (stagedDb ++ "-wal") wbs with
+      | .error e => return .error e
+      | .ok () => pure ()
+      let (rwPacked, rwMsg, rwHandle?) ← VandVFFI.Sqlite.openRw stagedDb
+      match decodeFfiStatus rwPacked rwMsg, rwHandle? with
+      | .error e, _ => return .error e
+      | .ok (), none => return .error (.sqlite 9 0 "staged WAL recovery returned empty handle")
+      | .ok (), some rwDb =>
+        let _ ← closeRawDb rwDb
+    let (packed, msg, handle?) ← VandVFFI.Sqlite.openRo stagedDb
+    match decodeFfiStatus packed msg, handle? with
+    | .error e, _ => return .error e
+    | .ok (), none => return .error (.sqlite 9 0 "openRo returned empty handle")
+    | .ok (), some db =>
+      try
+        match ← loadV1DumpFromHandle db with
+        | .error e => return .error e
+        | .ok dump => return .ok (confinedPath, dump, dbBytes, walBytes?)
+      finally
+        let _ ← closeRawDb db
+  finally
+    try IO.FS.removeDirAll (System.FilePath.mk stageDir) catch _ => pure ()
+
+def loadV1DatabaseReadOnly (sourceDbPath : String) : IO (Except StoreError V1DatabaseDump) := do
+  match ← loadV1DatabaseWithBytesReadOnly sourceDbPath with
+  | .ok (_, dump, _, _) => return .ok dump
+  | .error e => return .error e
+
+def upsertV1PlanCoreTablesInTx (db : VandVFFI.Sqlite.DbHandle) (plan : V1RepoMigrationPlan) :
+    IO (Except StoreError Unit) := do
+  for cs in plan.changeSets do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_changesets (id, repo_id, branch, default_branch, mode, pull_request, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        #[.text cs.id, .text cs.repoId, .text cs.branch, .text cs.defaultBranch, .text cs.mode,
+          sqlOptStr cs.pullRequest, sqlNat cs.createdAt, sqlNat cs.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for ch in plan.changes do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_changes (id, repo_id, intent, authors_and_fixers_json, active_changeset_id, bundle_order, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        #[.text ch.id, .text ch.repoId, .text ch.intent, .text ch.authorsAndFixersJson,
+          sqlOptStr ch.activeChangeSetId, sqlNat ch.bundleOrder, sqlNat ch.createdAt, sqlNat ch.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for sw in plan.runSweptChanges do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_run_swept_changes (run_id, changeset_id, repo_id, change_id) VALUES (?1, ?2, ?3, ?4)"
+        #[.text sw.runId, .text sw.changeSetId, .text sw.repoId, .text sw.changeId] with
+    | .error e => return .error e | .ok () => pure ()
+  for d in plan.changeDefects do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_change_defects (id, seq, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
+        #[.text d.id, sqlNat d.seq, .text d.repoId, .text d.defectClass, .text d.defectScope,
+          .text d.attributedChangesJson, .text d.originRunIdsJson, .text d.rootCausesJson,
+          .text d.contentKey, sqlBool d.repairIntroduced, sqlOptStr d.instanceClosureJson,
+          sqlOptStr d.systemicClosureJson, sqlBool d.settled, sqlNat d.createdAt, sqlNat d.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for a in plan.defectAttributions do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_change_defect_attributions (defect_id, change_id, repo_id) VALUES (?1, ?2, ?3)"
+        #[.text a.defectId, .text a.changeId, .text plan.rawRepoId] with
+    | .error e => return .error e | .ok () => pure ()
+  return .ok ()
+
+def upsertV1PlanClosureAndEscapeTablesInTx (db : VandVFFI.Sqlite.DbHandle) (plan : V1RepoMigrationPlan) :
+    IO (Except StoreError Unit) := do
+  for t in plan.twoPartClosures do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_two_part_closures (defect_id, repo_id, defect_class, defect_scope, instance_closure_json, systemic_closure_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        #[.text t.defectId, .text t.repoId, .text t.defectClass, .text t.defectScope,
+          .text t.instanceClosureJson, .text t.systemicClosureJson, sqlNat t.createdAt, sqlNat t.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for s in plan.standingClosures do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_standing_closures (repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+        #[.text s.repoId, .text s.defectClass, .text s.defectScope, .text s.state,
+          sqlOptStr s.closureJson, .text s.seenOccurrencesJson, sqlOptStr s.watermarkJson,
+          sqlNat s.churnThreshold, sqlNat s.cleanVerifications, sqlOptStr s.lastReopenRationale, sqlNat s.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for w in plan.churnWatermarks do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_churn_watermarks (repo_id, defect_class, defect_scope, acknowledged_count, acknowledged_by, rationale, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+        #[.text w.repoId, .text w.defectClass, .text w.defectScope, sqlNat w.acknowledgedCount,
+          .text w.acknowledgedBy, .text w.rationale, sqlNat w.updatedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for g in plan.gateEscapes do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_gate_escapes (id, seq, repo_id, changeset_id, defect_class, defect_scope, description, recorded_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        #[.text g.id, sqlNat g.seq, .text g.repoId, .text g.changeSetId, .text g.defectClass,
+          .text g.defectScope, .text g.description, sqlNat g.recordedAt] with
+    | .error e => return .error e | .ok () => pure ()
+  for gc in plan.gateEscapeChanges do
+    match ← execSql db
+        "INSERT OR REPLACE INTO migrated_domain_gate_escape_changes (escape_id, change_id, repo_id) VALUES (?1, ?2, ?3)"
+        #[.text gc.escapeId, .text gc.changeId, .text plan.rawRepoId] with
+    | .error e => return .error e | .ok () => pure ()
+  return .ok ()
+
+def queryMigratedRepoCount (db : VandVFFI.Sqlite.DbHandle) (tableName rawRepoId : String) :
+    IO (Except StoreError Nat) := do
+  match ← querySql db ("SELECT COUNT(*) FROM " ++ tableName ++ " WHERE repo_id = ?1") #[.text rawRepoId] with
+  | .error e => return .error e
+  | .ok rows =>
+    match rows[0]? with
+    | none => return .ok 0
+    | some row => return cellNat (tableName ++ ".count") row 0
+
+def readMigratedRepoTableCountsInTx (db : VandVFFI.Sqlite.DbHandle) (rawRepoId : String) :
+    IO (Except StoreError V1TableCounts) := do
+  let c0 ← match ← queryMigratedRepoCount db "migrated_domain_changesets" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c1 ← match ← queryMigratedRepoCount db "migrated_domain_changes" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c2 ← match ← queryMigratedRepoCount db "migrated_domain_run_swept_changes" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c3 ← match ← queryMigratedRepoCount db "migrated_domain_change_defects" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c4 ← match ← queryMigratedRepoCount db "migrated_domain_change_defect_attributions" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c5 ← match ← queryMigratedRepoCount db "migrated_domain_two_part_closures" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c6 ← match ← queryMigratedRepoCount db "migrated_domain_standing_closures" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c7 ← match ← queryMigratedRepoCount db "migrated_domain_churn_watermarks" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c8 ← match ← queryMigratedRepoCount db "migrated_domain_gate_escapes" rawRepoId with | .ok n => pure n | .error e => return .error e
+  let c9 ← match ← queryMigratedRepoCount db "migrated_domain_gate_escape_changes" rawRepoId with | .ok n => pure n | .error e => return .error e
+  return .ok
+    { domainChangeSets := c0
+      domainChanges := c1
+      domainRunSweptChanges := c2
+      domainChangeDefects := c3
+      domainChangeDefectAttributions := c4
+      domainTwoPartClosures := c5
+      domainStandingClosures := c6
+      domainChurnWatermarks := c7
+      domainGateEscapes := c8
+      domainGateEscapeChanges := c9 }
+
+structure V1MigrationCommitResult where
+  idempotentReplay : Bool
+  destinationCounts : V1TableCounts
+  perRepoDestCounts : List (RepoId × V1TableCounts)
+  perRepoDestFV : List (RepoId × V1PerChangeFVTelemetry)
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def verifyMigratedRepoInTx
+    (db : VandVFFI.Sqlite.DbHandle)
+    (plan : V1RepoMigrationPlan)
+    (hasLiveJournal : Bool) : IO (Except StoreError (V1TableCounts × V1PerChangeFVTelemetry)) := do
+  let destCounts ← match ← readMigratedRepoTableCountsInTx db plan.rawRepoId with
+    | .ok c => pure c | .error e => return .error e
+  if destCounts != plan.tableCounts then
+    return .error (.schemaMismatch s!"parity discrepancy on migrated 10-table counts for repo '{plan.repo.value}'")
+  if !hasLiveJournal then
+    match ← loadLatestSnapshotFromDb db plan.repo with
+    | .error e => return .error e
+    | .ok none => return .error (.schemaMismatch s!"missing migrated snapshot for repo '{plan.repo.value}'")
+    | .ok (some persistedSnap) =>
+      match validatePersistedSnapshot plan.ownership persistedSnap with
+      | .error e => return .error (.rehydration e)
+      | .ok validSnap =>
+        if validSnap != plan.snapshot then
+          return .error (.schemaMismatch s!"migrated snapshot round-trip parity mismatch for repo '{plan.repo.value}'")
+    match ← probeFVMetricsOnDb db plan.repo with
+    | .error e => return .error e
+    | .ok none => return .error (.schemaMismatch s!"missing migrated fv_metrics_summary for repo '{plan.repo.value}'")
+    | .ok (some summary) =>
+      if summary.rolling != some plan.rollingFV then
+        return .error (.schemaMismatch s!"rolling 7d/30d FV parity mismatch in fv_metrics_summary for repo '{plan.repo.value}'")
+  match ← querySql db "SELECT telemetry_json FROM migrated_v1_fv_telemetry WHERE repo = ?1" #[.text plan.repo.value] with
+  | .error e => return .error e
+  | .ok rows =>
+    match rows[0]? with
+    | none => return .error (.schemaMismatch s!"missing migrated_v1_fv_telemetry for repo '{plan.repo.value}'")
+    | some row =>
+      match cellText "migrated_v1_fv_telemetry.telemetry_json" row 0 with
+      | .error e => return .error e
+      | .ok rawJson =>
+        match decodeV1PerChangeFVTelemetryJson rawJson with
+        | .error e => return .error (.codec e)
+        | .ok destTel =>
+          if destTel != plan.perChangeFV then
+            return .error (.schemaMismatch s!"per-Change FV telemetry parity mismatch for repo '{plan.repo.value}'")
+          return .ok (destCounts, destTel)
+
+def commitV1MigrationAtomicWithHook
+    (vandvHome : String)
+    (sourceFingerprint : String)
+    (expectedSourceCounts : V1TableCounts)
+    (plans : List V1RepoMigrationPlan)
+    (droppedYamlBlobs : Nat)
+    (nowMs : Nat)
+    (dbRelName : String := defaultDbFileName)
+    (beforeVerifyHook : Option (IO (Except StoreError Unit)) := none) :
+    IO (Except StoreError V1MigrationCommitResult) := do
+  match ← openReadWrite vandvHome dbRelName {} with
+  | .error e => return .error e
+  | .ok store =>
+    try
+      withImmediateTx store.db do
+        for stmt in v1MigrateDdlStatements do
+          match ← execSql store.db stmt #[] with
+          | .error e => return .error e | .ok () => pure ()
+        let alreadyPresent ← match ← querySql store.db
+            "SELECT 1 FROM migrated_v1_receipts WHERE source_fingerprint = ?1" #[.text sourceFingerprint] with
+          | .error e => return .error e
+          | .ok rows => pure (!rows.isEmpty)
+        let mut liveJournalRepos : List RepoId := []
+        for plan in plans do
+          match validatePersistedSnapshot plan.ownership plan.snapshot with
+          | .error e => return .error (.rehydration e)
+          | .ok _ => pure ()
+          let jCount ← match ← querySql store.db
+              "SELECT COUNT(*) FROM journal_entries WHERE repo = ?1" #[.text plan.repo.value] with
+            | .error e => return .error e
+            | .ok rows =>
+              match rows[0]? with
+              | none => pure 0
+              | some row =>
+                match cellNat "journal_entries.count" row 0 with
+                | .ok n => pure n | .error e => return .error e
+          if jCount > 0 && !alreadyPresent then
+            return .error (.constraint s!"destination already contains live vandv journal history for repo '{plan.repo.value}'")
+          if jCount > 0 then
+            liveJournalRepos := liveJournalRepos ++ [plan.repo]
+          match ← upsertV1PlanCoreTablesInTx store.db plan with
+          | .error e => return .error e | .ok () => pure ()
+          match ← upsertV1PlanClosureAndEscapeTablesInTx store.db plan with
+          | .error e => return .error e | .ok () => pure ()
+          if jCount == 0 then
+            match ← persistSnapshotInTx store.db plan.snapshot.state nowMs store.config.maxSnapshotsPerRepo with
+            | .error e => return .error e | .ok () => pure ()
+            match ← syncStatusIndexesInTx store.db plan.snapshot.state none with
+            | .error e => return .error e | .ok () => pure ()
+            match ← upsertRollingFVInTx store.db plan.snapshot.state plan.rollingFV nowMs with
+            | .error e => return .error e | .ok () => pure ()
+          match ← execSql store.db
+              "INSERT OR REPLACE INTO migrated_v1_fv_telemetry (repo, computed_at_ms, dropped_yaml_blobs, telemetry_json) VALUES (?1, ?2, ?3, ?4)"
+              #[.text plan.repo.value, sqlNat nowMs, sqlNat droppedYamlBlobs,
+                .text (encodeV1PerChangeFVTelemetryJson plan.perChangeFV)] with
+          | .error e => return .error e | .ok () => pure ()
+        match ← execSql store.db
+            "INSERT OR REPLACE INTO migrated_v1_receipts (source_fingerprint, migrated_at_ms, repo_count, counts_json) VALUES (?1, ?2, ?3, ?4)"
+            #[.text sourceFingerprint, sqlNat nowMs, sqlNat plans.length,
+              .text (renderJson (encodeV1TableCounts expectedSourceCounts))] with
+        | .error e => return .error e | .ok () => pure ()
+        match beforeVerifyHook with
+        | none => pure ()
+        | some hook =>
+          match ← hook with
+          | .error e => return .error e | .ok () => pure ()
+        let mut totalDest : V1TableCounts := {}
+        let mut perRepoCounts : List (RepoId × V1TableCounts) := []
+        let mut perRepoFV : List (RepoId × V1PerChangeFVTelemetry) := []
+        for plan in plans do
+          match ← verifyMigratedRepoInTx store.db plan (liveJournalRepos.contains plan.repo) with
+          | .error e => return .error e
+          | .ok (dCounts, dTel) =>
+            totalDest := V1TableCounts.add totalDest dCounts
+            perRepoCounts := perRepoCounts ++ [(plan.repo, dCounts)]
+            perRepoFV := perRepoFV ++ [(plan.repo, dTel)]
+        if totalDest != expectedSourceCounts then
+          return .error (.schemaMismatch "aggregate source vs destination 10-table row count discrepancy")
+        return .ok
+          { idempotentReplay := alreadyPresent
+            destinationCounts := totalDest
+            perRepoDestCounts := perRepoCounts
+            perRepoDestFV := perRepoFV }
+    finally
+      let _ ← store.close
+
+def commitV1MigrationAtomic
+    (vandvHome : String)
+    (sourceFingerprint : String)
+    (expectedSourceCounts : V1TableCounts)
+    (plans : List V1RepoMigrationPlan)
+    (droppedYamlBlobs : Nat)
+    (nowMs : Nat)
+    (dbRelName : String := defaultDbFileName) :
+    IO (Except StoreError V1MigrationCommitResult) :=
+  commitV1MigrationAtomicWithHook vandvHome sourceFingerprint expectedSourceCounts plans droppedYamlBlobs nowMs dbRelName none
+
+def probeMigratedTableCountsReadOnly
+    (vandvHome : String)
+    (rawRepoIds : List String)
+    (dbRelName : String := defaultDbFileName) : IO (Except StoreError V1TableCounts) :=
+  withReadOnlyStore vandvHome dbRelName fun ro => do
+    match ← v1TableExists ro.db "migrated_domain_changesets" with
+    | .error e => return .error e
+    | .ok false => return .ok {}
+    | .ok true =>
+      let mut total : V1TableCounts := {}
+      for rawRepo in rawRepoIds do
+        match ← readMigratedRepoTableCountsInTx ro.db rawRepo with
+        | .error e => return .error e
+        | .ok c => total := V1TableCounts.add total c
+      return .ok total
+
 end VandVShell.Store

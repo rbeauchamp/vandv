@@ -280,7 +280,8 @@ def runQuarantineGitCheck (gateDir : String) (args : Array String) : IO (Except 
        "GIT_CONFIG_NOSYSTEM=1",
        "GIT_CONFIG_GLOBAL=/dev/null",
        "GIT_NO_REPLACE_OBJECTS=1",
-       "GIT_NO_LAZY_FETCH=1" ]
+       "GIT_NO_LAZY_FETCH=1",
+       "GIT_GRAFT_FILE=/dev/null" ]
   match ← IO.getEnv "GIT_OBJECT_DIRECTORY" with
   | some objDir =>
     let cleanObj := trimStr objDir

@@ -2354,4 +2354,1575 @@ def encodeRollingFVMetricsViewJson (r : RollingFVMetricsView) : String :=
 def decodeRollingFVMetricsViewJson (raw : String) : Except DecodeError RollingFVMetricsView :=
   parseAndDecode "rolling_fv_metrics_view" decodeRollingFVMetricsView raw
 
+structure V1RepoRow where
+  id : String
+  workingPath : String
+  upstreamUrl : String
+  defaultBranch : String
+  createdAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1ChangeSetRow where
+  id : String
+  repoId : String
+  branch : String
+  defaultBranch : String
+  mode : String
+  pullRequest : Option String
+  createdAt : Nat
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1ChangeRow where
+  id : String
+  repoId : String
+  intent : String
+  authorsAndFixersJson : String
+  activeChangeSetId : Option String
+  bundleOrder : Nat
+  createdAt : Nat
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1RunSweptChangeRow where
+  runId : String
+  changeSetId : String
+  repoId : String
+  changeId : String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1ChangeDefectRow where
+  seq : Nat
+  id : String
+  repoId : String
+  defectClass : String
+  defectScope : String
+  attributedChangesJson : String
+  originRunIdsJson : String
+  rootCausesJson : String
+  contentKey : String
+  repairIntroduced : Bool
+  instanceClosureJson : Option String
+  systemicClosureJson : Option String
+  settled : Bool
+  createdAt : Nat
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1DefectAttributionRow where
+  defectId : String
+  changeId : String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1TwoPartClosureRow where
+  defectId : String
+  repoId : String
+  defectClass : String
+  defectScope : String
+  instanceClosureJson : String
+  systemicClosureJson : String
+  createdAt : Nat
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1StandingClosureRow where
+  repoId : String
+  defectClass : String
+  defectScope : String
+  state : String
+  closureJson : Option String
+  seenOccurrencesJson : String
+  watermarkJson : Option String
+  churnThreshold : Nat
+  cleanVerifications : Nat
+  lastReopenRationale : Option String
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1ChurnWatermarkRow where
+  repoId : String
+  defectClass : String
+  defectScope : String
+  acknowledgedCount : Nat
+  acknowledgedBy : String
+  rationale : String
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1GateEscapeRow where
+  seq : Nat
+  id : String
+  repoId : String
+  changeSetId : String
+  defectClass : String
+  defectScope : String
+  description : String
+  recordedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1GateEscapeChangeRow where
+  escapeId : String
+  changeId : String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1RunRow where
+  id : String
+  repoId : String
+  branch : String
+  headSha : String
+  submittedHeadSha : Option String
+  status : String
+  prUrl : Option String
+  prState : Option String
+  ciReadyAt : Option Nat
+  parkedMs : Nat
+  localOnly : Bool
+  changeSetId : Option String
+  createdAt : Nat
+  updatedAt : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1StepResultRow where
+  id : String
+  runId : String
+  stepName : String
+  stepOrder : Nat
+  status : String
+  exitCode : Option Int64
+  durationMs : Option Nat
+  findingsJson : Option String
+  carriedFrom : Option String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1StepRoundRow where
+  stepResultId : String
+  round : Nat
+  triggerType : String
+  findingsJson : Option String
+  fixSummary : Option String
+  durationMs : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure V1TableCounts where
+  domainChangeSets : Nat := 0
+  domainChanges : Nat := 0
+  domainRunSweptChanges : Nat := 0
+  domainChangeDefects : Nat := 0
+  domainChangeDefectAttributions : Nat := 0
+  domainTwoPartClosures : Nat := 0
+  domainStandingClosures : Nat := 0
+  domainChurnWatermarks : Nat := 0
+  domainGateEscapes : Nat := 0
+  domainGateEscapeChanges : Nat := 0
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def V1TableCounts.add (a b : V1TableCounts) : V1TableCounts :=
+  { domainChangeSets := a.domainChangeSets + b.domainChangeSets
+    domainChanges := a.domainChanges + b.domainChanges
+    domainRunSweptChanges := a.domainRunSweptChanges + b.domainRunSweptChanges
+    domainChangeDefects := a.domainChangeDefects + b.domainChangeDefects
+    domainChangeDefectAttributions := a.domainChangeDefectAttributions + b.domainChangeDefectAttributions
+    domainTwoPartClosures := a.domainTwoPartClosures + b.domainTwoPartClosures
+    domainStandingClosures := a.domainStandingClosures + b.domainStandingClosures
+    domainChurnWatermarks := a.domainChurnWatermarks + b.domainChurnWatermarks
+    domainGateEscapes := a.domainGateEscapes + b.domainGateEscapes
+    domainGateEscapeChanges := a.domainGateEscapeChanges + b.domainGateEscapeChanges }
+
+def encodeV1TableCounts (c : V1TableCounts) : JsonValue :=
+  .obj
+    [ ("domain_changesets", JsonValue.ofNat c.domainChangeSets)
+    , ("domain_changes", JsonValue.ofNat c.domainChanges)
+    , ("domain_run_swept_changes", JsonValue.ofNat c.domainRunSweptChanges)
+    , ("domain_change_defects", JsonValue.ofNat c.domainChangeDefects)
+    , ("domain_change_defect_attributions", JsonValue.ofNat c.domainChangeDefectAttributions)
+    , ("domain_two_part_closures", JsonValue.ofNat c.domainTwoPartClosures)
+    , ("domain_standing_closures", JsonValue.ofNat c.domainStandingClosures)
+    , ("domain_churn_watermarks", JsonValue.ofNat c.domainChurnWatermarks)
+    , ("domain_gate_escapes", JsonValue.ofNat c.domainGateEscapes)
+    , ("domain_gate_escape_changes", JsonValue.ofNat c.domainGateEscapeChanges) ]
+
+def decodeV1TableCounts (v : JsonValue) : Except DecodeError V1TableCounts := do
+  let es ← jsonObjectStrict "v1_table_counts" v
+    [ "domain_changesets", "domain_changes", "domain_run_swept_changes",
+      "domain_change_defects", "domain_change_defect_attributions",
+      "domain_two_part_closures", "domain_standing_closures",
+      "domain_churn_watermarks", "domain_gate_escapes", "domain_gate_escape_changes" ]
+  .ok
+    { domainChangeSets := ← reqNat "v1_table_counts" es "domain_changesets"
+      domainChanges := ← reqNat "v1_table_counts" es "domain_changes"
+      domainRunSweptChanges := ← reqNat "v1_table_counts" es "domain_run_swept_changes"
+      domainChangeDefects := ← reqNat "v1_table_counts" es "domain_change_defects"
+      domainChangeDefectAttributions := ← reqNat "v1_table_counts" es "domain_change_defect_attributions"
+      domainTwoPartClosures := ← reqNat "v1_table_counts" es "domain_two_part_closures"
+      domainStandingClosures := ← reqNat "v1_table_counts" es "domain_standing_closures"
+      domainChurnWatermarks := ← reqNat "v1_table_counts" es "domain_churn_watermarks"
+      domainGateEscapes := ← reqNat "v1_table_counts" es "domain_gate_escapes"
+      domainGateEscapeChanges := ← reqNat "v1_table_counts" es "domain_gate_escape_changes" }
+
+structure V1PerChangeWindowStats where
+  windowDays : Nat
+  changesEntered : Nat
+  confirmedDefects : Nat
+  repairRounds : Nat
+  gateEscapes : Nat
+  firstPassCleanChanges : Nat
+  observedWallDurationChanges : Nat
+  totalInGateWallMs : Nat
+  avgInGateWallMs : Option Nat
+  confirmedDefectsPer1000 : Nat
+  fixReworkPer1000 : Nat
+  gateEscapesPer1000 : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def encodeV1PerChangeWindowStats (w : V1PerChangeWindowStats) : JsonValue :=
+  .obj
+    [ ("window_days", JsonValue.ofNat w.windowDays)
+    , ("changes_entered", JsonValue.ofNat w.changesEntered)
+    , ("confirmed_defects", JsonValue.ofNat w.confirmedDefects)
+    , ("repair_rounds", JsonValue.ofNat w.repairRounds)
+    , ("gate_escapes", JsonValue.ofNat w.gateEscapes)
+    , ("first_pass_clean_changes", JsonValue.ofNat w.firstPassCleanChanges)
+    , ("observed_wall_duration_changes", JsonValue.ofNat w.observedWallDurationChanges)
+    , ("total_in_gate_wall_ms", JsonValue.ofNat w.totalInGateWallMs)
+    , ("avg_in_gate_wall_ms", encOpt JsonValue.ofNat w.avgInGateWallMs)
+    , ("confirmed_defects_per_1000_changes", JsonValue.ofNat w.confirmedDefectsPer1000)
+    , ("fix_rework_per_1000_changes", JsonValue.ofNat w.fixReworkPer1000)
+    , ("gate_escapes_per_1000_changes", JsonValue.ofNat w.gateEscapesPer1000) ]
+
+def decodeV1PerChangeWindowStats (v : JsonValue) : Except DecodeError V1PerChangeWindowStats := do
+  let es ← jsonObjectStrict "v1_per_change_window_stats" v
+    [ "window_days", "changes_entered", "confirmed_defects", "repair_rounds",
+      "gate_escapes", "first_pass_clean_changes", "observed_wall_duration_changes",
+      "total_in_gate_wall_ms", "avg_in_gate_wall_ms",
+      "confirmed_defects_per_1000_changes", "fix_rework_per_1000_changes",
+      "gate_escapes_per_1000_changes" ]
+  .ok
+    { windowDays := ← reqNat "v1_per_change_window_stats" es "window_days"
+      changesEntered := ← reqNat "v1_per_change_window_stats" es "changes_entered"
+      confirmedDefects := ← reqNat "v1_per_change_window_stats" es "confirmed_defects"
+      repairRounds := ← reqNat "v1_per_change_window_stats" es "repair_rounds"
+      gateEscapes := ← reqNat "v1_per_change_window_stats" es "gate_escapes"
+      firstPassCleanChanges := ← reqNat "v1_per_change_window_stats" es "first_pass_clean_changes"
+      observedWallDurationChanges := ← reqNat "v1_per_change_window_stats" es "observed_wall_duration_changes"
+      totalInGateWallMs := ← reqNat "v1_per_change_window_stats" es "total_in_gate_wall_ms"
+      avgInGateWallMs := ← optNat "v1_per_change_window_stats" es "avg_in_gate_wall_ms"
+      confirmedDefectsPer1000 := ← reqNat "v1_per_change_window_stats" es "confirmed_defects_per_1000_changes"
+      fixReworkPer1000 := ← reqNat "v1_per_change_window_stats" es "fix_rework_per_1000_changes"
+      gateEscapesPer1000 := ← reqNat "v1_per_change_window_stats" es "gate_escapes_per_1000_changes" }
+
+structure V1PerChangeFVTelemetry where
+  repo : RepoId
+  totalChangeSets : Nat
+  lifetime : V1PerChangeWindowStats
+  window7d : V1PerChangeWindowStats
+  window30d : V1PerChangeWindowStats
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def encodeV1PerChangeFVTelemetry (t : V1PerChangeFVTelemetry) : JsonValue :=
+  .obj
+    [ ("repo", .str t.repo.value)
+    , ("total_changesets", JsonValue.ofNat t.totalChangeSets)
+    , ("lifetime", encodeV1PerChangeWindowStats t.lifetime)
+    , ("window_7d", encodeV1PerChangeWindowStats t.window7d)
+    , ("window_30d", encodeV1PerChangeWindowStats t.window30d) ]
+
+def decodeV1PerChangeFVTelemetry (v : JsonValue) : Except DecodeError V1PerChangeFVTelemetry := do
+  let es ← jsonObjectStrict "v1_per_change_fv_telemetry" v
+    ["repo", "total_changesets", "lifetime", "window_7d", "window_30d"]
+  .ok
+    { repo := ← RepoId.parse (← reqStr "v1_per_change_fv_telemetry" es "repo")
+      totalChangeSets := ← reqNat "v1_per_change_fv_telemetry" es "total_changesets"
+      lifetime := ← decodeV1PerChangeWindowStats (← reqField "v1_per_change_fv_telemetry" es "lifetime")
+      window7d := ← decodeV1PerChangeWindowStats (← reqField "v1_per_change_fv_telemetry" es "window_7d")
+      window30d := ← decodeV1PerChangeWindowStats (← reqField "v1_per_change_fv_telemetry" es "window_30d") }
+
+def encodeV1PerChangeFVTelemetryJson (t : V1PerChangeFVTelemetry) : String :=
+  renderJson (encodeV1PerChangeFVTelemetry t)
+
+def decodeV1PerChangeFVTelemetryJson (raw : String) : Except DecodeError V1PerChangeFVTelemetry :=
+  parseAndDecode "v1_per_change_fv_telemetry" decodeV1PerChangeFVTelemetry raw
+
+structure V1DatabaseDump where
+  repos : List V1RepoRow
+  changeSets : List V1ChangeSetRow
+  changes : List V1ChangeRow
+  runSweptChanges : List V1RunSweptChangeRow
+  changeDefects : List V1ChangeDefectRow
+  defectAttributions : List V1DefectAttributionRow
+  twoPartClosures : List V1TwoPartClosureRow
+  standingClosures : List V1StandingClosureRow
+  churnWatermarks : List V1ChurnWatermarkRow
+  gateEscapes : List V1GateEscapeRow
+  gateEscapeChanges : List V1GateEscapeChangeRow
+  runs : List V1RunRow
+  stepResults : List V1StepResultRow
+  stepRounds : List V1StepRoundRow
+  droppedYamlBlobCount : Nat
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def V1DatabaseDump.sourceCounts (d : V1DatabaseDump) : V1TableCounts :=
+  { domainChangeSets := d.changeSets.length
+    domainChanges := d.changes.length
+    domainRunSweptChanges := d.runSweptChanges.length
+    domainChangeDefects := d.changeDefects.length
+    domainChangeDefectAttributions := d.defectAttributions.length
+    domainTwoPartClosures := d.twoPartClosures.length
+    domainStandingClosures := d.standingClosures.length
+    domainChurnWatermarks := d.churnWatermarks.length
+    domainGateEscapes := d.gateEscapes.length
+    domainGateEscapeChanges := d.gateEscapeChanges.length }
+
+structure V1RepoMigrationPlan where
+  repo : RepoId
+  rawRepoId : String
+  ownership : RepoOwnership
+  snapshot : Snapshot
+  rollingFV : RollingFVMetricsView
+  perChangeFV : V1PerChangeFVTelemetry
+  tableCounts : V1TableCounts
+  changeSets : List V1ChangeSetRow
+  changes : List V1ChangeRow
+  runSweptChanges : List V1RunSweptChangeRow
+  changeDefects : List V1ChangeDefectRow
+  defectAttributions : List V1DefectAttributionRow
+  twoPartClosures : List V1TwoPartClosureRow
+  standingClosures : List V1StandingClosureRow
+  churnWatermarks : List V1ChurnWatermarkRow
+  gateEscapes : List V1GateEscapeRow
+  gateEscapeChanges : List V1GateEscapeChangeRow
+  deriving DecidableEq
+
+def normV1Token (s : String) : String :=
+  String.ofList ((asciiLower (trimStr s)).toList.map fun c => if c == '_' then '-' else c)
+
+def v1TimestampToMs (ts : Nat) : Nat :=
+  if ts >= 100000000000 then ts else ts * 1000
+
+def deriveV1DeterministicSha (hashHex : String → String) (tag : String) : Except DecodeError CommitSha :=
+  let h := String.ofList ((hashHex ("vandv-v1-migrated-sha:" ++ tag)).toList.take 40)
+  CommitSha.parse h
+
+def parseV1ShaOrDerive (hashHex : String → String) (raw? : Option String) (tag : String) :
+    Except DecodeError CommitSha :=
+  match raw? with
+  | none => deriveV1DeterministicSha hashHex tag
+  | some raw =>
+    let t := trimStr raw
+    if t.isEmpty then deriveV1DeterministicSha hashHex tag
+    else CommitSha.parse t
+
+def parseV1Principal (raw : String) : Except DecodeError Principal :=
+  match normV1Token raw with
+  | "human-owner" | "human" => .ok .humanOwner
+  | "authorized-owner-coordinator" | "authorized-owner-agent" | "authorized-coordinator" | "coordinator" =>
+    .ok .authorizedOwnerCoordinator
+  | "independent-checker" | "checker" => .ok .independentChecker
+  | "author-or-fixer" => .ok .authorOrFixer
+  | other => .error (.unauthorizedPrincipal other)
+
+def parseV1ResponseOrigin (raw : String) : Except DecodeError ResponseOrigin :=
+  match normV1Token raw with
+  | "explicit-interactive" | "interactive" | "interactive-cli" | "tui" | "human" | "operator" | "user" =>
+    .ok .explicitInteractive
+  | "unattended-automation" | "unattended" | "auto" | "auto-fix" | "auto-yes" | "automated" | "axi" =>
+    .ok .unattendedAutomation
+  | other => .error (.rehydrationError s!"unknown v1 response origin: {other}")
+
+def parseV1AuthorityRecord (repo : RepoId) (actorRaw kindRaw originRaw : String) :
+    Except DecodeError PersistedAuthorityRecord := do
+  let actor ← ActorId.parse actorRaw
+  let principal ← parseV1Principal kindRaw
+  let origin ← parseV1ResponseOrigin originRaw
+  let wasOwner :=
+    match principal with
+    | .humanOwner | .authorizedOwnerCoordinator => true
+    | .independentChecker | .authorOrFixer => false
+  let originWire :=
+    match origin with
+    | .explicitInteractive => "explicit-interactive"
+    | .unattendedAutomation => "unattended-automation"
+  decodePersistedAuthority
+    { repoId := repo.value
+      actorId := actor.value
+      principal := principal.wireName
+      origin := originWire
+      wasOwnerAuthority := wasOwner }
+
+def parseV1SpecificScope (raw : String) : Except DecodeError SpecificScope :=
+  let t := trimStr raw
+  let low := asciiLower t
+  if low.startsWith "file:" then
+    SpecificScope.parseRepoFile (String.ofList (t.toList.drop 5)) true
+  else if low.startsWith "dir:" then
+    SpecificScope.parsePackageDir (String.ofList (t.toList.drop 4)) true
+  else if low.startsWith "rule:" then
+    SpecificScope.parseKnownRule t
+  else if t.isEmpty || low == "repo-wide" || low == "repo_wide" then
+    .error (.invalidScope "empty or repo-wide scope cannot parse as SpecificScope")
+  else
+    let segs := t.splitOn "/"
+    let lastSeg := segs.reverse.head?.getD ""
+    if lastSeg.toList.contains '.' && !lastSeg.startsWith "." then
+      SpecificScope.parseRepoFile t true
+    else
+      SpecificScope.parsePackageDir t true
+
+def parseV1DefectSource (rawRepo rawClass rawScope : String) : Except DecodeError DefectSource := do
+  let repo ← RepoId.parse rawRepo
+  let tc := trimStr rawClass
+  let cls? ←
+    if tc.isEmpty then .ok none
+    else .ok (some (← DefectClass.parse (normV1Token tc)))
+  let ts := trimStr rawScope
+  let low := asciiLower ts
+  let sc? ←
+    if ts.isEmpty || low == "repo-wide" || low == "repo_wide" then .ok none
+    else .ok (some (← parseV1SpecificScope ts))
+  DefectSource.construct repo cls? sc?
+
+def decodeV1ActorListJson (rawJson : String) : Except DecodeError (NonEmptyList ActorId) := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.authors_and_fixers" e.format)
+  match v with
+  | .arr [] =>
+    let sentinel ← ActorId.parse "v1-unknown-author"
+    .ok (NonEmptyList.singleton sentinel)
+  | _ => decodeNel "v1.authors_and_fixers" (decodeStringWith "actor_id" ActorId.parse) v
+
+def decodeV1ChangeIdsJson (rawJson : String) : Except DecodeError OccurrenceKey := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.attributed_changes" e.format)
+  let nel ← decodeNel "v1.attributed_changes" (decodeStringWith "change_id" ChangeId.parse) v
+  .ok (OccurrenceKey.normalize nel)
+
+def decodeV1RunIdsJson (rawJson : String) : Except DecodeError (List RunId) := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.origin_run_ids" e.format)
+  decodeList "v1.origin_run_ids" (decodeStringWith "run_id" RunId.parse) v
+
+def decodeV1RootCausesJson (rawJson : String) : Except DecodeError (NonEmptyList RootCause) := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.root_causes" e.format)
+  decodeNel "v1.root_causes" (fun item => do
+    let es ← jsonObjectStrict "v1.root_cause" item ["stage", "summary"]
+    let st ← SDLCStage.parse (asciiLower (trimStr (← reqStr "v1.root_cause" es "stage")))
+    RootCause.construct st (← reqStr "v1.root_cause" es "summary")) v
+
+def decodeV1InstanceClosureJson (expectedRepo : RepoId) (rawJson : String) :
+    Except DecodeError InstanceClosure := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.instance_closure" e.format)
+  let es ← jsonObjectStrict "v1.instance_closure" v
+    ["kind", "repo", "owner_actor", "owner_kind", "owner_origin", "rationale", "attributed_changes"]
+  match normV1Token (← reqStr "v1.instance_closure" es "kind") with
+  | "fixed-before-landing" => .ok .fixedBeforeLanding
+  | "scoped-shipped-exception" =>
+    let repo ← RepoId.parse (← reqStr "v1.instance_closure" es "repo")
+    if repo != expectedRepo then
+      .error (.crossRepoAuthority expectedRepo.value repo.value)
+    else
+      let actorRaw ← reqStr "v1.instance_closure" es "owner_actor"
+      let kindRaw ← reqStr "v1.instance_closure" es "owner_kind"
+      let origRaw ← reqStr "v1.instance_closure" es "owner_origin"
+      let recAuth ← parseV1AuthorityRecord repo actorRaw kindRaw origRaw
+      let rat ← NonVacuousRationale.parse (← reqStr "v1.instance_closure" es "rationale")
+      let cids ← reqNel "v1.instance_closure" es "attributed_changes" (decodeStringWith "change_id" ChangeId.parse)
+      .ok (.scopedShippedException repo recAuth rat (OccurrenceKey.normalize cids))
+  | other => .error (errMsg "v1.instance_closure" s!"unknown v1 instance closure kind: {other}")
+
+def parseV1DeferralBounds (rawBounds : List String) (trackingRef? : Option String) :
+    Except DecodeError (NonEmptyList DeferralBound) := do
+  let parsed ← mapExcept (fun raw =>
+    match normV1Token raw with
+    | "guard-bloat" => .ok DeferralBound.guardBloat
+    | "external-reality-limit" => .ok DeferralBound.externalRealityLimit
+    | "proportionality" => .ok DeferralBound.proportionality
+    | "pending-cross-repo-landing" =>
+      match trackingRef? with
+      | none => .error (.invalidTrackingRef "pending-cross-repo-landing requires tracking_ref")
+      | some refRaw => do .ok (.pendingCrossRepoLanding (← TrackingRef.parse refRaw))
+    | other => .error (errMsg "v1.deferral_bounds" s!"unknown v1 deferral bound: {other}")) rawBounds
+  match NonEmptyList.ofList? parsed with
+  | some nel => .ok nel
+  | none => .error (.emptyCollection "v1.deferral_bounds")
+
+structure DecodedV1SystemicPayload where
+  closure : SystemicClosure
+  eliminationState? : Option String
+  deferralState? : Option String
+  acceptanceState? : Option String
+  deriving DecidableEq
+
+def decodeV1SystemicClosureJson
+    (hashHex : String → String)
+    (expectedSource : DefectSource)
+    (fallbackShaTag : String)
+    (rawJson : String) : Except DecodeError DecodedV1SystemicPayload := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.systemic_closure" e.format)
+  let es ← jsonObjectStrict "v1.systemic_closure" v
+    [ "kind", "repo", "defect_class", "defect_scope",
+      "certifier_actor", "certifier_kind", "certifier_origin",
+      "owner_actor", "owner_kind", "owner_origin",
+      "elimination_forms", "elimination_state", "landed_commit",
+      "deferral_bounds", "deferral_state", "tracking_ref",
+      "rationale", "acceptance_state" ]
+  let repoRaw ← reqStr "v1.systemic_closure" es "repo"
+  let clsRaw := (← optStr "v1.systemic_closure" es "defect_class").getD ""
+  let scRaw := (← optStr "v1.systemic_closure" es "defect_scope").getD ""
+  let src ← parseV1DefectSource repoRaw clsRaw scRaw
+  if src != expectedSource then
+    .error (errMsg "v1.systemic_closure" s!"source mismatch: expected {expectedSource.render}, got {src.render}")
+  else
+    match normV1Token (← reqStr "v1.systemic_closure" es "kind") with
+    | "eliminated-upstream" =>
+      let cert ← parseV1AuthorityRecord src.repo
+        (← reqStr "v1.systemic_closure" es "certifier_actor")
+        (← reqStr "v1.systemic_closure" es "certifier_kind")
+        (← reqStr "v1.systemic_closure" es "certifier_origin")
+      let rawForms ← reqNel "v1.systemic_closure" es "elimination_forms"
+        (decodeStringWith "elimination_form" (fun s => EliminationForm.parse (normV1Token s)))
+      let eState ← match (← optStr "v1.systemic_closure" es "elimination_state").map normV1Token with
+        | none => .ok none
+        | some "valid" => .ok (some "valid")
+        | some "active" => .ok (some "active")
+        | some "falsified" => .ok (some "falsified")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown elimination_state '{other}'")
+      let sha ← parseV1ShaOrDerive hashHex (← optStr "v1.systemic_closure" es "landed_commit") fallbackShaTag
+      .ok { closure := .eliminatedUpstream src rawForms cert sha, eliminationState? := eState, deferralState? := none, acceptanceState? := none }
+    | "deferred-within-bounds" =>
+      let cert ← parseV1AuthorityRecord src.repo
+        (← reqStr "v1.systemic_closure" es "certifier_actor")
+        (← reqStr "v1.systemic_closure" es "certifier_kind")
+        (← reqStr "v1.systemic_closure" es "certifier_origin")
+      let rawBounds ← reqStrList "v1.systemic_closure" es "deferral_bounds"
+      let trRef? ← optStr "v1.systemic_closure" es "tracking_ref"
+      let bounds ← parseV1DeferralBounds rawBounds trRef?
+      let dState ← match (← optStr "v1.systemic_closure" es "deferral_state").map normV1Token with
+        | none => .ok none
+        | some "active" => .ok (some "active")
+        | some "expired" => .ok (some "expired")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown deferral_state '{other}'")
+      .ok { closure := .deferredWithinBounds src bounds cert, eliminationState? := none, deferralState? := dState, acceptanceState? := none }
+    | "owner-accepted-risk" =>
+      let ownerRec ← parseV1AuthorityRecord src.repo
+        (← reqStr "v1.systemic_closure" es "owner_actor")
+        (← reqStr "v1.systemic_closure" es "owner_kind")
+        (← reqStr "v1.systemic_closure" es "owner_origin")
+      let rat ← NonVacuousRationale.parse (← reqStr "v1.systemic_closure" es "rationale")
+      let aState ← match (← optStr "v1.systemic_closure" es "acceptance_state").map normV1Token with
+        | none => .ok none
+        | some "active" => .ok (some "active")
+        | some "reopened" => .ok (some "reopened")
+        | some other => .error (errMsg "v1.systemic_closure" s!"unknown acceptance_state '{other}'")
+      .ok { closure := .ownerAcceptedRisk src ownerRec rat, eliminationState? := none, deferralState? := none, acceptanceState? := aState }
+    | other => .error (errMsg "v1.systemic_closure" s!"unknown v1 systemic closure kind: {other}")
+
+def decodeV1OccurrenceSetsJson (rawJson : String) : Except DecodeError (List OccurrenceKey) := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.seen_occurrences" e.format)
+  decodeList "v1.seen_occurrences" (fun item => do
+    let nel ← decodeNel "v1.seen_occurrence" (decodeStringWith "change_id" ChangeId.parse) item
+    .ok (OccurrenceKey.normalize nel)) v
+
+def makeV1OwnerWatermark (source : DefectSource) (ackCount : Nat) (ackByRaw ratRaw : String) :
+    Except DecodeError ChurnWatermark := do
+  let actor ← ActorId.parse ackByRaw
+  let rat ← NonVacuousRationale.parse ratRaw
+  let auth ← decodePersistedAuthority
+    { repoId := source.repo.value
+      actorId := actor.value
+      principal := "human-owner"
+      origin := "explicit-interactive"
+      wasOwnerAuthority := true }
+  .ok { source, acknowledgedCount := ackCount, acknowledgedBy := auth, rationale := rat }
+
+def decodeV1WatermarkJson (source : DefectSource) (rawJson : String) :
+    Except DecodeError ChurnWatermark := do
+  let v ← match parseJson rawJson with
+    | .ok val => .ok val
+    | .error e => .error (errMsg "v1.churn_watermark" e.format)
+  let es ← jsonObjectStrict "v1.churn_watermark" v ["acknowledged_count", "acknowledged_by", "rationale"]
+  makeV1OwnerWatermark source
+    (← reqNat "v1.churn_watermark" es "acknowledged_count")
+    (← reqStr "v1.churn_watermark" es "acknowledged_by")
+    (← reqStr "v1.churn_watermark" es "rationale")
+
+def validateV1ChangeSetMode (rawMode : String) (activeCount : Nat) : Except DecodeError Unit :=
+  match normV1Token rawMode with
+  | "single-implicit" | "single" =>
+    if activeCount <= 1 then .ok ()
+    else .error (errMsg "v1.changeset.mode" s!"single-implicit changeset has {activeCount} active changes")
+  | "manifest-multi-change" | "multi-change" | "manifest" => .ok ()
+  | other => .error (errMsg "v1.changeset.mode" s!"unknown v1 changeset mode: {other}")
+
+def v1RunPassedGate (r : V1RunRow) : Bool :=
+  if r.localOnly then false
+  else
+    let prSt := (r.prState.map (fun s => asciiLower (trimStr s))).getD ""
+    if prSt == "closed" then false
+    else
+      match asciiLower (trimStr r.status) with
+      | "completed" | "checks_passed" | "checks-passed" => true
+      | "running" | "ci_monitor_interrupted" => r.ciReadyAt.isSome
+      | _ => false
+
+def v1GateRunMatchesPipelineRun
+    (gateRunId pipelineRunId : String)
+    (runCsId? : Option String)
+    (gateRunCsId : String)
+    (exactRunIds : List String) : Bool :=
+  let pr := trimStr pipelineRunId
+  if pr.isEmpty then false
+  else
+    let csOk :=
+      match runCsId? with
+      | some wcs =>
+        let tw := trimStr wcs
+        tw.isEmpty || gateRunCsId.isEmpty || gateRunCsId == tw
+      | none => true
+    if !csOk then false
+    else if gateRunId == pr then true
+    else if exactRunIds.contains gateRunId then false
+    else
+      let prefixStr := pr ++ "-"
+      if !gateRunId.startsWith prefixStr then false
+      else
+        let rest := (gateRunId.dropPrefix prefixStr).toString
+        match rest.splitOn "-" |>.reverse with
+        | seqStr :: stagePartsRev =>
+          let stage := asciiLower (String.intercalate "-" stagePartsRev.reverse)
+          let validSeq :=
+            !seqStr.isEmpty && seqStr.toList.all isAsciiDigit && seqStr != "0" && !seqStr.startsWith "0"
+          validSeq && (stage == "clean" || stage == "review" || stage == "verify" || stage == "test" ||
+            stage == "document" || stage == "lint" || stage == "push")
+        | _ => false
+
+def v1RunsForChangeSet (cs : V1ChangeSetRow) (runs : List V1RunRow)
+    (swept : List V1RunSweptChangeRow) : List V1RunRow :=
+  let csSwept := swept.filter (fun s => s.changeSetId == cs.id)
+  let exactRunIds := runs.map (fun r => trimStr r.id)
+  runs.filter fun r =>
+    r.changeSetId == some cs.id ||
+    csSwept.any (fun s => v1GateRunMatchesPipelineRun s.runId r.id r.changeSetId s.changeSetId exactRunIds)
+
+def v1ChangeSetPassedGate
+    (cs : V1ChangeSetRow)
+    (runs : List V1RunRow)
+    (swept : List V1RunSweptChangeRow) : Bool :=
+  let csRuns := v1RunsForChangeSet cs runs swept
+  let hasPr := match cs.pullRequest with | some p => !(trimStr p).isEmpty | none => false
+  if csRuns.isEmpty then
+    hasPr
+  else if csRuns.any (fun r => v1RunPassedGate r && (r.prState.map (fun s => asciiLower (trimStr s))) == some "merged") then
+    true
+  else
+    let sorted := csRuns.mergeSort fun a b =>
+      if a.createdAt != b.createdAt then a.createdAt >= b.createdAt else a.id >= b.id
+    match sorted.head? with
+    | some latest => v1RunPassedGate latest
+    | none => false
+
+def isV1FixRoundTrigger (raw : String) : Bool :=
+  let low := asciiLower (trimStr raw)
+  low == "auto_fix" || low == "user_fix" || low == "fix" || low == "repair" ||
+  low.startsWith "auto_fix" || low.startsWith "user_fix" || low.startsWith "fix_" || low.startsWith "ci_fix"
+
+def v1FindingsJsonHasActionableDefect (raw? : Option String) : Bool :=
+  match raw? with
+  | none => false
+  | some raw =>
+    let t := trimStr raw
+    if t.isEmpty then false
+    else
+      match parseJson t with
+      | .error _ => false
+      | .ok (.obj es) =>
+        let items :=
+          match jsonFindEntry es "findings" with
+          | some (.arr xs) => xs
+          | _ =>
+            match jsonFindEntry es "items" with
+            | some (.arr xs) => xs
+            | _ => []
+        items.any fun item =>
+          match item with
+          | .obj ies =>
+            let act := match jsonFindEntry ies "action" with | some (.str s) => asciiLower (trimStr s) | _ => ""
+            let sev := match jsonFindEntry ies "severity" with | some (.str s) => asciiLower (trimStr s) | _ => ""
+            (act != "" && act != "no_op" && act != "no-op") || sev == "error" || sev == "warning"
+          | _ => false
+      | .ok _ => false
+
+def v1FixSummaryIsDirectEdit (raw? : Option String) : Bool :=
+  match raw? with
+  | none => false
+  | some raw => asciiLower (trimStr raw) == "changes applied"
+
+def v1StepObservedDurationMs (step : V1StepResultRow) (rounds : List V1StepRoundRow) : Option Nat :=
+  match step.durationMs with
+  | some d => some d
+  | none =>
+    let pos := rounds.filter (fun r => r.durationMs > 0)
+    if pos.isEmpty then none
+    else some (pos.foldl (fun acc r => acc + r.durationMs) 0)
+
+structure V1RunTelemetry where
+  runId : String
+  gateFixRounds : Nat
+  pass1HadDefect : Bool
+  hasGateWallDuration : Bool
+  gateWallMs : Nat
+  deriving DecidableEq
+
+def evaluateV1RunTelemetry
+    (run : V1RunRow)
+    (steps : List V1StepResultRow)
+    (allRounds : List V1StepRoundRow) : V1RunTelemetry := Id.run do
+  let mut fixRounds : Nat := 0
+  let mut pass1Defect : Bool := false
+  let mut hasWall : Bool := false
+  let mut wallMs : Nat := 0
+  for step in steps do
+    let isCarried := match step.carriedFrom with | some s => !(trimStr s).isEmpty | none => false
+    if !isCarried then
+      let sName := asciiLower (trimStr step.stepName)
+      let rounds := allRounds.filter (fun r => r.stepResultId == step.id)
+      if sName != "ci" then
+        match v1StepObservedDurationMs step rounds with
+        | some d =>
+          wallMs := wallMs + d
+          hasWall := true
+        | none => pure ()
+      let stepFixes := (rounds.filter (fun r => isV1FixRoundTrigger r.triggerType)).length
+      let hasFindings :=
+        if rounds.isEmpty then v1FindingsJsonHasActionableDefect step.findingsJson
+        else rounds.any (fun r => v1FindingsJsonHasActionableDefect r.findingsJson)
+      let hasDirectEdit := rounds.any (fun r => v1FixSummaryIsDirectEdit r.fixSummary)
+      let nonZeroExit := match step.exitCode with | some c => c != 0 | none => false
+      if sName == "review" || sName == "verify" || sName == "test" ||
+         sName == "document" || sName == "lint" || sName.startsWith "gate:" then
+        fixRounds := fixRounds + stepFixes
+        if stepFixes > 0 || hasFindings then
+          pass1Defect := true
+        if (sName == "document" || sName == "lint") && hasDirectEdit then
+          pass1Defect := true
+        if (sName == "lint" || sName == "verify" || sName == "test" || sName.startsWith "gate:") && nonZeroExit then
+          pass1Defect := true
+  if run.parkedMs > 0 then
+    wallMs := wallMs + run.parkedMs
+    hasWall := true
+  { runId := run.id
+    gateFixRounds := fixRounds
+    pass1HadDefect := pass1Defect
+    hasGateWallDuration := hasWall
+    gateWallMs := wallMs }
+
+def addNatAssoc (xs : List (ChangeId × Nat)) (k : ChangeId) (delta : Nat) : List (ChangeId × Nat) :=
+  if xs.any (fun p => p.1 == k) then
+    xs.map fun p => if p.1 == k then (p.1, p.2 + delta) else p
+  else
+    xs ++ [(k, delta)]
+
+def lookupNatAssoc (xs : List (ChangeId × Nat)) (k : ChangeId) : Nat :=
+  (xs.find? (fun p => p.1 == k)).map Prod.snd |>.getD 0
+
+def upsertMaxAssoc (xs : List (ChangeId × Nat)) (k : ChangeId) (v : Nat) : List (ChangeId × Nat) :=
+  if xs.any (fun p => p.1 == k) then
+    xs.map fun p => if p.1 == k then (p.1, max p.2 v) else p
+  else
+    xs ++ [(k, v)]
+
+def allocateConserved (acc : List (ChangeId × Nat)) (targets : List ChangeId) (total : Nat) :
+    List (ChangeId × Nat) := Id.run do
+  let sorted := sortUniqueChanges targets
+  if sorted.isEmpty then return acc
+  let base := total / sorted.length
+  let rem := total % sorted.length
+  let mut out := acc
+  let mut idx : Nat := 0
+  for cid in sorted do
+    let share := base + if idx < rem then 1 else 0
+    out := addNatAssoc out cid share
+    idx := idx + 1
+  return out
+
+def computeV1PerChangeWindow
+    (windowDays : Nat)
+    (boundsMs : Option (Nat × Nat))
+    (allChanges : List ChangeId)
+    (activityMs : List (ChangeId × Nat))
+    (defects : List ChangeDefect)
+    (escapes : List GateEscape)
+    (repairByChange : List (ChangeId × Nat))
+    (wallByChange : List (ChangeId × Nat))
+    (hasWallChanges : List ChangeId)
+    (defectiveChanges : List ChangeId)
+    (pass1DirtyChanges : List ChangeId) : V1PerChangeWindowStats :=
+  let winChanges :=
+    match boundsMs with
+    | none => allChanges
+    | some (lo, hi) =>
+      allChanges.filter fun cid =>
+        let ts := lookupNatAssoc activityMs cid
+        ts >= lo && ts <= hi
+  let winDefects := defects.filter fun d =>
+    d.attributedChanges.changes.toList.any fun cid => winChanges.contains cid
+  let winEscapes := escapes.filter fun e =>
+    e.attributedChanges.changes.toList.any fun cid => winChanges.contains cid
+  let repSum := winChanges.foldl (fun acc cid => acc + lookupNatAssoc repairByChange cid) 0
+  let cleanCnt := (winChanges.filter fun cid => !defectiveChanges.contains cid && !pass1DirtyChanges.contains cid).length
+  let obsWallChanges := winChanges.filter fun cid => hasWallChanges.contains cid
+  let wallSum := obsWallChanges.foldl (fun acc cid => acc + lookupNatAssoc wallByChange cid) 0
+  let avgWall? := if obsWallChanges.isEmpty then none else some (wallSum / obsWallChanges.length)
+  let nCh := winChanges.length
+  { windowDays
+    changesEntered := nCh
+    confirmedDefects := winDefects.length
+    repairRounds := repSum
+    gateEscapes := winEscapes.length
+    firstPassCleanChanges := cleanCnt
+    observedWallDurationChanges := obsWallChanges.length
+    totalInGateWallMs := wallSum
+    avgInGateWallMs := avgWall?
+    confirmedDefectsPer1000 := scaledPer1000 winDefects.length nCh
+    fixReworkPer1000 := scaledPer1000 repSum nCh
+    gateEscapesPer1000 := scaledPer1000 winEscapes.length nCh }
+
+def computeV1RepoFVTelemetry
+    (repo : RepoId)
+    (csCount : Nat)
+    (changeRows : List V1ChangeRow)
+    (decodedChanges : List (ChangeId × Nat))
+    (sweptRows : List V1RunSweptChangeRow)
+    (defectRows : List (V1ChangeDefectRow × ChangeDefect × List RunId))
+    (escapes : List GateEscape)
+    (runs : List V1RunRow)
+    (stepResults : List V1StepResultRow)
+    (stepRounds : List V1StepRoundRow)
+    (asOfMs : Nat) : V1PerChangeFVTelemetry := Id.run do
+  let allChanges := (decodedChanges.map Prod.fst).eraseDups
+  let mut defectiveAll : List ChangeId := []
+  for (_, defRec, _) in defectRows do
+    for cid in defRec.attributedChanges.changes.toList do
+      if allChanges.contains cid && !defectiveAll.contains cid then
+        defectiveAll := defectiveAll ++ [cid]
+  let exactRunIds := runs.map (fun r => trimStr r.id)
+  let mut repairByChange : List (ChangeId × Nat) := []
+  let mut wallByChange : List (ChangeId × Nat) := []
+  let mut hasWallChanges : List ChangeId := []
+  let mut pass1DirtyByRun : List ChangeId := []
+  let mut latestRunAt : List (ChangeId × Nat) := []
+  let mut matchedChanges : List ChangeId := []
+  for run in runs do
+    let rSteps := stepResults.filter (fun s => s.runId == run.id)
+    let tel := evaluateV1RunTelemetry run rSteps stepRounds
+    let mut sweptSet : List ChangeId := []
+    let mut defSet : List ChangeId := []
+    for sw in sweptRows do
+      if v1GateRunMatchesPipelineRun sw.runId run.id run.changeSetId sw.changeSetId exactRunIds then
+        match ChangeId.parse sw.changeId with
+        | .ok cid =>
+          if allChanges.contains cid then
+            if !sweptSet.contains cid then
+              sweptSet := sweptSet ++ [cid]
+            let isDefInGateRun := defectRows.any fun (_, d, originRuns) =>
+              (originRuns.any (fun orid =>
+                orid.value == sw.runId ||
+                v1GateRunMatchesPipelineRun orid.value run.id run.changeSetId sw.changeSetId exactRunIds)) &&
+              d.attributedChanges.contains cid
+            if isDefInGateRun && !defSet.contains cid then
+              defSet := defSet ++ [cid]
+        | .error _ => pure ()
+    if !sweptSet.isEmpty then
+      let runTsMs := v1TimestampToMs run.createdAt
+      for cid in sweptSet do
+        latestRunAt := upsertMaxAssoc latestRunAt cid runTsMs
+        if !matchedChanges.contains cid then
+          matchedChanges := matchedChanges ++ [cid]
+      if tel.gateFixRounds > 0 then
+        let targets := if !defSet.isEmpty then defSet else sweptSet
+        repairByChange := allocateConserved repairByChange targets tel.gateFixRounds
+      if tel.hasGateWallDuration then
+        wallByChange := allocateConserved wallByChange sweptSet tel.gateWallMs
+        for cid in sweptSet do
+          if !hasWallChanges.contains cid then
+            hasWallChanges := hasWallChanges ++ [cid]
+      if tel.pass1HadDefect && defSet.isEmpty then
+        for cid in sweptSet do
+          if !pass1DirtyByRun.contains cid then
+            pass1DirtyByRun := pass1DirtyByRun ++ [cid]
+  let mut activityMs : List (ChangeId × Nat) := []
+  for (cid, createdAt) in decodedChanges do
+    let tsMs :=
+      if matchedChanges.contains cid then lookupNatAssoc latestRunAt cid
+      else v1TimestampToMs createdAt
+    activityMs := upsertMaxAssoc activityMs cid tsMs
+  let _ := changeRows
+  let allDefects := defectRows.map (fun t => t.2.1)
+  let cutoff7d := asOfMs - 7 * millisPerDay
+  let cutoff30d := asOfMs - 30 * millisPerDay
+  let life := computeV1PerChangeWindow 0 none allChanges activityMs allDefects escapes
+    repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
+  let w7 := computeV1PerChangeWindow 7 (some (cutoff7d, asOfMs)) allChanges activityMs allDefects escapes
+    repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
+  let w30 := computeV1PerChangeWindow 30 (some (cutoff30d, asOfMs)) allChanges activityMs allDefects escapes
+    repairByChange wallByChange hasWallChanges defectiveAll pass1DirtyByRun
+  { repo, totalChangeSets := csCount, lifetime := life, window7d := w7, window30d := w30 }
+
+def v1WindowToCoreWindow (w : V1PerChangeWindowStats) : FVWindowMetrics :=
+  { windowDays := w.windowDays
+    changesEntered := w.changesEntered
+    confirmedDefectsObserved := w.confirmedDefects
+    fixReworkRounds := w.repairRounds
+    gateEscapes := w.gateEscapes
+    confirmedDefectsPer1000Changes := w.confirmedDefectsPer1000
+    fixReworkPer1000Changes := w.fixReworkPer1000
+    gateEscapesPer1000Changes := w.gateEscapesPer1000 }
+
+def collectV1OwnerActorsFromDefect (d : ChangeDefect) : List ActorId :=
+  let fromIc :=
+    match d.instanceClosure with
+    | some (.scopedShippedException _ byRec _ _) =>
+      if byRec.wasOwnerAuthority then [byRec.actor] else []
+    | _ => []
+  let fromSc :=
+    match d.systemicClosure with
+    | some (.ownerAcceptedRisk _ acc _) => if acc.wasOwnerAuthority then [acc.actor] else []
+    | some (.eliminatedUpstream _ _ cert _) => if cert.wasOwnerAuthority then [cert.actor] else []
+    | some (.deferredWithinBounds _ _ cert) => if cert.wasOwnerAuthority then [cert.actor] else []
+    | none => []
+  fromIc ++ fromSc
+
+def collectV1OwnerActorsFromSM1 (r : SM1Record) : List ActorId :=
+  let fromSt :=
+    match r.state with
+    | .eliminatedUpstream _ cert _ => if cert.wasOwnerAuthority then [cert.actor] else []
+    | .deferredActive _ cert _ => if cert.wasOwnerAuthority then [cert.actor] else []
+    | .ownerAcceptedRisk acc _ => if acc.wasOwnerAuthority then [acc.actor] else []
+    | .reopenedByOwner p b _ =>
+      (if p.wasOwnerAuthority then [p.actor] else []) ++ (if b.wasOwnerAuthority then [b.actor] else [])
+    | _ => []
+  let fromWm :=
+    match r.watermark with
+    | some w => if w.acknowledgedBy.wasOwnerAuthority then [w.acknowledgedBy.actor] else []
+    | none => []
+  fromSt ++ fromWm
+
+def buildV1SM1Record
+    (hashHex : String → String)
+    (row : V1StandingClosureRow)
+    (tableWatermark? : Option V1ChurnWatermarkRow)
+    (defectsForSource : List ChangeDefect) : Except DecodeError SM1Record := do
+  let source ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+  if hThresh : row.churnThreshold >= 2 then
+    let occsRaw ← decodeV1OccurrenceSetsJson row.seenOccurrencesJson
+    let occs := occsRaw.eraseDups
+    let seenNel ← match NonEmptyList.ofList? occs with
+      | some nel => .ok nel
+      | none => .error (.emptyCollection s!"v1.standing_closures.seen_occurrences ({source.render})")
+    let repCount := (defectsForSource.filter (·.repairIntroduced)).length
+    let wmFromJson? ←
+      match row.watermarkJson with
+      | none => .ok none
+      | some wj =>
+        if (trimStr wj).isEmpty then .ok none
+        else .ok (some (← decodeV1WatermarkJson source wj))
+    let wmFromTable? ←
+      match tableWatermark? with
+      | none => .ok none
+      | some tw =>
+        .ok (some (← makeV1OwnerWatermark source tw.acknowledgedCount tw.acknowledgedBy tw.rationale))
+    let wm? ←
+      match wmFromJson?, wmFromTable? with
+      | some w1, some w2 =>
+        if w1.acknowledgedCount == w2.acknowledgedCount &&
+           w1.acknowledgedBy.actor == w2.acknowledgedBy.actor &&
+           w1.rationale == w2.rationale then .ok (some w1)
+        else .error (errMsg "v1.churn_watermark" s!"standing_closures.watermark_json disagrees with domain_churn_watermarks for {source.render}")
+      | some w1, none => .ok (some w1)
+      | none, some w2 => .ok (some w2)
+      | none, none => .ok none
+    let decodedClosure? ←
+      match row.closureJson with
+      | none => .ok none
+      | some cj =>
+        if (trimStr cj).isEmpty then .ok none
+        else .ok (some (← decodeV1SystemicClosureJson hashHex source s!"sm1:{source.render}" cj))
+    let lastOcc := seenNel.toList.reverse.head?.getD seenNel.head
+    let sm1State ←
+      match normV1Token row.state with
+      | "defect-detected" =>
+        match decodedClosure? with
+        | none => .ok SM1State.defectDetected
+        | some _ => .error (errMsg "v1.standing_closure" s!"defect-detected must not carry an active closure_json for {source.render}")
+      | "eliminated-upstream" =>
+        match decodedClosure? with
+        | some { closure := .eliminatedUpstream _ forms cert sha, eliminationState? := st?, .. } =>
+          if st? == none || st? == some "valid" || st? == some "active" then
+            .ok (.eliminatedUpstream forms cert sha)
+          else
+            .error (errMsg "v1.standing_closure" s!"eliminated-upstream conflicts with elimination_state for {source.render}")
+        | _ => .error (errMsg "v1.standing_closure" s!"eliminated-upstream missing valid eliminated-upstream closure_json for {source.render}")
+      | "elimination-falsified" =>
+        match decodedClosure? with
+        | some { closure := .eliminatedUpstream _ forms _ _, eliminationState? := st?, .. } =>
+          if st? == none || st? == some "falsified" then
+            .ok (.eliminationFalsified forms lastOcc)
+          else
+            .error (errMsg "v1.standing_closure" s!"elimination-falsified conflicts with non-falsified elimination_state for {source.render}")
+        | _ => .error (errMsg "v1.standing_closure" s!"elimination-falsified missing prior elimination_forms in closure_json for {source.render}")
+      | "deferred-active" =>
+        match decodedClosure? with
+        | some { closure := .deferredWithinBounds _ bounds cert, deferralState? := st?, .. } =>
+          if st? == none || st? == some "active" then
+            .ok (.deferredActive bounds cert seenNel.head)
+          else
+            .error (errMsg "v1.standing_closure" s!"deferred-active conflicts with expired deferral_state for {source.render}")
+        | _ => .error (errMsg "v1.standing_closure" s!"deferred-active missing valid deferred-within-bounds closure_json for {source.render}")
+      | "deferred-expired" =>
+        match decodedClosure? with
+        | some { closure := .deferredWithinBounds _ bounds _, deferralState? := st?, .. } =>
+          if st? == none || st? == some "expired" then
+            let totalOccs := seenNel.length + repCount
+            let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+            let unack := totalOccs - wmCnt
+            let trig :=
+              if unack >= row.churnThreshold then DeferralExpiryTrigger.chronicChurnBreach unack row.churnThreshold
+              else if repCount > 0 then DeferralExpiryTrigger.repairIntroducedDefect lastOcc
+              else DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
+            .ok (.deferredExpired bounds trig)
+          else
+            .error (errMsg "v1.standing_closure" s!"deferred-expired conflicts with active deferral_state for {source.render}")
+        | _ => .error (errMsg "v1.standing_closure" s!"deferred-expired missing prior deferral_bounds in closure_json for {source.render}")
+      | "owner-accepted-risk" =>
+        match decodedClosure? with
+        | some { closure := .ownerAcceptedRisk _ acc rat, acceptanceState? := st?, .. } =>
+          if st? == none || st? == some "active" then
+            .ok (.ownerAcceptedRisk acc rat)
+          else
+            .error (errMsg "v1.standing_closure" s!"owner-accepted-risk conflicts with reopened acceptance_state for {source.render}")
+        | _ => .error (errMsg "v1.standing_closure" s!"owner-accepted-risk missing valid owner-accepted-risk closure_json for {source.render}")
+      | "reopened-by-owner" =>
+        match decodedClosure?, row.lastReopenRationale with
+        | some { closure := .ownerAcceptedRisk _ priorAcc _, acceptanceState? := st?, .. }, some rawReopen =>
+          if st? == none || st? == some "reopened" then
+            let reopenRat ← NonVacuousRationale.parse rawReopen
+            .ok (.reopenedByOwner priorAcc priorAcc reopenRat)
+          else
+            .error (errMsg "v1.standing_closure" s!"reopened-by-owner conflicts with active acceptance_state for {source.render}")
+        | _, _ => .error (errMsg "v1.standing_closure" s!"reopened-by-owner missing prior owner-accepted-risk closure_json or last_reopen_rationale for {source.render}")
+      | other => .error (errMsg "v1.standing_closure" s!"unknown v1 SM1 state '{other}' for {source.render}")
+    .ok
+      { source
+        state := sm1State
+        seenOccurrences := seenNel
+        repairIntroducedCount := repCount
+        watermark := wm?
+        churnThreshold := row.churnThreshold
+        thresholdValid := hThresh }
+  else
+    .error (.invalidThreshold row.churnThreshold)
+
+def parseStrictCanonicalId {α : Type} (field : String) (parseFn : String → Except DecodeError α)
+    (valOf : α → String) (raw : String) : Except DecodeError α := do
+  let parsed ← parseFn raw
+  if raw != valOf parsed then
+    .error (.invalidIdentifier field s!"untrimmed raw identifier '{raw}'")
+  else
+    .ok parsed
+
+def decodeV1RepoDefects
+    (hashHex : String → String)
+    (repo : RepoId)
+    (defectRows : List V1ChangeDefectRow)
+    (attrRows : List V1DefectAttributionRow)
+    (tpcRows : List V1TwoPartClosureRow)
+    (knownChangeIds : List ChangeId) :
+    Except DecodeError (List (V1ChangeDefectRow × ChangeDefect × List RunId)) := do
+  let mut out : List (V1ChangeDefectRow × ChangeDefect × List RunId) := []
+  let mut parsedDefectIds : List DefectId := []
+  for row in defectRows do
+    let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
+    if parsedDefectIds.contains did then
+      return ← .error (.duplicateIdentifier "v1.domain_change_defects" s!"duplicate defect id '{did.value}'")
+    parsedDefectIds := parsedDefectIds ++ [did]
+  let defectIds := parsedDefectIds.map (·.value)
+  for att in attrRows do
+    if !defectIds.contains att.defectId then
+      return ← .error (errMsg "v1.domain_change_defect_attributions" s!"orphan attribution for unknown defect '{att.defectId}'")
+    let cid ← parseStrictCanonicalId "v1.domain_change_defect_attributions.change_id" ChangeId.parse (·.value) att.changeId
+    if !knownChangeIds.contains cid then
+      return ← .error (errMsg "v1.domain_change_defect_attributions" s!"attribution references unknown change '{att.changeId}'")
+  for tpc in tpcRows do
+    if !defectIds.contains tpc.defectId then
+      return ← .error (errMsg "v1.domain_two_part_closures" s!"orphan two-part closure for unknown defect '{tpc.defectId}'")
+  for row in defectRows do
+    let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
+    let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+    if src.repo != repo then
+      return ← .error (.crossRepoAuthority repo.value src.repo.value)
+    let occ ← decodeV1ChangeIdsJson row.attributedChangesJson
+    let rowAttrs := attrRows.filter (fun a => a.defectId == row.id)
+    let attrCids ← mapExcept (fun a => ChangeId.parse a.changeId) rowAttrs
+    let attrNel ← match NonEmptyList.ofList? attrCids with
+      | some nel => .ok nel
+      | none => .error (.emptyCollection s!"v1.domain_change_defect_attributions ({row.id})")
+    if OccurrenceKey.normalize attrNel != occ then
+      return ← .error (errMsg "v1.domain_change_defect_attributions" s!"attribution rows disagree with attributed_changes_json for defect '{row.id}'")
+    let originRuns ← decodeV1RunIdsJson row.originRunIdsJson
+    let rootCauses ← decodeV1RootCausesJson row.rootCausesJson
+    let ckey := trimStr row.contentKey
+    if ckey.isEmpty || hasForbiddenControl ckey false then
+      return ← .error (.emptyValue s!"v1.domain_change_defects.content_key ({row.id})")
+    let icFromDef? ← match row.instanceClosureJson with
+      | none => .ok none
+      | some s => if (trimStr s).isEmpty then .ok none else .ok (some (← decodeV1InstanceClosureJson repo s))
+    let scFromDef? ← match row.systemicClosureJson with
+      | none => .ok none
+      | some s =>
+        if (trimStr s).isEmpty then .ok none
+        else .ok (some (← decodeV1SystemicClosureJson hashHex src s!"def:{row.id}" s).closure)
+    let (icFinal?, scFinal?) ←
+      match tpcRows.find? (fun t => t.defectId == row.id) with
+      | none => .ok (icFromDef?, scFromDef?)
+      | some tpc =>
+        let tpcSrc ← parseV1DefectSource tpc.repoId tpc.defectClass tpc.defectScope
+        if tpcSrc != src then
+          .error (errMsg "v1.domain_two_part_closures" s!"two-part closure source mismatch for defect '{row.id}'")
+        else
+          let icTpc ← decodeV1InstanceClosureJson repo tpc.instanceClosureJson
+          let scTpc := (← decodeV1SystemicClosureJson hashHex src s!"def:{row.id}" tpc.systemicClosureJson).closure
+          let icOk := match icFromDef? with | none => true | some x => x == icTpc
+          let scOk := match scFromDef? with | none => true | some x => x == scTpc
+          if !icOk || !scOk then
+            .error (errMsg "v1.domain_two_part_closures" s!"two-part closure disagrees with defect row for '{row.id}'")
+          else
+            .ok (some icTpc, some scTpc)
+    if row.settled && (icFinal?.isNone || scFinal?.isNone) then
+      return ← .error (errMsg "v1.domain_change_defects" s!"settled defect '{row.id}' is missing required two-part closure")
+    let headSha ← deriveV1DeterministicSha hashHex s!"defect-head:{repo.value}:{row.id}"
+    let desc := s!"migrated v1 defect {row.id} ({ckey})"
+    let defRec : ChangeDefect :=
+      { defectId := did
+        source := src
+        attributedChanges := occ
+        rootCauses
+        contentKey := ckey
+        description := desc
+        repairIntroduced := row.repairIntroduced
+        detectedAtHead := headSha
+        instanceClosure := icFinal?
+        systemicClosure := scFinal? }
+    out := out ++ [(row, defRec, originRuns)]
+  .ok out
+
+def decodeV1RepoGateEscapes
+    (repo : RepoId)
+    (escapeRows : List V1GateEscapeRow)
+    (escChangeRows : List V1GateEscapeChangeRow)
+    (knownCsIds : List String)
+    (knownChangeIds : List ChangeId) : Except DecodeError (List GateEscape) := do
+  let mut parsedEscIds : List DefectId := []
+  for row in escapeRows do
+    let eid ← parseStrictCanonicalId "v1.domain_gate_escapes.id" DefectId.parse (·.value) row.id
+    if parsedEscIds.contains eid then
+      return ← .error (.duplicateIdentifier "v1.domain_gate_escapes" s!"duplicate escape id '{eid.value}'")
+    parsedEscIds := parsedEscIds ++ [eid]
+  let escIds := parsedEscIds.map (·.value)
+  for ec in escChangeRows do
+    if !escIds.contains ec.escapeId then
+      return ← .error (errMsg "v1.domain_gate_escape_changes" s!"orphan gate escape change for unknown escape '{ec.escapeId}'")
+    let cid ← parseStrictCanonicalId "v1.domain_gate_escape_changes.change_id" ChangeId.parse (·.value) ec.changeId
+    if !knownChangeIds.contains cid then
+      return ← .error (errMsg "v1.domain_gate_escape_changes" s!"gate escape references unknown change '{ec.changeId}'")
+  let mut out : List GateEscape := []
+  for row in escapeRows do
+    let eid ← parseStrictCanonicalId "v1.domain_gate_escapes.id" DefectId.parse (·.value) row.id
+    let csId ← parseStrictCanonicalId "v1.domain_gate_escapes.changeset_id" ChangeSetId.parse (·.value) row.changeSetId
+    if !knownCsIds.contains csId.value then
+      return ← .error (errMsg "v1.domain_gate_escapes" s!"gate escape '{row.id}' references unknown changeset '{row.changeSetId}'")
+    let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+    if src.repo != repo then
+      return ← .error (.crossRepoAuthority repo.value src.repo.value)
+    let rowChgs := escChangeRows.filter (fun ec => ec.escapeId == row.id)
+    let cids ← mapExcept (fun ec => ChangeId.parse ec.changeId) rowChgs
+    let nel ← match NonEmptyList.ofList? cids with
+      | some n => .ok n
+      | none => .error (.emptyCollection s!"v1.domain_gate_escape_changes ({row.id})")
+    let desc := trimStr row.description
+    if desc.isEmpty || hasForbiddenControl desc true then
+      return ← .error (.emptyValue s!"v1.domain_gate_escapes.description ({row.id})")
+    out := out ++
+      [{ escapeId := eid
+         repo
+         originChangeSetId := csId
+         attributedChanges := OccurrenceKey.normalize nel
+         source := src
+         description := desc }]
+  .ok out
+
+def buildV1BranchRunStates
+    (hashHex : String → String)
+    (repo : RepoId)
+    (csRows : List V1ChangeSetRow)
+    (changeRecords : List (V1ChangeRow × ChangeRecord))
+    (sweptRows : List V1RunSweptChangeRow)
+    (allDefects : List ChangeDefect)
+    (sm1s : List SM1Record)
+    (runs : List V1RunRow) :
+    Except DecodeError (List BranchRunState × List ChangeDefect) := do
+  let distinctBranches := (csRows.map (fun cs => BranchRef.stripHeadsPrefix (trimStr cs.branch))).eraseDups
+  let mut branchRuns : List BranchRunState := []
+  let mut placedDefectIds : List DefectId := []
+  let mut usedRunIds : List RunId := []
+  for brName in distinctBranches do
+    let matching := csRows.filter (fun cs => BranchRef.stripHeadsPrefix (trimStr cs.branch) == brName)
+    let sorted := matching.mergeSort fun a b =>
+      if a.updatedAt != b.updatedAt then a.updatedAt >= b.updatedAt
+      else if a.createdAt != b.createdAt then a.createdAt >= b.createdAt
+      else a.id >= b.id
+    if let some latestCs := sorted.head? then
+      let brRef ← BranchRef.parse latestCs.branch latestCs.defaultBranch
+      let csId ← ChangeSetId.parse latestCs.id
+      let activePairs :=
+        (changeRecords.filter fun (cr, _) => cr.activeChangeSetId == some latestCs.id).mergeSort
+          fun a b => if a.1.bundleOrder != b.1.bundleOrder then a.1.bundleOrder <= b.1.bundleOrder else a.1.id <= b.1.id
+      let activeRecs := activePairs.map Prod.snd
+      validateV1ChangeSetMode latestCs.mode activeRecs.length
+      let sweptIdsRaw :=
+        ((sweptRows.filter (fun s => s.changeSetId == latestCs.id)).map (·.changeId)).eraseDups
+      let sweptCids ← mapExcept ChangeId.parse sweptIdsRaw
+      let fallbackRecs :=
+        if !activeRecs.isEmpty then activeRecs
+        else (changeRecords.filter fun (_, rec) => sweptCids.contains rec.changeId).map Prod.snd
+      if !fallbackRecs.isEmpty then
+        let csRuns := v1RunsForChangeSet latestCs runs sweptRows
+        let latestRun? :=
+          (csRuns.mergeSort fun a b => if a.createdAt != b.createdAt then a.createdAt >= b.createdAt else a.id >= b.id).head?
+        let rawRunId :=
+          match latestRun? with
+          | some r => if !usedRunIds.any (fun u => u.value == trimStr r.id) then r.id else s!"v1-migrated-{latestCs.id}"
+          | none => s!"v1-migrated-{latestCs.id}"
+        let runId ← RunId.parse rawRunId
+        usedRunIds := usedRunIds ++ [runId]
+        let headSha ←
+          parseV1ShaOrDerive hashHex
+            (latestRun?.bind fun r =>
+              if !(trimStr r.headSha).isEmpty then some r.headSha else r.submittedHeadSha)
+            s!"cs-head:{repo.value}:{latestCs.id}"
+        let prRef? ← match latestCs.pullRequest with
+          | none => .ok none
+          | some p => if (trimStr p).isEmpty then .ok none else .ok (some (← PullRequestRef.parse p))
+        let effSwept := (fallbackRecs.map (·.changeId) ++ sweptCids).eraseDups
+        let brDefects := allDefects.filter fun d =>
+          !placedDefectIds.contains d.defectId &&
+          d.attributedChanges.changes.toList.all (fun cid => effSwept.contains cid)
+        let passed := v1ChangeSetPassedGate latestCs runs sweptRows
+        let hasOv := hasActiveShippedException brDefects
+        let brPhase ←
+          if passed then
+            if brDefects.isEmpty && !hasOv then
+              .ok (SM2Phase.cleanPass headSha prRef?)
+            else
+              let allValid := brDefects.all fun d =>
+                d.isClosed &&
+                match sm1s.find? (fun r => r.source == d.source) with
+                | some sm => sm.state != .defectDetected
+                | none => false
+              if allValid then .ok (SM2Phase.passedWithClosure headSha prRef? hasOv)
+              else .error (errMsg "v1.changeset" s!"passed changeset '{latestCs.id}' has unclosed defect or defectDetected SM1 state")
+          else
+            .ok (SM2Phase.aborted "migrated-v1-non-passed-changeset" headSha)
+        placedDefectIds := placedDefectIds ++ (brDefects.map (·.defectId))
+        let tsMs := v1TimestampToMs latestCs.updatedAt
+        branchRuns := branchRuns ++
+          [{ branch := brRef
+             runId
+             changeSetId := csId
+             submittedHead := headSha
+             closingRefs := []
+             policy := none
+             changes := fallbackRecs
+             ejectedChanges := []
+             sweptChanges := effSwept
+             lastObservedChangedPaths := []
+             custody := some (.custodyReturned headSha none)
+             phase := brPhase
+             defects := brDefects
+             stagedClosures := []
+             verifiedUpstreamCommits := []
+             settledEffects := []
+             reviewRepairRounds := 0
+             verifyRepairRounds := 0
+             autoFixUsed := zeroAutoFixBudgets
+             reconcileAttempts := 0
+             stepResumeAttempts := 0
+             ciPollAttempts := 0
+             sweepsCompleted := 1
+             passedWithOverride := hasOv
+             ciOverrideRationale := none
+             stepStartedAtMs := tsMs
+             roundStartedAtMs := tsMs
+             lastActivityAtMs := tsMs }]
+  let ejectedDefects := allDefects.filter fun d => !placedDefectIds.contains d.defectId
+  .ok (branchRuns, ejectedDefects)
+
+def decodeV1RepoChanges
+    (repo : RepoId)
+    (csIds : List String)
+    (changeRows : List V1ChangeRow) :
+    Except String (List (V1ChangeRow × ChangeRecord) × List (ChangeId × NonEmptyList ActorId) × List (ChangeId × Nat)) := do
+  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let mut seenChIds : List ChangeId := []
+  let mut changePairs : List (V1ChangeRow × ChangeRecord) := []
+  let mut changeAuthors : List (ChangeId × NonEmptyList ActorId) := []
+  let mut changeTimestamps : List (ChangeId × Nat) := []
+  for cr in changeRows do
+    let cid ← match parseStrictCanonicalId "v1.domain_changes.id" ChangeId.parse (·.value) cr.id with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if seenChIds.contains cid then
+      return ← .error s!"duplicate change id '{cid.value}' in repo '{repo.value}'"
+    seenChIds := seenChIds ++ [cid]
+    let intent ← match NonVacuousIntent.parse cr.intent with | .ok x => .ok x | .error e => .error (fmtDec e)
+    let authors ← match decodeV1ActorListJson cr.authorsAndFixersJson with | .ok x => .ok x | .error e => .error (fmtDec e)
+    if let some acs := cr.activeChangeSetId then
+      if !(trimStr acs).isEmpty then
+        let acsId ← match parseStrictCanonicalId "v1.domain_changes.active_changeset_id" ChangeSetId.parse (·.value) acs with
+          | .ok x => .ok x | .error e => .error (fmtDec e)
+        if !csIds.contains acsId.value then
+          return ← .error s!"change '{cr.id}' references unknown active_changeset_id '{acs}'"
+    let recCh : ChangeRecord := { changeId := cid, repo, intent, authorsAndFixers := authors }
+    changePairs := changePairs ++ [(cr, recCh)]
+    changeAuthors := changeAuthors ++ [(cid, authors)]
+    changeTimestamps := changeTimestamps ++ [(cid, cr.createdAt)]
+  .ok (changePairs, changeAuthors, changeTimestamps)
+
+def buildV1RepoSM1List
+    (hashHex : String → String)
+    (repo : RepoId)
+    (standingRows : List V1StandingClosureRow)
+    (wmRows : List V1ChurnWatermarkRow)
+    (allDefects : List ChangeDefect) : Except String (List SM1Record) := do
+  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let mut sm1s : List SM1Record := []
+  let mut matchedWmKeys : List (String × String) := []
+  for sr in standingRows do
+    let wmMatch? := wmRows.find? fun w => w.defectClass == sr.defectClass && w.defectScope == sr.defectScope
+    if wmMatch?.isSome then
+      matchedWmKeys := matchedWmKeys ++ [(sr.defectClass, sr.defectScope)]
+    let src ← match parseV1DefectSource sr.repoId sr.defectClass sr.defectScope with
+      | .ok s => .ok s | .error e => .error (fmtDec e)
+    let defsForSrc := allDefects.filter (fun d => d.source == src)
+    let sm1 ← match buildV1SM1Record hashHex sr wmMatch? defsForSrc with
+      | .ok r => .ok r | .error e => .error (fmtDec e)
+    sm1s := sm1s ++ [sm1]
+  for wm in wmRows do
+    if !matchedWmKeys.contains (wm.defectClass, wm.defectScope) then
+      return ← .error s!"orphan domain_churn_watermarks row without standing closure for '{wm.repoId}/{wm.defectClass}/{wm.defectScope}'"
+  for d in allDefects do
+    if !sm1s.any (fun r => r.source == d.source) then
+      if d.systemicClosure.isSome then
+        return ← .error s!"defect '{d.defectId.value}' has systemic closure without standing closure record"
+      else
+        sm1s := sm1s ++
+          [{ source := d.source
+             state := .defectDetected
+             seenOccurrences := NonEmptyList.singleton d.attributedChanges
+             repairIntroducedCount := if d.repairIntroduced then 1 else 0
+             watermark := none
+             churnThreshold := defaultChronicChurnThreshold
+             thresholdValid := by decide }]
+  .ok sm1s
+
+def validateAllV1ChangeSetRows
+    (csRows : List V1ChangeSetRow)
+    (changePairs : List (V1ChangeRow × ChangeRecord)) : Except DecodeError Unit := do
+  let mut seenPrs : List PullRequestRef := []
+  for cs in csRows do
+    let _ ← ChangeSetId.parse cs.id
+    let _ ← BranchRef.parse cs.branch cs.defaultBranch
+    let activeCount := (changePairs.filter fun (cr, _) => cr.activeChangeSetId == some cs.id).length
+    validateV1ChangeSetMode cs.mode activeCount
+    match cs.pullRequest with
+    | none => pure ()
+    | some rawPr =>
+      let trimmed := trimStr rawPr
+      if !trimmed.isEmpty then
+        let prRef ← PullRequestRef.parse trimmed
+        if seenPrs.contains prRef then
+          return ← .error (.duplicateIdentifier "v1.domain_changesets.pull_request" s!"duplicate pull_request '{prRef.value}'")
+        seenPrs := seenPrs ++ [prRef]
+  .ok ()
+
+def computeV1PassedChangeSets
+    (repo : RepoId)
+    (csRows : List V1ChangeSetRow)
+    (changePairs : List (V1ChangeRow × ChangeRecord))
+    (allDefects : List ChangeDefect)
+    (repoRuns : List V1RunRow)
+    (sweptRows : List V1RunSweptChangeRow)
+    (stepResults : List V1StepResultRow)
+    (stepRounds : List V1StepRoundRow) : Except String (List ChangeSetId × Nat) := do
+  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let mut passedCsIds : List ChangeSetId := []
+  let mut pass1CleanCs : Nat := 0
+  for cs in csRows do
+    if v1ChangeSetPassedGate cs repoRuns sweptRows then
+      let csid ← match ChangeSetId.parse cs.id with | .ok x => .ok x | .error e => .error (fmtDec e)
+      passedCsIds := passedCsIds ++ [csid]
+      let activeCids :=
+        (changePairs.filter fun (cr, _) => cr.activeChangeSetId == some cs.id).map (fun p => p.2.changeId)
+      let sweptIdsRaw :=
+        ((sweptRows.filter (fun s => s.changeSetId == cs.id)).map (·.changeId)).eraseDups
+      let sweptCids ← match mapExcept ChangeId.parse sweptIdsRaw with
+        | .ok xs => .ok xs | .error e => .error (fmtDec e)
+      let csChangeIds := (activeCids ++ sweptCids).eraseDups
+      let hadDef := allDefects.any fun d =>
+        d.attributedChanges.changes.toList.any (fun cid => csChangeIds.contains cid)
+      let csRuns := v1RunsForChangeSet cs repoRuns sweptRows
+      let hadRunPass1Defect := csRuns.any fun r =>
+        let rSteps := stepResults.filter (fun s => s.runId == r.id)
+        (evaluateV1RunTelemetry r rSteps stepRounds).pass1HadDefect
+      if !hadDef && !hadRunPass1Defect then
+        pass1CleanCs := pass1CleanCs + 1
+  .ok (passedCsIds, pass1CleanCs)
+
+def buildV1RepoMigrationPlan
+    (hashHex : String → String)
+    (dump : V1DatabaseDump)
+    (rawRepoId : String)
+    (extraOwners : List ActorId)
+    (fallbackOwner : ActorId)
+    (asOfMs : Nat) : Except String V1RepoMigrationPlan := do
+  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({rawRepoId}): {reprStr e}"
+  let repo ← match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepoId with
+    | .ok r => .ok r | .error e => .error (fmtDec e)
+  let csRows := dump.changeSets.filter (fun r => r.repoId == rawRepoId)
+  let changeRows := dump.changes.filter (fun r => r.repoId == rawRepoId)
+  let sweptRows := dump.runSweptChanges.filter (fun r => r.repoId == rawRepoId)
+  let defectRows := dump.changeDefects.filter (fun r => r.repoId == rawRepoId)
+  let defectIds := defectRows.map (·.id)
+  let attrRows := dump.defectAttributions.filter (fun r => defectIds.contains r.defectId)
+  let tpcRows := dump.twoPartClosures.filter (fun r => r.repoId == rawRepoId)
+  let standingRows := dump.standingClosures.filter (fun r => r.repoId == rawRepoId)
+  let wmRows := dump.churnWatermarks.filter (fun r => r.repoId == rawRepoId)
+  let escRows := dump.gateEscapes.filter (fun r => r.repoId == rawRepoId)
+  let escIds := escRows.map (·.id)
+  let escChgRows := dump.gateEscapeChanges.filter (fun r => escIds.contains r.escapeId)
+  let repoRuns := dump.runs.filter (fun r => r.repoId == rawRepoId)
+  let mut parsedCsIds : List ChangeSetId := []
+  for cs in csRows do
+    let csid ← match parseStrictCanonicalId "v1.domain_changesets.id" ChangeSetId.parse (·.value) cs.id with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if parsedCsIds.contains csid then
+      return ← .error s!"duplicate changeset id '{csid.value}' in repo '{rawRepoId}'"
+    parsedCsIds := parsedCsIds ++ [csid]
+  let csIds := parsedCsIds.map (·.value)
+  let (changePairs, changeAuthors, changeTimestamps) ← decodeV1RepoChanges repo csIds changeRows
+  match validateAllV1ChangeSetRows csRows changePairs with
+  | .ok () => pure ()
+  | .error e => return ← .error (fmtDec e)
+  let knownChangeIds := changeAuthors.map Prod.fst
+  for sw in sweptRows do
+    let swCsId ← match parseStrictCanonicalId "v1.domain_run_swept_changes.changeset_id" ChangeSetId.parse (·.value) sw.changeSetId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if !csIds.contains swCsId.value then
+      return ← .error s!"domain_run_swept_changes references unknown changeset '{sw.changeSetId}'"
+    let _ ← match parseStrictCanonicalId "v1.domain_run_swept_changes.run_id" RunId.parse (·.value) sw.runId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    let cid ← match parseStrictCanonicalId "v1.domain_run_swept_changes.change_id" ChangeId.parse (·.value) sw.changeId with
+      | .ok x => .ok x | .error e => .error (fmtDec e)
+    if !knownChangeIds.contains cid then
+      return ← .error s!"domain_run_swept_changes references unknown change '{sw.changeId}'"
+  let decodedDefects ← match decodeV1RepoDefects hashHex repo defectRows attrRows tpcRows knownChangeIds with
+    | .ok xs => .ok xs | .error e => .error (fmtDec e)
+  let allDefects := decodedDefects.map (fun t => t.2.1)
+  let sm1s ← buildV1RepoSM1List hashHex repo standingRows wmRows allDefects
+  let escapes ← match decodeV1RepoGateEscapes repo escRows escChgRows csIds knownChangeIds with
+    | .ok xs => .ok xs | .error e => .error (fmtDec e)
+  let (branchRuns, ejectedDefects) ←
+    match buildV1BranchRunStates hashHex repo csRows changePairs sweptRows allDefects sm1s repoRuns with
+    | .ok pair => .ok pair | .error e => .error (fmtDec e)
+  let (passedCsIds, pass1CleanCs) ←
+    computeV1PassedChangeSets repo csRows changePairs allDefects repoRuns sweptRows
+      dump.stepResults dump.stepRounds
+  let perChangeFV :=
+    computeV1RepoFVTelemetry repo csRows.length changeRows changeTimestamps sweptRows
+      decodedDefects escapes repoRuns dump.stepResults dump.stepRounds asOfMs
+  let derivedOwnersRaw :=
+    (allDefects.flatMap collectV1OwnerActorsFromDefect ++
+     sm1s.flatMap collectV1OwnerActorsFromSM1 ++ extraOwners).eraseDups
+  let ownersNel := (NonEmptyList.ofList? derivedOwnersRaw).getD (NonEmptyList.singleton fallbackOwner)
+  let ownership : RepoOwnership := { repo, owners := ownersNel, humanOnlyGovernance := false }
+  let ledger : RepoLedger :=
+    { repo, ownership, sm1 := sm1s, changeAuthors, ejectedDefects
+      passedChangeSets := passedCsIds, gateEscapes := escapes
+      totalPassedChangeSets := passedCsIds.length, pass1CleanChangeSets := pass1CleanCs
+      totalConfirmedDefectsObserved := allDefects.length
+      totalFixReworkRounds := perChangeFV.lifetime.repairRounds
+      totalRefutedFalsePositives := 0, totalNonBlockingObservations := 0, falsePositiveRuleTargets := [] }
+  let maxTs :=
+    (csRows.map (fun r => v1TimestampToMs r.updatedAt) ++
+     changeRows.map (fun r => v1TimestampToMs r.updatedAt) ++
+     defectRows.map (fun r => v1TimestampToMs r.updatedAt) ++
+     standingRows.map (fun r => v1TimestampToMs r.updatedAt) ++
+     escRows.map (fun r => v1TimestampToMs r.recordedAt)).foldl max 0
+  let snap : Snapshot := takeSnapshot { ledger, seqNo := 0, lastTimestampMs := maxTs, branchRuns }
+  let validSnap ← match validatePersistedSnapshot ownership snap with
+    | .ok s => .ok s
+    | .error err => .error s!"validatePersistedSnapshot rejected migrated repo '{repo.value}': {reprStr err}"
+  let rollingFV : RollingFVMetricsView :=
+    { lifetime := projectFVMetrics validSnap.state
+      window7d := v1WindowToCoreWindow perChangeFV.window7d
+      window30d := v1WindowToCoreWindow perChangeFV.window30d }
+  let tableCounts : V1TableCounts :=
+    { domainChangeSets := csRows.length, domainChanges := changeRows.length
+      domainRunSweptChanges := sweptRows.length, domainChangeDefects := defectRows.length
+      domainChangeDefectAttributions := attrRows.length, domainTwoPartClosures := tpcRows.length
+      domainStandingClosures := standingRows.length, domainChurnWatermarks := wmRows.length
+      domainGateEscapes := escRows.length, domainGateEscapeChanges := escChgRows.length }
+  .ok
+    { repo, rawRepoId, ownership, snapshot := validSnap, rollingFV, perChangeFV, tableCounts
+      changeSets := csRows, changes := changeRows, runSweptChanges := sweptRows
+      changeDefects := defectRows, defectAttributions := attrRows, twoPartClosures := tpcRows
+      standingClosures := standingRows, churnWatermarks := wmRows
+      gateEscapes := escRows, gateEscapeChanges := escChgRows }
+
+def collectDistinctV1RepoIds (dump : V1DatabaseDump) : Except String (List String) := do
+  let defectRepoIds := dump.changeDefects.map (·.repoId)
+  let defectIds := dump.changeDefects.map (·.id)
+  for att in dump.defectAttributions do
+    if !defectIds.contains att.defectId then
+      return ← .error s!"orphan domain_change_defect_attributions row for unknown defect '{att.defectId}'"
+  let escIds := dump.gateEscapes.map (·.id)
+  for ec in dump.gateEscapeChanges do
+    if !escIds.contains ec.escapeId then
+      return ← .error s!"orphan domain_gate_escape_changes row for unknown escape '{ec.escapeId}'"
+  let allRaw :=
+    (dump.changeSets.map (·.repoId) ++
+     dump.changes.map (·.repoId) ++
+     dump.runSweptChanges.map (·.repoId) ++
+     defectRepoIds ++
+     dump.twoPartClosures.map (·.repoId) ++
+     dump.standingClosures.map (·.repoId) ++
+     dump.churnWatermarks.map (·.repoId) ++
+     dump.gateEscapes.map (·.repoId)).eraseDups
+  let mut parsedRepos : List RepoId := []
+  for rawRepo in allRaw do
+    match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepo with
+    | .error e => return ← .error s!"v1 decode error ({rawRepo}): {reprStr e}"
+    | .ok rid =>
+      if parsedRepos.contains rid then
+        return ← .error s!"duplicate canonical repo id '{rid.value}'"
+      parsedRepos := parsedRepos ++ [rid]
+  .ok ((parsedRepos.map (·.value)).mergeSort (· <= ·))
+
 end VandVShell.Store.Codec

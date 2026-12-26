@@ -280,8 +280,16 @@ def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
 
   let hOut ← runVandv ce #["--help"] coldHome (some ce.cleanDir)
   requireTrue "--help exit 0" (hOut.exitCode == 0 && hasSubstring hOut.stdout "vandv run")
+  for flagTok in ["--author", "--owner", "--human-only", "--actor", "--principal", "--fixer", "--external", "vandv migrate db", "vandv migrate config"] do
+    requireTrue s!"--help documents {flagTok}" (hasSubstring hOut.stdout flagTok)
   let hShort ← runVandv ce #["-h"] coldHome (some ce.cleanDir)
   requireTrue "-h exit 0" (hShort.exitCode == 0)
+  for (hLabel, hArgs) in
+      [ ("admit --help", #["admit", "--help"])
+      , ("admit status --help", #["admit", "status", "--help"])
+      , ("admit --memory 1GiB -h", #["admit", "--memory", "1GiB", "-h"]) ] do
+    let ahOut ← runVandv ce hArgs coldHome (some ce.cleanDir)
+    requireTrue s!"{hLabel} exit 0 with usage" (ahOut.exitCode == 0 && hasSubstring ahOut.stdout "vandv admit")
 
   let capsJsonOut ← runVandv ce #["capabilities", "--json"] coldHome (some ce.cleanDir)
   requireTrue "capabilities --json exit 0" (capsJsonOut.exitCode == 0)
@@ -495,6 +503,23 @@ def testSuite3InitAndStageAndPromptHook (ce : CliEnv) : IO Unit := do
   requireTrue "pre-receive rejects non-fast-forward ancestry push" (forcePush.exitCode != 0)
   requireTrue "non-fast-forward error mentions ancestry"
     (hasSubstring (forcePush.stderr ++ forcePush.stdout) "ancestry")
+
+  let rewrittenSha ← runGitChecked srcDir #["rev-parse", "HEAD"]
+  let graftFile := gateRepo ++ "/info/grafts"
+  writeText graftFile s!"{rewrittenSha} {featSha}\n"
+  try
+    let graftDefaultPush ← runGitRaw srcDir #["push", "--force", "gate", "feat/hook-stage"]
+      #[("VANDV_HOME", some vandvHome)]
+    requireTrue "pre-receive ignores info/grafts forgery" (graftDefaultPush.exitCode != 0)
+    requireTrue "info/grafts forgery rejected as ancestry error"
+      (hasSubstring (graftDefaultPush.stderr ++ graftDefaultPush.stdout) "ancestry")
+    let graftEnvPush ← runGitRaw srcDir #["push", "--force", "gate", "feat/hook-stage"]
+      #[("VANDV_HOME", some vandvHome), ("GIT_GRAFT_FILE", some graftFile)]
+    requireTrue "pre-receive ignores ambient GIT_GRAFT_FILE forgery" (graftEnvPush.exitCode != 0)
+    requireTrue "ambient GIT_GRAFT_FILE forgery rejected as ancestry error"
+      (hasSubstring (graftEnvPush.stderr ++ graftEnvPush.stdout) "ancestry")
+  finally
+    try IO.FS.removeFile (System.FilePath.mk graftFile) catch _ => pure ()
 
   let initRepoId ← expectStrField "init" initEs "repo"
   let bogusSha := "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
@@ -972,16 +997,24 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
       "--two-part-proposal", "{\"defect_id\":\"def-1\",\"instance_action\":\"fixed-before-landing\",\"systemic_action\":\"keep-standing\",\"bogus\":true}",
       "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
     vandvHome (some ce.cleanDir) cleanEnv
-  requireTrue "two-part-proposal rejects unknown object key"
-    (badPropKey.exitCode != 0 && hasSubstring (badPropKey.stdout ++ badPropKey.stderr) "unknown JSON key")
+  requireTrue s!"two-part-proposal rejects unknown object key with exit 2 (got {badPropKey.exitCode})"
+    (badPropKey.exitCode == 2 && hasSubstring (badPropKey.stdout ++ badPropKey.stderr) "unknown JSON key")
+
+  let badPropNonTty ← runVandv ce
+    #["respond", "--repo", srcDir, "--branch", "feat/abort-flow",
+      "--two-part-proposal", "{\"defect_id\":\"def-1\",\"instance_action\":\"fixed-before-landing\",\"systemic_action\":\"keep-standing\",\"bogus\":true}",
+      "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) cleanEnv
+  requireTrue s!"non-TTY malformed two-part-proposal fails with exit 2 before lease/auth (got {badPropNonTty.exitCode})"
+    (badPropNonTty.exitCode == 2 && hasSubstring (badPropNonTty.stdout ++ badPropNonTty.stderr) "unknown JSON key")
 
   let badPropFixer ← runVandvPty ce
     #["respond", "--repo", srcDir, "--branch", "feat/abort-flow",
       "--two-part-proposal", "{\"defect_id\":\"def-1\",\"instance_action\":\"fixed-before-landing\",\"systemic_action\":\"keep-standing\",\"fixer_actor\":42}",
       "--actor", "owner-alice", "--owner", "owner-alice", "--json"]
     vandvHome (some ce.cleanDir) cleanEnv
-  requireTrue "two-part-proposal rejects non-string fixer_actor"
-    (badPropFixer.exitCode != 0 && hasSubstring (badPropFixer.stdout ++ badPropFixer.stderr) "expected JSON string")
+  requireTrue s!"two-part-proposal rejects non-string fixer_actor with exit 2 (got {badPropFixer.exitCode})"
+    (badPropFixer.exitCode == 2 && hasSubstring (badPropFixer.stdout ++ badPropFixer.stderr) "expected JSON string")
 
   let abortOut ← runVandvPty ce
     #["abort", "--repo", srcDir, "--branch", "feat/abort-flow",
@@ -1071,6 +1104,12 @@ def testSuite6SyncAndAdmit (ce : CliEnv) : IO Unit := do
     vandvHome (some ce.cleanDir)
   requireTrue s!"admit --limit --wait passes value and child --json (got {admWaitLimit.exitCode}, stderr={admWaitLimit.stderr})"
     (admWaitLimit.exitCode == 0 && trimStr admWaitLimit.stdout == "--json")
+
+  let admChildHelp ← runVandv ce
+    #["admit", "--memory", "1MiB", "--limit", "1", "--timeout-ms", "5000", "--", "/bin/sh", "-c", "printf '%s\\n' \"$1\"", "sh", "--help"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"admit passes child --help after -- unchanged (got {admChildHelp.exitCode}, stdout={admChildHelp.stdout}, stderr={admChildHelp.stderr})"
+    (admChildHelp.exitCode == 0 && trimStr admChildHelp.stdout == "--help")
 
   let adm42 ← runVandv ce
     #["admit", "--memory", "1MiB", "--limit", "1", "--timeout-ms", "5000", "--", "/bin/sh", "-c", "exit 42"]
