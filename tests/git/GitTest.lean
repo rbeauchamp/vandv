@@ -1978,6 +1978,10 @@ def testMaintenanceBundleCommitGraphAndSubmoduleIsolation (base : String) : IO U
   let _ ← setupGit gcWork #["config", "gc.autoDetach", "false"]
   let _ ← setupGit gcWork #["config", "gc.cruftPacks", "true"]
   let _ ← setupGit gcWork #["config", "gc.pruneExpire", "1.day.ago"]
+  let _ ← setupGit gcWork #["config", "maintenance.auto", "true"]
+  let _ ← setupGit gcWork #["config", "maintenance.autoDetach", "false"]
+  let _ ← setupGit gcWork #["config", "maintenance.gc.enabled", "true"]
+  let _ ← setupGit gcWork #["config", "maintenance.geometric-repack.auto", "1"]
   let gcSupOut ← expectOk "neutralized fetch suppresses gc.recentObjectsHook RCE"
     (← runGitRawPgid cfg gcWork
       #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--", "origin", "+refs/heads/main:refs/vandv/tmp/gc-sup"]
