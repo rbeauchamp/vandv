@@ -46,6 +46,11 @@ def scrubbedExactEnvKeysLower : List String :=
     "git_exec_path",
     "git_config_parameters",
     "git_config_count",
+    "git_config",
+    "git_config_global",
+    "git_config_system",
+    "git_http_extraheader",
+    "git_allow_protocol",
     "git_external_diff",
     "git_dir",
     "git_work_tree",
@@ -60,7 +65,8 @@ def scrubbedExactEnvKeysLower : List String :=
     "git_pager" ]
 
 def scrubbedEnvKeyPrefixesLower : List String :=
-  [ "dyld_",
+  [ "ld_",
+    "dyld_",
     "git_config_key_",
     "git_config_value_",
     "vandv_owner_" ]
@@ -192,19 +198,60 @@ def splitNullTerminatedBytes (data : ByteArray) : Array String :=
           go (idx + 1) start acc fuel
   go 0 0 #[] (n + 1)
 
-def loaderEnvClearList : Array (String × Option String) :=
-  #[ ("LD_PRELOAD", none),
-     ("LD_LIBRARY_PATH", none),
-     ("LD_AUDIT", none),
-     ("LD_DEBUG", none),
-     ("DYLD_INSERT_LIBRARIES", none),
-     ("DYLD_LIBRARY_PATH", none),
-     ("DYLD_FALLBACK_LIBRARY_PATH", none),
-     ("DYLD_FRAMEWORK_PATH", none),
-     ("DYLD_FALLBACK_FRAMEWORK_PATH", none),
-     ("DYLD_FORCE_FLAT_NAMESPACE", none),
-     ("DYLD_IMAGE_SUFFIX", none),
-     ("DYLD_SHARED_REGION", none) ]
+def loaderEnvUnsetArgs : Array String :=
+  #[ "-u", "LD_PRELOAD",
+     "-u", "LD_LIBRARY_PATH",
+     "-u", "LD_AUDIT",
+     "-u", "LD_DEBUG",
+     "-u", "DYLD_INSERT_LIBRARIES",
+     "-u", "DYLD_LIBRARY_PATH",
+     "-u", "DYLD_FALLBACK_LIBRARY_PATH",
+     "-u", "DYLD_FRAMEWORK_PATH",
+     "-u", "DYLD_FALLBACK_FRAMEWORK_PATH",
+     "-u", "DYLD_FORCE_FLAT_NAMESPACE",
+     "-u", "DYLD_IMAGE_SUFFIX",
+     "-u", "DYLD_SHARED_REGION",
+     "-0" ]
+
+private def stripTrailingSlashesAuth (p : String) : String :=
+  if p.isEmpty then
+    ""
+  else
+    let rev := p.toList.reverse.dropWhile (· == '/')
+    if rev.isEmpty then "/" else String.ofList rev.reverse
+
+private def allocTempCaptureDir (baseRoot : String) (dirPrefix : String) :
+    IO (Except AuthError (String × Posix.StatInfo)) := do
+  let pid ← Posix.getPid
+  let cleanRoot := stripTrailingSlashesAuth baseRoot
+  let rec attempt : Nat → IO (Except AuthError (String × Posix.StatInfo))
+    | 0 => pure (.error (.envCaptureFailed s!"failed to allocate temp capture dir under {cleanRoot}"))
+    | fuel + 1 => do
+      let ns ← IO.monoNanosNow
+      let rnd ← IO.rand 0 0xFFFFFFFF
+      let cand := s!"{cleanRoot}/{dirPrefix}-{pid}-{ns}-{rnd}"
+      match ← Posix.mkdir0700 cand false with
+      | .ok () =>
+        match ← Posix.lstatPath cand with
+        | .ok st =>
+          if st.kind == .dir && st.mode == 0o700 then
+            return .ok (cand, st)
+          else
+            return .error (.envCaptureFailed s!"temp capture dir {cand} failed 0700 check")
+        | .error e => return .error (.envCaptureFailed s!"lstat temp capture dir failed: {reprStr e}")
+      | .error (.osError _) => attempt fuel
+      | .error e => return .error (.envCaptureFailed s!"mkdir0700 temp capture dir failed: {reprStr e}")
+  attempt 16
+
+private def cleanupTempCaptureDir (dir : String) (expectedStat : Posix.StatInfo) : IO Unit := do
+  match ← Posix.lstatPath dir with
+  | .ok st =>
+    if st.kind == .dir && st.dev == expectedStat.dev && st.ino == expectedStat.ino then
+      try
+        IO.FS.removeDirAll (System.FilePath.mk dir)
+      catch _ =>
+        pure ()
+  | .error _ => pure ()
 
 def captureAmbientEnv : IO (Except AuthError (Array String)) := do
   let procEnvironRes ←
@@ -216,21 +263,40 @@ def captureAmbientEnv : IO (Except AuthError (Array String)) := do
   match procEnvironRes with
   | some entries => return .ok entries
   | none =>
-    try
-      let child ← IO.Process.spawn
-        { cmd := "/usr/bin/env"
-          args := #["-0"]
-          env := loaderEnvClearList
-          stdin := .null
-          stdout := .piped
-          stderr := .null }
-      let bytes ← child.stdout.readBinToEnd
-      let code ← child.wait
-      if code != 0 then
-        return .error (.envCaptureFailed s!"/usr/bin/env -0 exited with code {code}")
-      return .ok (splitNullTerminatedBytes bytes)
-    catch e =>
-      return .error (.envCaptureFailed (toString e))
+    let tmpBase :=
+      match ← IO.getEnv "TMPDIR" with
+      | some t =>
+        let trimmed := VandVCore.trimStr t
+        if trimmed.isEmpty then "/tmp" else trimmed
+      | none => "/tmp"
+    match ← allocTempCaptureDir tmpBase "vandv-env" with
+    | .error err => return .error err
+    | .ok (tmpDir, dirStat) =>
+      let outPath := tmpDir ++ "/env.out"
+      try
+        match ← Posix.openFile0600 outPath true true with
+        | .error err => return .error (.envCaptureFailed s!"open env capture file failed: {reprStr err}")
+        | .ok outFd =>
+          let runRes ← Posix.runPgid "/usr/bin/env" loaderEnvUnsetArgs true #[] "" (some outFd) none 5000 1000
+          let _ ← Posix.closeFd outFd
+          match runRes with
+          | .error err => return .error (.envCaptureFailed s!"/usr/bin/env -0 runPgid failed: {reprStr err}")
+          | .ok procRes =>
+            if procRes.timedOut then
+              return .error (.envCaptureFailed "/usr/bin/env -0 timed out")
+            if procRes.exitCode != 0 then
+              return .error (.envCaptureFailed s!"/usr/bin/env -0 exited with code {procRes.exitCode}")
+            let bytesRes : Except AuthError ByteArray ←
+              try
+                let bytes ← IO.FS.readBinFile (System.FilePath.mk outPath)
+                pure (.ok bytes)
+              catch e =>
+                pure (.error (.envCaptureFailed (toString e)))
+            match bytesRes with
+            | .ok bytes => return .ok (splitNullTerminatedBytes bytes)
+            | .error err => return .error err
+      finally
+        cleanupTempCaptureDir tmpDir dirStat
 
 def scrubCurrentAgentEnv (extraEnv : Array String := #[]) : IO (Except AuthError (Array String)) := do
   match ← captureAmbientEnv with

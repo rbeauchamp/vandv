@@ -925,20 +925,86 @@ def parseAdmitArgs (args : List String) : Except AdmitError AdmitCliAction := do
         acc)
     none
 
+@[expose] def clampSleepMs (ms : Nat) : UInt32 :=
+  (min (if ms == 0 then 1 else ms) 0xFFFFFFFF).toUInt32
+
+private def allocSysctlCaptureDir (baseRoot : String) :
+    IO (Except AdmitError (String × Posix.StatInfo)) := do
+  let pid ← Posix.getPid
+  let cleanRoot := stripTrailingSlashes baseRoot
+  let rec attempt : Nat → IO (Except AdmitError (String × Posix.StatInfo))
+    | 0 => pure (.error (.physicalRamUnavailable s!"failed to allocate temp capture dir under {cleanRoot}"))
+    | fuel + 1 => do
+      let ns ← IO.monoNanosNow
+      let rnd ← IO.rand 0 0xFFFFFFFF
+      let cand := s!"{cleanRoot}/vandv-ram-{pid}-{ns}-{rnd}"
+      match ← Posix.mkdir0700 cand false with
+      | .ok () =>
+        match ← Posix.lstatPath cand with
+        | .ok st =>
+          if st.kind == .dir && st.mode == 0o700 then
+            return .ok (cand, st)
+          else
+            return .error (.physicalRamUnavailable s!"temp capture dir {cand} failed 0700 check")
+        | .error e => return .error (.physicalRamUnavailable s!"lstat temp dir failed: {reprStr e}")
+      | .error (.osError _) => attempt fuel
+      | .error e => return .error (.physicalRamUnavailable s!"mkdir0700 temp dir failed: {reprStr e}")
+  attempt 16
+
+private def cleanupSysctlCaptureDir (dir : String) (expectedStat : Posix.StatInfo) : IO Unit := do
+  match ← Posix.lstatPath dir with
+  | .ok st =>
+    if st.kind == .dir && st.dev == expectedStat.dev && st.ino == expectedStat.ino then
+      try
+        IO.FS.removeDirAll (System.FilePath.mk dir)
+      catch _ =>
+        pure ()
+  | .error _ => pure ()
+
 def detectHostPhysicalRamBytes : IO (Except AdmitError Nat) := do
   if System.Platform.isOSX then
-    let sysctlBin :=
+    let sysctlBin ←
       if ← (System.FilePath.mk "/usr/sbin/sysctl").pathExists then
-        "/usr/sbin/sysctl"
+        pure "/usr/sbin/sysctl"
+      else if ← (System.FilePath.mk "/sbin/sysctl").pathExists then
+        pure "/sbin/sysctl"
       else
-        "sysctl"
-    try
-      let out ← IO.Process.output { cmd := sysctlBin, args := #["-n", "hw.memsize"] }
-      if out.exitCode != 0 then
-        return .error (.physicalRamUnavailable s!"sysctl -n hw.memsize exited with status {out.exitCode}")
-      return parseSysctlMemsizeBytes out.stdout
-    catch e =>
-      return .error (.physicalRamUnavailable s!"failed invoking sysctl -n hw.memsize: {e}")
+        pure "/usr/sbin/sysctl"
+    let tmpBase :=
+      match ← IO.getEnv "TMPDIR" with
+      | some t =>
+        let trimmed := trimAsciiStr t
+        if trimmed.isEmpty then "/tmp" else trimmed
+      | none => "/tmp"
+    match ← allocSysctlCaptureDir tmpBase with
+    | .error err => return .error err
+    | .ok (tmpDir, dirStat) =>
+      let outPath := tmpDir ++ "/sysctl.out"
+      try
+        match ← Posix.openFile0600 outPath true true with
+        | .error err => return .error (.physicalRamUnavailable s!"open sysctl capture file failed: {reprStr err}")
+        | .ok outFd =>
+          let runRes ← Posix.runPgid sysctlBin #["-n", "hw.memsize"] false
+            #["PATH=/usr/sbin:/sbin:/usr/bin:/bin"] "" (some outFd) none 5000 1000
+          let _ ← Posix.closeFd outFd
+          match runRes with
+          | .error err => return .error (.physicalRamUnavailable s!"failed invoking sysctl -n hw.memsize: {reprStr err}")
+          | .ok procRes =>
+            if procRes.timedOut then
+              return .error (.physicalRamUnavailable "sysctl -n hw.memsize timed out")
+            if procRes.exitCode != 0 then
+              return .error (.physicalRamUnavailable s!"sysctl -n hw.memsize exited with status {procRes.exitCode}")
+            let outRes : Except AdmitError String ←
+              try
+                let outText ← IO.FS.readFile (System.FilePath.mk outPath)
+                pure (.ok outText)
+              catch e =>
+                pure (.error (.physicalRamUnavailable s!"failed reading sysctl output: {e}"))
+            match outRes with
+            | .ok outText => return parseSysctlMemsizeBytes outText
+            | .error err => return .error err
+      finally
+        cleanupSysctlCaptureDir tmpDir dirStat
   else if System.Platform.isWindows then
     return .error (.physicalRamUnavailable "unsupported operating system for physical RAM detection")
   else
@@ -1066,7 +1132,7 @@ def flockBoundedLoop
       else
         let rem := deadlineMs - nowMs
         let step := if rem < 10 then rem else 10
-        IO.sleep (if step == 0 then 1 else step).toUInt32
+        IO.sleep (clampSleepMs step)
         flockBoundedLoop fd mode deadlineMs maxWaitMs phase fuel
     | .error e => return .error (.posixError s!"flock {phase}" e)
 
@@ -1565,7 +1631,7 @@ def acquireClaimLoop
         let rem := waitDeadlineMs - nowAfter
         let sleepMs := if cfg.pollIntervalMs < rem then cfg.pollIntervalMs else rem
         try
-          IO.sleep (if sleepMs == 0 then 1 else sleepMs).toUInt32
+          IO.sleep (clampSleepMs sleepMs)
         catch e =>
           match nextWaiter with
           | some w => cleanupLockedEntryWithCoord admDir w.path w.fd

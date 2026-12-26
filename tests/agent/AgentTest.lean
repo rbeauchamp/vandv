@@ -682,6 +682,16 @@ def testSuite2StrictDecodingAndConfig
   | .error (.providerError msg) => requireTrue "result.error preserved" (msg == "quota exceeded")
   | other => failTest s!"non-empty result.error with SUCCESS status not rejected: {reprStr other}"
 
+  let missingModelStreamWire :=
+    "{\"event\":\"init\",\"init\":{\"cwd\":\".\"}}\n" ++
+    "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"ok\"}}\n"
+  match parseAgyWireOutput missingModelStreamWire 10 (some "gemini-4-neon-xhigh") with
+  | .error (.modelSwapDetected "gemini-4-neon-xhigh" "<missing>") => pure ()
+  | other => failTest s!"stream-json omitting attested model when cfg.model.isSome not rejected: {reprStr other}"
+  match parseAgyWireOutput missingModelStreamWire 10 none with
+  | .ok ("ok", _) => pure ()
+  | other => failTest s!"stream-json without pinned model unexpectedly rejected: {reprStr other}"
+
   for malformedResultWire in
     [ "{\"event\":\"result\",\"result\":null}\n",
       "{\"event\":\"result\",\"result\":\"failed\"}\n",
@@ -953,12 +963,18 @@ def testSuite5EnvScrubbing (cleanDir : String) : IO Unit := do
        "GITHUB_TOKEN=secret2",
        "SSH_AUTH_SOCK=/tmp/sock",
        "LD_PRELOAD=/tmp/evil.so",
+       "LD_CUSTOM_LOADER=/tmp/evil2.so",
        "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib",
        "DYLD_LIBRARY_PATH=/tmp/lib",
        "DYLD_FALLBACK_LIBRARY_PATH=/tmp/fb",
        "GIT_SSH_COMMAND=evil",
        "GIT_ASKPASS=/bin/evil",
        "SSH_ASKPASS=/bin/evil",
+       "GIT_CONFIG=/tmp/evil.cfg",
+       "GIT_CONFIG_GLOBAL=/tmp/evil-global.cfg",
+       "GIT_CONFIG_SYSTEM=/tmp/evil-system.cfg",
+       "GIT_HTTP_EXTRAHEADER=Authorization: secret",
+       "GIT_ALLOW_PROTOCOL=ext",
        "GIT_CONFIG_PARAMETERS='x'",
        "GIT_CONFIG_KEY_0=core.hooksPath",
        "VANDV_OWNER_TOKEN=secret3",
@@ -967,10 +983,11 @@ def testSuite5EnvScrubbing (cleanDir : String) : IO Unit := do
   let agentScrubbed := scrubAgentEnv syntheticEnv
   let repoScrubbed := scrubRepoCommandEnv syntheticEnv
   for badPrefix in
-    [ "GH_TOKEN=", "GITHUB_TOKEN=", "SSH_AUTH_SOCK=", "LD_PRELOAD=",
+    [ "GH_TOKEN=", "GITHUB_TOKEN=", "SSH_AUTH_SOCK=", "LD_PRELOAD=", "LD_CUSTOM_LOADER=",
       "DYLD_INSERT_LIBRARIES=", "DYLD_LIBRARY_PATH=", "DYLD_FALLBACK_LIBRARY_PATH=",
-      "GIT_SSH_COMMAND=", "GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_CONFIG_PARAMETERS=",
-      "GIT_CONFIG_KEY_0=", "VANDV_OWNER_TOKEN=" ] do
+      "GIT_SSH_COMMAND=", "GIT_ASKPASS=", "SSH_ASKPASS=", "GIT_CONFIG=", "GIT_CONFIG_GLOBAL=",
+      "GIT_CONFIG_SYSTEM=", "GIT_HTTP_EXTRAHEADER=", "GIT_ALLOW_PROTOCOL=",
+      "GIT_CONFIG_PARAMETERS=", "GIT_CONFIG_KEY_0=", "VANDV_OWNER_TOKEN=" ] do
     requireTrue s!"scrubAgentEnv removed {badPrefix}"
       (!agentScrubbed.any (fun e => e.startsWith badPrefix))
     requireTrue s!"scrubRepoCommandEnv removed {badPrefix}"

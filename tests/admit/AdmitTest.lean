@@ -68,6 +68,9 @@ def runPureTests : IO Unit := do
   requireTrue "formatDurationMs 2h" (formatDurationMs 7200000 == "2h")
   requireTrue "formatDurationMs 45s" (formatDurationMs 45000 == "45s")
   requireTrue "formatDurationMs 250ms" (formatDurationMs 250 == "250ms")
+  requireTrue "clampSleepMs clamps 0 to 1" (clampSleepMs 0 == 1)
+  requireTrue "clampSleepMs preserves normal ms" (clampSleepMs 250 == 250)
+  requireTrue "clampSleepMs clamps overflow to UInt32 max" (clampSleepMs 5000000000 == 0xFFFFFFFF)
   requireTrue "formatMemoryBytes 2GiB" (formatMemoryBytes (2 * 1073741824) == "2.0 GiB (2147483648 bytes)")
 
   expectOkEq "parseLimitPolicy trims" "lean -M 6144, 2 threads" (parseLimitPolicy "  lean -M 6144, 2 threads  ")
