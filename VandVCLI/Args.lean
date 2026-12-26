@@ -28,6 +28,7 @@ def unifiedSubcommands : List String :=
     "doctor",
     "admit",
     "gc",
+    "migrate",
     "capabilities" ]
 
 def cliUsageText : String :=
@@ -55,7 +56,9 @@ def cliUsageText : String :=
   "  vandv doctor [--repo <path>] [--json]\n" ++
   "  vandv admit status [--json]\n" ++
   "  vandv admit --memory <size> --limit <policy> [--timeout-ms <ms> | --timeout <dur>] -- <cmd...>\n" ++
-  "  vandv gc [--retention-ms <ms>] [--json]"
+  "  vandv gc [--retention-ms <ms>] [--json]\n" ++
+  "  vandv migrate db --from <v1-db> [--dry-run] [--owner <actor>]... [--as-of-ms <ms>] [--json]\n" ++
+  "  vandv migrate config --from <repo-or-file> [--write] [--json]"
 
 def isPrintableAscii (c : Char) : Bool :=
   32 ≤ c.toNat && c.toNat ≤ 126
@@ -213,6 +216,20 @@ structure GcOptions where
   json : Bool := false
   deriving @[expose] DecidableEq
 
+structure MigrateDbOptions where
+  fromPath : Option String := none
+  dryRun : Bool := false
+  owners : List String := []
+  asOfMs : Option Nat := none
+  json : Bool := false
+  deriving @[expose] DecidableEq
+
+structure MigrateConfigOptions where
+  fromPath : Option String := none
+  write : Bool := false
+  json : Bool := false
+  deriving @[expose] DecidableEq
+
 inductive Command where
   | version
   | help
@@ -231,6 +248,8 @@ inductive Command where
   | doctor (opts : DoctorOptions)
   | admit (action : VandVShell.Admit.AdmitCliAction)
   | gc (opts : GcOptions)
+  | migrateDb (opts : MigrateDbOptions)
+  | migrateConfig (opts : MigrateConfigOptions)
   deriving @[expose] DecidableEq
 
 def Command.wantsJson : Command → Bool
@@ -251,6 +270,8 @@ def Command.wantsJson : Command → Bool
   | .admit (.status j) => j
   | .admit (.run _ _ _ _ _) => false
   | .gc o => o.json
+  | .migrateDb o => o.json
+  | .migrateConfig o => o.json
 
 def isHelpFlag (s : String) : Bool :=
   s == "--help" || s == "-h"
@@ -552,6 +573,55 @@ def classifyGcFlag : String → Option (FlagKind GcOptions)
       | .ok ms => .ok { o with retentionMs := some ms })
   | _ => none
 
+def classifyMigrateDbFlag : String → Option (FlagKind MigrateDbOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--dry-run" => some (.boolFlag fun o => .ok { o with dryRun := true })
+  | "--from" => some (.valueFlag "a v1 SQLite database path" fun o v =>
+      if o.fromPath.isSome then .error "duplicate --from flag for migrate db"
+      else .ok { o with fromPath := some v })
+  | "--owner" => some (.valueFlag "an actor id" fun o v =>
+      .ok { o with owners := o.owners ++ [v] })
+  | "--as-of-ms" => some (.valueFlag "epoch milliseconds" fun o v =>
+      if o.asOfMs.isSome then .error "duplicate --as-of-ms flag for migrate db"
+      else match parseStrictNatArg "--as-of-ms" v with
+        | .error e => .error e
+        | .ok ms => .ok { o with asOfMs := some ms })
+  | _ => none
+
+def classifyMigrateConfigFlag : String → Option (FlagKind MigrateConfigOptions)
+  | "--json" => some (.boolFlag fun o => .ok { o with json := true })
+  | "--write" => some (.boolFlag fun o => .ok { o with write := true })
+  | "--from" => some (.valueFlag "a repository directory or config file path" fun o v =>
+      if o.fromPath.isSome then .error "duplicate --from flag for migrate config"
+      else .ok { o with fromPath := some v })
+  | _ => none
+
+def parseMigrateArgs : List String → Except String Command
+  | [] => .error "migrate requires a subcommand ('db' or 'config')"
+  | "db" :: rest =>
+    parseFlagLoop "migrate db" classifyMigrateDbFlag
+      (fun opts =>
+        match opts.fromPath with
+        | none => .error "migrate db requires --from <v1-db>"
+        | some p =>
+          if (VandVCore.trimStr p).isEmpty then .error "migrate db requires non-empty --from <v1-db>"
+          else .ok (.migrateDb opts))
+      rest {}
+  | "config" :: rest =>
+    parseFlagLoop "migrate config" classifyMigrateConfigFlag
+      (fun opts =>
+        match opts.fromPath with
+        | none => .error "migrate config requires --from <repo-or-file>"
+        | some p =>
+          if (VandVCore.trimStr p).isEmpty then .error "migrate config requires non-empty --from <repo-or-file>"
+          else .ok (.migrateConfig opts))
+      rest {}
+  | arg :: _ =>
+    if isHelpFlag arg then .ok .help
+    else match checkForbiddenFlag arg with
+      | .error msg => .error msg
+      | .ok () => .error s!"unknown migrate subcommand '{sanitizeTerminalText arg}' (expected 'db' or 'config')"
+
 def normalizeAdmitTimeoutMs : List String → Except String (List String)
   | [] => .ok []
   | "--" :: rest => .ok ("--" :: rest)
@@ -644,6 +714,9 @@ def wantsJsonOnError : List String → Bool
   | "stats" :: rest => scanJsonFlagWith classifyStatsFlag rest
   | "doctor" :: rest => scanJsonFlagWith classifyDoctorFlag rest
   | "gc" :: rest => scanJsonFlagWith classifyGcFlag rest
+  | "migrate" :: "db" :: rest => scanJsonFlagWith classifyMigrateDbFlag rest
+  | "migrate" :: "config" :: rest => scanJsonFlagWith classifyMigrateConfigFlag rest
+  | "migrate" :: rest => scanJsonBeforeDashDash rest
   | "admit" :: rest => scanJsonFlagAdmit rest
   | args => scanJsonBeforeDashDash args
 
@@ -714,6 +787,7 @@ def parseArgs : List String → Except String Command
   | "admit" :: rest => parseAdmitSubArgs rest
   | "gc" :: rest =>
     parseFlagLoop "gc" classifyGcFlag (fun o => .ok (.gc o)) rest {}
+  | "migrate" :: rest => parseMigrateArgs rest
   | "axi" :: _ =>
     .error "subcommand 'axi' does not exist; vandv uses one unified CLI with '--json' for structured output"
   | "daemon" :: _ | "update" :: _ | "tui" :: _ | "wizard" :: _ =>

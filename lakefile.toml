@@ -102,3 +102,8 @@ root = "CliTest"
 name = "vandv-e2e-test"
 srcDir = "tests/e2e"
 root = "E2ETest"
+
+[[lean_exe]]
+name = "vandv-migrate-test"
+srcDir = "tests/migrate"
+root = "MigrateTest"
