@@ -36,7 +36,21 @@ if [ -f "${fake_dir}/scenario" ]; then
   scenario="$(cat "${fake_dir}/scenario")"
 fi
 
-prompt_file="${fake_dir}/last_prompt.txt"
+prompt_file="$(mktemp "${fake_dir}/.prompt.XXXXXX")"
+lock_dir="${fake_dir}/.counter.lock"
+lock_held=0
+cleanup_agy() {
+  if [ "$lock_held" -eq 1 ]; then
+    rmdir "$lock_dir" 2>/dev/null || true
+    lock_held=0
+  fi
+  rm -f -- "$prompt_file"
+}
+trap cleanup_agy EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
+
 printf '%s\n' "$prompt" > "$prompt_file"
 
 first_line="$(head -n 1 "$prompt_file")"
@@ -53,19 +67,38 @@ case "$first_line" in
     ;;
 esac
 
+lock_tries=0
+while ! mkdir "$lock_dir" 2>/dev/null; do
+  lock_tries=$((lock_tries + 1))
+  if [ "$lock_tries" -ge 400 ]; then
+    echo "fake-e2e-agy: timed out acquiring counter lock" >&2
+    exit 94
+  fi
+  sleep 0.01 2>/dev/null || sleep 1
+done
+lock_held=1
+
 cnt_file="${fake_dir}/count_${turn}"
 turn_n=0
 if [ -f "$cnt_file" ]; then
-  turn_n="$(cat "$cnt_file")"
+  turn_n="$(cat "$cnt_file" 2>/dev/null || true)"
 fi
-turn_n=$((turn_n + 1))
-printf '%s' "$turn_n" > "$cnt_file"
+turn_n=$(( ${turn_n:-0} + 1 ))
+tmp_cnt="${cnt_file}.tmp.$$"
+printf '%s' "$turn_n" > "$tmp_cnt"
+mv -f "$tmp_cnt" "$cnt_file"
 
 cp "$prompt_file" "${fake_dir}/prompt_${turn}_${turn_n}.txt"
+tmp_last="${fake_dir}/.last_prompt.tmp.$$"
+cp "$prompt_file" "$tmp_last"
+mv -f "$tmp_last" "${fake_dir}/last_prompt.txt"
 pwd -P > "${fake_dir}/pwd_${turn}_${turn_n}.txt"
 ls -A > "${fake_dir}/ls_${turn}_${turn_n}.txt"
 printf 'ok\n' > "${fake_dir}/env_clean_${turn}_${turn_n}.txt"
 printf '%s:%s\n' "$turn" "$turn_n" >> "${fake_dir}/turns.log"
+
+rmdir "$lock_dir" 2>/dev/null || true
+lock_held=0
 
 if [ "$turn" = "review" ] && [ -f "${fake_dir}/pause_on_review" ]; then
   pause_filter="$(cat "${fake_dir}/pause_on_review")"

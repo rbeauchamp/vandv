@@ -24,14 +24,46 @@ fi
 printf '%s\n' "$*" >> "${state_dir}/invocations.log"
 printf 'GH_TOKEN=%s\n' "${GH_TOKEN:-}" >> "${state_dir}/env.log"
 
+gh_lock_dir="${state_dir}/.gh.lock"
+gh_lock_held=0
+
+release_gh_lock() {
+  if [ "$gh_lock_held" -eq 1 ]; then
+    rmdir "$gh_lock_dir" 2>/dev/null || true
+    gh_lock_held=0
+  fi
+}
+
+trap release_gh_lock EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
+
+acquire_gh_lock() {
+  gl_tries=0
+  while ! mkdir "$gh_lock_dir" 2>/dev/null; do
+    gl_tries=$((gl_tries + 1))
+    if [ "$gl_tries" -ge 400 ]; then
+      echo "fake-e2e-gh: timed out acquiring state lock" >&2
+      exit 97
+    fi
+    sleep 0.01 2>/dev/null || sleep 1
+  done
+  gh_lock_held=1
+}
+
 bump_counter() {
   cnt_file="${state_dir}/count_${1}"
+  acquire_gh_lock
   cur=0
   if [ -f "$cnt_file" ]; then
-    cur="$(cat "$cnt_file")"
+    cur="$(cat "$cnt_file" 2>/dev/null || true)"
   fi
-  cur=$((cur + 1))
-  printf '%s' "$cur" > "$cnt_file"
+  cur=$(( ${cur:-0} + 1 ))
+  tmp_cnt="${cnt_file}.tmp.$$"
+  printf '%s' "$cur" > "$tmp_cnt"
+  mv -f "$tmp_cnt" "$cnt_file"
+  release_gh_lock
   printf '%s' "$cur"
 }
 
@@ -39,6 +71,7 @@ sync_pr_heads_from_remote() {
   if [ -z "$remote_repo" ] || [ ! -d "$remote_repo" ]; then
     return 0
   fi
+  acquire_gh_lock
   for pr_file in "${state_dir}"/pr_[0-9]*.json; do
     [ -f "$pr_file" ] || continue
     branch_name="$(jq -r '.headRefName // ""' "$pr_file")"
@@ -52,6 +85,7 @@ sync_pr_heads_from_remote() {
       fi
     fi
   done
+  release_gh_lock
 }
 
 sync_pr_heads_from_remote
@@ -112,11 +146,15 @@ case "$cmd1" in
           exit 2
         fi
         body_text="$(cat "$body_file")"
+        acquire_gh_lock
         next_num=77
         if [ -f "${state_dir}/next_pr_num" ]; then
-          next_num="$(cat "${state_dir}/next_pr_num")"
+          next_num="$(cat "${state_dir}/next_pr_num" 2>/dev/null || true)"
+          next_num="${next_num:-77}"
         fi
-        printf '%s' "$((next_num + 1))" > "${state_dir}/next_pr_num"
+        tmp_num="${state_dir}/next_pr_num.tmp.$$"
+        printf '%s' "$((next_num + 1))" > "$tmp_num"
+        mv -f "$tmp_num" "${state_dir}/next_pr_num"
         pr_slug="${repo_arg#github.com/}"
         if [ -z "$pr_slug" ]; then
           pr_slug="example-org/example-repo"
@@ -131,6 +169,7 @@ case "$cmd1" in
             head_oid="$live_oid"
           fi
         fi
+        tmp_pr_new="${state_dir}/pr_${next_num}.json.tmp.$$"
         jq -n \
           --argjson num "$next_num" \
           --arg url "$pr_url" \
@@ -141,18 +180,22 @@ case "$cmd1" in
           --arg title "$title_arg" \
           --arg body "$body_text" \
           '{number:$num, url:$url, state:$state, headRefName:$headRef, baseRefName:$baseRef, headRefOid:$headOid, title:$title, body:$body}' \
-          > "${state_dir}/pr_${next_num}.json"
+          > "$tmp_pr_new"
+        mv -f "$tmp_pr_new" "${state_dir}/pr_${next_num}.json"
         existing_list='[]'
         if [ -f "${state_dir}/pr_list.json" ]; then
           existing_list="$(cat "${state_dir}/pr_list.json")"
         fi
+        tmp_list="${state_dir}/pr_list.json.tmp.$$"
         printf '%s' "$existing_list" | jq \
           --argjson num "$next_num" \
           --arg url "$pr_url" \
           --arg headRef "$head_branch" \
           --arg baseRef "$base_arg" \
           '. + [{number:$num, url:$url, baseRefName:$baseRef, headRefName:$headRef, headRepositoryOwner:{login:"example-org"}}]' \
-          > "${state_dir}/pr_list.json"
+          > "$tmp_list"
+        mv -f "$tmp_list" "${state_dir}/pr_list.json"
+        release_gh_lock
         if [ -f "${state_dir}/pause_after_pr_create" ]; then
           : > "${state_dir}/after_pr_create_reached"
           wait_n=0
@@ -202,7 +245,9 @@ case "$cmd1" in
     if [ "$method" = "PATCH" ]; then
       n="$(bump_counter "api_patch")"
       pr_num="${endpoint##*/}"
+      acquire_gh_lock
       if [ ! -f "${state_dir}/pr_${pr_num}.json" ]; then
+        release_gh_lock
         echo "HTTP 404 Not Found: pull request #${pr_num}" >&2
         exit 1
       fi
@@ -217,6 +262,7 @@ case "$cmd1" in
           "${state_dir}/pr_${pr_num}.json" > "$tmp_pr"
       fi
       mv -f "$tmp_pr" "${state_dir}/pr_${pr_num}.json"
+      release_gh_lock
       if [ -f "${state_dir}/pause_after_pr_patch_call" ]; then
         target_call="$(cat "${state_dir}/pause_after_pr_patch_call")"
         if [ "$n" = "$target_call" ]; then

@@ -39,14 +39,41 @@ find_subcmd() {
 
 subcmd="$(find_subcmd "$@")"
 
+git_lock_dir="${fault_dir}/.git_cnt.lock"
+git_lock_held=0
+cleanup_git() {
+  if [ "$git_lock_held" -eq 1 ]; then
+    rmdir "$git_lock_dir" 2>/dev/null || true
+    git_lock_held=0
+  fi
+}
+trap cleanup_git EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 141' PIPE
+
 bump_git_counter() {
   cf="${fault_dir}/count_git_${1}"
+  gtries=0
+  while ! mkdir "$git_lock_dir" 2>/dev/null; do
+    gtries=$((gtries + 1))
+    if [ "$gtries" -ge 400 ]; then
+      echo "fake-e2e-git: timed out acquiring counter lock" >&2
+      exit 96
+    fi
+    sleep 0.01 2>/dev/null || sleep 1
+  done
+  git_lock_held=1
   cur=0
   if [ -f "$cf" ]; then
-    cur="$(cat "$cf")"
+    cur="$(cat "$cf" 2>/dev/null || true)"
   fi
-  cur=$((cur + 1))
-  printf '%s' "$cur" > "$cf"
+  cur=$(( ${cur:-0} + 1 ))
+  tmp_cf="${cf}.tmp.$$"
+  printf '%s' "$cur" > "$tmp_cf"
+  mv -f "$tmp_cf" "$cf"
+  rmdir "$git_lock_dir" 2>/dev/null || true
+  git_lock_held=0
 }
 
 if [ "$subcmd" = "rebase" ] && [ -f "${fault_dir}/pause_mid_rebase" ]; then

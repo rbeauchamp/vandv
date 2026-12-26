@@ -8,13 +8,52 @@ cc_bin="${CC:-cc}"
 real_git="$(command -v git)"
 
 clean_dir="$(mktemp -d /tmp/vandv-e2e-clean-XXXXXX)"
+clean_dir="$(cd "$clean_dir" && pwd -P)"
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
 work_dir="$(mktemp -d "${tmp_base}/vandv-e2e-work-XXXXXX")"
 hostile_fallback=""
 agents_poison_root="$(mktemp -d /tmp/vandv-e2e-poison-XXXXXX)"
 
+find_stray_procs() {
+  if ! command -v ps >/dev/null 2>&1; then
+    return 0
+  fi
+  ps -ww -eo pid=,command= 2>/dev/null | E2E_W="$work_dir" E2E_C="$clean_dir" E2E_H="$hostile_fallback" E2E_SELF="$$" awk '
+    BEGIN { w = ENVIRON["E2E_W"]; c = ENVIRON["E2E_C"]; h = ENVIRON["E2E_H"]; self = ENVIRON["E2E_SELF"] }
+    $1 != self && (index($0, w) > 0 || index($0, c) > 0 || (h != "" && index($0, h) > 0)) { print }
+  ' || true
+}
+
+reap_stray_procs() {
+  strays="$(find_stray_procs)"
+  if [ -z "$strays" ]; then
+    return 0
+  fi
+  pids="$(printf '%s\n' "$strays" | awk '{ print $1 }')"
+  for p in $pids; do
+    kill -TERM "$p" 2>/dev/null || true
+  done
+  reap_wait=0
+  while [ "$reap_wait" -lt 20 ]; do
+    rem="$(find_stray_procs)"
+    if [ -z "$rem" ]; then
+      return 0
+    fi
+    sleep 0.05 2>/dev/null || sleep 1
+    reap_wait=$((reap_wait + 1))
+  done
+  rem="$(find_stray_procs)"
+  if [ -n "$rem" ]; then
+    rem_pids="$(printf '%s\n' "$rem" | awk '{ print $1 }')"
+    for p in $rem_pids; do
+      kill -KILL "$p" 2>/dev/null || true
+    done
+  fi
+}
+
 cleanup() {
+  reap_stray_procs
   chmod -R u+w -- "$clean_dir" "$work_dir" "$agents_poison_root" ${hostile_fallback:+"$hostile_fallback"} 2>/dev/null || true
   rm -rf -- "$clean_dir" "$work_dir" "$agents_poison_root" ${hostile_fallback:+"$hostile_fallback"}
 }
@@ -100,7 +139,10 @@ fi
 
 if command -v nm >/dev/null 2>&1; then
   nm_out="${clean_dir}/nm_symbols.txt"
-  nm -g "$vandv_bin" > "$nm_out" 2>/dev/null || true
+  if ! nm -g "$vandv_bin" > "$nm_out" 2>/dev/null || [ ! -s "$nm_out" ]; then
+    echo "run-e2e-tests: nm produced no symbols for vandv binary" >&2
+    exit 1
+  fi
   if grep -Eq '([[:space:]_]|^)(initialize_(Lean|Lake)|l_(Lean_(Environment|Elab|Compiler|Parser|Core|Widget|Meta_MetaM)|Lake_))' "$nm_out"; then
     echo "run-e2e-tests: forbidden Lean compiler/Lake symbol linked into vandv binary" >&2
     exit 1
@@ -149,14 +191,9 @@ if [ -n "$leftovers" ]; then
   exit 1
 fi
 
-if command -v ps >/dev/null 2>&1; then
-  stray_procs="$(ps -eo pid=,command= 2>/dev/null | E2E_W="$work_dir" E2E_C="$clean_dir" E2E_SELF="$$" awk '
-    BEGIN { w = ENVIRON["E2E_W"]; c = ENVIRON["E2E_C"]; self = ENVIRON["E2E_SELF"] }
-    $1 != self && (index($0, w) > 0 || index($0, c) > 0) { print }
-  ' || true)"
-  if [ -n "$stray_procs" ]; then
-    echo "run-e2e-tests: stray child processes remained after E2E suite:" >&2
-    printf '%s\n' "$stray_procs" >&2
-    exit 1
-  fi
+stray_procs="$(find_stray_procs)"
+if [ -n "$stray_procs" ]; then
+  echo "run-e2e-tests: stray child processes remained after E2E suite:" >&2
+  printf '%s\n' "$stray_procs" >&2
+  exit 1
 fi
