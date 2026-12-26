@@ -54,6 +54,7 @@ make test-locks             # multi-process FailFast branch/run/commit leases, O
 make test-driver            # end-to-end zero-logic Driver tests (clean pass, Two-Part Closure, Owner auth, crash recovery)
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite
+make test-migrate           # deterministic one-shot v1 SQLite 10-table custody, backup, parity, and .no-mistakes.yaml -> .vandv.yaml migration tests
 make check-sqlite-pin       # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
 make check-specification    # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
 make check-comments         # SHA-256-verified no-comments check and 0-comment inventory across root and specification/

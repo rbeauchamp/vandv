@@ -1478,16 +1478,27 @@ def writeStagedFile0600 (path : String) (bytes : ByteArray) : IO (Except StoreEr
     finally
       let _ ← closeFd fd
 
+def validateStageTmpBase (raw? : Option String) : Except StoreError String :=
+  match raw? with
+  | none => .ok "/tmp"
+  | some raw =>
+    if raw.isEmpty then
+      .ok "/tmp"
+    else if raw.toList.contains (Char.ofNat 0) || hasForbiddenControl raw false || !raw.startsWith "/" then
+      .error (.invalidArg "invalid TMPDIR: must be an absolute control-free path")
+    else
+      let cleanBase :=
+        let rev := raw.toList.reverse.dropWhile (· == '/')
+        if rev.isEmpty then "/" else String.ofList rev.reverse
+      if cleanBase == "/" || (cleanBase.splitOn "/").contains ".." then
+        .error (.invalidArg "invalid TMPDIR: must not be '/' or contain '..' segments")
+      else
+        .ok cleanBase
+
 def createEphemeralV1StageDir : IO (Except StoreError String) := do
-  let rawBase :=
-    match ← IO.getEnv "TMPDIR" with
-    | some t =>
-      let trimmed := trimStr t
-      if trimmed.isEmpty then "/tmp" else trimmed
-    | none => "/tmp"
-  let cleanBase :=
-    let rev := rawBase.toList.reverse.dropWhile (· == '/')
-    if rev.isEmpty then "/" else String.ofList rev.reverse
+  let cleanBase ← match validateStageTmpBase (← IO.getEnv "TMPDIR") with
+    | .ok b => pure b
+    | .error e => return .error e
   let pid ← getPid
   let rnd ← IO.rand 0 0xFFFFFF
   let stageDir := joinPath cleanBase s!"vandv-v1-stage-{pid}-{rnd}"

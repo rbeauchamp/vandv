@@ -467,6 +467,24 @@ def testMigrateDbRefusalsAndRollback (vandvBin fixturesDir workDir : String) : I
     | .ok c => pure c | .error e => failTest (reprStr e)
   requireEq "destination counts unchanged after all corrupt refusals" postCorruptCounts preCorruptCounts
 
+  let badTmpCwd := workDir ++ "/bad-tmp-cwd"
+  let relTmpDir := badTmpCwd ++ "/relative/tmp"
+  IO.FS.createDirAll (System.FilePath.mk relTmpDir)
+  let badTmpHome := workDir ++ "/home-bad-tmp"
+  for (label, badTmp) in
+      [ ("relative", "relative/tmp")
+      , ("dotdot", "/tmp/../tmp")
+      , ("root", "/")
+      , ("control-nl", "/tmp/bad\ndir") ] do
+    let badOut ← runProc vandvBin #["migrate", "db", "--from", validSrc, "--dry-run", "--json"]
+      (some badTmpCwd) #[("VANDV_HOME", some badTmpHome), ("TMPDIR", some badTmp)]
+    requireTrue s!"bad TMPDIR ({label}) must fail closed" (badOut.exitCode != 0)
+    requireTrue s!"bad TMPDIR ({label}) reports invalid TMPDIR"
+      (hasSubstr (badOut.stdout ++ badOut.stderr) "invalid TMPDIR")
+  let relEntries ← (System.FilePath.mk relTmpDir).readDir
+  requireTrue "relative TMPDIR created zero staging directories" relEntries.isEmpty
+  requireTrue "bad TMPDIR created zero files in VANDV_HOME" (!(← pathExists badTmpHome))
+
   let rollbackHome := workDir ++ "/home-rollback"
   let fallbackOwner ← match ActorId.parse "owner-1" with | .ok a => pure a | .error e => failTest (reprStr e)
   let req : Migrate.MigrateDbRequest :=
