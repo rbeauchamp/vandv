@@ -331,7 +331,7 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
   let puWitness := VandVCore.PushSafetyWitness.forNewBranch puPlan
   expectErr "malicious remote.origin.pushurl rejected before push"
     (fun | .gitError (.dangerousConfigKey _ _ _) => true | _ => false)
-    (← executeGuardedPush cfg pushUrlWork "origin" puBranch puWitness [.file])
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
   expectErr "malicious remote.origin.pushurl rejected by lsRemoteExact"
     (fun | .dangerousConfigKey _ _ _ => true | _ => false)
     (← lsRemoteExact cfg pushUrlWork "origin" "refs/heads/main" [.file])
@@ -346,7 +346,7 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
   let _ ← setupGit pushUrlWork #["remote", "set-url", "--push", "origin", defaultHookBare]
   expectErr "local bare remote with active hooks/pre-receive rejected fail-closed"
     (fun | .gitError (.dangerousConfigKey _ _ _) => true | _ => false)
-    (← executeGuardedPush cfg pushUrlWork "origin" puBranch puWitness [.file])
+    (← executeGuardedPush cfg pushUrlWork "wt-1" "origin" puBranch puWitness [.file])
   requireTrue "active hooks/pre-receive sentinel NEVER created" (!(← pathExists pushUrlSentinel))
 
   let evilRelBare := base ++ "/evil-rel-bare.git"
@@ -591,7 +591,7 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
 
   let witnessNew := VandVCore.PushSafetyWitness.forNewBranch probeNew.plan
   let pushRes1 ← expectOk "push new branch"
-    (← executeGuardedPush cfg work "origin" branch witnessNew [.file])
+    (← executeGuardedPush cfg work "wt-1" "origin" branch witnessNew [.file])
   match pushRes1 with
   | .pushed pushedHead archRef =>
     requireTrue "pushedHead == c1" (pushedHead == c1)
@@ -640,7 +640,7 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
   let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{cOther.value}:refs/heads/feat/custody"]
   let witnessCas := VandVCore.PushSafetyWitness.forNewBranch probeCas.plan
   let casOut ← expectOk "executeGuardedPush detects concurrent CAS mismatch"
-    (← executeGuardedPush cfg work "origin" branch witnessCas [.file])
+    (← executeGuardedPush cfg work "wt-1" "origin" branch witnessCas [.file])
   match casOut with
   | .pushed _ _ =>
     throw (IO.userError "GitTest FAILED: CAS mismatch was not caught")
@@ -649,7 +649,8 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
     requireTrue "CAS effectOutcome is pushCasConflict cOther"
       (eff? == some (.pushCasConflict cOther))
     match custody with
-    | .strandedRecoverable pHead aRef _ =>
+    | .strandedRecoverable wtId pHead aRef _ =>
+      requireTrue "stranded worktreeId == wt-1" (wtId == "wt-1")
       requireTrue "stranded pipelineHead == c3" (pHead == c3)
       requireTrue "stranded archiveRef == archCas" (aRef == archCas)
     | other => throw (IO.userError s!"GitTest FAILED: expected strandedRecoverable, got {reprStr other}")
@@ -675,7 +676,7 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
   requireTrue "branch is absent" deletedBranch.isNone
 
   let _ ← setupGit work #["reset", "--hard", "-q", c1.value]
-  let strandedBehind := VandVCore.WorktreeCustodyState.strandedRecoverable c3 archCas .behind
+  let strandedBehind := VandVCore.WorktreeCustodyState.strandedRecoverable "wt-1" c3 archCas .behind
   let recBehind ← expectOk "sync --recover fast-forwards clean behind branch"
     (← executeSyncRecovery cfg work none none branch strandedBehind .recover [.file])
   requireTrue "recover behind changed" recBehind.changed
@@ -687,7 +688,7 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
   let _ ← setupGit work #["reset", "--hard", "-q", c2.value]
   let archEquiv ← expectOk "mkArchiveRef equiv" (mkArchiveRef branch "run-equiv" c2Amended)
   let _ ← expectOk "anchor c2Amended" (← ensureArchiveRef cfg work archEquiv c2Amended)
-  let strandedEquiv := VandVCore.WorktreeCustodyState.strandedRecoverable c2Amended archEquiv .diverged
+  let strandedEquiv := VandVCore.WorktreeCustodyState.strandedRecoverable "wt-1" c2Amended archEquiv .diverged
   let recEquiv ← expectOk "sync --recover adopts tree-equivalent diverged head"
     (← executeSyncRecovery cfg work none none branch strandedEquiv .recover [.file])
   requireTrue "recover equiv changed" recEquiv.changed
@@ -749,10 +750,15 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
 
   let missingSha ← expectOk "missing sha" (VandVCore.CommitSha.parse "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
   let missingArch ← expectOk "missing archive ref" (mkArchiveRef branch "missing-keep" missingSha)
-  let strandedMissing := VandVCore.WorktreeCustodyState.strandedRecoverable missingSha missingArch .diverged
+  let strandedMissing := VandVCore.WorktreeCustodyState.strandedRecoverable "wt-1" missingSha missingArch .diverged
   expectErr "sync --recover --keep-local fails closed when stranded pipelineHead is absent everywhere"
     (fun | .custodyStateRejected _ => true | _ => false)
     (← executeSyncRecovery cfg work (some gateBare) none branch strandedMissing .keepLocal [.file])
+
+  let badWtCustody := VandVCore.WorktreeCustodyState.strandedRecoverable "wt\n1" c3 archCas .behind
+  expectErr "sync --recover rejects control-char worktreeId fail-closed"
+    (fun | .custodyStateRejected _ => true | _ => false)
+    (← executeSyncRecovery cfg work none none branch badWtCustody .recover [.file])
 
   let archNonCas ← expectOk "mkArchiveRef non-cas" (mkArchiveRef branch "run-non-cas" c3)
   let existingBranchPlan ← expectOk "decode plan for existing branch non-CAS error test"
@@ -771,12 +777,15 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
             hasAssumeUnchangedOrSkipWorktree := false
             hasDirtySubmodule := false } })
   let nonCasWitness := VandVCore.PushSafetyWitness.forNewBranch existingBranchPlan
+  expectErr "executeGuardedPush rejects empty worktreeId fail-closed"
+    (fun | .custodyStateRejected _ => true | _ => false)
+    (← executeGuardedPush cfg work "   " "origin" branch nonCasWitness [.file])
   expectErr "disallowed transport on existing branch returns gitError, NOT casConflict"
     (fun | .gitError (.commandFailed _ _) => true | _ => false)
-    (← executeGuardedPush cfg work "origin" branch nonCasWitness [])
+    (← executeGuardedPush cfg work "wt-1" "origin" branch nonCasWitness [])
   expectErr "unreachable remote on existing branch returns gitError, NOT casConflict"
     (fun | .gitError (.commandFailed _ _) => true | _ => false)
-    (← executeGuardedPush cfg work "https://127.0.0.1:1/unreachable.git" branch nonCasWitness [.https])
+    (← executeGuardedPush cfg work "wt-1" "https://127.0.0.1:1/unreachable.git" branch nonCasWitness [.https])
 
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with

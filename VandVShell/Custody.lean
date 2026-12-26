@@ -246,10 +246,14 @@ def probeAndDecodePrePushSafetyPlan
 def executeGuardedPush
     (cfg : Git.GitExecConfig)
     (worktreeDir : String)
+    (worktreeId : String)
     (remote : String)
     (branch : VandVCore.BranchRef)
     (witness : VandVCore.PushSafetyWitness)
     (transports : List Git.TrustedTransport) : IO (Except CustodyError GuardedPushOutcome) := do
+  let cleanWtId ← match VandVCore.validateWorktreeId worktreeId with
+    | .ok w => pure w
+    | .error err => return .error (.custodyStateRejected s!"invalid custody worktreeId: {reprStr err}")
   if !Git.isValidRemoteToken remote then
     return .error (.gitError (.invalidArgument s!"invalid remote: {remote}"))
   let fullRef := "refs/heads/" ++ branch.branch
@@ -296,7 +300,7 @@ def executeGuardedPush
                 let _ ← fetchRemoteCommitForProbe cfg worktreeDir remote branch transports
               let r ← probeBranchRelation cfg worktreeDir witness.proposedHead obs
               if r == .unknown && obs != witness.proposedHead then pure .diverged else pure r
-          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable witness.proposedHead witness.archiveRef rel
+          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable cleanWtId witness.proposedHead witness.archiveRef rel
           let effectOutcome? := observedRemote.map VandVCore.EffectOutcome.pushCasConflict
           return .ok (.casConflict observedRemote custody effectOutcome?)
         else
@@ -306,7 +310,7 @@ def executeGuardedPush
           match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
           | .error e => return .error e
           | .ok () => pure ()
-          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable witness.proposedHead witness.archiveRef .unknown
+          let custody := VandVCore.WorktreeCustodyState.strandedRecoverable cleanWtId witness.proposedHead witness.archiveRef .unknown
           return .ok (.casConflict none custody none)
         else
           return .error (.gitError (.commandFailed pushOut.exitCode (VandVCore.trimStr pushOut.stderr)))
@@ -426,7 +430,10 @@ def executeSyncRecovery
           changed := false
           resultingCustody := .userOwned localHead
           localArchiveRef := none }
-    | .strandedRecoverable pipelineHead archiveRef _ =>
+    | .strandedRecoverable wtId pipelineHead archiveRef _ =>
+      match VandVCore.validateWorktreeId wtId with
+      | .error err => return .error (.custodyStateRejected s!"invalid custody worktreeId: {reprStr err}")
+      | .ok _ => pure ()
       if !VandVCore.isValidArchiveRef archiveRef || !Git.isValidRefName archiveRef then
         return .error (.invalidArchiveSegment archiveRef)
       let localHead ← match ← requireCleanCheckedOutBranch cfg worktreeDir branch with
@@ -514,7 +521,10 @@ def executeSyncRecovery
           changed := false
           resultingCustody := .userOwned localHead
           localArchiveRef := none }
-    | .strandedRecoverable pipelineHead archiveRef _ =>
+    | .strandedRecoverable wtId pipelineHead archiveRef _ =>
+      match VandVCore.validateWorktreeId wtId with
+      | .error err => return .error (.custodyStateRejected s!"invalid custody worktreeId: {reprStr err}")
+      | .ok _ => pure ()
       if !VandVCore.isValidArchiveRef archiveRef || !Git.isValidRefName archiveRef then
         return .error (.invalidArchiveSegment archiveRef)
       let localHead ← match ← requireCheckedOutBranchHead cfg worktreeDir branch with
@@ -557,12 +567,15 @@ def executeSyncRecovery
     match currentCustody with
     | .pipelineOwned _ _ _ _ | .pushInProgress _ _ _ _ =>
       return .error (.custodyStateRejected s!"--adopt-published refused while custody is active: {reprStr currentCustody}")
-    | .custodyReturned _ _ | .strandedRecoverable _ _ _ | .userOwned _ =>
-      let existingArch? :=
+    | .custodyReturned _ _ | .strandedRecoverable _ _ _ _ | .userOwned _ =>
+      let existingArch? ←
         match currentCustody with
-        | .custodyReturned _ a => a
-        | .strandedRecoverable _ a _ => some a
-        | _ => none
+        | .custodyReturned _ a => pure a
+        | .strandedRecoverable wtId _ a _ =>
+          match VandVCore.validateWorktreeId wtId with
+          | .error err => return .error (.custodyStateRejected s!"invalid custody worktreeId: {reprStr err}")
+          | .ok _ => pure (some a)
+        | _ => pure none
       let remote ← match remote? with
         | some r => pure r
         | none => return .error (.custodyStateRejected "--adopt-published requires configured remote")
