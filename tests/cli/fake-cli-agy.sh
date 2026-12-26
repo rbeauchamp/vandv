@@ -26,4 +26,14 @@ if [ -n "$fake_dir" ] && [ -f "${fake_dir}/pause_on_review" ]; then
   esac
 fi
 
-exec "$base_agy" "$@"
+if [ -n "$fake_dir" ] && [ -d "$fake_dir" ]; then
+  out_file="${fake_dir}/cli_agy_out.$$"
+else
+  out_file="$(mktemp "${TMPDIR:-/tmp}/fake-cli-agy.XXXXXX")"
+fi
+trap 'rm -f -- "$out_file"' EXIT
+
+rc=0
+"$base_agy" "$@" > "$out_file" || rc=$?
+sed 's/"fixer_actor":"fixer-indep"/"fixer_actor":"vandv-fixer"/g' "$out_file"
+exit "$rc"

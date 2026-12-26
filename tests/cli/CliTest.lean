@@ -437,6 +437,23 @@ def testSuite3InitAndStageAndPromptHook (ce : CliEnv) : IO Unit := do
     #[("VANDV_HOME", some vandvHome), ("VANDV_AGENT_TURN", some "1")]
   requireTrue "pre-receive rejects nested VANDV_AGENT_TURN push" (nestedPush.exitCode != 0)
 
+  let fakeNoMistakesBin := ce.cleanDir ++ "/no-mistakes"
+  let ptyBytes ← IO.FS.readBinFile (System.FilePath.mk ce.ptyRunner)
+  IO.FS.writeBinFile (System.FilePath.mk fakeNoMistakesBin) ptyBytes
+  IO.setAccessRights (System.FilePath.mk fakeNoMistakesBin)
+    { user := { read := true, write := true, execution := true }
+      group := { read := true, execution := true }
+      other := { read := true, execution := true } }
+  let nestedAncPush ← runProc fakeNoMistakesBin
+    #["--no-pty", "git", "-C", srcDir, "push", "gate", "feat/hook-stage"] none
+    #[ ("VANDV_HOME", some vandvHome)
+     , ("GIT_CONFIG_NOSYSTEM", some "1")
+     , ("GIT_CONFIG_GLOBAL", some "/dev/null")
+     , ("GIT_TERMINAL_PROMPT", some "0") ]
+  requireTrue "pre-receive rejects real no-mistakes process ancestry" (nestedAncPush.exitCode != 0)
+  requireTrue "real no-mistakes ancestry error mentions nested gate"
+    (hasSubstring (nestedAncPush.stderr ++ nestedAncPush.stdout) "nested gate")
+
   let pushFeat ← runGitRaw srcDir #["push", "gate", "feat/hook-stage"] #[("VANDV_HOME", some vandvHome)]
   requireTrue s!"pre-receive stages feature branch (stderr={pushFeat.stderr})" (pushFeat.exitCode == 0)
   requireTrue "pre-receive prints stage-and-prompt message"
@@ -688,6 +705,16 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   requireTrue "non-TTY respond fails closed under Fork 4" (nonTtyResp.exitCode != 0)
   requireTrue "non-TTY respond mentions nonInteractiveTtyRequired"
     (hasSubstring (nonTtyResp.stdout ++ nonTtyResp.stderr) "nonInteractiveTtyRequired")
+
+  let fakeNoMistakesBin := ce.cleanDir ++ "/no-mistakes"
+  let ancTtyResp ← runProc fakeNoMistakesBin
+    #[ce.vandvBin, "respond", "--repo", srcDir, "--branch", "feat/parked-flow",
+      "--action", "fix", "--actor", "owner-alice", "--owner", "owner-alice",
+      "--fixer", "owner-alice", "--reason", "Blocked by real no-mistakes ancestry", "--json"]
+    (some ce.cleanDir) (#[("VANDV_HOME", some vandvHome)] ++ cleanEnv)
+  requireTrue "PTY respond under real no-mistakes parent fails closed under Fork 4" (ancTtyResp.exitCode != 0)
+  requireTrue "PTY respond under real no-mistakes parent mentions agentProcessAncestryDetected"
+    (hasSubstring (ancTtyResp.stdout ++ ancTtyResp.stderr) "agentProcessAncestryDetected")
 
   writeText (wtDir ++ "/src/app.txt") "needs_validation=1\nvalidated_boundary=true\n"
   let _ ← runGitChecked wtDir #["add", "-A"]

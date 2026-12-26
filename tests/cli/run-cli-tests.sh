@@ -78,7 +78,9 @@ env \
   GH_TOKEN="fake-gh-auth-ok" \
   VANDV_FAKE_AGY_MODEL="gemini-4-neon-xhigh" \
   VANDV_CLI_BASE_AGY="$fake_driver_agy" \
-  "$test_bin" \
+  "$pty_runner" \
+    --detach \
+    "$test_bin" \
     "$vandv_bin" \
     "$pty_runner" \
     "$work_dir" \

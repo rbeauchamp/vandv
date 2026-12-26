@@ -283,4 +283,10 @@ def kernelStepRuns : Runs kernelStepDeliverable where
 def replaySnapshotRuns : Runs replaySnapshotDeliverable where
   executable := `«vandv-core-smoke»
 
+def kernelStepRunsVandv : Runs kernelStepDeliverable where
+  executable := `vandv
+
+def replaySnapshotRunsVandv : Runs replaySnapshotDeliverable where
+  executable := `vandv
+
 end VandVSpecification.Implementation

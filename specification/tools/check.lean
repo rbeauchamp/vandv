@@ -103,6 +103,25 @@ def checkModulesImported (label : String) (mods : Array Name) (env : Environment
     unless (env.getModuleIdx? m).isSome do
       throw s!"{label} module {m} is not imported in environment"
 
+def checkExecutedReport
+    (expectedExes : List Name)
+    (recordCount : Nat)
+    (reached : List (Name × Name × Implementation.Constant)) : Except String Unit := do
+  if expectedExes.isEmpty then
+    throw "expectedExecutedExes is empty"
+  unless expectedExes.Nodup do
+    throw "duplicate executable in expectedExecutedExes"
+  let expectedCount := recordCount * expectedExes.length
+  unless reached.length == expectedCount do
+    throw s!"execution count mismatch: expected {expectedCount}, got {reached.length}"
+  for (_, exe, _) in reached do
+    unless expectedExes.contains exe do
+      throw s!"unexpected executable in execution report: {exe}"
+  for exe in expectedExes do
+    let exeCount := (reached.filter fun (_, e, _) => e == exe).length
+    unless exeCount == recordCount do
+      throw s!"executable {exe} reached {exeCount} deliverables, expected {recordCount}"
+
 def dedupImports (modGroups : List (Array Name)) : Array Import := Id.run do
   let mut seen : Array Name := #[]
   let mut out : Array Import := #[]
@@ -475,6 +494,32 @@ def runScopeSelfTests
   expectExceptErr "mods-imported-empty" "zero modules" (checkModulesImported "Probe" #[] env)
   expectExceptErr "mods-imported-unimported" "is not imported in environment"
     (checkModulesImported "Probe" #[`VandVSpecification.UnimportedProbe] env)
+  if VandVSpecification.Cone.exemptExecutables.contains `vandv then
+    throwError "self-test failed (exemptExecutables): shipped vandv binary must not be exempt"
+  let cStep : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.step⟩
+  let cReplay : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.replaySnapshot⟩
+  let goodReached :=
+    [ (`d1, `vandv, cStep)
+    , (`d2, `vandv, cReplay)
+    , (`d1, `«vandv-core-smoke», cStep)
+    , (`d2, `«vandv-core-smoke», cReplay) ]
+  let _ ← expectExceptOk "exec-report-ok"
+    (checkExecutedReport VandVSpecification.Cone.expectedExecutedExes 2 goodReached)
+  expectExceptErr "exec-report-empty-exes" "expectedExecutedExes is empty"
+    (checkExecutedReport [] 2 [])
+  expectExceptErr "exec-report-dup-exes" "duplicate executable"
+    (checkExecutedReport [`vandv, `vandv] 2 goodReached)
+  expectExceptErr "exec-report-missing-vandv" "execution count mismatch"
+    (checkExecutedReport VandVSpecification.Cone.expectedExecutedExes 2
+      [(`d1, `«vandv-core-smoke», cStep), (`d2, `«vandv-core-smoke», cReplay)])
+  expectExceptErr "exec-report-unexpected-exe" "unexpected executable"
+    (checkExecutedReport VandVSpecification.Cone.expectedExecutedExes 2
+      [ (`d1, `vandv, cStep), (`d2, `vandv, cReplay)
+      , (`d1, `«vandv-core-smoke», cStep), (`d2, `rogue, cReplay) ])
+  expectExceptErr "exec-report-unbalanced" "reached 3 deliverables"
+    (checkExecutedReport VandVSpecification.Cone.expectedExecutedExes 2
+      [ (`d1, `vandv, cStep), (`d2, `vandv, cReplay)
+      , (`d1, `vandv, cStep), (`d2, `«vandv-core-smoke», cReplay) ])
 
 def runGuardSelfTests (specPkg : Lake.Package) (built : Array Name) : MetaM Unit := do
   let env ← getEnv
@@ -791,10 +836,10 @@ public unsafe def main (args : List String) : IO Unit := do
       throwError "execution findings: {repr executed.findings}"
     unless executed.notRun.isEmpty do
       throwError "deliverables not claimed by any executable: {repr executed.notRun}"
-    unless executed.reached.length == VandVSpecification.Cone.specRecordNames.length do
-      throwError "execution count mismatch: expected {VandVSpecification.Cone.specRecordNames.length}, got {executed.reached.length}"
-    unless executed.reached.all (fun (_, exe, _) => exe == `«vandv-core-smoke») do
-      throwError "unexpected executable in execution report: {repr executed.reached}"
+    match checkExecutedReport VandVSpecification.Cone.expectedExecutedExes
+        VandVSpecification.Cone.specRecordNames.length executed.reached with
+    | .ok () => pure ()
+    | .error msg => throwError "{msg}"
     let axCount ← checkAxioms built
     let prodAxCount ← checkProdAxioms
     pure (impl.length, auditTargets.length, axCount, prodAxCount,
