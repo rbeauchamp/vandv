@@ -17,7 +17,7 @@
 Pause approval and escalate to `@rbeauchamp` and `@richardzip` **only** on:
 
 1. **Un-revertible leak, launch, or loss doors:** Exposing secrets, private/org identifiers, or local home paths; destructive repository, branch, tag, or commit-history loss; or irreversible repository-lifecycle doors (`PRIVATE -> PUBLIC` visibility flip and initial public release publication).
-2. **Weakening verification, proof, or security guarantees:** Loosening Lean 4 pure-core proofs (`VandVCore`), zero-unit-test substitution inside `VandVCore/`, `vandv-audit`, `regula`, `lean-no-comments`, `spec/` TLA+/TLC invariants, planned `specification/` (`lean-intent`), hostile-repo neutralization, Fork 4 portable Owner-auth and credential-scrubbing protections, supply-chain pinning, branch/tag protections, or required CI checks.
+2. **Weakening verification, proof, or security guarantees:** Loosening Lean 4 pure-core proofs (`VandVCore`), zero-unit-test substitution inside `VandVCore/`, `vandv-audit`, `regula`, `lean-no-comments`, `spec/` TLA+/TLC invariants, `specification/` (`lean-intent`), hostile-repo neutralization, Fork 4 portable Owner-auth and credential-scrubbing protections, supply-chain pinning, branch/tag protections, or required CI checks.
 3. **Peer deadlock (`>= 2` rounds):** A technical or design disagreement unresolved after two or more review rounds. When peer discussion cannot settle it, [@rbeauchamp](https://github.com/rbeauchamp) makes the final call and records the rationale in the pull request or issue.
 
 ## Honest Attribution
@@ -27,7 +27,7 @@ Never fabricate, backdate, or rewrite human owner confirmations or `by <owner>` 
 ## Technical Invariants, Dependencies, and Releases
 
 - **Technical invariants:** Preserve `100%` pure Lean 4 `Init`/`Std`-only production binaries (`VandVCore`, `VandVShell`, `VandVCLI`, `vandv` — never `import Lean`), `vandv-audit`, `regula` (`v0.20.1`, `standard-logical`), `lean-no-comments` (`v0.7.1`, `0` comments / `0` lines), zero tracked Python, and standalone multi-harness CLI layout (root [AGENTS.md](AGENTS.md), no root `plugin.json`).
-- **Dependency pinning:** Pin `lean-toolchain`, `regula`, `lean-no-comments`, `tla2tools.jar`, `csrc/sqlite3/sqlite3.{c,h}` (`sqlite3.pin`), GitHub Actions, and planned `lean-intent` to immutable GPG/SSH-signed SemVer tags or verified SHA-256 digests with a PR diff review confirming zero soundness, security, or TCB regressions.
+- **Dependency pinning:** Pin `lean-toolchain`, `regula`, `lean-no-comments`, `tla2tools.jar`, `csrc/sqlite3/sqlite3.{c,h}` (`sqlite3.pin`), GitHub Actions, and `lean-intent` to immutable GPG/SSH-signed SemVer tags or verified SHA-256 digests with a PR diff review confirming zero soundness, security, or TCB regressions.
 - **Signed releases:** Releases follow [Semantic Versioning](https://semver.org/) via a peer-reviewed, CI-green version + [CHANGELOG.md](CHANGELOG.md) PR on `main`, followed by a signed annotated `v*` tag protected by the `release-tags` ruleset (automated signed-release publication with `SHA256SUMS.txt` and SLSA provenance is planned in M6). Unreviewed tags are forbidden, and the initial public `v0.1.0` launch requires explicit Owner sign-off alongside the `PRIVATE -> PUBLIC` flip.
 
 ## Maintainer Changes
