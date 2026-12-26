@@ -1,0 +1,53 @@
+{
+  "schema_version": 1,
+  "allow": [
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Records",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Records for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Cone",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Cone for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Adequacy",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Adequacy for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.BlindComparison",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports BlindComparison for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Explanations",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Explanations for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Deliverables",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Deliverables for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Implementation",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Implementation for spec-check and downstream importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVSpecification",
+      "imported": "VandVSpecification.Required",
+      "reason": "Top-level VandVSpecification barrel intentionally re-exports Required for spec-check and downstream importers."
+    }
+  ]
+}

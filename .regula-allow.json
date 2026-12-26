@@ -57,6 +57,12 @@
     },
     {
       "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Obligations",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Obligations for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
       "module": "VandVCore.Step",
       "imported": "VandVCore.Step.SM1",
       "reason": "VandVCore.Step barrel intentionally re-exports VandVCore.Step.SM1."
@@ -114,6 +120,12 @@
       "module": "VandVCore",
       "imported": "VandVCore.Proofs.DecoderProps",
       "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.DecoderProps for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Proofs.ObligationsClosed",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.ObligationsClosed for downstream Lean importers."
     },
     {
       "rule": "RG3010",

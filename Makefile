@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-comments check-spec check-hygiene check
+.PHONY: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-specification check-comments check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -55,6 +55,10 @@ test-locks:
 
 check-sqlite-pin:
 	./scripts/check-hygiene.sh --check-sqlite-pin
+
+check-specification:
+	@set -eu; \
+	( cd specification && lake build --wfail && env -u REGULA_FULL lake lint && lake build --wfail spec-check && lake exe spec-check )
 
 check-comments:
 	@set -eu; \
@@ -152,9 +156,6 @@ check-comments:
 
 check-spec:
 	@set -eu; \
-	if [ -f specification/lakefile.toml ]; then \
-		( cd specification && lake build --wfail && env -u REGULA_FULL lake lint && lake build --wfail spec-check && lake exe spec-check ); \
-	fi; \
 	if [ -f spec/check.sh ]; then \
 		bash spec/check.sh; \
 	fi
@@ -164,4 +165,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-comments check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks check-sqlite-pin check-specification check-comments check-spec check-hygiene
