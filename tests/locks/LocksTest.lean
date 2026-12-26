@@ -1,0 +1,858 @@
+module
+
+import VandVCore
+import VandVShell.Posix
+import VandVShell.Store
+import VandVShell.Locks
+import VandVShell.GC
+
+open VandVCore
+open VandVShell.Posix
+open VandVShell.Store
+open VandVShell.Locks
+open VandVShell.GC
+
+def requireTrue (label : String) (cond : Bool) : IO Unit := do
+  if !cond then
+    throw (IO.userError s!"LocksTest FAILED: {label}")
+
+def expectOk {ε α : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
+  match r with
+  | .ok v => pure v
+  | .error e => throw (IO.userError s!"LocksTest FAILED ({label}): unexpected error {reprStr e}")
+
+def expectErr {ε α : Type} (label : String) (r : Except ε α) : IO ε :=
+  match r with
+  | .error e => pure e
+  | .ok _ => throw (IO.userError s!"LocksTest FAILED ({label}): expected error, got ok")
+
+def expectErrEq {ε α : Type} [BEq ε] [Repr ε] (label : String) (want : ε) (r : Except ε α) : IO Unit := do
+  let got ← expectErr label r
+  if got != want then
+    throw (IO.userError s!"LocksTest FAILED ({label}): expected {reprStr want}, got {reprStr got}")
+
+def pathExists (p : String) : IO Bool := do
+  match ← lstatPath p with
+  | .ok _ => pure true
+  | .error .notFound => pure false
+  | .error e => throw (IO.userError s!"lstat failed for {p}: {reprStr e}")
+
+def touchMarker (p : String) (content : String := "ok") : IO Unit := do
+  IO.FS.writeFile (System.FilePath.mk p) content
+
+def waitForFile (label : String) (p : String) (maxAttempts : Nat := 1000) : IO Unit := do
+  for _ in [:maxAttempts] do
+    if ← pathExists p then
+      return ()
+    IO.sleep 10
+  throw (IO.userError s!"LocksTest FAILED ({label}): timed out waiting for {p}")
+
+def runExternal (cmd : String) (args : Array String) : IO Unit := do
+  let out ← IO.Process.output { cmd, args }
+  if out.exitCode != 0 then
+    throw (IO.userError s!"{cmd} failed (exit {out.exitCode}): {out.stderr}")
+
+def spawnSelf (args : Array String) : IO (IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }) := do
+  let exe ← IO.appPath
+  IO.Process.spawn
+    { cmd := exe.toString
+      args
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+
+def sendSigkill (pid : UInt32) : IO Unit :=
+  runExternal "/bin/kill" #["-9", toString pid]
+
+def shaA : String := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+def shaB : String := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+def shaC : String := "cccccccccccccccccccccccccccccccccccccccc"
+
+def cleanGitRaw : RawGitStatusPayload :=
+  ⟨true, false, [], false, false, false⟩
+
+def mkPolicy (repoStr : String) : IO TrustedPolicySnapshot := do
+  let repo ← expectOk "pol-repo" (RepoId.parse repoStr)
+  let sha ← expectOk "pol-sha" (CommitSha.parse shaA)
+  let dig ← expectOk "pol-dig" (PolicyDigest.parse "sha256:9f86d081884c7d659a2feaa0c55ad015")
+  let ctx : RepoConfigTrustContext :=
+    { fromTrustedDefaultBranch := true
+      repo
+      trustedDefaultBranch := "main"
+      trustedCommitSha := sha
+      configDigest := dig
+      prTemplateRegularBlob := false }
+  let yamlStr :=
+    String.intercalate "\n"
+      [ "allow_repo_commands: true"
+      , "disable_project_settings: false"
+      , "no_ci: true"
+      , "commands:"
+      , "  verify: \"lake build --wfail\""
+      , "review:"
+      , "  max_fix_rounds: 3"
+      , "verify:"
+      , "  max_fix_rounds: 3"
+      , "  no_surface: park"
+      , "  open_claims: park"
+      , "  tests_as_evidence:"
+      , "    policy: forbid"
+      , "lint:"
+      , "  covered_by_verify: false"
+      , "rebase:"
+      , "  strategy: rebase"
+      , "auto_fix:"
+      , "  review: 3"
+      , "  verify: 3"
+      , "  lint: 3"
+      , "  document: 3"
+      , "  ci: 3"
+      , "chronic_churn_threshold: 3" ]
+  let decoded ← expectOk "pol-yaml" (decodeRepoConfigYaml ctx (.content yamlStr))
+  pure decoded.policy
+
+def mkEntry (repoStr runId csId branch headSha : String) : IO GateEntryRequest :=
+  expectOk s!"entry-{runId}" <|
+    decodeGateEntryRequest
+      { repoId := repoStr
+        changeSetId := csId
+        runId
+        branch
+        defaultBranch := "main"
+        submittedHeadSha := headSha
+        repoOwners := ["alice", "coord-1"]
+        humanOnlyGovernance := false
+        changes := [⟨"chg-" ++ runId, "Verify multi-process kernel flock lease and status probe semantics", ["author-1"]⟩]
+        nestedGateContext := false
+        closingRefs := [] }
+
+def stepAndCommit
+    (label : String)
+    (store : StoreHandle)
+    (s : KernelState)
+    (t : Nat)
+    (ev : InputEvent) : IO KernelState := do
+  let disp ← expectOk s!"step-{label}" (step s t ev)
+  let (s', _) ← expectOk s!"commit-{label}" (← commitStepDisposition store t ev disp (some s))
+  pure s'
+
+def getPendingKey (label : String) (s : KernelState) (rid : RunId) : IO IdempotencyKey :=
+  match projectPendingRecovery s rid with
+  | .probePendingEffect p => pure p.idempotencyKey
+  | other => throw (IO.userError s!"LocksTest FAILED ({label}): expected probePendingEffect, got {reprStr other}")
+
+def commitWorkingRun (home repoStr branch runIdStr csIdStr : String) (ts : Nat) : IO Unit := do
+  let entry ← mkEntry repoStr runIdStr csIdStr branch shaB
+  let store ← expectOk "open rw commitWorking" (← openReadWrite home)
+  try
+    let s0 ← expectOk "rehydrate working" (← rehydrateRepoState store entry.ownership)
+    let tsEff := if ts < s0.lastTimestampMs then s0.lastTimestampMs + 1 else ts
+    let _ ← stepAndCommit s!"enter-{runIdStr}" store s0 tsEff (.enterChangeSet entry)
+  finally
+    let _ ← store.close
+
+def commitParkedRun (home repoStr branch runIdStr csIdStr : String) (ts : Nat) : IO Unit := do
+  let entry ← mkEntry repoStr runIdStr csIdStr branch shaB
+  let pol ← mkPolicy repoStr
+  let headB ← expectOk "headB" (CommitSha.parse shaB)
+  let store ← expectOk "open rw commitParked" (← openReadWrite home)
+  try
+    let s0 ← expectOk "rehydrate parked" (← rehydrateRepoState store entry.ownership)
+    let t0 := if ts < s0.lastTimestampMs then s0.lastTimestampMs + 1 else ts
+    let s1 ← stepAndCommit s!"enter-{runIdStr}" store s0 t0 (.enterChangeSet entry)
+    let k1 ← getPendingKey "park-k1" s1 entry.runId
+    let s2 ← stepAndCommit s!"pol-{runIdStr}" store s1 (t0 + 1) (.effectCompleted k1 (.policyLoaded pol))
+    let k2 ← getPendingKey "park-k2" s2 entry.runId
+    let _ ← stepAndCommit s!"wt-dirty-{runIdStr}" store s2 (t0 + 2)
+      (.effectCompleted k2 (.worktreePrepared ("wt-" ++ runIdStr) headB .dirtyUncommitted))
+  finally
+    let _ ← store.close
+
+def commitResumeParkedRun (home repoStr runIdStr : String) (ts : Nat) : IO Unit := do
+  let repo ← expectOk "resume-repo" (RepoId.parse repoStr)
+  let rid ← expectOk "resume-rid" (RunId.parse runIdStr)
+  let alice ← expectOk "resume-alice" (ActorId.parse "alice")
+  let coord ← expectOk "resume-coord" (ActorId.parse "coord-1")
+  let ownership : RepoOwnership := { repo, owners := ⟨alice, [coord]⟩, humanOnlyGovernance := false }
+  let ownerProof ← expectOk "resume-owner-proof"
+    (AuthorityProof.mintOwner ownership alice .humanOwner .explicitInteractive [])
+  let store ← expectOk "open rw resumeParked" (← openReadWrite home)
+  try
+    let s0 ← expectOk "rehydrate resume" (← rehydrateRepoState store ownership)
+    let t0 := if ts < s0.lastTimestampMs then s0.lastTimestampMs + 1 else ts
+    let _ ← stepAndCommit s!"retry-{runIdStr}" store s0 t0
+      (.ownerDecided (some rid) (.retryParkedStep ownerProof))
+  finally
+    let _ ← store.close
+
+def commitAbortedTerminalRun (home repoStr branch runIdStr csIdStr : String) (ts : Nat) : IO Unit := do
+  let entry ← mkEntry repoStr runIdStr csIdStr branch shaB
+  let store ← expectOk "open rw commitAborted" (← openReadWrite home)
+  try
+    let s0 ← expectOk "rehydrate aborted" (← rehydrateRepoState store entry.ownership)
+    let t0 := if ts < s0.lastTimestampMs then s0.lastTimestampMs + 1 else ts
+    let s1 ← stepAndCommit s!"enter-{runIdStr}" store s0 t0 (.enterChangeSet entry)
+    let k1 ← getPendingKey "abort-k1" s1 entry.runId
+    let _ ← stepAndCommit s!"fail-pol-{runIdStr}" store s1 (t0 + 1)
+      (.effectCompleted k1 (.effectFailed "trusted config missing"))
+  finally
+    let _ ← store.close
+
+def commitCleanPassTerminalRun (home repoStr branch runIdStr csIdStr : String) (ts : Nat) : IO Unit := do
+  let entry ← mkEntry repoStr runIdStr csIdStr branch shaB
+  let pol ← mkPolicy repoStr
+  let headB ← expectOk "clean-headB" (CommitSha.parse shaB)
+  let prRef ← expectOk "clean-prRef" (PullRequestRef.parse "pr#13")
+  let plan ← expectOk "clean-plan" <|
+    decodePrePushSafetyPlan
+      { proposedHeadSha := headB.value
+        expectedRemoteHeadSha := some shaA
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := false
+        archiveRef := "refs/vandv/archive/clean-pass"
+        gitStatus := cleanGitRaw }
+  let store ← expectOk "open rw commitCleanPass" (← openReadWrite home)
+  try
+    let s0 ← expectOk "rehydrate cleanPass" (← rehydrateRepoState store entry.ownership)
+    let t0 := if ts < s0.lastTimestampMs then s0.lastTimestampMs + 1 else ts
+    let s1 ← stepAndCommit "cp-enter" store s0 t0 (.enterChangeSet entry)
+    let k1 ← getPendingKey "cp-k1" s1 entry.runId
+    let s2 ← stepAndCommit "cp-pol" store s1 (t0 + 1) (.effectCompleted k1 (.policyLoaded pol))
+    let k2 ← getPendingKey "cp-k2" s2 entry.runId
+    let s3 ← stepAndCommit "cp-wt" store s2 (t0 + 2) (.effectCompleted k2 (.worktreePrepared ("wt-" ++ runIdStr) headB .clean))
+    let k3 ← getPendingKey "cp-k3" s3 entry.runId
+    let s4 ← stepAndCommit "cp-reb" store s3 (t0 + 3) (.effectCompleted k3 (.rebaseCompleted headB .clean true true []))
+    let revRep ← expectOk "cp-revRep" (ReviewStepReport.construct pol headB ["src/locks.lean"] ["src/locks.lean"] [])
+    let s5 ← stepAndCommit "cp-rev" store s4 (t0 + 4) (.reviewStepReported entry.runId revRep)
+    let s6 ← stepAndCommit "cp-doc" store s5 (t0 + 5) (.cleanStepCompleted entry.runId .document headB)
+    let verRep ← expectOk "cp-verRep"
+      (decodeVerifyOutput pol ⟨true, headB.value, "go", none, [⟨"machine-checked", false, "lake build passed", none, false⟩], [], false⟩)
+    let s7 ← stepAndCommit "cp-ver" store s6 (t0 + 6) (.verifyStepReported entry.runId verRep)
+    let s8 ← stepAndCommit "cp-lint" store s7 (t0 + 7) (.cleanStepCompleted entry.runId .lint headB)
+    let kFacts ← getPendingKey "cp-kFacts" s8 entry.runId
+    let s9 ← stepAndCommit "cp-facts" store s8 (t0 + 8) (.effectCompleted kFacts (.publishFactsReady plan none))
+    let kPush ← getPendingKey "cp-kPush" s9 entry.runId
+    let s10 ← stepAndCommit "cp-push" store s9 (t0 + 9) (.effectCompleted kPush (.pushSucceeded headB))
+    let kPr ← getPendingKey "cp-kPr" s10 entry.runId
+    let s11 ← stepAndCommit "cp-pr" store s10 (t0 + 10) (.effectCompleted kPr (.pullRequestPublished prRef "main" headB true true))
+    let kClean ← getPendingKey "cp-kClean" s11 entry.runId
+    let _ ← stepAndCommit "cp-clean" store s11 (t0 + 11) (.effectCompleted kClean .worktreeCleaned)
+  finally
+    let _ ← store.close
+
+def runWorker (args : List String) : IO UInt32 := do
+  match args with
+  | ["hold-branch-run", home, repoStr, branch, runIdStr, readyFile, releaseFile, doneFile] =>
+    let repo ← expectOk "w-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "w-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .failFastRun fun _ => do
+      touchMarker readyFile "held"
+      waitForFile "w-hold-release" releaseFile 2000
+      return .ok ()
+    let _ ← expectOk "w-hold-branch-run" res
+    touchMarker doneFile "released"
+    return 0
+  | ["try-failfast", home, repoStr, branch] =>
+    let repo ← expectOk "ff-repo" (RepoId.parse repoStr)
+    let res ← withBranchLease home repo branch .failFastRun fun _ => return .ok ()
+    match res with
+    | .error (.contentionRejected r b) =>
+      if r == repo && b == BranchRef.stripHeadsPrefix (trimStr branch) then
+        return 42
+      else
+        IO.eprintln s!"unexpected contention payload: {reprStr r} {b}"
+        return 1
+    | other =>
+      IO.eprintln s!"expected contentionRejected, got {reprStr other}"
+      return 1
+  | ["respond-wait", home, repoStr, branch, runIdStr, acquiredFile] =>
+    let repo ← expectOk "rw-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "rw-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .blockingRespond fun _ => do
+      touchMarker acquiredFile "acquired"
+      return .ok ()
+    let _ ← expectOk "w-respond-wait" res
+    return 0
+  | ["parallel-branch", home, repoStr, branch, runIdStr, csIdStr, selfReady, peerReady, timingFile] =>
+    let repo ← expectOk "pb-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "pb-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .failFastRun fun rLease => do
+      touchMarker selfReady "ready"
+      waitForFile s!"pb-peer-{branch}" peerReady 2000
+      withRepoCommitLease rLease fun _ => do
+        let t0 ← IO.monoNanosNow
+        commitWorkingRun home repoStr branch runIdStr csIdStr 2000
+        IO.sleep 120
+        let t1 ← IO.monoNanosNow
+        touchMarker timingFile s!"{t0},{t1}"
+        return .ok ()
+    let _ ← expectOk s!"w-parallel-{branch}" res
+    return 0
+  | ["hold-working-forever", home, repoStr, branch, runIdStr, csIdStr, readyFile] =>
+    let repo ← expectOk "hwf-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "hwf-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .failFastRun fun rLease => do
+      let inner ← withRepoCommitLease rLease fun _ => do
+        commitWorkingRun home repoStr branch runIdStr csIdStr 3000
+        return .ok ()
+      match inner with
+      | .error e => return .error e
+      | .ok () =>
+        touchMarker readyFile "working-live"
+        for _ in [:6000] do
+          IO.sleep 50
+        return .ok ()
+    let _ ← expectOk "w-hold-working-forever" res
+    return 0
+  | ["hold-working-until", home, repoStr, branch, runIdStr, csIdStr, readyFile, releaseFile] =>
+    let repo ← expectOk "hwu-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "hwu-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .failFastRun fun rLease => do
+      let inner ← withRepoCommitLease rLease fun _ => do
+        commitWorkingRun home repoStr branch runIdStr csIdStr 3000
+        return .ok ()
+      match inner with
+      | .error e => return .error e
+      | .ok () =>
+        touchMarker readyFile "working-live"
+        waitForFile "hwu-release" releaseFile 2000
+        return .ok ()
+    let _ ← expectOk "w-hold-working-until" res
+    return 0
+  | ["hold-respond-turn", home, repoStr, branch, runIdStr, phase1Ready, advanceFile, phase2Ready, releaseFile] =>
+    let repo ← expectOk "hrt-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "hrt-rid" (RunId.parse runIdStr)
+    let res ← withBranchAndRunLease home repo branch rid .blockingRespond fun rLease => do
+      touchMarker phase1Ready "respond-phase1"
+      waitForFile "hrt-advance" advanceFile 2000
+      let inner ← withRepoCommitLease rLease fun _ => do
+        commitResumeParkedRun home repoStr runIdStr 4000
+        return .ok ()
+      match inner with
+      | .error e => return .error e
+      | .ok () =>
+        touchMarker phase2Ready "respond-phase2"
+        waitForFile "hrt-release" releaseFile 2000
+        return .ok ()
+    let _ ← expectOk "w-hold-respond-turn" res
+    return 0
+  | ["hold-gc-lock", home, readyFile, releaseFile] =>
+    let res ← withGcLease home fun _ => do
+      touchMarker readyFile "gc-held"
+      waitForFile "gc-release" releaseFile 2000
+      return .ok ()
+    let held ← expectOk "w-hold-gc" res
+    requireTrue "w-hold-gc acquired" held.isSome
+    return 0
+  | ["hold-run-shared", home, repoStr, runIdStr, readyFile, releaseFile] =>
+    let repo ← expectOk "hrs-repo" (RepoId.parse repoStr)
+    let rid ← expectOk "hrs-rid" (RunId.parse runIdStr)
+    let lockName ← expectOk "hrs-lockname" (runLockFileName repo rid)
+    let resolvedHome? ← expectOk "hrs-home" (← inspectReadOnlyHome home)
+    let resolvedHome ← match resolvedHome? with
+      | some h => pure h
+      | none => throw (IO.userError "hrs-home missing")
+    match ← probeLockFileReadOnly resolvedHome lockName with
+    | .ok (.acquiredSh fd confinedPath) =>
+      try
+        touchMarker readyFile "sh-held"
+        waitForFile "hrs-release" releaseFile 2000
+        let _ ← expectOk "hrs-inode-still-intact" (← verifyRegularFileInode fd confinedPath)
+      finally
+        releaseLockFd fd
+      return 0
+    | other =>
+      IO.eprintln s!"expected acquiredSh on {lockName}, got {reprStr other}"
+      return 1
+  | _ =>
+    IO.eprintln s!"unknown worker args: {reprStr args}"
+    return 2
+
+def parseTimingPair (raw : String) : IO (Nat × Nat) :=
+  match raw.trimAscii.toString.splitOn "," with
+  | [a, b] =>
+    match a.toNat?, b.toNat? with
+    | some x, some y => pure (x, y)
+    | _, _ => throw (IO.userError s!"invalid timing integers: {raw}")
+  | _ => throw (IO.userError s!"invalid timing pair: {raw}")
+
+def testFailFastAndBlockingRespond (base : String) : IO Unit := do
+  let home := base ++ "/t1-failfast"
+  let repoStr := "owner/vandv-locks"
+  let branch := "feat/same-branch"
+  let readyFile := base ++ "/t1-ready"
+  let releaseFile := base ++ "/t1-release"
+  let doneFile := base ++ "/t1-done"
+  let respAcq := base ++ "/t1-resp-acq"
+
+  let writer ← spawnSelf #["worker", "hold-branch-run", home, repoStr, branch, "run-w1", readyFile, releaseFile, doneFile]
+  waitForFile "t1-writer-ready" readyFile
+
+  let t0 ← IO.monoNanosNow
+  let contender ← spawnSelf #["worker", "try-failfast", home, repoStr, branch]
+  let cExit ← contender.wait
+  let t1 ← IO.monoNanosNow
+  requireTrue s!"FailFast contender returned exit 42 (got {cExit})" (cExit == 42)
+  requireTrue "FailFast returned promptly (< 2s)" (t1 - t0 < 2000000000)
+
+  let responder ← spawnSelf #["worker", "respond-wait", home, repoStr, branch, "run-w1", respAcq]
+  IO.sleep 250
+  requireTrue "respond still blocked while writer holds branch.lock" (!(← pathExists respAcq))
+
+  touchMarker releaseFile "go"
+  let wExit ← writer.wait
+  let rExit ← responder.wait
+  requireTrue s!"writer exited 0 (got {wExit})" (wExit == 0)
+  requireTrue s!"responder exited 0 (got {rExit})" (rExit == 0)
+  requireTrue "writer done marker present" (← pathExists doneFile)
+  requireTrue "responder acquired after release" (← pathExists respAcq)
+
+  let repo ← expectOk "t1-repo" (RepoId.parse repoStr)
+  let rid ← expectOk "t1-rid" (RunId.parse "run-w1")
+  let bFile ← expectOk "t1-bfile" (branchLockFileName repo branch)
+  let rFile ← expectOk "t1-rfile" (runLockFileName repo rid)
+  let bSt ← expectOk "t1-bstat" (← lstatPath (home ++ "/locks/" ++ bFile))
+  let rSt ← expectOk "t1-rstat" (← lstatPath (home ++ "/locks/" ++ rFile))
+  requireTrue "branch lock preserved with 0600" (bSt.kind == .file && bSt.mode == 0o600)
+  requireTrue "run lock preserved with 0600" (rSt.kind == .file && rSt.mode == 0o600)
+
+def testParallelDistinctBranches (base : String) : IO Unit := do
+  let home := base ++ "/t2-parallel"
+  let repoStr := "owner/vandv-parallel"
+  let repo ← expectOk "t2-repo" (RepoId.parse repoStr)
+  let storeInit ← expectOk "t2-init-store" (← openReadWrite home)
+  let _ ← expectOk "t2-close-init" (← storeInit.close)
+
+  let aReady := base ++ "/t2-a-ready"
+  let bReady := base ++ "/t2-b-ready"
+  let aTime := base ++ "/t2-a-time"
+  let bTime := base ++ "/t2-b-time"
+
+  let childA ← spawnSelf #["worker", "parallel-branch", home, repoStr, "feat/a", "run-par-a", "cs-par-a", aReady, bReady, aTime]
+  let childB ← spawnSelf #["worker", "parallel-branch", home, repoStr, "feat/b", "run-par-b", "cs-par-b", bReady, aReady, bTime]
+
+  let exitA ← childA.wait
+  let exitB ← childB.wait
+  requireTrue s!"parallel feat/a exited 0 (got {exitA})" (exitA == 0)
+  requireTrue s!"parallel feat/b exited 0 (got {exitB})" (exitB == 0)
+
+  let (a0, a1) ← parseTimingPair (← IO.FS.readFile (System.FilePath.mk aTime))
+  let (b0, b1) ← parseTimingPair (← IO.FS.readFile (System.FilePath.mk bTime))
+  requireTrue "leaf repo.lock strictly serialized commit intervals" (a1 <= b0 || b1 <= a0)
+
+  let statuses ← expectOk "t2-probe-repo" (← probeRepoStatusReadOnly home repo)
+  requireTrue s!"both distinct branches persisted (got {statuses.length})" (statuses.length == 2)
+  let repoLock ← expectOk "t2-repo-lock" (repoLockFileName repo)
+  let rSt ← expectOk "t2-repo-lock-stat" (← lstatPath (home ++ "/locks/" ++ repoLock))
+  requireTrue "repo lock preserved with 0600" (rSt.kind == .file && rSt.mode == 0o600)
+
+def testImmediateDeadAfterSigkill (base : String) : IO Unit := do
+  let home := base ++ "/t3-sigkill"
+  let repoStr := "owner/vandv-kill"
+  let branch := "feat/kill-test"
+  let runIdStr := "run-kill-1"
+  let readyFile := base ++ "/t3-ready"
+  let repo ← expectOk "t3-repo" (RepoId.parse repoStr)
+  let rid ← expectOk "t3-rid" (RunId.parse runIdStr)
+
+  let child ← spawnSelf #["worker", "hold-working-forever", home, repoStr, branch, runIdStr, "cs-kill-1", readyFile]
+  waitForFile "t3-live-ready" readyFile
+
+  let liveRun ← expectOk "t3-probe-live-run" (← probeRunLiveness home repo rid)
+  requireTrue "live writer run probe is working"
+    (liveRun.observed == .working && liveRun.lockState == .heldByWriter && !liveRun.reprobed)
+  let liveBr ← expectOk "t3-probe-live-branch" (← probeBranchStatusWithLiveness home repo branch)
+  requireTrue "live writer branch probe is working"
+    (liveBr.observed == .working && liveBr.lockState == .heldByWriter && !liveBr.reprobed)
+
+  sendSigkill child.pid
+  let _ ← child.wait
+
+  let deadRun ← expectOk "t3-probe-dead-run" (← probeRunLiveness home repo rid)
+  requireTrue "post-SIGKILL run probe immediately reports dead"
+    (deadRun.observed == .dead && deadRun.lockState == .unlocked && !deadRun.reprobed)
+  let deadBr ← expectOk "t3-probe-dead-branch" (← probeBranchStatusWithLiveness home repo branch)
+  requireTrue "post-SIGKILL branch probe immediately reports dead"
+    (deadBr.observed == .dead && deadBr.lockState == .unlocked && !deadBr.reprobed)
+
+  let bFile ← expectOk "t3-bfile" (branchLockFileName repo branch)
+  let rFile ← expectOk "t3-rfile" (runLockFileName repo rid)
+  requireTrue "branch lock file still exists after SIGKILL" (← pathExists (home ++ "/locks/" ++ bFile))
+  requireTrue "run lock file still exists after SIGKILL" (← pathExists (home ++ "/locks/" ++ rFile))
+
+def testZeroFalseDeadStartupAndRespond (base : String) : IO Unit := do
+  let home := base ++ "/t4-toctou"
+  let repoStr := "owner/vandv-toctou"
+  let repo ← expectOk "t4-repo" (RepoId.parse repoStr)
+  let storeInit ← expectOk "t4-init-store" (← openReadWrite home)
+  let _ ← expectOk "t4-close-init" (← storeInit.close)
+
+  let startRid ← expectOk "t4-start-rid" (RunId.parse "run-startup-1")
+  let startReady := base ++ "/t4-start-ready"
+  let startRelease := base ++ "/t4-start-release"
+  let childRef ← IO.mkRef (none : Option (IO.Process.Child { stdin := .null, stdout := .piped, stderr := .piped }))
+  let hook : IO Unit := do
+    let ch ← spawnSelf #["worker", "hold-working-until", home, repoStr, "feat/startup", "run-startup-1", "cs-startup-1", startReady, startRelease]
+    childRef.set (some ch)
+    waitForFile "t4-hook-start-ready" startReady
+
+  let probeStartup ← expectOk "t4-startup-reprobe"
+    (← probeRunLivenessWithHook home repo startRid defaultDbFileName (some hook))
+  requireTrue "ENOENT->working single re-probe classifies live writer as working (zero false-dead)"
+    (probeStartup.observed == .working && probeStartup.lockState == .heldByWriter && probeStartup.reprobed)
+
+  match ← childRef.get with
+  | none => throw (IO.userError "LocksTest FAILED: hook did not spawn startup writer")
+  | some ch =>
+    sendSigkill ch.pid
+    let _ ← ch.wait
+
+  let probeAfterKill ← expectOk "t4-after-kill" (← probeRunLiveness home repo startRid)
+  requireTrue "after SIGKILL startup run becomes dead"
+    (probeAfterKill.observed == .dead && probeAfterKill.lockState == .unlocked && !probeAfterKill.reprobed)
+
+  commitWorkingRun home repoStr "feat/missing-lock" "run-missing-lock" "cs-missing-lock" 3100
+  let missingRid ← expectOk "t4-missing-rid" (RunId.parse "run-missing-lock")
+  let probeMissing ← expectOk "t4-missing-lock-reprobe" (← probeRunLiveness home repo missingRid)
+  requireTrue "working with permanently missing lockfile re-probes once and reports dead"
+    (probeMissing.observed == .dead && probeMissing.lockState == .missing && probeMissing.reprobed)
+
+  let parkBranch := "feat/parked-respond"
+  let parkRunStr := "run-parked-1"
+  let parkRid ← expectOk "t4-park-rid" (RunId.parse parkRunStr)
+  commitParkedRun home repoStr parkBranch parkRunStr "cs-parked-1" 3500
+  let pIdleParked ← expectOk "t4-parked-unlocked" (← probeBranchStatusWithLiveness home repo parkBranch)
+  requireTrue "unlocked parked run reports parked (not dead)" (pIdleParked.observed == .parked)
+
+  let p1Ready := base ++ "/t4-resp-p1"
+  let pAdvance := base ++ "/t4-resp-adv"
+  let p2Ready := base ++ "/t4-resp-p2"
+  let pRel := base ++ "/t4-resp-rel"
+  let respChild ← spawnSelf #["worker", "hold-respond-turn", home, repoStr, parkBranch, parkRunStr, p1Ready, pAdvance, p2Ready, pRel]
+  waitForFile "t4-resp-p1" p1Ready
+  let pPhase1 ← expectOk "t4-resp-probe-p1" (← probeRunLiveness home repo parkRid)
+  requireTrue "live respond phase 1 (parked + held) is not dead"
+    (pPhase1.observed == .parked && pPhase1.lockState == .heldByWriter)
+
+  touchMarker pAdvance "go"
+  waitForFile "t4-resp-p2" p2Ready
+  let pPhase2 ← expectOk "t4-resp-probe-p2" (← probeRunLiveness home repo parkRid)
+  requireTrue "live respond phase 2 (working + held) is working (zero false-dead)"
+    (pPhase2.observed == .working && pPhase2.lockState == .heldByWriter)
+  let pPhase2Br ← expectOk "t4-resp-probe-p2-br" (← probeBranchStatusWithLiveness home repo parkBranch)
+  requireTrue "live respond phase 2 branch probe is working"
+    (pPhase2Br.observed == .working && pPhase2Br.lockState == .heldByWriter)
+
+  touchMarker pRel "done"
+  let respExit ← respChild.wait
+  requireTrue s!"respond turn child exited 0 (got {respExit})" (respExit == 0)
+
+  for idx in [:3] do
+    let rIdStr := s!"run-race-{idx}"
+    let bStr := s!"feat/race-{idx}"
+    let csStr := s!"cs-race-{idx}"
+    let rid ← expectOk "t4-race-rid" (RunId.parse rIdStr)
+    let rReady := base ++ s!"/t4-race-ready-{idx}"
+    let rRel := base ++ s!"/t4-race-rel-{idx}"
+    let ch ← spawnSelf #["worker", "hold-working-until", home, repoStr, bStr, rIdStr, csStr, rReady, rRel]
+    let mut seenWorking := false
+    for _ in [:200] do
+      let p ← expectOk "t4-race-probe" (← probeRunLiveness home repo rid)
+      if p.observed == .dead then
+        let childExited ← ch.tryWait
+        let errTxt ← match childExited with | some _ => ch.stderr.readToEnd | none => pure "<still-running>"
+        throw (IO.userError s!"LocksTest FAILED: zero false-dead during live startup race {idx} (lockState={reprStr p.lockState}, reprobed={p.reprobed}, readyExists={← pathExists rReady}, childExited={reprStr childExited}, stderr={errTxt})")
+      if p.observed == .working then
+        seenWorking := true
+      if ← pathExists rReady then
+        let pFinal ← expectOk "t4-race-probe-ready" (← probeRunLiveness home repo rid)
+        requireTrue s!"live writer working at ready {idx}" (pFinal.observed == .working)
+        seenWorking := true
+        break
+      IO.sleep 5
+    touchMarker rRel "done"
+    let rc ← ch.wait
+    requireTrue s!"race writer {idx} exited 0 (got {rc})" (rc == 0)
+    requireTrue s!"race writer {idx} observed working" seenWorking
+
+def testColdProbeAndColdGc (base : String) : IO Unit := do
+  let missingHome := base ++ "/t5-cold-never-exists"
+  let repo ← expectOk "t5-repo" (RepoId.parse "owner/vandv-cold")
+  let rid ← expectOk "t5-rid" (RunId.parse "run-cold-1")
+
+  let pr ← expectOk "t5-cold-run" (← probeRunLiveness missingHome repo rid)
+  requireTrue "cold run probe idle" (pr.observed == .idle && pr.status.isNone && pr.lockState == .missing && !pr.reprobed)
+  let pb ← expectOk "t5-cold-branch" (← probeBranchStatusWithLiveness missingHome repo "feat/cold")
+  requireTrue "cold branch probe idle" (pb.observed == .idle && pb.status.isNone && pb.lockState == .missing && !pb.reprobed)
+  let gc1 ← expectOk "t5-cold-gc" (← runGC missingHome 10000)
+  requireTrue "cold runGC empty receipt"
+    (gc1.coldMissingHome && !gc1.skippedContended && gc1.scannedKeys == 0 && gc1.reapedLockFiles.isEmpty && gc1.reapedArtifacts.isEmpty)
+  expectErrEq "cold missingHome was NEVER created" PosixError.notFound (← lstatPath missingHome)
+
+  let emptyHome := base ++ "/t5-empty-home"
+  let _ ← expectOk "t5-mkdir-empty" (← mkdir0700 emptyHome false)
+  let pr2 ← expectOk "t5-empty-run" (← probeRunLiveness emptyHome repo rid)
+  requireTrue "empty home run probe idle" (pr2.observed == .idle)
+  let gc3 ← expectOk "t5-empty-gc" (← runGC emptyHome 10000)
+  requireTrue "empty home gc clean" (!gc3.coldMissingHome && !gc3.skippedContended && gc3.scannedKeys == 0)
+  expectErrEq "emptyHome has no locks dir created" PosixError.notFound (← lstatPath (emptyHome ++ "/locks"))
+  expectErrEq "emptyHome has no db created" PosixError.notFound (← lstatPath (emptyHome ++ "/" ++ defaultDbFileName))
+
+def createRunArtifactsAndLock
+    (home : String)
+    (repo : RepoId)
+    (branch : String)
+    (rid : RunId) : IO (String × String × String) := do
+  let key ← expectOk "art-key" (runLockKey repo rid)
+  let bFile ← expectOk "art-bfile" (branchLockFileName repo branch)
+  let rFile ← expectOk "art-rfile" (runLockFileName repo rid)
+  let artEntry ← expectOk "art-entry" (runArtifactEntryName repo rid)
+  let _ ← expectOk "art-ensure-branch-run"
+    (← withBranchAndRunLease home repo branch rid .failFastRun fun _ => return .ok ())
+  let artRoot := home ++ "/" ++ artifactsDirName
+  let _ ← expectOk "art-mkdir-root" (← mkdir0700 artRoot true)
+  let artDir := artRoot ++ "/" ++ artEntry
+  let _ ← expectOk "art-mkdir-dir" (← mkdir0700 artDir true)
+  let nestedDir := artDir ++ "/logs"
+  let _ ← expectOk "art-mkdir-nested" (← mkdir0700 nestedDir true)
+  touchMarker (nestedDir ++ "/step.log") "evidence"
+  touchMarker (artRoot ++ "/" ++ artEntry ++ ".json") "{\"ok\":true}"
+  pure (key, bFile, rFile)
+
+def testGcReapingAndSafety (base : String) : IO Unit := do
+  let home := base ++ "/t6-gc"
+  let repoStr := "owner/vandv-gc"
+  let repo ← expectOk "t6-repo" (RepoId.parse repoStr)
+
+  let ridLive ← expectOk "rid-live" (RunId.parse "run-gc-live")
+  let ridParked ← expectOk "rid-parked" (RunId.parse "run-gc-parked")
+  let ridCrashed ← expectOk "rid-crashed" (RunId.parse "run-gc-crashed")
+  let ridUnknown ← expectOk "rid-unknown" (RunId.parse "run-gc-unknown")
+  let ridFresh ← expectOk "rid-fresh" (RunId.parse "run-gc-term-fresh")
+  let ridClean ← expectOk "rid-clean" (RunId.parse "run-gc-term-clean")
+  let ridAborted ← expectOk "rid-aborted" (RunId.parse "run-gc-term-aborted")
+  let ridShHeld ← expectOk "rid-sh-held" (RunId.parse "run-gc-sh-held")
+
+  let (kParked, bParked, rParked) ← createRunArtifactsAndLock home repo "feat/gc-parked" ridParked
+  commitParkedRun home repoStr "feat/gc-parked" "run-gc-parked" "cs-gc-parked" 2000
+
+  let (kCrashed, bCrashed, rCrashed) ← createRunArtifactsAndLock home repo "feat/gc-crashed" ridCrashed
+  commitWorkingRun home repoStr "feat/gc-crashed" "run-gc-crashed" "cs-gc-crashed" 2100
+
+  let (kUnknown, bUnknown, rUnknown) ← createRunArtifactsAndLock home repo "feat/gc-unknown" ridUnknown
+
+  let (kClean, bClean, rClean) ← createRunArtifactsAndLock home repo "feat/gc-clean" ridClean
+  commitCleanPassTerminalRun home repoStr "feat/gc-clean" "run-gc-term-clean" "cs-gc-clean" 2200
+
+  let (kAborted, bAborted, rAborted) ← createRunArtifactsAndLock home repo "feat/gc-aborted" ridAborted
+  commitAbortedTerminalRun home repoStr "feat/gc-aborted" "run-gc-term-aborted" "cs-gc-aborted" 2300
+
+  let (kShHeld, bShHeld, rShHeld) ← createRunArtifactsAndLock home repo "feat/gc-sh-held" ridShHeld
+  commitAbortedTerminalRun home repoStr "feat/gc-sh-held" "run-gc-sh-held" "cs-gc-sh-held" 2350
+
+  let (kFresh, bFresh, rFresh) ← createRunArtifactsAndLock home repo "feat/gc-fresh" ridFresh
+  commitAbortedTerminalRun home repoStr "feat/gc-fresh" "run-gc-term-fresh" "cs-gc-fresh" 5000
+
+  let _ ← expectOk "t6-repo-lock-touch" (← withRepoCommitLeaseStandalone home repo fun _ => return .ok ())
+  let repoLock ← expectOk "t6-repo-lock-name" (repoLockFileName repo)
+
+  let liveReady := base ++ "/t6-live-ready"
+  let liveRel := base ++ "/t6-live-rel"
+  let liveChild ← spawnSelf #["worker", "hold-working-until", home, repoStr, "feat/gc-live", "run-gc-live", "cs-gc-live", liveReady, liveRel]
+  waitForFile "t6-live-ready" liveReady
+  let kLive ← expectOk "k-live" (runLockKey repo ridLive)
+  let bLive ← expectOk "b-live" (branchLockFileName repo "feat/gc-live")
+  let rLive ← expectOk "r-live" (runLockFileName repo ridLive)
+  let artLiveDir := home ++ "/" ++ artifactsDirName ++ "/run-" ++ kLive
+  let _ ← expectOk "art-live-mkdir" (← mkdir0700 artLiveDir true)
+  touchMarker (artLiveDir ++ "/live.log") "running"
+
+  let gcHoldReady := base ++ "/t6-gchold-ready"
+  let gcHoldRel := base ++ "/t6-gchold-rel"
+  let gcHolder ← spawnSelf #["worker", "hold-gc-lock", home, gcHoldReady, gcHoldRel]
+  waitForFile "t6-gchold-ready" gcHoldReady
+  let contendedRec ← expectOk "t6-gc-contended" (← runGC home 5500 { retentionMs := 1000 })
+  requireTrue "GC skipped cleanly when gc.lock is contended"
+    (contendedRec.skippedContended && contendedRec.reapedLockFiles.isEmpty && contendedRec.reapedArtifacts.isEmpty)
+  requireTrue "expired terminal lock untouched while gc.lock contended" (← pathExists (home ++ "/locks/" ++ rClean))
+  touchMarker gcHoldRel "go"
+  let gcHoldExit ← gcHolder.wait
+  requireTrue s!"gc holder exited 0 (got {gcHoldExit})" (gcHoldExit == 0)
+
+  let shReady := base ++ "/t6-sh-ready"
+  let shRel := base ++ "/t6-sh-rel"
+  let shChild ← spawnSelf #["worker", "hold-run-shared", home, repoStr, "run-gc-sh-held", shReady, shRel]
+  waitForFile "t6-sh-ready" shReady
+
+  let rec ← expectOk "t6-gc-run" (← runGC home 5500 { retentionMs := 1000 })
+  requireTrue "GC ran uncontended" (!rec.skippedContended && !rec.coldMissingHome && rec.scannedKeys == 8)
+  requireTrue "live held skipped" (rec.skippedLiveHeld.contains kLive)
+  requireTrue "shared-lock reader held skipped on LOCK_EX upgrade" (rec.skippedLiveHeld.contains kShHeld)
+  requireTrue "parked skipped as non-terminal" (rec.skippedNonTerminal.contains kParked)
+  requireTrue "crashed skipped as non-terminal" (rec.skippedNonTerminal.contains kCrashed)
+  requireTrue "unknown skipped as unknown" (rec.skippedUnknown.contains kUnknown)
+  requireTrue "fresh terminal skipped within retention" (rec.skippedWithinRetention.contains kFresh)
+  requireTrue "expired cleanPass lock reaped" (rec.reapedLockFiles.contains rClean)
+  requireTrue "expired aborted lock reaped" (rec.reapedLockFiles.contains rAborted)
+  requireTrue "shared-lock held terminal lock NOT reaped" (!rec.reapedLockFiles.contains rShHeld)
+  requireTrue "expired cleanPass artifacts reaped"
+    (rec.reapedArtifacts.contains ("run-" ++ kClean) && rec.reapedArtifacts.contains ("run-" ++ kClean ++ ".json"))
+  requireTrue "expired aborted artifacts reaped"
+    (rec.reapedArtifacts.contains ("run-" ++ kAborted) && rec.reapedArtifacts.contains ("run-" ++ kAborted ++ ".json"))
+
+  requireTrue "expired cleanPass lock removed from disk" (!(← pathExists (home ++ "/locks/" ++ rClean)))
+  requireTrue "expired aborted lock removed from disk" (!(← pathExists (home ++ "/locks/" ++ rAborted)))
+  requireTrue "expired cleanPass artifact dir removed" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kClean)))
+  requireTrue "expired aborted artifact dir removed" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kAborted)))
+
+  requireTrue "shared-lock held run lock preserved on disk" (← pathExists (home ++ "/locks/" ++ rShHeld))
+  requireTrue "shared-lock held artifact preserved on disk" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kShHeld))
+  touchMarker shRel "done"
+  let shExit ← shChild.wait
+  requireTrue s!"shared-lock reader exited 0 with intact inode (got {shExit})" (shExit == 0)
+
+  let recAfterSh ← expectOk "t6-gc-after-sh" (← runGC home 5500 { retentionMs := 1000 })
+  requireTrue "expired run lock reaped once LOCK_SH released" (recAfterSh.reapedLockFiles.contains rShHeld)
+  requireTrue "expired run artifacts reaped once LOCK_SH released"
+    (recAfterSh.reapedArtifacts.contains ("run-" ++ kShHeld) && recAfterSh.reapedArtifacts.contains ("run-" ++ kShHeld ++ ".json"))
+  requireTrue "expired sh-held lock removed from disk after release" (!(← pathExists (home ++ "/locks/" ++ rShHeld)))
+  requireTrue "expired sh-held artifact removed from disk after release" (!(← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kShHeld)))
+
+  requireTrue "live run lock preserved" (← pathExists (home ++ "/locks/" ++ rLive))
+  requireTrue "live artifact preserved" (← pathExists artLiveDir)
+  requireTrue "parked run lock preserved" (← pathExists (home ++ "/locks/" ++ rParked))
+  requireTrue "parked artifact preserved" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kParked))
+  requireTrue "crashed run lock preserved" (← pathExists (home ++ "/locks/" ++ rCrashed))
+  requireTrue "crashed artifact preserved" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kCrashed))
+  requireTrue "unknown run lock preserved" (← pathExists (home ++ "/locks/" ++ rUnknown))
+  requireTrue "unknown artifact preserved" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kUnknown))
+  requireTrue "fresh terminal run lock preserved" (← pathExists (home ++ "/locks/" ++ rFresh))
+  requireTrue "fresh terminal artifact preserved" (← pathExists (home ++ "/" ++ artifactsDirName ++ "/run-" ++ kFresh))
+
+  for bf in [bLive, bParked, bCrashed, bUnknown, bFresh, bClean, bAborted, bShHeld] do
+    requireTrue s!"branch lock NEVER unlinked: {bf}" (← pathExists (home ++ "/locks/" ++ bf))
+  requireTrue "repo lock NEVER unlinked" (← pathExists (home ++ "/locks/" ++ repoLock))
+  requireTrue "gc.lock NEVER unlinked" (← pathExists (home ++ "/locks/" ++ gcLockFileName))
+
+  touchMarker liveRel "done"
+  let liveExit ← liveChild.wait
+  requireTrue s!"live child exited 0 (got {liveExit})" (liveExit == 0)
+
+def testSecurityKeysSymlinksAndTraversal (base : String) : IO Unit := do
+  requireTrue "SHA-256 empty NIST vector"
+    (sha256Hex "" == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  requireTrue "SHA-256 abc NIST vector"
+    (sha256Hex "abc" == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+
+  let repo1 ← expectOk "sec-repo1" (RepoId.parse "owner/repo-a")
+  let repo2 ← expectOk "sec-repo2" (RepoId.parse "owner/repo-b")
+  let rid1 ← expectOk "sec-rid1" (RunId.parse "run-1")
+  let kSlash ← expectOk "k-slash" (branchLockKey repo1 "feat/a")
+  let kDash ← expectOk "k-dash" (branchLockKey repo1 "feat-a")
+  let kRefs ← expectOk "k-refs" (branchLockKey repo1 "refs/heads/feat/a")
+  requireTrue "feat/a != feat-a (collision-safe)" (kSlash != kDash)
+  requireTrue "refs/heads/feat/a == feat/a" (kRefs == kSlash)
+  requireTrue "key is 64 lowercase hex" (isHexLower64 kSlash)
+  let rk1 ← expectOk "rk1" (runLockKey repo1 rid1)
+  let rk2 ← expectOk "rk2" (runLockKey repo2 rid1)
+  requireTrue "distinct repos with same runId have distinct run lock keys" (rk1 != rk2)
+
+  let home := base ++ "/t7-sec"
+  let outside := base ++ "/t7-outside"
+  let _ ← expectOk "t7-mkdir-outside" (← mkdir0700 outside false)
+  touchMarker (outside ++ "/target.txt") "secret"
+
+  for badBranch in ["../../escape", "feat/../escape", "feat/./x", "/leading", "trailing/", "a//b", "a\\b", "", "   ", "bad" ++ String.singleton (Char.ofNat 0) ++ "x"] do
+    let e1 ← expectErr s!"traversal branchLockFileName {badBranch}" (branchLockFileName repo1 badBranch)
+    match e1 with
+    | .invalidKey _ _ => pure ()
+    | other => throw (IO.userError s!"expected invalidKey for '{badBranch}', got {reprStr other}")
+    let e2 ← expectErr s!"traversal withBranchLease {badBranch}"
+      (← withBranchLease home repo1 badBranch .failFastRun fun _ => return .ok ())
+    match e2 with
+    | .invalidKey _ _ => pure ()
+    | other => throw (IO.userError s!"expected invalidKey on lease for '{badBranch}', got {reprStr other}")
+    let e3 ← expectErr s!"traversal probeBranch {badBranch}"
+      (← probeBranchStatusWithLiveness home repo1 badBranch)
+    match e3 with
+    | .invalidKey _ _ => pure ()
+    | other => throw (IO.userError s!"expected invalidKey on probe for '{badBranch}', got {reprStr other}")
+
+  let _ ← expectOk "t7-init-root" (← ensureLockRoot home)
+  let bFile ← expectOk "t7-bfile" (branchLockFileName repo1 "feat/sym-branch")
+  let rFile ← expectOk "t7-rfile" (runLockFileName repo1 rid1)
+  let repoFile ← expectOk "t7-repofile" (repoLockFileName repo1)
+  runExternal "ln" #["-s", outside ++ "/target.txt", home ++ "/locks/" ++ bFile]
+  runExternal "ln" #["-s", outside ++ "/target.txt", home ++ "/locks/" ++ rFile]
+  runExternal "ln" #["-s", outside ++ "/target.txt", home ++ "/locks/" ++ repoFile]
+  runExternal "ln" #["-s", outside ++ "/target.txt", home ++ "/locks/" ++ gcLockFileName]
+
+  expectErrEq "symlink branch.lock refused on acquire" (LockError.posix .symlinkRefused)
+    (← withBranchLease home repo1 "feat/sym-branch" .failFastRun fun _ => return .ok ())
+  expectErrEq "symlink branch.lock refused on probe" (LockError.posix .symlinkRefused)
+    (← probeBranchStatusWithLiveness home repo1 "feat/sym-branch")
+  expectErrEq "symlink run.lock refused on acquire" (LockError.posix .symlinkRefused)
+    (← withBranchAndRunLease home repo1 "feat/clean-branch" rid1 .failFastRun fun _ => return .ok ())
+  expectErrEq "symlink run.lock refused on probe" (LockError.posix .symlinkRefused)
+    (← probeRunLiveness home repo1 rid1)
+  expectErrEq "symlink repo.lock refused on acquire" (LockError.posix .symlinkRefused)
+    (← withRepoCommitLeaseStandalone home repo1 fun _ => return .ok ())
+  expectErrEq "symlink gc.lock refused on gc" (GCError.lock (.posix .symlinkRefused))
+    (← runGC home 5000)
+
+  let symHome := base ++ "/t7-sym-home"
+  runExternal "ln" #["-s", home, symHome]
+  expectErrEq "symlink vandvHome refused on acquire" (LockError.posix .symlinkRefused)
+    (← withBranchLease symHome repo1 "feat/a" .failFastRun fun _ => return .ok ())
+  expectErrEq "symlink vandvHome refused on probe" (LockError.posix .symlinkRefused)
+    (← probeRunLiveness symHome repo1 rid1)
+  expectErrEq "symlink vandvHome refused on gc" (GCError.lock (.posix .symlinkRefused))
+    (← runGC symHome 5000)
+
+  let fifoHome := base ++ "/t7-fifo"
+  let _ ← expectOk "t7-fifo-root" (← ensureLockRoot fifoHome)
+  let fifoBrFile ← expectOk "t7-fifo-bfile" (branchLockFileName repo1 "feat/fifo")
+  let fifoRunFile ← expectOk "t7-fifo-rfile" (runLockFileName repo1 rid1)
+  runExternal "mkfifo" #[fifoHome ++ "/locks/" ++ fifoBrFile]
+  runExternal "mkfifo" #[fifoHome ++ "/locks/" ++ fifoRunFile]
+  expectErrEq "FIFO branch.lock refused" (LockError.posix .modeMismatch)
+    (← withBranchLease fifoHome repo1 "feat/fifo" .failFastRun fun _ => return .ok ())
+  expectErrEq "FIFO run.lock refused on probe" (LockError.posix .modeMismatch)
+    (← probeRunLiveness fifoHome repo1 rid1)
+
+  let dirHome := base ++ "/t7-dirlock"
+  let _ ← expectOk "t7-dir-root" (← ensureLockRoot dirHome)
+  let dirRunFile ← expectOk "t7-dir-rfile" (runLockFileName repo1 rid1)
+  let _ ← expectOk "t7-mkdir-fakelock" (← mkdir0700 (dirHome ++ "/locks/" ++ dirRunFile) false)
+  expectErrEq "directory masquerading as run.lock refused on probe" (LockError.posix .modeMismatch)
+    (← probeRunLiveness dirHome repo1 rid1)
+
+  let gcSymRunHome := base ++ "/t7-gc-sym-run"
+  let _ ← expectOk "t7-gc-sym-run-root" (← ensureLockRoot gcSymRunHome)
+  runExternal "ln" #["-s", outside ++ "/target.txt", gcSymRunHome ++ "/locks/" ++ rFile]
+  expectErrEq "GC refuses symlinked run-*.lock" (GCError.posix .symlinkRefused)
+    (← runGC gcSymRunHome 5000)
+
+  let gcSymArtHome := base ++ "/t7-gc-sym-art"
+  let _ ← expectOk "t7-gc-sym-art-root" (← ensureLockRoot gcSymArtHome)
+  runExternal "ln" #["-s", outside, gcSymArtHome ++ "/" ++ artifactsDirName]
+  expectErrEq "GC refuses symlinked artifacts dir" (GCError.posix .symlinkRefused)
+    (← runGC gcSymArtHome 5000)
+
+public def main (args : List String) : IO UInt32 := do
+  match args with
+  | "worker" :: rest => runWorker rest
+  | [base] =>
+    testFailFastAndBlockingRespond base
+    testParallelDistinctBranches base
+    testImmediateDeadAfterSigkill base
+    testColdProbeAndColdGc base
+    testGcReapingAndSafety base
+    testSecurityKeysSymlinksAndTraversal base
+    testZeroFalseDeadStartupAndRespond base
+    IO.println "vandv-locks-test (multi-process OS locks, O_RDONLY probes, terminal-only GC): all checks passed"
+    return 0
+  | _ =>
+    IO.eprintln "Usage: vandv-locks-test <temp-dir>"
+    return 2

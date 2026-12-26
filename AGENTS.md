@@ -7,7 +7,7 @@
 - **Pinned toolchain:** `leanprover/lean4:v4.37.1` (`lean-toolchain`), compiled with `autoImplicit = false`, `relaxedAutoImplicit = false`, and `warningAsError = true`.
 - **Production `Init`/`Std`-only boundary:** `VandVCore`, `VandVShell`, `VandVCLI`, and the shipped `vandv` executable depend strictly on `Init` and `Std` and must **never** import `Lean` or `Lake` (`<= 10 MiB` binary footprint, `< 20 ms` warm start, `< 50 ms` read-only `status --json`).
 - **Proved pure core (`VandVCore/`):** All gate decisions, state machines, custody rules, decoders, and authority boundaries live here as pure, total, immutable functions proved by Lean 4 theorems. **Zero unit, scenario, or property tests may be substituted inside `VandVCore/`.**
-- **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, `csrc/`):** Performs fail-closed decoding, POSIX/SQLite WAL I/O, process-group execution, flock admission, Fork 4 auth, agent harness, hostile-repo Git/custody (`VandVShell/{Git,Custody}.lean`), and forge-neutral Host/GitHub (`VandVShell/{Host,GitHub}.lean`) adapters with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, Git, forge, and end-to-end integration tests outside `VandVCore/`.
+- **Logic-free imperative shell (`VandVShell/`, `VandVCLI/`, `csrc/`):** Performs fail-closed decoding, POSIX C FFI (`csrc/vandv_posix.{h,c}`), vendored SQLite `3.55.0` WAL persistence and snapshot codecs (`csrc/sqlite3/`, `csrc/vandv_sqlite.{h,c}`, `csrc/VandVFFI/Sqlite.lean`, `VandVShell/{Store,Store/Codec}.lean`), zero-daemon `FailFast` leases, `O_RDONLY` status probes, and terminal-only GC (`VandVShell/{Locks,GC}.lean`), process-group execution, flock admission, Fork 4 auth, agent harness, hostile-repo Git/custody (`VandVShell/{Git,Custody}.lean`), and forge-neutral Host/GitHub (`VandVShell/{Host,GitHub}.lean`) adapters with zero shadow state machines or policy overrides. Cover `csrc/` and `VandVShell/` with real OS, FFI, SQLite, locking, Git, forge, and end-to-end integration tests outside `VandVCore/`.
 - **Dev-only audit & specifications:** `VandVAudit` (`vandv-audit`) is the sole target permitted to `import Lean`; it verifies `VandVCore` root imports strictly within `{VandVCore, Init, Std}`, `VandVShell`/`VandVCLI` root imports strictly within `{VandVCore, VandVShell, VandVCLI, VandVFFI, Init, Std}`, and rejects custom axioms, `sorryAx`, `Lean.ofReduceBool`/`Lean.trustCompiler`, `unsafe`, `partial`, `opaque`, `@[implemented_by]`, `@[extern]`, `IO`/`BaseIO`/`EIO`/`EST`, `panic`/`*!`, and `dbgTrace`. `spec/` (TLA+/TLC `bash spec/check.sh`) and planned isolated `specification/` (`rbeauchamp/lean-intent` `v0.9.0`, M2) must add zero dependency weight to shipped `vandv`.
 
 ## Mandatory Static Hygiene & Verification Tools
@@ -22,19 +22,22 @@
 Run the deterministic `Makefile` checks before committing or opening a pull request (stage newly added `.lean` files with `git add` before `make check-comments`, because `no-comments` scans git-tracked files):
 
 ```sh
-make build           # lake build --wfail
-make lint            # env -u REGULA_FULL lake lint (regula v0.20.1 standard-logical)
-make audit           # build all targets + vandv-audit, then run --self-test & full audit
-make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB size check
-make test-ffi        # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
-make test-core-smoke # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
-make test-admit      # multi-process OS flock resource admission integration tests
-make test-agent      # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
-make test-git        # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
-make test-forge      # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
-make check-comments  # SHA-256-verified no-comments check + 0-comment inventory
-make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check           # runs all checks above plus conditional check-spec
+make build            # lake build --wfail
+make lint             # env -u REGULA_FULL lake lint (regula v0.20.1 standard-logical)
+make audit            # build all targets + vandv-audit, then run --self-test & full audit
+make smoke            # vandv --version, --help, capabilities --json, and <= 10 MiB size check
+make test-ffi         # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
+make test-core-smoke  # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
+make test-admit       # multi-process OS flock resource admission integration tests
+make test-agent       # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
+make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
+make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
+make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
+make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
+make check-sqlite-pin # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
+make check-comments   # SHA-256-verified no-comments check + 0-comment inventory
+make check-hygiene    # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
+make check            # runs all checks above plus conditional check-spec
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene

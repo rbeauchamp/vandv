@@ -39,19 +39,22 @@ make check
 Individual targets provided by the `Makefile`:
 
 ```sh
-make build           # lake build --wfail
-make lint            # env -u REGULA_FULL lake lint
-make audit           # build all production targets + vandv-audit and run --self-test and full audit
-make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB binary size check
-make test-ffi        # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
-make test-core-smoke # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
-make test-admit      # multi-process OS flock resource admission integration tests
-make test-agent      # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
-make test-git        # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
-make test-forge      # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
-make check-comments  # SHA-256-verified no-comments check and 0-comment inventory
-make check-spec      # run spec/check.sh TLA+/TLC suite (requires java JDK 17+) and isolated specification/ checks when present
-make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
+make build            # lake build --wfail
+make lint             # env -u REGULA_FULL lake lint
+make audit            # build all production targets + vandv-audit and run --self-test and full audit
+make smoke            # vandv --version, --help, capabilities --json, and <= 10 MiB binary size check
+make test-ffi         # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
+make test-core-smoke  # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
+make test-admit       # multi-process OS flock resource admission integration tests
+make test-agent       # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
+make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
+make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
+make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
+make test-locks       # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
+make check-sqlite-pin # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
+make check-comments   # SHA-256-verified no-comments check and 0-comment inventory
+make check-spec       # run spec/check.sh TLA+/TLC suite (requires java JDK 17+) and isolated specification/ checks when present
+make check-hygiene    # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
 ```
 
 `make check` runs `make check-spec` automatically, executing `bash spec/check.sh` (requiring `java` JDK 17+) now and isolated `specification/` checks once `specification/` lands in M2.

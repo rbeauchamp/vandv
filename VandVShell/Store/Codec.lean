@@ -1,0 +1,2357 @@
+module
+
+public import VandVCore
+
+open VandVCore
+
+public section
+
+namespace VandVShell.Store.Codec
+
+def errMsg (boundary detail : String) : DecodeError :=
+  .schemaViolation boundary detail
+
+def reqField (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError JsonValue :=
+  match jsonFindEntry entries key with
+  | some v => .ok v
+  | none => .error (errMsg boundary s!"missing required field '{key}'")
+
+def optField (entries : List (String × JsonValue)) (key : String) : Option JsonValue :=
+  match jsonFindEntry entries key with
+  | none | some .null => none
+  | some v => some v
+
+def decodeNat (boundary : String) (v : JsonValue) : Except DecodeError Nat :=
+  match v.asNat? with
+  | some n => .ok n
+  | none => .error (errMsg boundary "expected non-negative JSON integer")
+
+def reqNat (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError Nat := do
+  decodeNat (boundary ++ "." ++ key) (← reqField boundary entries key)
+
+def optNat (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError (Option Nat) := do
+  match optField entries key with
+  | none => .ok none
+  | some v => .ok (some (← decodeNat (boundary ++ "." ++ key) v))
+
+def decodeList {α : Type} (boundary : String) (f : JsonValue → Except DecodeError α) (v : JsonValue) :
+    Except DecodeError (List α) :=
+  match v with
+  | .arr items => mapExcept f items
+  | _ => .error (errMsg boundary "expected JSON array")
+
+def reqList {α : Type} (boundary : String) (entries : List (String × JsonValue)) (key : String)
+    (f : JsonValue → Except DecodeError α) : Except DecodeError (List α) := do
+  decodeList (boundary ++ "." ++ key) f (← reqField boundary entries key)
+
+def decodeNel {α : Type} (boundary : String) (f : JsonValue → Except DecodeError α) (v : JsonValue) :
+    Except DecodeError (NonEmptyList α) := do
+  let xs ← decodeList boundary f v
+  match NonEmptyList.ofList? xs with
+  | some nel => .ok nel
+  | none => .error (.emptyCollection boundary)
+
+def reqNel {α : Type} (boundary : String) (entries : List (String × JsonValue)) (key : String)
+    (f : JsonValue → Except DecodeError α) : Except DecodeError (NonEmptyList α) := do
+  decodeNel (boundary ++ "." ++ key) f (← reqField boundary entries key)
+
+def encOpt {α : Type} (f : α → JsonValue) : Option α → JsonValue
+  | none => .null
+  | some a => f a
+
+def encList {α : Type} (f : α → JsonValue) (xs : List α) : JsonValue :=
+  .arr (xs.map f)
+
+def encNel {α : Type} (f : α → JsonValue) (xs : NonEmptyList α) : JsonValue :=
+  .arr (xs.toList.map f)
+
+def decOpt {α : Type} (f : JsonValue → Except DecodeError α) : Option JsonValue → Except DecodeError (Option α)
+  | none => .ok none
+  | some v => do .ok (some (← f v))
+
+def reqStr (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError String :=
+  jsonReqString entries key (boundary ++ "." ++ key)
+
+def optStr (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError (Option String) :=
+  jsonOptString entries key (boundary ++ "." ++ key)
+
+def reqBool (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError Bool :=
+  jsonReqBool entries key (boundary ++ "." ++ key)
+
+def reqStrList (boundary : String) (entries : List (String × JsonValue)) (key : String) :
+    Except DecodeError (List String) :=
+  jsonReqStringArray entries key (boundary ++ "." ++ key)
+
+def decodeStringWith {α : Type} (boundary : String) (parse : String → Except DecodeError α) (v : JsonValue) :
+    Except DecodeError α :=
+  match v with
+  | .str s => parse s
+  | _ => .error (errMsg boundary "expected JSON string")
+
+def encResponseOrigin : ResponseOrigin → JsonValue
+  | .explicitInteractive => .str "explicit-interactive"
+  | .unattendedAutomation => .str "unattended-automation"
+
+def decResponseOrigin (v : JsonValue) : Except DecodeError ResponseOrigin :=
+  match v with
+  | .str "explicit-interactive" => .ok .explicitInteractive
+  | .str "unattended-automation" => .ok .unattendedAutomation
+  | _ => .error (errMsg "response_origin" "invalid response origin")
+
+def encRepoOwnership (o : RepoOwnership) : JsonValue :=
+  .obj
+    [ ("repo", .str o.repo.value)
+    , ("owners", encNel (fun a => .str a.value) o.owners)
+    , ("human_only_governance", .bool o.humanOnlyGovernance) ]
+
+def decRepoOwnership (v : JsonValue) : Except DecodeError RepoOwnership := do
+  let es ← jsonObjectStrict "repo_ownership" v ["repo", "owners", "human_only_governance"]
+  let repo ← RepoId.parse (← reqStr "repo_ownership" es "repo")
+  let owners ← reqNel "repo_ownership" es "owners" (decodeStringWith "actor_id" ActorId.parse)
+  let humanOnly ← reqBool "repo_ownership" es "human_only_governance"
+  .ok { repo, owners, humanOnlyGovernance := humanOnly }
+
+def encPersistedAuthority (r : PersistedAuthorityRecord) : JsonValue :=
+  .obj
+    [ ("repo", .str r.repo.value)
+    , ("actor", .str r.actor.value)
+    , ("principal", .str r.principal.wireName)
+    , ("origin", encResponseOrigin r.origin)
+    , ("was_owner_authority", .bool r.wasOwnerAuthority) ]
+
+def decPersistedAuthority (v : JsonValue) : Except DecodeError PersistedAuthorityRecord := do
+  let es ← jsonObjectStrict "persisted_authority" v
+    ["repo", "actor", "principal", "origin", "was_owner_authority"]
+  let repoId ← reqStr "persisted_authority" es "repo"
+  let actorId ← reqStr "persisted_authority" es "actor"
+  let principal ← reqStr "persisted_authority" es "principal"
+  let origin ← reqStr "persisted_authority" es "origin"
+  let wasOwner ← reqBool "persisted_authority" es "was_owner_authority"
+  decodePersistedAuthority { repoId, actorId, principal, origin, wasOwnerAuthority := wasOwner }
+
+def encIdempotencyKey (k : IdempotencyKey) : JsonValue :=
+  .obj
+    [ ("repo", .str k.repo.value)
+    , ("run_id", .str k.runId.value)
+    , ("seq_no", JsonValue.ofNat k.seqNo)
+    , ("tag", .str k.tag.wireName) ]
+
+def decIdempotencyKey (v : JsonValue) : Except DecodeError IdempotencyKey := do
+  let es ← jsonObjectStrict "idempotency_key" v ["repo", "run_id", "seq_no", "tag"]
+  IdempotencyKey.decode
+    (← reqStr "idempotency_key" es "repo")
+    (← reqStr "idempotency_key" es "run_id")
+    (← reqNat "idempotency_key" es "seq_no")
+    (← reqStr "idempotency_key" es "tag")
+
+def encBranchRef (b : BranchRef) : JsonValue :=
+  .obj [("branch", .str b.branch), ("default_branch", .str b.defaultBranch)]
+
+def decBranchRef (v : JsonValue) : Except DecodeError BranchRef := do
+  let es ← jsonObjectStrict "branch_ref" v ["branch", "default_branch"]
+  BranchRef.parse (← reqStr "branch_ref" es "branch") (← reqStr "branch_ref" es "default_branch")
+
+def encSpecificScope : SpecificScope → JsonValue
+  | .repoFile p => .obj [("kind", .str "repo-file"), ("value", .str p.value)]
+  | .packageDir d => .obj [("kind", .str "package-dir"), ("value", .str d.value)]
+  | .knownRule r => .obj [("kind", .str "known-rule"), ("value", .str r.wireName)]
+
+def decSpecificScope (v : JsonValue) : Except DecodeError SpecificScope := do
+  let es ← jsonObjectStrict "specific_scope" v ["kind", "value"]
+  let kind ← reqStr "specific_scope" es "kind"
+  let val ← reqStr "specific_scope" es "value"
+  match kind with
+  | "repo-file" => SpecificScope.parseRepoFile val true
+  | "package-dir" => SpecificScope.parsePackageDir val true
+  | "known-rule" => SpecificScope.parseKnownRule val
+  | other => .error (errMsg "specific_scope" s!"unknown scope kind: {other}")
+
+def encCanonicalScope : CanonicalScope → JsonValue
+  | .repoWide => .obj [("kind", .str "repo-wide")]
+  | .specific s => .obj [("kind", .str "specific"), ("scope", encSpecificScope s)]
+
+def decCanonicalScope (v : JsonValue) : Except DecodeError CanonicalScope := do
+  let es ← jsonObjectStrict "canonical_scope" v ["kind", "scope"]
+  match ← reqStr "canonical_scope" es "kind" with
+  | "repo-wide" => .ok .repoWide
+  | "specific" => .ok (.specific (← decSpecificScope (← reqField "canonical_scope" es "scope")))
+  | other => .error (errMsg "canonical_scope" s!"unknown canonical scope kind: {other}")
+
+def encDefectSourceKey : DefectSourceKey → JsonValue
+  | .classified cls sc =>
+    .obj [("kind", .str "classified"), ("defect_class", .str cls.wireName), ("scope", encCanonicalScope sc)]
+  | .unclassified sc =>
+    .obj [("kind", .str "unclassified"), ("scope", encSpecificScope sc)]
+
+def decDefectSourceKey (v : JsonValue) : Except DecodeError DefectSourceKey := do
+  let es ← jsonObjectStrict "defect_source_key" v ["kind", "defect_class", "scope"]
+  match ← reqStr "defect_source_key" es "kind" with
+  | "classified" =>
+    let cls ← DefectClass.parse (← reqStr "defect_source_key" es "defect_class")
+    let sc ← decCanonicalScope (← reqField "defect_source_key" es "scope")
+    .ok (.classified cls sc)
+  | "unclassified" =>
+    let sc ← decSpecificScope (← reqField "defect_source_key" es "scope")
+    .ok (.unclassified sc)
+  | other => .error (errMsg "defect_source_key" s!"unknown defect source key kind: {other}")
+
+def encDefectSource (s : DefectSource) : JsonValue :=
+  .obj [("repo", .str s.repo.value), ("key", encDefectSourceKey s.key)]
+
+def decDefectSource (v : JsonValue) : Except DecodeError DefectSource := do
+  let es ← jsonObjectStrict "defect_source" v ["repo", "key"]
+  let repo ← RepoId.parse (← reqStr "defect_source" es "repo")
+  let key ← decDefectSourceKey (← reqField "defect_source" es "key")
+  .ok { repo, key }
+
+def encTestsAsEvidence : TestsAsEvidencePolicy → JsonValue
+  | .allow => .obj [("policy", .str "allow")]
+  | .forbid cmd timeout =>
+    .obj
+      [ ("policy", .str "forbid")
+      , ("list_command", encOpt JsonValue.str cmd)
+      , ("list_timeout_sec", encOpt JsonValue.ofNat timeout) ]
+
+def decTestsAsEvidence (v : JsonValue) : Except DecodeError TestsAsEvidencePolicy := do
+  let es ← jsonObjectStrict "tests_as_evidence" v ["policy", "list_command", "list_timeout_sec"]
+  match ← reqStr "tests_as_evidence" es "policy" with
+  | "allow" => .ok .allow
+  | "forbid" =>
+    let cmd ← optStr "tests_as_evidence" es "list_command"
+    let timeout ← optNat "tests_as_evidence" es "list_timeout_sec"
+    .ok (.forbid cmd timeout)
+  | other => .error (errMsg "tests_as_evidence" s!"unknown policy: {other}")
+
+def encNoSurfacePolicy : NoSurfacePolicy → JsonValue
+  | .park => .str "park"
+  | .proceed => .str "proceed"
+
+def decNoSurfacePolicy (v : JsonValue) : Except DecodeError NoSurfacePolicy :=
+  match v with
+  | .str "park" => .ok .park
+  | .str "proceed" => .ok .proceed
+  | _ => .error (errMsg "no_surface" "invalid no_surface policy")
+
+def encOpenClaimsPolicy : OpenClaimsPolicy → JsonValue
+  | .allow => .str "allow"
+  | .park => .str "park"
+
+def decOpenClaimsPolicy (v : JsonValue) : Except DecodeError OpenClaimsPolicy :=
+  match v with
+  | .str "allow" => .ok .allow
+  | .str "park" => .ok .park
+  | _ => .error (errMsg "open_claims" "invalid open_claims policy")
+
+def encRebaseStrategy : RebaseStrategy → JsonValue
+  | .rebase => .str "rebase"
+  | .merge => .str "merge"
+
+def decRebaseStrategy (v : JsonValue) : Except DecodeError RebaseStrategy :=
+  match v with
+  | .str "rebase" => .ok .rebase
+  | .str "merge" => .ok .merge
+  | _ => .error (errMsg "rebase_strategy" "invalid rebase strategy")
+
+def encTrustedCommands (c : TrustedCommands) : JsonValue :=
+  .obj
+    [ ("prepare", encOpt JsonValue.str c.prepare)
+    , ("verify", encOpt JsonValue.str c.verify)
+    , ("lint", encOpt JsonValue.str c.lint)
+    , ("format", encOpt JsonValue.str c.format) ]
+
+def decTrustedCommands (v : JsonValue) : Except DecodeError TrustedCommands := do
+  let es ← jsonObjectStrict "trusted_commands" v ["prepare", "verify", "lint", "format"]
+  .ok
+    { prepare := ← optStr "trusted_commands" es "prepare"
+      verify := ← optStr "trusted_commands" es "verify"
+      lint := ← optStr "trusted_commands" es "lint"
+      format := ← optStr "trusted_commands" es "format" }
+
+def encPathInstructionRule (r : PathInstructionRule) : JsonValue :=
+  .obj [("glob", .str r.glob), ("instructions", .str r.instructions)]
+
+def decPathInstructionRule (v : JsonValue) : Except DecodeError PathInstructionRule := do
+  let es ← jsonObjectStrict "path_instruction_rule" v ["glob", "instructions"]
+  .ok { glob := ← reqStr "path_instruction_rule" es "glob", instructions := ← reqStr "path_instruction_rule" es "instructions" }
+
+def encFastPathSpec (fp : NoSurfaceFastPathSpec) : JsonValue :=
+  .obj
+    [ ("enabled", .bool fp.enabled)
+    , ("allow_paths", encList JsonValue.str fp.allowPaths)
+    , ("require_reason", .bool fp.requireReason) ]
+
+def decFastPathSpec (v : JsonValue) : Except DecodeError NoSurfaceFastPathSpec := do
+  let es ← jsonObjectStrict "no_surface_fast_path" v ["enabled", "allow_paths", "require_reason"]
+  .ok
+    { enabled := ← reqBool "no_surface_fast_path" es "enabled"
+      allowPaths := ← reqStrList "no_surface_fast_path" es "allow_paths"
+      requireReason := ← reqBool "no_surface_fast_path" es "require_reason" }
+
+def encAutoFixBudgets (b : AutoFixBudgets) : JsonValue :=
+  .obj
+    [ ("review", JsonValue.ofNat b.review)
+    , ("verify", JsonValue.ofNat b.verify)
+    , ("lint", JsonValue.ofNat b.lint)
+    , ("document", JsonValue.ofNat b.document)
+    , ("ci", JsonValue.ofNat b.ci) ]
+
+def decAutoFixBudgets (v : JsonValue) : Except DecodeError AutoFixBudgets := do
+  let es ← jsonObjectStrict "auto_fix_budgets" v ["review", "verify", "lint", "document", "ci"]
+  .ok
+    { review := ← reqNat "auto_fix_budgets" es "review"
+      verify := ← reqNat "auto_fix_budgets" es "verify"
+      lint := ← reqNat "auto_fix_budgets" es "lint"
+      document := ← reqNat "auto_fix_budgets" es "document"
+      ci := ← reqNat "auto_fix_budgets" es "ci" }
+
+def encTrustedPolicySnapshot (p : TrustedPolicySnapshot) : JsonValue :=
+  .obj
+    [ ("repo", .str p.repo.value)
+    , ("trusted_default_branch", .str p.trustedDefaultBranch)
+    , ("trusted_commit_sha", .str p.trustedCommitSha.value)
+    , ("digest", .str p.digest.value)
+    , ("allow_repo_commands", .bool p.allowRepoCommands)
+    , ("commands", encTrustedCommands p.commands)
+    , ("tests_as_evidence", encTestsAsEvidence p.testsAsEvidence)
+    , ("no_surface", encNoSurfacePolicy p.noSurface)
+    , ("no_surface_fast_path", encFastPathSpec p.noSurfaceFastPath)
+    , ("open_claims", encOpenClaimsPolicy p.openClaims)
+    , ("allow_approve_over_failure", .bool p.allowApproveOverFailure)
+    , ("review_max_fix_rounds", JsonValue.ofNat p.reviewMaxFixRounds)
+    , ("verify_max_fix_rounds", JsonValue.ofNat p.verifyMaxFixRounds)
+    , ("ignore_patterns", encList JsonValue.str p.ignorePatterns)
+    , ("path_instructions", encList encPathInstructionRule p.pathInstructions)
+    , ("lint_covered_by_verify", .bool p.lintCoveredByVerify)
+    , ("pr_template_path", encOpt JsonValue.str p.prTemplatePath)
+    , ("pr_base_branch_override", encOpt JsonValue.str p.prBaseBranchOverride)
+    , ("pr_publish_intent", .bool p.prPublishIntent)
+    , ("pr_minimal_appendix", .bool p.prMinimalAppendix)
+    , ("protected_paths", encList JsonValue.str p.protectedPaths)
+    , ("no_ci", .bool p.noCi)
+    , ("disable_project_settings", .bool p.disableProjectSettings)
+    , ("rebase_strategy", encRebaseStrategy p.rebaseStrategy)
+    , ("auto_fix_budgets", encAutoFixBudgets p.autoFixBudgets)
+    , ("chronic_churn_threshold", JsonValue.ofNat p.chronicChurnThreshold) ]
+
+def decTrustedPolicySnapshot (v : JsonValue) : Except DecodeError TrustedPolicySnapshot := do
+  let es ← jsonObjectStrict "trusted_policy_snapshot" v
+    [ "repo", "trusted_default_branch", "trusted_commit_sha", "digest",
+      "allow_repo_commands", "commands", "tests_as_evidence", "no_surface",
+      "no_surface_fast_path", "open_claims", "allow_approve_over_failure",
+      "review_max_fix_rounds", "verify_max_fix_rounds", "ignore_patterns",
+      "path_instructions", "lint_covered_by_verify", "pr_template_path",
+      "pr_base_branch_override", "pr_publish_intent", "pr_minimal_appendix",
+      "protected_paths", "no_ci", "disable_project_settings", "rebase_strategy",
+      "auto_fix_budgets", "chronic_churn_threshold" ]
+  let repo ← RepoId.parse (← reqStr "trusted_policy_snapshot" es "repo")
+  let defaultBranch ← reqStr "trusted_policy_snapshot" es "trusted_default_branch"
+  let commitSha ← CommitSha.parse (← reqStr "trusted_policy_snapshot" es "trusted_commit_sha")
+  let digest ← PolicyDigest.parse (← reqStr "trusted_policy_snapshot" es "digest")
+  let allowCmds ← reqBool "trusted_policy_snapshot" es "allow_repo_commands"
+  let cmds ← decTrustedCommands (← reqField "trusted_policy_snapshot" es "commands")
+  let tae ← decTestsAsEvidence (← reqField "trusted_policy_snapshot" es "tests_as_evidence")
+  let noSurf ← decNoSurfacePolicy (← reqField "trusted_policy_snapshot" es "no_surface")
+  let fp ← decFastPathSpec (← reqField "trusted_policy_snapshot" es "no_surface_fast_path")
+  let openCl ← decOpenClaimsPolicy (← reqField "trusted_policy_snapshot" es "open_claims")
+  let allowApprove ← reqBool "trusted_policy_snapshot" es "allow_approve_over_failure"
+  let revRounds ← reqNat "trusted_policy_snapshot" es "review_max_fix_rounds"
+  let verRounds ← reqNat "trusted_policy_snapshot" es "verify_max_fix_rounds"
+  let ignores ← reqStrList "trusted_policy_snapshot" es "ignore_patterns"
+  let pathInstrs ← reqList "trusted_policy_snapshot" es "path_instructions" decPathInstructionRule
+  let lintCov ← reqBool "trusted_policy_snapshot" es "lint_covered_by_verify"
+  let prTpl ← optStr "trusted_policy_snapshot" es "pr_template_path"
+  let prBase ← optStr "trusted_policy_snapshot" es "pr_base_branch_override"
+  let prPubIntent ← reqBool "trusted_policy_snapshot" es "pr_publish_intent"
+  let prMinApp ← reqBool "trusted_policy_snapshot" es "pr_minimal_appendix"
+  let protPaths ← reqStrList "trusted_policy_snapshot" es "protected_paths"
+  let noCi ← reqBool "trusted_policy_snapshot" es "no_ci"
+  let disProj ← reqBool "trusted_policy_snapshot" es "disable_project_settings"
+  let rebStrat ← decRebaseStrategy (← reqField "trusted_policy_snapshot" es "rebase_strategy")
+  let afBudgets ← decAutoFixBudgets (← reqField "trusted_policy_snapshot" es "auto_fix_budgets")
+  let churnThresh ← reqNat "trusted_policy_snapshot" es "chronic_churn_threshold"
+  TrustedPolicySnapshot.construct true repo defaultBranch commitSha digest allowCmds cmds tae
+    noSurf fp openCl allowApprove revRounds verRounds ignores pathInstrs lintCov prTpl prBase
+    prPubIntent prMinApp protPaths noCi disProj rebStrat afBudgets churnThresh
+
+def encWorktreeCleanliness : WorktreeCleanliness → JsonValue
+  | .clean => .str "clean"
+  | .inProgressGitOp => .str "in-progress-git-op"
+  | .dirtyUncommitted => .str "dirty-uncommitted"
+  | .untrackedFiles => .str "untracked-files"
+  | .assumeUnchangedOrSkipWorktree => .str "assume-unchanged-or-skip-worktree"
+  | .dirtySubmodule => .str "dirty-submodule"
+  | .unreadableStatus => .str "unreadable-status"
+
+def decWorktreeCleanliness (v : JsonValue) : Except DecodeError WorktreeCleanliness :=
+  match v with
+  | .str "clean" => .ok .clean
+  | .str "in-progress-git-op" => .ok .inProgressGitOp
+  | .str "dirty-uncommitted" => .ok .dirtyUncommitted
+  | .str "untracked-files" => .ok .untrackedFiles
+  | .str "assume-unchanged-or-skip-worktree" => .ok .assumeUnchangedOrSkipWorktree
+  | .str "dirty-submodule" => .ok .dirtySubmodule
+  | .str "unreadable-status" => .ok .unreadableStatus
+  | _ => .error (errMsg "worktree_cleanliness" "invalid worktree cleanliness")
+
+def encBranchRelation : BranchRelation → JsonValue
+  | .equal => .str "equal"
+  | .behind => .str "behind"
+  | .ahead => .str "ahead"
+  | .diverged => .str "diverged"
+  | .unknown => .str "unknown"
+
+def decBranchRelation (v : JsonValue) : Except DecodeError BranchRelation :=
+  match v with
+  | .str "equal" => .ok .equal
+  | .str "behind" => .ok .behind
+  | .str "ahead" => .ok .ahead
+  | .str "diverged" => .ok .diverged
+  | .str "unknown" => .ok .unknown
+  | _ => .error (errMsg "branch_relation" "invalid branch relation")
+
+def encWorktreeCustody : WorktreeCustodyState → JsonValue
+  | .userOwned h => .obj [("kind", .str "user-owned"), ("local_head", .str h.value)]
+  | .pipelineOwned wt sub cur cl =>
+    .obj
+      [ ("kind", .str "pipeline-owned")
+      , ("worktree_id", .str wt)
+      , ("submitted_head", .str sub.value)
+      , ("current_head", .str cur.value)
+      , ("cleanliness", encWorktreeCleanliness cl) ]
+  | .pushInProgress wt head arch att =>
+    .obj
+      [ ("kind", .str "push-in-progress")
+      , ("worktree_id", .str wt)
+      , ("proposed_head", .str head.value)
+      , ("archive_ref", .str arch)
+      , ("pre_push_attested", .bool att) ]
+  | .custodyReturned h arch =>
+    .obj
+      [ ("kind", .str "custody-returned")
+      , ("returned_head", .str h.value)
+      , ("archive_ref", encOpt JsonValue.str arch) ]
+  | .strandedRecoverable wt head arch rel =>
+    .obj
+      [ ("kind", .str "stranded-recoverable")
+      , ("worktree_id", .str wt)
+      , ("pipeline_head", .str head.value)
+      , ("archive_ref", .str arch)
+      , ("relation", encBranchRelation rel) ]
+
+def decWorktreeCustody (v : JsonValue) : Except DecodeError WorktreeCustodyState := do
+  let es ← jsonObjectStrict "worktree_custody" v
+    [ "kind", "local_head", "worktree_id", "submitted_head", "current_head",
+      "cleanliness", "proposed_head", "archive_ref", "pre_push_attested",
+      "returned_head", "pipeline_head", "relation" ]
+  match ← reqStr "worktree_custody" es "kind" with
+  | "user-owned" =>
+    .ok (.userOwned (← CommitSha.parse (← reqStr "worktree_custody" es "local_head")))
+  | "pipeline-owned" =>
+    let wt ← reqStr "worktree_custody" es "worktree_id"
+    let sub ← CommitSha.parse (← reqStr "worktree_custody" es "submitted_head")
+    let cur ← CommitSha.parse (← reqStr "worktree_custody" es "current_head")
+    let cl ← decWorktreeCleanliness (← reqField "worktree_custody" es "cleanliness")
+    .ok (.pipelineOwned wt sub cur cl)
+  | "push-in-progress" =>
+    let wt ← reqStr "worktree_custody" es "worktree_id"
+    let head ← CommitSha.parse (← reqStr "worktree_custody" es "proposed_head")
+    let arch ← reqStr "worktree_custody" es "archive_ref"
+    let att ← reqBool "worktree_custody" es "pre_push_attested"
+    .ok (.pushInProgress wt head arch att)
+  | "custody-returned" =>
+    let h ← CommitSha.parse (← reqStr "worktree_custody" es "returned_head")
+    let arch ← optStr "worktree_custody" es "archive_ref"
+    .ok (.custodyReturned h arch)
+  | "stranded-recoverable" =>
+    let wt ← reqStr "worktree_custody" es "worktree_id"
+    let head ← CommitSha.parse (← reqStr "worktree_custody" es "pipeline_head")
+    let arch ← reqStr "worktree_custody" es "archive_ref"
+    let rel ← decBranchRelation (← reqField "worktree_custody" es "relation")
+    .ok (.strandedRecoverable wt head arch rel)
+  | other => .error (errMsg "worktree_custody" s!"unknown custody kind: {other}")
+
+def encContainment : ContainmentEvidence → JsonValue
+  | .ancestorOfTarget => .str "ancestor-of-target"
+  | .identicalTreePreserved => .str "identical-tree-preserved"
+  | .exactSubmittedOrLastPushedHead => .str "exact-submitted-or-last-pushed-head"
+
+def decContainment (v : JsonValue) : Except DecodeError ContainmentEvidence :=
+  match v with
+  | .str "ancestor-of-target" => .ok .ancestorOfTarget
+  | .str "identical-tree-preserved" => .ok .identicalTreePreserved
+  | .str "exact-submitted-or-last-pushed-head" => .ok .exactSubmittedOrLastPushedHead
+  | _ => .error (errMsg "containment" "invalid containment evidence")
+
+def encPrePushSafetyPlan (p : PrePushSafetyPlan) : JsonValue :=
+  .obj
+    [ ("proposed_head", .str p.proposedHead.value)
+    , ("expected_remote_head", encOpt (fun s => .str s.value) p.expectedRemoteHead)
+    , ("containment", encContainment p.containment)
+    , ("archive_ref", .str p.archiveRef)
+    , ("cleanliness", encWorktreeCleanliness p.cleanliness) ]
+
+def decPrePushSafetyPlan (v : JsonValue) : Except DecodeError PrePushSafetyPlan := do
+  let es ← jsonObjectStrict "pre_push_safety_plan" v
+    ["proposed_head", "expected_remote_head", "containment", "archive_ref", "cleanliness"]
+  let proposed ← CommitSha.parse (← reqStr "pre_push_safety_plan" es "proposed_head")
+  let expRemote ← decOpt (decodeStringWith "commit_sha" CommitSha.parse) (optField es "expected_remote_head")
+  let cont ← decContainment (← reqField "pre_push_safety_plan" es "containment")
+  let arch ← reqStr "pre_push_safety_plan" es "archive_ref"
+  let cl ← decWorktreeCleanliness (← reqField "pre_push_safety_plan" es "cleanliness")
+  PrePushSafetyPlan.construct proposed expRemote (some cont) arch cl
+
+def encPushSafetyWitness (w : PushSafetyWitness) : JsonValue :=
+  .obj
+    [ ("plan", encPrePushSafetyPlan w.plan)
+    , ("existing_pr", encOpt (fun pr => .str pr.value) w.existingPr)
+    , ("pre_push_attested", .bool w.prePushAttested) ]
+
+def decPushSafetyWitness (v : JsonValue) : Except DecodeError PushSafetyWitness := do
+  let es ← jsonObjectStrict "push_safety_witness" v ["plan", "existing_pr", "pre_push_attested"]
+  let plan ← decPrePushSafetyPlan (← reqField "push_safety_witness" es "plan")
+  let pr? ← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "existing_pr")
+  let att ← reqBool "push_safety_witness" es "pre_push_attested"
+  match pr?, att with
+  | none, false => .ok (PushSafetyWitness.forNewBranch plan)
+  | some pr, true => .ok (PushSafetyWitness.afterVerifiedAttestation plan pr)
+  | _, _ => .error (errMsg "push_safety_witness" "inconsistent existing_pr and pre_push_attested")
+
+def encOccurrenceKey (k : OccurrenceKey) : JsonValue :=
+  encNel (fun c => .str c.value) k.changes
+
+def decOccurrenceKey (v : JsonValue) : Except DecodeError OccurrenceKey := do
+  let cids ← decodeNel "occurrence_key" (decodeStringWith "change_id" ChangeId.parse) v
+  .ok (OccurrenceKey.normalize cids)
+
+def encRootCause (r : RootCause) : JsonValue :=
+  .obj [("stage", .str r.stage.wireName), ("summary", .str r.summary)]
+
+def decRootCause (v : JsonValue) : Except DecodeError RootCause := do
+  let es ← jsonObjectStrict "root_cause" v ["stage", "summary"]
+  let st ← SDLCStage.parse (← reqStr "root_cause" es "stage")
+  RootCause.construct st (← reqStr "root_cause" es "summary")
+
+def encPass1AutoEditKind : Pass1AutoEditKind → JsonValue
+  | .documentFactualDefect => .str "document-factual-defect"
+  | .lintFactualDefect => .str "lint-factual-defect"
+  | .deterministicMechanicalFormat => .str "deterministic-mechanical-format"
+
+def decPass1AutoEditKind (v : JsonValue) : Except DecodeError Pass1AutoEditKind :=
+  decodeStringWith "pass1_auto_edit_kind" parsePass1AutoEditKind v
+
+def encChangeRecord (c : ChangeRecord) : JsonValue :=
+  .obj
+    [ ("change_id", .str c.changeId.value)
+    , ("repo", .str c.repo.value)
+    , ("intent", .str c.intent.text)
+    , ("authors_and_fixers", encNel (fun a => .str a.value) c.authorsAndFixers) ]
+
+def decChangeRecord (v : JsonValue) : Except DecodeError ChangeRecord := do
+  let es ← jsonObjectStrict "change_record" v ["change_id", "repo", "intent", "authors_and_fixers"]
+  .ok
+    { changeId := ← ChangeId.parse (← reqStr "change_record" es "change_id")
+      repo := ← RepoId.parse (← reqStr "change_record" es "repo")
+      intent := ← NonVacuousIntent.parse (← reqStr "change_record" es "intent")
+      authorsAndFixers := ← reqNel "change_record" es "authors_and_fixers" (decodeStringWith "actor_id" ActorId.parse) }
+
+def encConfirmedDefectFinding (f : ConfirmedDefectFinding) : JsonValue :=
+  .obj
+    [ ("finding_id", .str f.findingId.value)
+    , ("run_id", .str f.runId.value)
+    , ("source", encDefectSource f.source)
+    , ("attributed_changes", encOccurrenceKey f.attributedChanges)
+    , ("root_causes", encNel encRootCause f.rootCauses)
+    , ("content_key", .str f.contentKey)
+    , ("description", .str f.description)
+    , ("repair_introduced", .bool f.repairIntroduced) ]
+
+def decConfirmedDefectFinding (v : JsonValue) : Except DecodeError ConfirmedDefectFinding := do
+  let es ← jsonObjectStrict "confirmed_defect_finding" v
+    [ "finding_id", "run_id", "source", "attributed_changes", "root_causes",
+      "content_key", "description", "repair_introduced" ]
+  .ok
+    { findingId := ← FindingId.parse (← reqStr "confirmed_defect_finding" es "finding_id")
+      runId := ← RunId.parse (← reqStr "confirmed_defect_finding" es "run_id")
+      source := ← decDefectSource (← reqField "confirmed_defect_finding" es "source")
+      attributedChanges := ← decOccurrenceKey (← reqField "confirmed_defect_finding" es "attributed_changes")
+      rootCauses := ← reqNel "confirmed_defect_finding" es "root_causes" decRootCause
+      contentKey := ← reqStr "confirmed_defect_finding" es "content_key"
+      description := ← reqStr "confirmed_defect_finding" es "description"
+      repairIntroduced := ← reqBool "confirmed_defect_finding" es "repair_introduced" }
+
+def encGateFinding : GateFinding → JsonValue
+  | .confirmedDefect f => .obj [("kind", .str "confirmed-defect"), ("finding", encConfirmedDefectFinding f)]
+  | .refutedFalsePositive fid rid desc target =>
+    .obj
+      [ ("kind", .str "refuted-false-positive")
+      , ("finding_id", .str fid.value)
+      , ("run_id", .str rid.value)
+      , ("description", .str desc)
+      , ("rule_fix_target", encOpt (fun r => .str r.value) target) ]
+  | .nonBlockingObservation fid rid note =>
+    .obj
+      [ ("kind", .str "non-blocking-observation")
+      , ("finding_id", .str fid.value)
+      , ("run_id", .str rid.value)
+      , ("note", .str note) ]
+  | .infrastructureFlake fid rid src desc =>
+    .obj
+      [ ("kind", .str "infrastructure-flake")
+      , ("finding_id", .str fid.value)
+      , ("run_id", .str rid.value)
+      , ("flake_source", .str src)
+      , ("description", .str desc) ]
+
+def decGateFinding (v : JsonValue) : Except DecodeError GateFinding := do
+  let es ← jsonObjectStrict "gate_finding" v
+    ["kind", "finding", "finding_id", "run_id", "description", "rule_fix_target", "note", "flake_source"]
+  match ← reqStr "gate_finding" es "kind" with
+  | "confirmed-defect" =>
+    .ok (.confirmedDefect (← decConfirmedDefectFinding (← reqField "gate_finding" es "finding")))
+  | "refuted-false-positive" =>
+    let fid ← FindingId.parse (← reqStr "gate_finding" es "finding_id")
+    let rid ← RunId.parse (← reqStr "gate_finding" es "run_id")
+    let desc ← reqStr "gate_finding" es "description"
+    let tgt ← decOpt (decodeStringWith "repo_id" RepoId.parse) (optField es "rule_fix_target")
+    .ok (.refutedFalsePositive fid rid desc tgt)
+  | "non-blocking-observation" =>
+    let fid ← FindingId.parse (← reqStr "gate_finding" es "finding_id")
+    let rid ← RunId.parse (← reqStr "gate_finding" es "run_id")
+    let note ← reqStr "gate_finding" es "note"
+    .ok (.nonBlockingObservation fid rid note)
+  | "infrastructure-flake" =>
+    let fid ← FindingId.parse (← reqStr "gate_finding" es "finding_id")
+    let rid ← RunId.parse (← reqStr "gate_finding" es "run_id")
+    let src ← reqStr "gate_finding" es "flake_source"
+    let desc ← reqStr "gate_finding" es "description"
+    .ok (.infrastructureFlake fid rid src desc)
+  | other => .error (errMsg "gate_finding" s!"unknown gate finding kind: {other}")
+
+def encVerifyClaimStatus : VerifyClaimStatus → JsonValue
+  | .pass e => .obj [("kind", .str "pass"), ("text", .str e)]
+  | .fail e => .obj [("kind", .str "fail"), ("text", .str e)]
+  | .machineChecked e => .obj [("kind", .str "machine-checked"), ("text", .str e)]
+  | .argued e => .obj [("kind", .str "argued"), ("text", .str e)]
+  | .assumed r => .obj [("kind", .str "assumed"), ("text", .str r)]
+  | .openClaim r t => .obj [("kind", .str "open"), ("text", .str r), ("tracked_by", encOpt (fun p => .str p.value) t)]
+
+def decVerifyClaimStatus (v : JsonValue) : Except DecodeError VerifyClaimStatus := do
+  let es ← jsonObjectStrict "verify_claim_status" v ["kind", "text", "tracked_by"]
+  let text ← reqStr "verify_claim_status" es "text"
+  match ← reqStr "verify_claim_status" es "kind" with
+  | "pass" => .ok (.pass text)
+  | "fail" => .ok (.fail text)
+  | "machine-checked" => .ok (.machineChecked text)
+  | "argued" => .ok (.argued text)
+  | "assumed" => .ok (.assumed text)
+  | "open" =>
+    let tracked ← decOpt (decodeStringWith "verified_blob_path" (fun s => VerifiedBlobPath.parse s true))
+      (optField es "tracked_by")
+    .ok (.openClaim text tracked)
+  | other => .error (errMsg "verify_claim_status" s!"unknown verify claim kind: {other}")
+
+def encVerifyVerdict : VerifyVerdict → JsonValue
+  | .go cs _ => .obj [("kind", .str "go"), ("claims", encNel encVerifyClaimStatus cs)]
+  | .noGo cs => .obj [("kind", .str "no-go"), ("claims", encList encVerifyClaimStatus cs)]
+  | .inconclusive r => .obj [("kind", .str "inconclusive"), ("reason", .str r)]
+  | .noSurface cs => .obj [("kind", .str "no-surface"), ("claims", encList encVerifyClaimStatus cs)]
+
+def decVerifyVerdict (v : JsonValue) : Except DecodeError VerifyVerdict := do
+  let es ← jsonObjectStrict "verify_verdict" v ["kind", "claims", "reason"]
+  match ← reqStr "verify_verdict" es "kind" with
+  | "go" => VerifyVerdict.mkGo (← reqNel "verify_verdict" es "claims" decVerifyClaimStatus)
+  | "no-go" => .ok (.noGo (← reqList "verify_verdict" es "claims" decVerifyClaimStatus))
+  | "inconclusive" => .ok (.inconclusive (← reqStr "verify_verdict" es "reason"))
+  | "no-surface" => .ok (.noSurface (← reqList "verify_verdict" es "claims" decVerifyClaimStatus))
+  | other => .error (errMsg "verify_verdict" s!"unknown verify verdict kind: {other}")
+
+def encDeferralBound : DeferralBound → JsonValue
+  | .guardBloat => .obj [("kind", .str "guard-bloat")]
+  | .externalRealityLimit => .obj [("kind", .str "external-reality-limit")]
+  | .proportionality => .obj [("kind", .str "proportionality")]
+  | .pendingCrossRepoLanding r => .obj [("kind", .str "pending-cross-repo-landing"), ("tracking_ref", .str r.value)]
+
+def decDeferralBound (v : JsonValue) : Except DecodeError DeferralBound := do
+  let es ← jsonObjectStrict "deferral_bound" v ["kind", "tracking_ref"]
+  match ← reqStr "deferral_bound" es "kind" with
+  | "guard-bloat" => .ok .guardBloat
+  | "external-reality-limit" => .ok .externalRealityLimit
+  | "proportionality" => .ok .proportionality
+  | "pending-cross-repo-landing" =>
+    .ok (.pendingCrossRepoLanding (← TrackingRef.parse (← reqStr "deferral_bound" es "tracking_ref")))
+  | other => .error (errMsg "deferral_bound" s!"unknown deferral bound kind: {other}")
+
+def encInstanceClosure : InstanceClosure → JsonValue
+  | .fixedBeforeLanding => .obj [("kind", .str "fixed-before-landing")]
+  | .scopedShippedException repo byRec rat changes =>
+    .obj
+      [ ("kind", .str "scoped-shipped-exception")
+      , ("repo", .str repo.value)
+      , ("approved_by", encPersistedAuthority byRec)
+      , ("rationale", .str rat.text)
+      , ("attributed_changes", encOccurrenceKey changes) ]
+
+def decInstanceClosure (v : JsonValue) : Except DecodeError InstanceClosure := do
+  let es ← jsonObjectStrict "instance_closure" v
+    ["kind", "repo", "approved_by", "rationale", "attributed_changes"]
+  match ← reqStr "instance_closure" es "kind" with
+  | "fixed-before-landing" => .ok .fixedBeforeLanding
+  | "scoped-shipped-exception" =>
+    let repo ← RepoId.parse (← reqStr "instance_closure" es "repo")
+    let byRec ← decPersistedAuthority (← reqField "instance_closure" es "approved_by")
+    let rat ← NonVacuousRationale.parse (← reqStr "instance_closure" es "rationale")
+    let changes ← decOccurrenceKey (← reqField "instance_closure" es "attributed_changes")
+    .ok (.scopedShippedException repo byRec rat changes)
+  | other => .error (errMsg "instance_closure" s!"unknown instance closure kind: {other}")
+
+def encSystemicClosure : SystemicClosure → JsonValue
+  | .eliminatedUpstream src forms cert sha =>
+    .obj
+      [ ("kind", .str "eliminated-upstream")
+      , ("source", encDefectSource src)
+      , ("forms", encNel (fun f => .str f.wireName) forms)
+      , ("certified_by", encPersistedAuthority cert)
+      , ("landed_commit", .str sha.value) ]
+  | .deferredWithinBounds src bounds cert =>
+    .obj
+      [ ("kind", .str "deferred-within-bounds")
+      , ("source", encDefectSource src)
+      , ("bounds", encNel encDeferralBound bounds)
+      , ("certified_by", encPersistedAuthority cert) ]
+  | .ownerAcceptedRisk src acc rat =>
+    .obj
+      [ ("kind", .str "owner-accepted-risk")
+      , ("source", encDefectSource src)
+      , ("accepted_by", encPersistedAuthority acc)
+      , ("rationale", .str rat.text) ]
+
+def decSystemicClosure (v : JsonValue) : Except DecodeError SystemicClosure := do
+  let es ← jsonObjectStrict "systemic_closure" v
+    ["kind", "source", "forms", "certified_by", "landed_commit", "bounds", "accepted_by", "rationale"]
+  let src ← decDefectSource (← reqField "systemic_closure" es "source")
+  match ← reqStr "systemic_closure" es "kind" with
+  | "eliminated-upstream" =>
+    let forms ← reqNel "systemic_closure" es "forms" (decodeStringWith "elimination_form" EliminationForm.parse)
+    let cert ← decPersistedAuthority (← reqField "systemic_closure" es "certified_by")
+    let sha ← CommitSha.parse (← reqStr "systemic_closure" es "landed_commit")
+    .ok (.eliminatedUpstream src forms cert sha)
+  | "deferred-within-bounds" =>
+    let bounds ← reqNel "systemic_closure" es "bounds" decDeferralBound
+    let cert ← decPersistedAuthority (← reqField "systemic_closure" es "certified_by")
+    .ok (.deferredWithinBounds src bounds cert)
+  | "owner-accepted-risk" =>
+    let acc ← decPersistedAuthority (← reqField "systemic_closure" es "accepted_by")
+    let rat ← NonVacuousRationale.parse (← reqStr "systemic_closure" es "rationale")
+    .ok (.ownerAcceptedRisk src acc rat)
+  | other => .error (errMsg "systemic_closure" s!"unknown systemic closure kind: {other}")
+
+def encDeferralExpiryTrigger : DeferralExpiryTrigger → JsonValue
+  | .recurrenceOnDistinctChange o => .obj [("kind", .str "recurrence"), ("occurrence", encOccurrenceKey o)]
+  | .repairIntroducedDefect o => .obj [("kind", .str "repair-introduced"), ("occurrence", encOccurrenceKey o)]
+  | .chronicChurnBreach n t =>
+    .obj [("kind", .str "chronic-churn"), ("unacknowledged_count", JsonValue.ofNat n), ("threshold", JsonValue.ofNat t)]
+
+def decDeferralExpiryTrigger (v : JsonValue) : Except DecodeError DeferralExpiryTrigger := do
+  let es ← jsonObjectStrict "deferral_expiry_trigger" v ["kind", "occurrence", "unacknowledged_count", "threshold"]
+  match ← reqStr "deferral_expiry_trigger" es "kind" with
+  | "recurrence" =>
+    .ok (.recurrenceOnDistinctChange (← decOccurrenceKey (← reqField "deferral_expiry_trigger" es "occurrence")))
+  | "repair-introduced" =>
+    .ok (.repairIntroducedDefect (← decOccurrenceKey (← reqField "deferral_expiry_trigger" es "occurrence")))
+  | "chronic-churn" =>
+    .ok (.chronicChurnBreach
+      (← reqNat "deferral_expiry_trigger" es "unacknowledged_count")
+      (← reqNat "deferral_expiry_trigger" es "threshold"))
+  | other => .error (errMsg "deferral_expiry_trigger" s!"unknown expiry trigger kind: {other}")
+
+def encSM1State : SM1State → JsonValue
+  | .defectDetected => .obj [("kind", .str "defect-detected")]
+  | .eliminatedUpstream forms cert sha =>
+    .obj
+      [ ("kind", .str "eliminated-upstream")
+      , ("forms", encNel (fun f => .str f.wireName) forms)
+      , ("certified_by", encPersistedAuthority cert)
+      , ("landed_commit", .str sha.value) ]
+  | .eliminationFalsified forms occ =>
+    .obj
+      [ ("kind", .str "elimination-falsified")
+      , ("prior_forms", encNel (fun f => .str f.wireName) forms)
+      , ("falsifying_occurrence", encOccurrenceKey occ) ]
+  | .deferredActive bounds cert occ =>
+    .obj
+      [ ("kind", .str "deferred-active")
+      , ("bounds", encNel encDeferralBound bounds)
+      , ("certified_by", encPersistedAuthority cert)
+      , ("origin_occurrence", encOccurrenceKey occ) ]
+  | .deferredExpired bounds trig =>
+    .obj
+      [ ("kind", .str "deferred-expired")
+      , ("prior_bounds", encNel encDeferralBound bounds)
+      , ("trigger", encDeferralExpiryTrigger trig) ]
+  | .ownerAcceptedRisk acc rat =>
+    .obj
+      [ ("kind", .str "owner-accepted-risk")
+      , ("accepted_by", encPersistedAuthority acc)
+      , ("rationale", .str rat.text) ]
+  | .reopenedByOwner prior byRec rat =>
+    .obj
+      [ ("kind", .str "reopened-by-owner")
+      , ("prior_accepted_by", encPersistedAuthority prior)
+      , ("reopened_by", encPersistedAuthority byRec)
+      , ("reopen_rationale", .str rat.text) ]
+
+def decSM1State (v : JsonValue) : Except DecodeError SM1State := do
+  let es ← jsonObjectStrict "sm1_state" v
+    [ "kind", "forms", "certified_by", "landed_commit", "prior_forms",
+      "falsifying_occurrence", "bounds", "origin_occurrence", "prior_bounds",
+      "trigger", "accepted_by", "rationale", "prior_accepted_by",
+      "reopened_by", "reopen_rationale" ]
+  match ← reqStr "sm1_state" es "kind" with
+  | "defect-detected" => .ok .defectDetected
+  | "eliminated-upstream" =>
+    .ok (.eliminatedUpstream
+      (← reqNel "sm1_state" es "forms" (decodeStringWith "elimination_form" EliminationForm.parse))
+      (← decPersistedAuthority (← reqField "sm1_state" es "certified_by"))
+      (← CommitSha.parse (← reqStr "sm1_state" es "landed_commit")))
+  | "elimination-falsified" =>
+    .ok (.eliminationFalsified
+      (← reqNel "sm1_state" es "prior_forms" (decodeStringWith "elimination_form" EliminationForm.parse))
+      (← decOccurrenceKey (← reqField "sm1_state" es "falsifying_occurrence")))
+  | "deferred-active" =>
+    .ok (.deferredActive
+      (← reqNel "sm1_state" es "bounds" decDeferralBound)
+      (← decPersistedAuthority (← reqField "sm1_state" es "certified_by"))
+      (← decOccurrenceKey (← reqField "sm1_state" es "origin_occurrence")))
+  | "deferred-expired" =>
+    .ok (.deferredExpired
+      (← reqNel "sm1_state" es "prior_bounds" decDeferralBound)
+      (← decDeferralExpiryTrigger (← reqField "sm1_state" es "trigger")))
+  | "owner-accepted-risk" =>
+    .ok (.ownerAcceptedRisk
+      (← decPersistedAuthority (← reqField "sm1_state" es "accepted_by"))
+      (← NonVacuousRationale.parse (← reqStr "sm1_state" es "rationale")))
+  | "reopened-by-owner" =>
+    .ok (.reopenedByOwner
+      (← decPersistedAuthority (← reqField "sm1_state" es "prior_accepted_by"))
+      (← decPersistedAuthority (← reqField "sm1_state" es "reopened_by"))
+      (← NonVacuousRationale.parse (← reqStr "sm1_state" es "reopen_rationale")))
+  | other => .error (errMsg "sm1_state" s!"unknown SM1 state kind: {other}")
+
+def encChurnWatermark (w : ChurnWatermark) : JsonValue :=
+  .obj
+    [ ("source", encDefectSource w.source)
+    , ("acknowledged_count", JsonValue.ofNat w.acknowledgedCount)
+    , ("acknowledged_by", encPersistedAuthority w.acknowledgedBy)
+    , ("rationale", .str w.rationale.text) ]
+
+def decChurnWatermark (v : JsonValue) : Except DecodeError ChurnWatermark := do
+  let es ← jsonObjectStrict "churn_watermark" v ["source", "acknowledged_count", "acknowledged_by", "rationale"]
+  .ok
+    { source := ← decDefectSource (← reqField "churn_watermark" es "source")
+      acknowledgedCount := ← reqNat "churn_watermark" es "acknowledged_count"
+      acknowledgedBy := ← decPersistedAuthority (← reqField "churn_watermark" es "acknowledged_by")
+      rationale := ← NonVacuousRationale.parse (← reqStr "churn_watermark" es "rationale") }
+
+def encSM1Record (r : SM1Record) : JsonValue :=
+  .obj
+    [ ("source", encDefectSource r.source)
+    , ("state", encSM1State r.state)
+    , ("seen_occurrences", encNel encOccurrenceKey r.seenOccurrences)
+    , ("repair_introduced_count", JsonValue.ofNat r.repairIntroducedCount)
+    , ("watermark", encOpt encChurnWatermark r.watermark)
+    , ("churn_threshold", JsonValue.ofNat r.churnThreshold) ]
+
+def decSM1Record (v : JsonValue) : Except DecodeError SM1Record := do
+  let es ← jsonObjectStrict "sm1_record" v
+    ["source", "state", "seen_occurrences", "repair_introduced_count", "watermark", "churn_threshold"]
+  let source ← decDefectSource (← reqField "sm1_record" es "source")
+  let state ← decSM1State (← reqField "sm1_record" es "state")
+  let seen ← reqNel "sm1_record" es "seen_occurrences" decOccurrenceKey
+  let repCount ← reqNat "sm1_record" es "repair_introduced_count"
+  let wm ← decOpt decChurnWatermark (optField es "watermark")
+  let thresh ← reqNat "sm1_record" es "churn_threshold"
+  if h : thresh >= 2 then
+    .ok
+      { source
+        state
+        seenOccurrences := seen
+        repairIntroducedCount := repCount
+        watermark := wm
+        churnThreshold := thresh
+        thresholdValid := h }
+  else
+    .error (.invalidThreshold thresh)
+
+def encChangeDefect (d : ChangeDefect) : JsonValue :=
+  .obj
+    [ ("defect_id", .str d.defectId.value)
+    , ("source", encDefectSource d.source)
+    , ("attributed_changes", encOccurrenceKey d.attributedChanges)
+    , ("root_causes", encNel encRootCause d.rootCauses)
+    , ("content_key", .str d.contentKey)
+    , ("description", .str d.description)
+    , ("repair_introduced", .bool d.repairIntroduced)
+    , ("detected_at_head", .str d.detectedAtHead.value)
+    , ("instance_closure", encOpt encInstanceClosure d.instanceClosure)
+    , ("systemic_closure", encOpt encSystemicClosure d.systemicClosure) ]
+
+def decChangeDefect (v : JsonValue) : Except DecodeError ChangeDefect := do
+  let es ← jsonObjectStrict "change_defect" v
+    [ "defect_id", "source", "attributed_changes", "root_causes", "content_key",
+      "description", "repair_introduced", "detected_at_head", "instance_closure",
+      "systemic_closure" ]
+  .ok
+    { defectId := ← DefectId.parse (← reqStr "change_defect" es "defect_id")
+      source := ← decDefectSource (← reqField "change_defect" es "source")
+      attributedChanges := ← decOccurrenceKey (← reqField "change_defect" es "attributed_changes")
+      rootCauses := ← reqNel "change_defect" es "root_causes" decRootCause
+      contentKey := ← reqStr "change_defect" es "content_key"
+      description := ← reqStr "change_defect" es "description"
+      repairIntroduced := ← reqBool "change_defect" es "repair_introduced"
+      detectedAtHead := ← CommitSha.parse (← reqStr "change_defect" es "detected_at_head")
+      instanceClosure := ← decOpt decInstanceClosure (optField es "instance_closure")
+      systemicClosure := ← decOpt decSystemicClosure (optField es "systemic_closure") }
+
+def encGateEscape (e : GateEscape) : JsonValue :=
+  .obj
+    [ ("escape_id", .str e.escapeId.value)
+    , ("repo", .str e.repo.value)
+    , ("origin_changeset_id", .str e.originChangeSetId.value)
+    , ("attributed_changes", encOccurrenceKey e.attributedChanges)
+    , ("source", encDefectSource e.source)
+    , ("description", .str e.description) ]
+
+def decGateEscape (v : JsonValue) : Except DecodeError GateEscape := do
+  let es ← jsonObjectStrict "gate_escape" v
+    ["escape_id", "repo", "origin_changeset_id", "attributed_changes", "source", "description"]
+  .ok
+    { escapeId := ← DefectId.parse (← reqStr "gate_escape" es "escape_id")
+      repo := ← RepoId.parse (← reqStr "gate_escape" es "repo")
+      originChangeSetId := ← ChangeSetId.parse (← reqStr "gate_escape" es "origin_changeset_id")
+      attributedChanges := ← decOccurrenceKey (← reqField "gate_escape" es "attributed_changes")
+      source := ← decDefectSource (← reqField "gate_escape" es "source")
+      description := ← reqStr "gate_escape" es "description" }
+
+def encCheckStep (st : CheckStep) : JsonValue :=
+  .str (checkStepWireName st)
+
+def decCheckStep (v : JsonValue) : Except DecodeError CheckStep :=
+  match v with
+  | .str "rebase" => .ok .rebase
+  | .str "review" => .ok .review
+  | .str "document" => .ok .document
+  | .str "verify" => .ok .verify
+  | .str "lint" => .ok .lint
+  | _ => .error (errMsg "check_step" "unknown check step")
+
+def encTerminalOutcome : TerminalOutcomeKind → JsonValue
+  | .cleanPass h pr =>
+    .obj [("kind", .str "clean-pass"), ("published_head", .str h.value), ("pr_ref", encOpt (fun p => .str p.value) pr)]
+  | .passedWithClosure h pr ov =>
+    .obj
+      [ ("kind", .str "passed-with-closure")
+      , ("published_head", .str h.value)
+      , ("pr_ref", encOpt (fun p => .str p.value) pr)
+      , ("with_override", .bool ov) ]
+  | .aborted r h =>
+    .obj [("kind", .str "aborted"), ("reason", .str r), ("held_head", .str h.value)]
+
+def decTerminalOutcome (v : JsonValue) : Except DecodeError TerminalOutcomeKind := do
+  let es ← jsonObjectStrict "terminal_outcome" v ["kind", "published_head", "pr_ref", "with_override", "reason", "held_head"]
+  match ← reqStr "terminal_outcome" es "kind" with
+  | "clean-pass" =>
+    .ok (.cleanPass
+      (← CommitSha.parse (← reqStr "terminal_outcome" es "published_head"))
+      (← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "pr_ref")))
+  | "passed-with-closure" =>
+    .ok (.passedWithClosure
+      (← CommitSha.parse (← reqStr "terminal_outcome" es "published_head"))
+      (← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "pr_ref"))
+      (← reqBool "terminal_outcome" es "with_override"))
+  | "aborted" =>
+    .ok (.aborted
+      (← reqStr "terminal_outcome" es "reason")
+      (← CommitSha.parse (← reqStr "terminal_outcome" es "held_head")))
+  | other => .error (errMsg "terminal_outcome" s!"unknown terminal outcome kind: {other}")
+
+def encParkingReason : ParkingReason → JsonValue
+  | .deferredExpired s => .obj [("kind", .str "deferred-expired"), ("source", encDefectSource s)]
+  | .eliminationFalsified s => .obj [("kind", .str "elimination-falsified"), ("source", encDefectSource s)]
+  | .reopenedByOwner s => .obj [("kind", .str "reopened-by-owner"), ("source", encDefectSource s)]
+  | .chronicChurn s => .obj [("kind", .str "chronic-churn"), ("source", encDefectSource s)]
+  | .recurrenceOwnerResolution s => .obj [("kind", .str "recurrence-owner-resolution"), ("source", encDefectSource s)]
+  | .scopedShippedExceptionApproval d => .obj [("kind", .str "scoped-shipped-exception-approval"), ("defect_id", .str d.value)]
+  | .ownerAcceptedRiskApproval s => .obj [("kind", .str "owner-accepted-risk-approval"), ("source", encDefectSource s)]
+  | .missingTwoPartClosure d => .obj [("kind", .str "missing-two-part-closure"), ("defect_id", .str d.value)]
+  | .boundedEffortExhausted st => .obj [("kind", .str "bounded-effort-exhausted"), ("step", encCheckStep st)]
+  | .autoFixBudgetExhausted st => .obj [("kind", .str "auto-fix-budget-exhausted"), ("step", encCheckStep st)]
+  | .externalFixRequired st d => .obj [("kind", .str "external-fix-required"), ("step", encCheckStep st), ("detail", .str d)]
+  | .protectedPathModified ps => .obj [("kind", .str "protected-path-modified"), ("paths", encNel JsonValue.str ps)]
+  | .cleanVerifyNoSurface r => .obj [("kind", .str "clean-verify-no-surface"), ("reason", .str r)]
+  | .verifyInconclusive r => .obj [("kind", .str "verify-inconclusive"), ("reason", .str r)]
+  | .verifyUntrackedOpenClaim r => .obj [("kind", .str "verify-untracked-open-claim"), ("reason", .str r)]
+  | .checkerProtocolViolation st d => .obj [("kind", .str "checker-protocol-violation"), ("step", encCheckStep st), ("detail", .str d)]
+  | .unresolvedInfrastructureFlake st s => .obj [("kind", .str "unresolved-infrastructure-flake"), ("step", encCheckStep st), ("flake_source", .str s)]
+  | .forgeCIBlocking d => .obj [("kind", .str "forge-ci-blocking"), ("detail", .str d)]
+  | .pushSafetyBlocked d => .obj [("kind", .str "push-safety-blocked"), ("detail", .str d)]
+
+def decParkingReason (v : JsonValue) : Except DecodeError ParkingReason := do
+  let es ← jsonObjectStrict "parking_reason" v
+    ["kind", "source", "defect_id", "step", "detail", "paths", "reason", "flake_source"]
+  match ← reqStr "parking_reason" es "kind" with
+  | "deferred-expired" => .ok (.deferredExpired (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "elimination-falsified" => .ok (.eliminationFalsified (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "reopened-by-owner" => .ok (.reopenedByOwner (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "chronic-churn" => .ok (.chronicChurn (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "recurrence-owner-resolution" => .ok (.recurrenceOwnerResolution (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "scoped-shipped-exception-approval" => .ok (.scopedShippedExceptionApproval (← DefectId.parse (← reqStr "parking_reason" es "defect_id")))
+  | "owner-accepted-risk-approval" => .ok (.ownerAcceptedRiskApproval (← decDefectSource (← reqField "parking_reason" es "source")))
+  | "missing-two-part-closure" => .ok (.missingTwoPartClosure (← DefectId.parse (← reqStr "parking_reason" es "defect_id")))
+  | "bounded-effort-exhausted" => .ok (.boundedEffortExhausted (← decCheckStep (← reqField "parking_reason" es "step")))
+  | "auto-fix-budget-exhausted" => .ok (.autoFixBudgetExhausted (← decCheckStep (← reqField "parking_reason" es "step")))
+  | "external-fix-required" =>
+    .ok (.externalFixRequired (← decCheckStep (← reqField "parking_reason" es "step")) (← reqStr "parking_reason" es "detail"))
+  | "protected-path-modified" =>
+    .ok (.protectedPathModified (← reqNel "parking_reason" es "paths" (decodeStringWith "path" Except.ok)))
+  | "clean-verify-no-surface" => .ok (.cleanVerifyNoSurface (← reqStr "parking_reason" es "reason"))
+  | "verify-inconclusive" => .ok (.verifyInconclusive (← reqStr "parking_reason" es "reason"))
+  | "verify-untracked-open-claim" => .ok (.verifyUntrackedOpenClaim (← reqStr "parking_reason" es "reason"))
+  | "checker-protocol-violation" =>
+    .ok (.checkerProtocolViolation (← decCheckStep (← reqField "parking_reason" es "step")) (← reqStr "parking_reason" es "detail"))
+  | "unresolved-infrastructure-flake" =>
+    .ok (.unresolvedInfrastructureFlake (← decCheckStep (← reqField "parking_reason" es "step")) (← reqStr "parking_reason" es "flake_source"))
+  | "forge-ci-blocking" => .ok (.forgeCIBlocking (← reqStr "parking_reason" es "detail"))
+  | "push-safety-blocked" => .ok (.pushSafetyBlocked (← reqStr "parking_reason" es "detail"))
+  | other => .error (errMsg "parking_reason" s!"unknown parking reason kind: {other}")
+
+def encParkedResumeTarget : ParkedResumeTarget → JsonValue
+  | .clearVerifyNoSurface h rem =>
+    .obj [("kind", .str "clear-verify-no-surface"), ("head_sha", .str h.value), ("pending_recheck", encList encCheckStep rem)]
+  | .resumeWorktreePrepare h =>
+    .obj [("kind", .str "resume-worktree-prepare"), ("submitted_head", .str h.value)]
+  | .resumeTwoPartClosure h rem =>
+    .obj [("kind", .str "resume-two-part-closure"), ("head_sha", .str h.value), ("pending_recheck", encList encCheckStep rem)]
+  | .resumeSweepStep st h rem =>
+    .obj [("kind", .str "resume-sweep-step"), ("step", encCheckStep st), ("head_sha", .str h.value), ("pending_recheck", encList encCheckStep rem)]
+  | .resumePublish h =>
+    .obj [("kind", .str "resume-publish"), ("head_sha", .str h.value)]
+  | .resumeCI h pr =>
+    .obj [("kind", .str "resume-ci"), ("head_sha", .str h.value), ("pr_ref", .str pr.value)]
+  | .resumeCleanup out =>
+    .obj [("kind", .str "resume-cleanup"), ("outcome", encTerminalOutcome out)]
+
+def decParkedResumeTarget (v : JsonValue) : Except DecodeError ParkedResumeTarget := do
+  let es ← jsonObjectStrict "parked_resume_target" v
+    ["kind", "head_sha", "pending_recheck", "submitted_head", "step", "pr_ref", "outcome"]
+  match ← reqStr "parked_resume_target" es "kind" with
+  | "clear-verify-no-surface" =>
+    .ok (.clearVerifyNoSurface
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha"))
+      (← reqList "parked_resume_target" es "pending_recheck" decCheckStep))
+  | "resume-worktree-prepare" =>
+    .ok (.resumeWorktreePrepare (← CommitSha.parse (← reqStr "parked_resume_target" es "submitted_head")))
+  | "resume-two-part-closure" =>
+    .ok (.resumeTwoPartClosure
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha"))
+      (← reqList "parked_resume_target" es "pending_recheck" decCheckStep))
+  | "resume-sweep-step" =>
+    .ok (.resumeSweepStep
+      (← decCheckStep (← reqField "parked_resume_target" es "step"))
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha"))
+      (← reqList "parked_resume_target" es "pending_recheck" decCheckStep))
+  | "resume-publish" =>
+    .ok (.resumePublish (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha")))
+  | "resume-ci" =>
+    .ok (.resumeCI
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha"))
+      (← PullRequestRef.parse (← reqStr "parked_resume_target" es "pr_ref")))
+  | "resume-cleanup" =>
+    .ok (.resumeCleanup (← decTerminalOutcome (← reqField "parked_resume_target" es "outcome")))
+  | other => .error (errMsg "parked_resume_target" s!"unknown parked resume target kind: {other}")
+
+def encAgentTurnKind : AgentTurnKind → JsonValue
+  | .readOnlyReview => .obj [("kind", .str "read-only-review")]
+  | .readOnlyVerify => .obj [("kind", .str "read-only-verify")]
+  | .readOnlyDocument => .obj [("kind", .str "read-only-document")]
+  | .readOnlyLint => .obj [("kind", .str "read-only-lint")]
+  | .readOnlyRca => .obj [("kind", .str "read-only-rca")]
+  | .fixerRepair st fx =>
+    .obj [("kind", .str "fixer-repair"), ("step", encCheckStep st), ("fixer_actor", .str fx.value)]
+
+def decAgentTurnKind (v : JsonValue) : Except DecodeError AgentTurnKind := do
+  let es ← jsonObjectStrict "agent_turn_kind" v ["kind", "step", "fixer_actor"]
+  match ← reqStr "agent_turn_kind" es "kind" with
+  | "read-only-review" => .ok .readOnlyReview
+  | "read-only-verify" => .ok .readOnlyVerify
+  | "read-only-document" => .ok .readOnlyDocument
+  | "read-only-lint" => .ok .readOnlyLint
+  | "read-only-rca" => .ok .readOnlyRca
+  | "fixer-repair" =>
+    .ok (.fixerRepair
+      (← decCheckStep (← reqField "agent_turn_kind" es "step"))
+      (← ActorId.parse (← reqStr "agent_turn_kind" es "fixer_actor")))
+  | other => .error (errMsg "agent_turn_kind" s!"unknown agent turn kind: {other}")
+
+def encNeutralizationDecision (d : NeutralizationDecision) : JsonValue :=
+  match d.kind with
+  | .isolatedEmptyTempCwd rel flags =>
+    .obj
+      [ ("kind", .str "isolated-empty-temp-cwd")
+      , ("target_worktree_rel", .str rel)
+      , ("allowlisted_flags", encList JsonValue.str flags) ]
+  | .standardWorktreeTurn flags =>
+    .obj
+      [ ("kind", .str "standard-worktree-turn")
+      , ("allowlisted_flags", encList JsonValue.str flags) ]
+
+def decNeutralizationDecision (v : JsonValue) : Except DecodeError NeutralizationDecision := do
+  let es ← jsonObjectStrict "neutralization_decision" v ["kind", "target_worktree_rel", "allowlisted_flags"]
+  let flags ← reqStrList "neutralization_decision" es "allowlisted_flags"
+  match ← reqStr "neutralization_decision" es "kind" with
+  | "isolated-empty-temp-cwd" =>
+    let rel ← reqStr "neutralization_decision" es "target_worktree_rel"
+    decideAgentNeutralization
+      { disableProjectSettings := true
+        turnKind := .readOnlyReview
+        hasIsolatedEmptyCwd := true
+        cwdInsideTargetRepo := false
+        ancestorHasWorkspaceMarker := false
+        detectedAncestorMarkers := []
+        usesCheckoutOverlay := false
+        isResumedSession := false
+        hasNonAllowlistedFlag := false
+        targetWorktreeRel := rel
+        allowlistedFlags := flags }
+  | "standard-worktree-turn" =>
+    decideAgentNeutralization
+      { disableProjectSettings := false
+        turnKind := .readOnlyReview
+        hasIsolatedEmptyCwd := false
+        cwdInsideTargetRepo := true
+        ancestorHasWorkspaceMarker := false
+        detectedAncestorMarkers := []
+        usesCheckoutOverlay := false
+        isResumedSession := false
+        hasNonAllowlistedFlag := false
+        targetWorktreeRel := ""
+        allowlistedFlags := flags }
+  | other => .error (errMsg "neutralization_decision" s!"unknown neutralization kind: {other}")
+
+def encAgentInvocationSpec (s : AgentInvocationSpec) : JsonValue :=
+  .obj
+    [ ("run_id", .str s.runId.value)
+    , ("turn_kind", encAgentTurnKind s.turnKind)
+    , ("neutralization", encNeutralizationDecision s.neutralization)
+    , ("head_sha", .str s.headSha.value)
+    , ("change_intents", encList (fun (cid, i) => .obj [("change_id", .str cid.value), ("intent", .str i.text)]) s.changeIntents)
+    , ("fast_path_allowed", .bool s.fastPathAllowed) ]
+
+def decAgentInvocationSpec (v : JsonValue) : Except DecodeError AgentInvocationSpec := do
+  let es ← jsonObjectStrict "agent_invocation_spec" v
+    ["run_id", "turn_kind", "neutralization", "head_sha", "change_intents", "fast_path_allowed"]
+  let intents ← reqList "agent_invocation_spec" es "change_intents" fun item => do
+    let ies ← jsonObjectStrict "change_intent" item ["change_id", "intent"]
+    let cid ← ChangeId.parse (← reqStr "change_intent" ies "change_id")
+    let intent ← NonVacuousIntent.parse (← reqStr "change_intent" ies "intent")
+    .ok (cid, intent)
+  .ok
+    { runId := ← RunId.parse (← reqStr "agent_invocation_spec" es "run_id")
+      turnKind := ← decAgentTurnKind (← reqField "agent_invocation_spec" es "turn_kind")
+      neutralization := ← decNeutralizationDecision (← reqField "agent_invocation_spec" es "neutralization")
+      headSha := ← CommitSha.parse (← reqStr "agent_invocation_spec" es "head_sha")
+      changeIntents := intents
+      fastPathAllowed := ← reqBool "agent_invocation_spec" es "fast_path_allowed" }
+
+def encForgePRInfo (p : ForgePRInfo) : JsonValue :=
+  .obj [("pr_ref", .str p.prRef.value), ("branch", .str p.branch), ("live_base_branch", .str p.liveBaseBranch)]
+
+def decForgePRInfo (v : JsonValue) : Except DecodeError ForgePRInfo := do
+  let es ← jsonObjectStrict "forge_pr_info" v ["pr_ref", "branch", "live_base_branch"]
+  .ok
+    { prRef := ← PullRequestRef.parse (← reqStr "forge_pr_info" es "pr_ref")
+      branch := ← reqStr "forge_pr_info" es "branch"
+      liveBaseBranch := ← reqStr "forge_pr_info" es "live_base_branch" }
+
+def encForgeCIOutcome : ForgeCIOutcome → JsonValue
+  | .checksPassed sha => .obj [("kind", .str "checks-passed"), ("head_sha", .str sha.value)]
+  | .noCiConfigured sha => .obj [("kind", .str "no-ci-configured"), ("head_sha", .str sha.value)]
+  | .emptyChecksRefused sha => .obj [("kind", .str "empty-checks-refused"), ("head_sha", .str sha.value)]
+  | .checksPending sha => .obj [("kind", .str "checks-pending"), ("head_sha", .str sha.value)]
+  | .checksFailed sha fs =>
+    .obj [("kind", .str "checks-failed"), ("head_sha", .str sha.value), ("failed_names", encNel JsonValue.str fs)]
+  | .reviewBotParked sha app =>
+    .obj [("kind", .str "review-bot-parked"), ("head_sha", .str sha.value), ("bot_app_name", .str app)]
+
+def decForgeCIOutcome (v : JsonValue) : Except DecodeError ForgeCIOutcome := do
+  let es ← jsonObjectStrict "forge_ci_outcome" v ["kind", "head_sha", "failed_names", "bot_app_name"]
+  let sha ← CommitSha.parse (← reqStr "forge_ci_outcome" es "head_sha")
+  match ← reqStr "forge_ci_outcome" es "kind" with
+  | "checks-passed" => .ok (.checksPassed sha)
+  | "no-ci-configured" => .ok (.noCiConfigured sha)
+  | "empty-checks-refused" => .ok (.emptyChecksRefused sha)
+  | "checks-pending" => .ok (.checksPending sha)
+  | "checks-failed" =>
+    .ok (.checksFailed sha (← reqNel "forge_ci_outcome" es "failed_names" (decodeStringWith "name" Except.ok)))
+  | "review-bot-parked" =>
+    .ok (.reviewBotParked sha (← reqStr "forge_ci_outcome" es "bot_app_name"))
+  | other => .error (errMsg "forge_ci_outcome" s!"unknown forge CI outcome kind: {other}")
+
+def escapeGlobLiteralChar (c : Char) : String :=
+  match c with
+  | '[' => "[[]"
+  | ']' => "[]]"
+  | '{' => "[{]"
+  | '}' => "[}]"
+  | '*' => "[*]"
+  | '?' => "[?]"
+  | _ => String.singleton c
+
+def escapeGlobLiteralPath (path : String) : String :=
+  let segs := (path.splitOn "/").filter (fun s => !s.isEmpty && s != ".")
+  let escapedSegs := segs.map fun seg =>
+    String.intercalate "" (seg.toList.map escapeGlobLiteralChar)
+  String.intercalate "/" escapedSegs
+
+def encReviewStepReport (r : ReviewStepReport) (policyIgnorePatterns : List String := []) : JsonValue :=
+  let hints :=
+    if !policyIgnorePatterns.isEmpty then policyIgnorePatterns
+    else
+      ((r.allChangedPaths.toList.filter fun p => !r.trustedReviewablePaths.contains p).map
+        escapeGlobLiteralPath).filter (fun p => !p.isEmpty)
+  .obj
+    [ ("head_sha", .str r.headSha.value)
+    , ("reviewed_paths", encList JsonValue.str r.reviewedPaths)
+    , ("all_changed_paths", encNel JsonValue.str r.allChangedPaths)
+    , ("trusted_reviewable_paths", encList JsonValue.str r.trustedReviewablePaths)
+    , ("findings", encList encGateFinding r.findings)
+    , ("policy_ignore_patterns", encList JsonValue.str hints) ]
+
+def decReviewStepReport (v : JsonValue) : Except DecodeError ReviewStepReport := do
+  let es ← jsonObjectStrict "review_step_report" v
+    ["head_sha", "reviewed_paths", "all_changed_paths", "trusted_reviewable_paths", "findings", "policy_ignore_patterns"]
+  let headSha ← CommitSha.parse (← reqStr "review_step_report" es "head_sha")
+  let reviewedPaths ← reqStrList "review_step_report" es "reviewed_paths"
+  let allChangedNel ← reqNel "review_step_report" es "all_changed_paths" (decodeStringWith "path" Except.ok)
+  let expectedReviewable ← reqStrList "review_step_report" es "trusted_reviewable_paths"
+  let findings ← reqList "review_step_report" es "findings" decGateFinding
+  let ignoreHints ← reqStrList "review_step_report" es "policy_ignore_patterns"
+  let tmpRepo ← RepoId.parse "vandv/review-rehydrate"
+  let tmpSha ← CommitSha.parse "1111111111111111111111111111111111111111"
+  let tmpDig ← PolicyDigest.parse "rehydrate"
+  let tmpPol ← TrustedPolicySnapshot.construct true tmpRepo "main" tmpSha tmpDig
+    false ⟨none, none, none, none⟩ .allow .park defaultNoSurfaceFastPath .allow false
+    1 1 ignoreHints [] false none none true false [] true false .rebase defaultAutoFixBudgets 2
+  let rep ← ReviewStepReport.construct tmpPol headSha reviewedPaths allChangedNel.toList findings
+  if rep.trustedReviewablePaths != expectedReviewable ||
+     rep.allChangedPaths != allChangedNel ||
+     rep.reviewedPaths != reviewedPaths then
+    .error (errMsg "review_step_report" "reconstructed review report paths do not match persisted fields")
+  else
+    .ok rep
+
+def encVerifyStepReport (r : VerifyStepReport) : JsonValue :=
+  .obj
+    [ ("head_sha", .str r.headSha.value)
+    , ("verdict", encVerifyVerdict r.verdict)
+    , ("findings", encList encGateFinding r.findings)
+    , ("unexpected_tests_detected", .bool r.unexpectedTestsDetected) ]
+
+def decVerifyStepReport (v : JsonValue) : Except DecodeError VerifyStepReport := do
+  let es ← jsonObjectStrict "verify_step_report" v
+    ["head_sha", "verdict", "findings", "unexpected_tests_detected"]
+  .ok
+    { headSha := ← CommitSha.parse (← reqStr "verify_step_report" es "head_sha")
+      verdict := ← decVerifyVerdict (← reqField "verify_step_report" es "verdict")
+      findings := ← reqList "verify_step_report" es "findings" decGateFinding
+      unexpectedTestsDetected := ← reqBool "verify_step_report" es "unexpected_tests_detected" }
+
+def encGateEntryRequest (r : GateEntryRequest) : JsonValue :=
+  .obj
+    [ ("repo", .str r.repo.value)
+    , ("changeset_id", .str r.changeSetId.value)
+    , ("run_id", .str r.runId.value)
+    , ("branch", encBranchRef r.branch)
+    , ("changes", encNel encChangeRecord r.changes)
+    , ("ownership", encRepoOwnership r.ownership)
+    , ("submitted_head", .str r.submittedHead.value)
+    , ("closing_refs", encList JsonValue.str r.closingRefs) ]
+
+def decGateEntryRequest (v : JsonValue) : Except DecodeError GateEntryRequest := do
+  let es ← jsonObjectStrict "gate_entry_request" v
+    ["repo", "changeset_id", "run_id", "branch", "changes", "ownership", "submitted_head", "closing_refs"]
+  .ok
+    { repo := ← RepoId.parse (← reqStr "gate_entry_request" es "repo")
+      changeSetId := ← ChangeSetId.parse (← reqStr "gate_entry_request" es "changeset_id")
+      runId := ← RunId.parse (← reqStr "gate_entry_request" es "run_id")
+      branch := ← decBranchRef (← reqField "gate_entry_request" es "branch")
+      changes := ← reqNel "gate_entry_request" es "changes" decChangeRecord
+      ownership := ← decRepoOwnership (← reqField "gate_entry_request" es "ownership")
+      submittedHead := ← CommitSha.parse (← reqStr "gate_entry_request" es "submitted_head")
+      closingRefs := ← reqStrList "gate_entry_request" es "closing_refs" }
+
+def encodeEffectCommand : EffectCommand → JsonValue
+  | .loadTrustedPolicy repo defBr =>
+    .obj [("kind", .str "load-trusted-policy"), ("repo", .str repo.value), ("default_branch", .str defBr)]
+  | .prepareWorktree rid repo br head =>
+    .obj [("kind", .str "prepare-worktree"), ("run_id", .str rid.value), ("repo", .str repo.value), ("branch", encBranchRef br), ("submitted_head", .str head.value)]
+  | .invokeNeutralizedAgent spec =>
+    .obj [("kind", .str "invoke-neutralized-agent"), ("spec", encAgentInvocationSpec spec)]
+  | .runTrustedCommand rid st cmd =>
+    .obj [("kind", .str "run-trusted-command"), ("run_id", .str rid.value), ("step", encCheckStep st), ("command", .str cmd)]
+  | .verifyUpstreamCommit rid repo src landed target =>
+    .obj
+      [ ("kind", .str "verify-upstream-commit")
+      , ("run_id", .str rid.value)
+      , ("repo", .str repo.value)
+      , ("source", encDefectSource src)
+      , ("landed_commit", .str landed.value)
+      , ("target_head", .str target.value) ]
+  | .preparePublishFacts rid repo br head =>
+    .obj [("kind", .str "prepare-publish-facts"), ("run_id", .str rid.value), ("repo", .str repo.value), ("branch", encBranchRef br), ("head_sha", .str head.value)]
+  | .writePrePushAttestation rid pr head =>
+    .obj [("kind", .str "write-pre-push-attestation"), ("run_id", .str rid.value), ("pr_ref", .str pr.value), ("proposed_head", .str head.value)]
+  | .pushWithSafety rid w =>
+    .obj [("kind", .str "push-with-safety"), ("run_id", .str rid.value), ("witness", encPushSafetyWitness w)]
+  | .publishPullRequest rid br base head closes =>
+    .obj
+      [ ("kind", .str "publish-pull-request")
+      , ("run_id", .str rid.value)
+      , ("branch", encBranchRef br)
+      , ("effective_base_branch", .str base)
+      , ("head_sha", .str head.value)
+      , ("closing_refs", encList JsonValue.str closes) ]
+  | .pollForgeCI rid pr head =>
+    .obj [("kind", .str "poll-forge-ci"), ("run_id", .str rid.value), ("pr_ref", .str pr.value), ("head_sha", .str head.value)]
+  | .cleanupWorktree rid wt =>
+    .obj [("kind", .str "cleanup-worktree"), ("run_id", .str rid.value), ("worktree_id", .str wt)]
+
+def decodeEffectCommand (v : JsonValue) : Except DecodeError EffectCommand := do
+  let es ← jsonObjectStrict "effect_command" v
+    [ "kind", "repo", "default_branch", "run_id", "branch", "submitted_head", "spec",
+      "step", "command", "source", "landed_commit", "target_head", "head_sha",
+      "pr_ref", "proposed_head", "witness", "effective_base_branch", "closing_refs",
+      "worktree_id" ]
+  match ← reqStr "effect_command" es "kind" with
+  | "load-trusted-policy" =>
+    .ok (.loadTrustedPolicy
+      (← RepoId.parse (← reqStr "effect_command" es "repo"))
+      (← reqStr "effect_command" es "default_branch"))
+  | "prepare-worktree" =>
+    .ok (.prepareWorktree
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← RepoId.parse (← reqStr "effect_command" es "repo"))
+      (← decBranchRef (← reqField "effect_command" es "branch"))
+      (← CommitSha.parse (← reqStr "effect_command" es "submitted_head")))
+  | "invoke-neutralized-agent" =>
+    .ok (.invokeNeutralizedAgent (← decAgentInvocationSpec (← reqField "effect_command" es "spec")))
+  | "run-trusted-command" =>
+    .ok (.runTrustedCommand
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← decCheckStep (← reqField "effect_command" es "step"))
+      (← reqStr "effect_command" es "command"))
+  | "verify-upstream-commit" =>
+    .ok (.verifyUpstreamCommit
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← RepoId.parse (← reqStr "effect_command" es "repo"))
+      (← decDefectSource (← reqField "effect_command" es "source"))
+      (← CommitSha.parse (← reqStr "effect_command" es "landed_commit"))
+      (← CommitSha.parse (← reqStr "effect_command" es "target_head")))
+  | "prepare-publish-facts" =>
+    .ok (.preparePublishFacts
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← RepoId.parse (← reqStr "effect_command" es "repo"))
+      (← decBranchRef (← reqField "effect_command" es "branch"))
+      (← CommitSha.parse (← reqStr "effect_command" es "head_sha")))
+  | "write-pre-push-attestation" =>
+    .ok (.writePrePushAttestation
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← PullRequestRef.parse (← reqStr "effect_command" es "pr_ref"))
+      (← CommitSha.parse (← reqStr "effect_command" es "proposed_head")))
+  | "push-with-safety" =>
+    .ok (.pushWithSafety
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← decPushSafetyWitness (← reqField "effect_command" es "witness")))
+  | "publish-pull-request" =>
+    .ok (.publishPullRequest
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← decBranchRef (← reqField "effect_command" es "branch"))
+      (← reqStr "effect_command" es "effective_base_branch")
+      (← CommitSha.parse (← reqStr "effect_command" es "head_sha"))
+      (← reqStrList "effect_command" es "closing_refs"))
+  | "poll-forge-ci" =>
+    .ok (.pollForgeCI
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← PullRequestRef.parse (← reqStr "effect_command" es "pr_ref"))
+      (← CommitSha.parse (← reqStr "effect_command" es "head_sha")))
+  | "cleanup-worktree" =>
+    .ok (.cleanupWorktree
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← reqStr "effect_command" es "worktree_id"))
+  | other => .error (errMsg "effect_command" s!"unknown effect command kind: {other}")
+
+def encodePendingEffect (p : PendingEffect) : JsonValue :=
+  .obj [("idempotency_key", encIdempotencyKey p.idempotencyKey), ("command", encodeEffectCommand p.command)]
+
+def decodePendingEffect (v : JsonValue) : Except DecodeError PendingEffect := do
+  let es ← jsonObjectStrict "pending_effect" v ["idempotency_key", "command"]
+  .ok
+    { idempotencyKey := ← decIdempotencyKey (← reqField "pending_effect" es "idempotency_key")
+      command := ← decodeEffectCommand (← reqField "pending_effect" es "command") }
+
+def encEffectResumeTarget : EffectResumeTarget → JsonValue
+  | .afterPolicyLoad => .obj [("kind", .str "after-policy-load")]
+  | .afterWorktreePrepare => .obj [("kind", .str "after-worktree-prepare")]
+  | .afterRebase base rem =>
+    .obj [("kind", .str "after-rebase"), ("base_head", .str base.value), ("pending_recheck", encList encCheckStep rem)]
+  | .afterRepairCommit base rem fx =>
+    .obj [("kind", .str "after-repair-commit"), ("base_head", .str base.value), ("next_recheck", encList encCheckStep rem), ("fixer_actor", .str fx.value)]
+  | .afterVerifyUpstreamCommit src forms sha cert ack h rem =>
+    .obj
+      [ ("kind", .str "after-verify-upstream-commit")
+      , ("source", encDefectSource src)
+      , ("forms", encNel (fun f => .str f.wireName) forms)
+      , ("landed_commit", .str sha.value)
+      , ("certifier", encPersistedAuthority cert)
+      , ("churn_ack", encOpt (fun r => .str r.text) ack)
+      , ("head_sha", .str h.value)
+      , ("pending_recheck", encList encCheckStep rem) ]
+  | .afterPublishFacts h => .obj [("kind", .str "after-publish-facts"), ("head_sha", .str h.value)]
+  | .afterPrePushAttestation plan pr base =>
+    .obj [("kind", .str "after-pre-push-attestation"), ("plan", encPrePushSafetyPlan plan), ("expected_pr", .str pr.value), ("effective_base_branch", .str base)]
+  | .afterPush head base pr =>
+    .obj [("kind", .str "after-push"), ("proposed_head", .str head.value), ("effective_base_branch", .str base), ("existing_pr", encOpt (fun p => .str p.value) pr)]
+  | .afterPublishPR h => .obj [("kind", .str "after-publish-pr"), ("head_sha", .str h.value)]
+  | .afterCleanup out => .obj [("kind", .str "after-cleanup"), ("outcome", encTerminalOutcome out)]
+
+def decEffectResumeTarget (v : JsonValue) : Except DecodeError EffectResumeTarget := do
+  let es ← jsonObjectStrict "effect_resume_target" v
+    [ "kind", "base_head", "pending_recheck", "next_recheck", "fixer_actor",
+      "source", "forms", "landed_commit", "certifier", "churn_ack", "head_sha",
+      "plan", "expected_pr", "effective_base_branch", "proposed_head",
+      "existing_pr", "outcome" ]
+  match ← reqStr "effect_resume_target" es "kind" with
+  | "after-policy-load" => .ok .afterPolicyLoad
+  | "after-worktree-prepare" => .ok .afterWorktreePrepare
+  | "after-rebase" =>
+    .ok (.afterRebase
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "base_head"))
+      (← reqList "effect_resume_target" es "pending_recheck" decCheckStep))
+  | "after-repair-commit" =>
+    .ok (.afterRepairCommit
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "base_head"))
+      (← reqList "effect_resume_target" es "next_recheck" decCheckStep)
+      (← ActorId.parse (← reqStr "effect_resume_target" es "fixer_actor")))
+  | "after-verify-upstream-commit" =>
+    .ok (.afterVerifyUpstreamCommit
+      (← decDefectSource (← reqField "effect_resume_target" es "source"))
+      (← reqNel "effect_resume_target" es "forms" (decodeStringWith "elimination_form" EliminationForm.parse))
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "landed_commit"))
+      (← decPersistedAuthority (← reqField "effect_resume_target" es "certifier"))
+      (← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "churn_ack"))
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "head_sha"))
+      (← reqList "effect_resume_target" es "pending_recheck" decCheckStep))
+  | "after-publish-facts" =>
+    .ok (.afterPublishFacts (← CommitSha.parse (← reqStr "effect_resume_target" es "head_sha")))
+  | "after-pre-push-attestation" =>
+    .ok (.afterPrePushAttestation
+      (← decPrePushSafetyPlan (← reqField "effect_resume_target" es "plan"))
+      (← PullRequestRef.parse (← reqStr "effect_resume_target" es "expected_pr"))
+      (← reqStr "effect_resume_target" es "effective_base_branch"))
+  | "after-push" =>
+    .ok (.afterPush
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "proposed_head"))
+      (← reqStr "effect_resume_target" es "effective_base_branch")
+      (← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "existing_pr")))
+  | "after-publish-pr" =>
+    .ok (.afterPublishPR (← CommitSha.parse (← reqStr "effect_resume_target" es "head_sha")))
+  | "after-cleanup" =>
+    .ok (.afterCleanup (← decTerminalOutcome (← reqField "effect_resume_target" es "outcome")))
+  | other => .error (errMsg "effect_resume_target" s!"unknown resume target kind: {other}")
+
+def encSM2Phase : SM2Phase → JsonValue
+  | .awaitingEffect p t => .obj [("kind", .str "awaiting-effect"), ("pending", encodePendingEffect p), ("resume_target", encEffectResumeTarget t)]
+  | .sweeping st rem h => .obj [("kind", .str "sweeping"), ("active_step", encCheckStep st), ("pending_recheck", encList encCheckStep rem), ("swept_head", .str h.value)]
+  | .firstPrinciplesRCA ids rem h => .obj [("kind", .str "first-principles-rca"), ("open_defect_ids", encNel (fun d => .str d.value) ids), ("pending_recheck", encList encCheckStep rem), ("swept_head", .str h.value)]
+  | .awaitingCI h pr => .obj [("kind", .str "awaiting-ci"), ("head_sha", .str h.value), ("pr_ref", .str pr.value)]
+  | .parkedForOwner rs tgt => .obj [("kind", .str "parked-for-owner"), ("reasons", encNel encParkingReason rs), ("resume_target", encParkedResumeTarget tgt)]
+  | .cleanPass h pr => .obj [("kind", .str "clean-pass"), ("published_head", .str h.value), ("pr_ref", encOpt (fun p => .str p.value) pr)]
+  | .passedWithClosure h pr ov => .obj [("kind", .str "passed-with-closure"), ("published_head", .str h.value), ("pr_ref", encOpt (fun p => .str p.value) pr), ("with_override", .bool ov)]
+  | .aborted r h => .obj [("kind", .str "aborted"), ("reason", .str r), ("held_head", .str h.value)]
+
+def decSM2Phase (v : JsonValue) : Except DecodeError SM2Phase := do
+  let es ← jsonObjectStrict "sm2_phase" v
+    [ "kind", "pending", "resume_target", "active_step", "pending_recheck", "swept_head",
+      "open_defect_ids", "head_sha", "pr_ref", "reasons", "published_head",
+      "with_override", "reason", "held_head" ]
+  match ← reqStr "sm2_phase" es "kind" with
+  | "awaiting-effect" =>
+    .ok (.awaitingEffect
+      (← decodePendingEffect (← reqField "sm2_phase" es "pending"))
+      (← decEffectResumeTarget (← reqField "sm2_phase" es "resume_target")))
+  | "sweeping" =>
+    .ok (.sweeping
+      (← decCheckStep (← reqField "sm2_phase" es "active_step"))
+      (← reqList "sm2_phase" es "pending_recheck" decCheckStep)
+      (← CommitSha.parse (← reqStr "sm2_phase" es "swept_head")))
+  | "first-principles-rca" =>
+    .ok (.firstPrinciplesRCA
+      (← reqNel "sm2_phase" es "open_defect_ids" (decodeStringWith "defect_id" DefectId.parse))
+      (← reqList "sm2_phase" es "pending_recheck" decCheckStep)
+      (← CommitSha.parse (← reqStr "sm2_phase" es "swept_head")))
+  | "awaiting-ci" =>
+    .ok (.awaitingCI
+      (← CommitSha.parse (← reqStr "sm2_phase" es "head_sha"))
+      (← PullRequestRef.parse (← reqStr "sm2_phase" es "pr_ref")))
+  | "parked-for-owner" =>
+    .ok (.parkedForOwner
+      (← reqNel "sm2_phase" es "reasons" decParkingReason)
+      (← decParkedResumeTarget (← reqField "sm2_phase" es "resume_target")))
+  | "clean-pass" =>
+    .ok (.cleanPass
+      (← CommitSha.parse (← reqStr "sm2_phase" es "published_head"))
+      (← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "pr_ref")))
+  | "passed-with-closure" =>
+    .ok (.passedWithClosure
+      (← CommitSha.parse (← reqStr "sm2_phase" es "published_head"))
+      (← decOpt (decodeStringWith "pr_ref" PullRequestRef.parse) (optField es "pr_ref"))
+      (← reqBool "sm2_phase" es "with_override"))
+  | "aborted" =>
+    .ok (.aborted
+      (← reqStr "sm2_phase" es "reason")
+      (← CommitSha.parse (← reqStr "sm2_phase" es "held_head")))
+  | other => .error (errMsg "sm2_phase" s!"unknown SM2 phase kind: {other}")
+
+def encInstanceProposal : InstanceProposal → JsonValue
+  | .fixedBeforeLanding => .obj [("kind", .str "fixed-before-landing")]
+  | .requestScopedShippedException rat => .obj [("kind", .str "request-scoped-shipped-exception"), ("rationale", .str rat.text)]
+
+def decInstanceProposal (v : JsonValue) : Except DecodeError InstanceProposal := do
+  let es ← jsonObjectStrict "instance_proposal" v ["kind", "rationale"]
+  match ← reqStr "instance_proposal" es "kind" with
+  | "fixed-before-landing" => .ok .fixedBeforeLanding
+  | "request-scoped-shipped-exception" =>
+    .ok (.requestScopedShippedException (← NonVacuousRationale.parse (← reqStr "instance_proposal" es "rationale")))
+  | other => .error (errMsg "instance_proposal" s!"unknown instance proposal kind: {other}")
+
+def encSystemicProposal : SystemicProposal → JsonValue
+  | .keepStanding => .obj [("kind", .str "keep-standing")]
+  | .proposeEliminatedUpstream forms sha =>
+    .obj [("kind", .str "propose-eliminated-upstream"), ("forms", encNel (fun f => .str f.wireName) forms), ("landed_commit", .str sha.value)]
+  | .proposeDeferredWithinBounds bounds =>
+    .obj [("kind", .str "propose-deferred-within-bounds"), ("bounds", encNel encDeferralBound bounds)]
+  | .requestOwnerAcceptedRisk rat =>
+    .obj [("kind", .str "request-owner-accepted-risk"), ("rationale", .str rat.text)]
+
+def decSystemicProposal (v : JsonValue) : Except DecodeError SystemicProposal := do
+  let es ← jsonObjectStrict "systemic_proposal" v ["kind", "forms", "landed_commit", "bounds", "rationale"]
+  match ← reqStr "systemic_proposal" es "kind" with
+  | "keep-standing" => .ok .keepStanding
+  | "propose-eliminated-upstream" =>
+    .ok (.proposeEliminatedUpstream
+      (← reqNel "systemic_proposal" es "forms" (decodeStringWith "elimination_form" EliminationForm.parse))
+      (← CommitSha.parse (← reqStr "systemic_proposal" es "landed_commit")))
+  | "propose-deferred-within-bounds" =>
+    .ok (.proposeDeferredWithinBounds (← reqNel "systemic_proposal" es "bounds" decDeferralBound))
+  | "request-owner-accepted-risk" =>
+    .ok (.requestOwnerAcceptedRisk (← NonVacuousRationale.parse (← reqStr "systemic_proposal" es "rationale")))
+  | other => .error (errMsg "systemic_proposal" s!"unknown systemic proposal kind: {other}")
+
+def encPersistedClosureProposal (p : PersistedClosureProposal) : JsonValue :=
+  .obj
+    [ ("defect_id", .str p.defectId.value)
+    , ("instance_action", encInstanceProposal p.instanceAction)
+    , ("systemic_action", encSystemicProposal p.systemicAction)
+    , ("certifier_record", encPersistedAuthority p.certifierRecord)
+    , ("fixer_actor", encOpt (fun a => .str a.value) p.fixerActor)
+    , ("churn_ack", encOpt (fun r => .str r.text) p.churnAck) ]
+
+def decPersistedClosureProposal (v : JsonValue) : Except DecodeError PersistedClosureProposal := do
+  let es ← jsonObjectStrict "persisted_closure_proposal" v
+    ["defect_id", "instance_action", "systemic_action", "certifier_record", "fixer_actor", "churn_ack"]
+  .ok
+    { defectId := ← DefectId.parse (← reqStr "persisted_closure_proposal" es "defect_id")
+      instanceAction := ← decInstanceProposal (← reqField "persisted_closure_proposal" es "instance_action")
+      systemicAction := ← decSystemicProposal (← reqField "persisted_closure_proposal" es "systemic_action")
+      certifierRecord := ← decPersistedAuthority (← reqField "persisted_closure_proposal" es "certifier_record")
+      fixerActor := ← decOpt (decodeStringWith "actor_id" ActorId.parse) (optField es "fixer_actor")
+      churnAck := ← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "churn_ack") }
+
+def encPersistedOwnerDecision : PersistedOwnerDecision → JsonValue
+  | .approveCleanNoSurface rec =>
+    .obj [("kind", .str "approve-clean-no-surface"), ("owner_record", encPersistedAuthority rec)]
+  | .approveScopedShippedException rec did rat =>
+    .obj [("kind", .str "approve-scoped-shipped-exception"), ("owner_record", encPersistedAuthority rec), ("defect_id", .str did.value), ("rationale", .str rat.text)]
+  | .acceptSystemicRisk rec src rat =>
+    .obj [("kind", .str "accept-systemic-risk"), ("owner_record", encPersistedAuthority rec), ("source", encDefectSource src), ("rationale", .str rat.text)]
+  | .reopenAcceptedRisk rec src rat =>
+    .obj [("kind", .str "reopen-accepted-risk"), ("owner_record", encPersistedAuthority rec), ("source", encDefectSource src), ("rationale", .str rat.text)]
+  | .certifyOwnerElimination rec src forms sha ack =>
+    .obj
+      [ ("kind", .str "certify-owner-elimination")
+      , ("owner_record", encPersistedAuthority rec)
+      , ("source", encDefectSource src)
+      , ("forms", encNel (fun f => .str f.wireName) forms)
+      , ("landed_commit", .str sha.value)
+      , ("churn_ack", encOpt (fun r => .str r.text) ack) ]
+  | .directRepair rec st fx ack =>
+    .obj
+      [ ("kind", .str "direct-repair")
+      , ("owner_record", encPersistedAuthority rec)
+      , ("step", encCheckStep st)
+      , ("fixer_actor", .str fx.value)
+      , ("churn_ack", encOpt (fun r => .str r.text) ack) ]
+  | .resumeAfterExternalFix rec h cl fx mods ack =>
+    .obj
+      [ ("kind", .str "resume-after-external-fix")
+      , ("owner_record", encPersistedAuthority rec)
+      , ("new_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("fixer_actor", .str fx.value)
+      , ("modified_paths", encList JsonValue.str mods)
+      , ("churn_ack", encOpt (fun r => .str r.text) ack) ]
+  | .retryParkedStep rec =>
+    .obj [("kind", .str "retry-parked-step"), ("owner_record", encPersistedAuthority rec)]
+  | .retryCleanup rec =>
+    .obj [("kind", .str "retry-cleanup"), ("owner_record", encPersistedAuthority rec)]
+  | .overrideBlockingCI rec rat =>
+    .obj [("kind", .str "override-blocking-ci"), ("owner_record", encPersistedAuthority rec), ("rationale", .str rat.text)]
+  | .approveProtectedPathModification rec rat =>
+    .obj [("kind", .str "approve-protected-path-modification"), ("owner_record", encPersistedAuthority rec), ("rationale", .str rat.text)]
+  | .abortRun rec reason =>
+    .obj [("kind", .str "abort-run"), ("owner_record", encPersistedAuthority rec), ("reason", .str reason)]
+
+def decPersistedOwnerDecision (v : JsonValue) : Except DecodeError PersistedOwnerDecision := do
+  let es ← jsonObjectStrict "persisted_owner_decision" v
+    [ "kind", "owner_record", "defect_id", "rationale", "source", "forms",
+      "landed_commit", "churn_ack", "step", "fixer_actor", "new_head",
+      "cleanliness", "modified_paths", "reason" ]
+  let rec ← decPersistedAuthority (← reqField "persisted_owner_decision" es "owner_record")
+  match ← reqStr "persisted_owner_decision" es "kind" with
+  | "approve-clean-no-surface" => .ok (.approveCleanNoSurface rec)
+  | "approve-scoped-shipped-exception" =>
+    .ok (.approveScopedShippedException rec
+      (← DefectId.parse (← reqStr "persisted_owner_decision" es "defect_id"))
+      (← NonVacuousRationale.parse (← reqStr "persisted_owner_decision" es "rationale")))
+  | "accept-systemic-risk" =>
+    .ok (.acceptSystemicRisk rec
+      (← decDefectSource (← reqField "persisted_owner_decision" es "source"))
+      (← NonVacuousRationale.parse (← reqStr "persisted_owner_decision" es "rationale")))
+  | "reopen-accepted-risk" =>
+    .ok (.reopenAcceptedRisk rec
+      (← decDefectSource (← reqField "persisted_owner_decision" es "source"))
+      (← NonVacuousRationale.parse (← reqStr "persisted_owner_decision" es "rationale")))
+  | "certify-owner-elimination" =>
+    .ok (.certifyOwnerElimination rec
+      (← decDefectSource (← reqField "persisted_owner_decision" es "source"))
+      (← reqNel "persisted_owner_decision" es "forms" (decodeStringWith "elimination_form" EliminationForm.parse))
+      (← CommitSha.parse (← reqStr "persisted_owner_decision" es "landed_commit"))
+      (← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "churn_ack")))
+  | "direct-repair" =>
+    .ok (.directRepair rec
+      (← decCheckStep (← reqField "persisted_owner_decision" es "step"))
+      (← ActorId.parse (← reqStr "persisted_owner_decision" es "fixer_actor"))
+      (← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "churn_ack")))
+  | "resume-after-external-fix" =>
+    .ok (.resumeAfterExternalFix rec
+      (← CommitSha.parse (← reqStr "persisted_owner_decision" es "new_head"))
+      (← decWorktreeCleanliness (← reqField "persisted_owner_decision" es "cleanliness"))
+      (← ActorId.parse (← reqStr "persisted_owner_decision" es "fixer_actor"))
+      (← reqStrList "persisted_owner_decision" es "modified_paths")
+      (← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "churn_ack")))
+  | "retry-parked-step" => .ok (.retryParkedStep rec)
+  | "retry-cleanup" => .ok (.retryCleanup rec)
+  | "override-blocking-ci" =>
+    .ok (.overrideBlockingCI rec (← NonVacuousRationale.parse (← reqStr "persisted_owner_decision" es "rationale")))
+  | "approve-protected-path-modification" =>
+    .ok (.approveProtectedPathModification rec (← NonVacuousRationale.parse (← reqStr "persisted_owner_decision" es "rationale")))
+  | "abort-run" =>
+    .ok (.abortRun rec (← reqStr "persisted_owner_decision" es "reason"))
+  | other => .error (errMsg "persisted_owner_decision" s!"unknown owner decision kind: {other}")
+
+def encEffectOutcome : EffectOutcome → JsonValue
+  | .policyLoaded p => .obj [("kind", .str "policy-loaded"), ("policy", encTrustedPolicySnapshot p)]
+  | .worktreePrepared wt h cl =>
+    .obj [("kind", .str "worktree-prepared"), ("worktree_id", .str wt), ("head_sha", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .rebaseCompleted h cl anc cust mods =>
+    .obj
+      [ ("kind", .str "rebase-completed")
+      , ("new_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("target_base_ancestor", .bool anc)
+      , ("custody_preserved", .bool cust)
+      , ("modified_paths", encList JsonValue.str mods) ]
+  | .repairCommitLanded h cl fx mods =>
+    .obj
+      [ ("kind", .str "repair-commit-landed")
+      , ("new_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("fixer_actor", .str fx.value)
+      , ("modified_paths", encList JsonValue.str mods) ]
+  | .upstreamCommitVerified sha ex anc =>
+    .obj [("kind", .str "upstream-commit-verified"), ("landed_commit", .str sha.value), ("commit_exists", .bool ex), ("is_ancestor_or_pinned", .bool anc)]
+  | .publishFactsReady plan pr =>
+    .obj [("kind", .str "publish-facts-ready"), ("plan", encPrePushSafetyPlan plan), ("live_pr", encOpt encForgePRInfo pr)]
+  | .prePushAttestationWritten pr h =>
+    .obj [("kind", .str "pre-push-attestation-written"), ("pr_ref", .str pr.value), ("attested_head", .str h.value)]
+  | .pushSucceeded h => .obj [("kind", .str "push-succeeded"), ("pushed_head", .str h.value)]
+  | .pushCasConflict h => .obj [("kind", .str "push-cas-conflict"), ("observed_remote_head", .str h.value)]
+  | .pullRequestPublished pr base h att cls =>
+    .obj
+      [ ("kind", .str "pull-request-published")
+      , ("pr_ref", .str pr.value)
+      , ("live_base_branch", .str base)
+      , ("published_head_sha", .str h.value)
+      , ("attestation_matches_head", .bool att)
+      , ("closing_refs_verified", .bool cls) ]
+  | .worktreeCleaned => .obj [("kind", .str "worktree-cleaned")]
+  | .effectFailed d => .obj [("kind", .str "effect-failed"), ("detail", .str d)]
+
+def decEffectOutcome (v : JsonValue) : Except DecodeError EffectOutcome := do
+  let es ← jsonObjectStrict "effect_outcome" v
+    [ "kind", "policy", "worktree_id", "head_sha", "cleanliness", "new_head",
+      "target_base_ancestor", "custody_preserved", "modified_paths", "fixer_actor",
+      "landed_commit", "commit_exists", "is_ancestor_or_pinned", "plan", "live_pr",
+      "pr_ref", "attested_head", "pushed_head", "observed_remote_head",
+      "live_base_branch", "published_head_sha", "attestation_matches_head",
+      "closing_refs_verified", "detail" ]
+  match ← reqStr "effect_outcome" es "kind" with
+  | "policy-loaded" => .ok (.policyLoaded (← decTrustedPolicySnapshot (← reqField "effect_outcome" es "policy")))
+  | "worktree-prepared" =>
+    .ok (.worktreePrepared
+      (← reqStr "effect_outcome" es "worktree_id")
+      (← CommitSha.parse (← reqStr "effect_outcome" es "head_sha"))
+      (← decWorktreeCleanliness (← reqField "effect_outcome" es "cleanliness")))
+  | "rebase-completed" =>
+    .ok (.rebaseCompleted
+      (← CommitSha.parse (← reqStr "effect_outcome" es "new_head"))
+      (← decWorktreeCleanliness (← reqField "effect_outcome" es "cleanliness"))
+      (← reqBool "effect_outcome" es "target_base_ancestor")
+      (← reqBool "effect_outcome" es "custody_preserved")
+      (← reqStrList "effect_outcome" es "modified_paths"))
+  | "repair-commit-landed" =>
+    .ok (.repairCommitLanded
+      (← CommitSha.parse (← reqStr "effect_outcome" es "new_head"))
+      (← decWorktreeCleanliness (← reqField "effect_outcome" es "cleanliness"))
+      (← ActorId.parse (← reqStr "effect_outcome" es "fixer_actor"))
+      (← reqStrList "effect_outcome" es "modified_paths"))
+  | "upstream-commit-verified" =>
+    .ok (.upstreamCommitVerified
+      (← CommitSha.parse (← reqStr "effect_outcome" es "landed_commit"))
+      (← reqBool "effect_outcome" es "commit_exists")
+      (← reqBool "effect_outcome" es "is_ancestor_or_pinned"))
+  | "publish-facts-ready" =>
+    .ok (.publishFactsReady
+      (← decPrePushSafetyPlan (← reqField "effect_outcome" es "plan"))
+      (← decOpt decForgePRInfo (optField es "live_pr")))
+  | "pre-push-attestation-written" =>
+    .ok (.prePushAttestationWritten
+      (← PullRequestRef.parse (← reqStr "effect_outcome" es "pr_ref"))
+      (← CommitSha.parse (← reqStr "effect_outcome" es "attested_head")))
+  | "push-succeeded" =>
+    .ok (.pushSucceeded (← CommitSha.parse (← reqStr "effect_outcome" es "pushed_head")))
+  | "push-cas-conflict" =>
+    .ok (.pushCasConflict (← CommitSha.parse (← reqStr "effect_outcome" es "observed_remote_head")))
+  | "pull-request-published" =>
+    .ok (.pullRequestPublished
+      (← PullRequestRef.parse (← reqStr "effect_outcome" es "pr_ref"))
+      (← reqStr "effect_outcome" es "live_base_branch")
+      (← CommitSha.parse (← reqStr "effect_outcome" es "published_head_sha"))
+      (← reqBool "effect_outcome" es "attestation_matches_head")
+      (← reqBool "effect_outcome" es "closing_refs_verified"))
+  | "worktree-cleaned" => .ok .worktreeCleaned
+  | "effect-failed" => .ok (.effectFailed (← reqStr "effect_outcome" es "detail"))
+  | other => .error (errMsg "effect_outcome" s!"unknown effect outcome kind: {other}")
+
+def encObservedFact : ObservedExternalFact → JsonValue
+  | .policyObserved p => .obj [("kind", .str "policy-observed"), ("policy", encTrustedPolicySnapshot p)]
+  | .worktreeObserved wt h cl =>
+    .obj [("kind", .str "worktree-observed"), ("worktree_id", .str wt), ("head_sha", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .worktreeMissing => .obj [("kind", .str "worktree-missing")]
+  | .rebaseObserved h cl anc cust mods =>
+    .obj
+      [ ("kind", .str "rebase-observed")
+      , ("observed_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("target_base_ancestor", .bool anc)
+      , ("custody_preserved", .bool cust)
+      , ("modified_paths", encList JsonValue.str mods) ]
+  | .repairCommitObserved h cl fx mods =>
+    .obj
+      [ ("kind", .str "repair-commit-observed")
+      , ("observed_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("fixer_actor", encOpt (fun a => .str a.value) fx)
+      , ("modified_paths", encList JsonValue.str mods) ]
+  | .upstreamCommitObserved sha ex anc =>
+    .obj [("kind", .str "upstream-commit-observed"), ("landed_commit", .str sha.value), ("commit_exists", .bool ex), ("is_ancestor_or_pinned", .bool anc)]
+  | .publishFactsObserved plan pr =>
+    .obj [("kind", .str "publish-facts-observed"), ("plan", encPrePushSafetyPlan plan), ("live_pr", encOpt encForgePRInfo pr)]
+  | .prePushAttestationObserved pr h =>
+    .obj [("kind", .str "pre-push-attestation-observed"), ("pr_ref", .str pr.value), ("attested_head", .str h.value)]
+  | .prePushAttestationMissing => .obj [("kind", .str "pre-push-attestation-missing")]
+  | .remoteRefObserved h => .obj [("kind", .str "remote-ref-observed"), ("remote_head", encOpt (fun s => .str s.value) h)]
+  | .pullRequestObserved pr base h att cls =>
+    .obj
+      [ ("kind", .str "pull-request-observed")
+      , ("pr_ref", .str pr.value)
+      , ("live_base_branch", .str base)
+      , ("observed_head_sha", .str h.value)
+      , ("attestation_matches_head", .bool att)
+      , ("closing_refs_verified", .bool cls) ]
+  | .pullRequestMissing => .obj [("kind", .str "pull-request-missing")]
+
+def decObservedFact (v : JsonValue) : Except DecodeError ObservedExternalFact := do
+  let es ← jsonObjectStrict "observed_external_fact" v
+    [ "kind", "policy", "worktree_id", "head_sha", "cleanliness", "observed_head",
+      "target_base_ancestor", "custody_preserved", "modified_paths", "fixer_actor",
+      "landed_commit", "commit_exists", "is_ancestor_or_pinned", "plan", "live_pr",
+      "pr_ref", "attested_head", "remote_head", "live_base_branch",
+      "observed_head_sha", "attestation_matches_head", "closing_refs_verified" ]
+  match ← reqStr "observed_external_fact" es "kind" with
+  | "policy-observed" => .ok (.policyObserved (← decTrustedPolicySnapshot (← reqField "observed_external_fact" es "policy")))
+  | "worktree-observed" =>
+    .ok (.worktreeObserved
+      (← reqStr "observed_external_fact" es "worktree_id")
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "head_sha"))
+      (← decWorktreeCleanliness (← reqField "observed_external_fact" es "cleanliness")))
+  | "worktree-missing" => .ok .worktreeMissing
+  | "rebase-observed" =>
+    .ok (.rebaseObserved
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "observed_external_fact" es "cleanliness"))
+      (← reqBool "observed_external_fact" es "target_base_ancestor")
+      (← reqBool "observed_external_fact" es "custody_preserved")
+      (← reqStrList "observed_external_fact" es "modified_paths"))
+  | "repair-commit-observed" =>
+    .ok (.repairCommitObserved
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "observed_external_fact" es "cleanliness"))
+      (← decOpt (decodeStringWith "actor_id" ActorId.parse) (optField es "fixer_actor"))
+      (← reqStrList "observed_external_fact" es "modified_paths"))
+  | "upstream-commit-observed" =>
+    .ok (.upstreamCommitObserved
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "landed_commit"))
+      (← reqBool "observed_external_fact" es "commit_exists")
+      (← reqBool "observed_external_fact" es "is_ancestor_or_pinned"))
+  | "publish-facts-observed" =>
+    .ok (.publishFactsObserved
+      (← decPrePushSafetyPlan (← reqField "observed_external_fact" es "plan"))
+      (← decOpt decForgePRInfo (optField es "live_pr")))
+  | "pre-push-attestation-observed" =>
+    .ok (.prePushAttestationObserved
+      (← PullRequestRef.parse (← reqStr "observed_external_fact" es "pr_ref"))
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "attested_head")))
+  | "pre-push-attestation-missing" => .ok .prePushAttestationMissing
+  | "remote-ref-observed" =>
+    .ok (.remoteRefObserved (← decOpt (decodeStringWith "commit_sha" CommitSha.parse) (optField es "remote_head")))
+  | "pull-request-observed" =>
+    .ok (.pullRequestObserved
+      (← PullRequestRef.parse (← reqStr "observed_external_fact" es "pr_ref"))
+      (← reqStr "observed_external_fact" es "live_base_branch")
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "observed_head_sha"))
+      (← reqBool "observed_external_fact" es "attestation_matches_head")
+      (← reqBool "observed_external_fact" es "closing_refs_verified"))
+  | "pull-request-missing" => .ok .pullRequestMissing
+  | other => .error (errMsg "observed_external_fact" s!"unknown observed external fact kind: {other}")
+
+def persistedEventKind : PersistedEvent → String
+  | .enterChangeSet _ => "enter-changeset"
+  | .reviewStepReported _ _ => "review-step-reported"
+  | .verifyStepReported _ _ => "verify-step-reported"
+  | .pass1AutoEditReported _ _ _ _ _ _ _ => "pass1-auto-edit-reported"
+  | .cleanStepCompleted _ _ _ => "clean-step-completed"
+  | .submitClosureProposals _ _ => "submit-closure-proposals"
+  | .ownerDecided _ _ => "owner-decided"
+  | .ejectChange _ _ _ => "eject-change"
+  | .effectCompleted _ _ => "effect-completed"
+  | .reconcilePendingEffect _ _ => "reconcile-pending-effect"
+  | .resumeInterruptedStep _ _ _ => "resume-interrupted-step"
+  | .forgeCIReported _ _ => "forge-ci-reported"
+  | .recordGateEscape _ => "record-gate-escape"
+
+def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String := []) : JsonValue :=
+  match ev with
+  | .enterChangeSet req => .obj [("kind", .str "enter-changeset"), ("request", encGateEntryRequest req)]
+  | .reviewStepReported rid rep =>
+    .obj [("kind", .str "review-step-reported"), ("run_id", .str rid.value), ("report", encReviewStepReport rep reviewIgnoreHint)]
+  | .verifyStepReported rid rep =>
+    .obj [("kind", .str "verify-step-reported"), ("run_id", .str rid.value), ("report", encVerifyStepReport rep)]
+  | .pass1AutoEditReported rid st kind h mods ed def? =>
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str rid.value)
+      , ("step", encCheckStep st)
+      , ("edit_kind", encPass1AutoEditKind kind)
+      , ("head_sha", .str h.value)
+      , ("modified_paths", encList JsonValue.str mods)
+      , ("editor_actor", encOpt (fun a => .str a.value) ed)
+      , ("defect_if_factual", encOpt encConfirmedDefectFinding def?) ]
+  | .cleanStepCompleted rid st h =>
+    .obj [("kind", .str "clean-step-completed"), ("run_id", .str rid.value), ("step", encCheckStep st), ("head_sha", .str h.value)]
+  | .submitClosureProposals rid props =>
+    .obj [("kind", .str "submit-closure-proposals"), ("run_id", .str rid.value), ("proposals", encNel encPersistedClosureProposal props)]
+  | .ownerDecided rid? dec =>
+    .obj [("kind", .str "owner-decided"), ("run_id", encOpt (fun r => .str r.value) rid?), ("decision", encPersistedOwnerDecision dec)]
+  | .ejectChange rid cid dst =>
+    .obj [("kind", .str "eject-change"), ("run_id", .str rid.value), ("change_id", .str cid.value), ("destination_changeset_id", .str dst.value)]
+  | .effectCompleted key out =>
+    .obj [("kind", .str "effect-completed"), ("key", encIdempotencyKey key), ("outcome", encEffectOutcome out)]
+  | .reconcilePendingEffect key obs =>
+    .obj [("kind", .str "reconcile-pending-effect"), ("key", encIdempotencyKey key), ("observed", encObservedFact obs)]
+  | .resumeInterruptedStep rid h cl =>
+    .obj [("kind", .str "resume-interrupted-step"), ("run_id", .str rid.value), ("observed_head", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .forgeCIReported rid ci =>
+    .obj [("kind", .str "forge-ci-reported"), ("run_id", .str rid.value), ("ci", encForgeCIOutcome ci)]
+  | .recordGateEscape esc =>
+    .obj [("kind", .str "record-gate-escape"), ("escape", encGateEscape esc)]
+
+def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := do
+  let es ← jsonObjectStrict "persisted_event" v
+    [ "kind", "request", "run_id", "report", "step", "edit_kind", "head_sha",
+      "modified_paths", "editor_actor", "defect_if_factual", "proposals",
+      "decision", "change_id", "destination_changeset_id", "key", "outcome",
+      "observed", "observed_head", "cleanliness", "ci", "escape" ]
+  match ← reqStr "persisted_event" es "kind" with
+  | "enter-changeset" => .ok (.enterChangeSet (← decGateEntryRequest (← reqField "persisted_event" es "request")))
+  | "review-step-reported" =>
+    .ok (.reviewStepReported
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← decReviewStepReport (← reqField "persisted_event" es "report")))
+  | "verify-step-reported" =>
+    .ok (.verifyStepReported
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← decVerifyStepReport (← reqField "persisted_event" es "report")))
+  | "pass1-auto-edit-reported" =>
+    .ok (.pass1AutoEditReported
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← decCheckStep (← reqField "persisted_event" es "step"))
+      (← decPass1AutoEditKind (← reqField "persisted_event" es "edit_kind"))
+      (← CommitSha.parse (← reqStr "persisted_event" es "head_sha"))
+      (← reqStrList "persisted_event" es "modified_paths")
+      (← decOpt (decodeStringWith "actor_id" ActorId.parse) (optField es "editor_actor"))
+      (← decOpt decConfirmedDefectFinding (optField es "defect_if_factual")))
+  | "clean-step-completed" =>
+    .ok (.cleanStepCompleted
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← decCheckStep (← reqField "persisted_event" es "step"))
+      (← CommitSha.parse (← reqStr "persisted_event" es "head_sha")))
+  | "submit-closure-proposals" =>
+    .ok (.submitClosureProposals
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← reqNel "persisted_event" es "proposals" decPersistedClosureProposal))
+  | "owner-decided" =>
+    .ok (.ownerDecided
+      (← decOpt (decodeStringWith "run_id" RunId.parse) (optField es "run_id"))
+      (← decPersistedOwnerDecision (← reqField "persisted_event" es "decision")))
+  | "eject-change" =>
+    .ok (.ejectChange
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← ChangeId.parse (← reqStr "persisted_event" es "change_id"))
+      (← ChangeSetId.parse (← reqStr "persisted_event" es "destination_changeset_id")))
+  | "effect-completed" =>
+    .ok (.effectCompleted
+      (← decIdempotencyKey (← reqField "persisted_event" es "key"))
+      (← decEffectOutcome (← reqField "persisted_event" es "outcome")))
+  | "reconcile-pending-effect" =>
+    .ok (.reconcilePendingEffect
+      (← decIdempotencyKey (← reqField "persisted_event" es "key"))
+      (← decObservedFact (← reqField "persisted_event" es "observed")))
+  | "resume-interrupted-step" =>
+    .ok (.resumeInterruptedStep
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← CommitSha.parse (← reqStr "persisted_event" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "persisted_event" es "cleanliness")))
+  | "forge-ci-reported" =>
+    .ok (.forgeCIReported
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← decForgeCIOutcome (← reqField "persisted_event" es "ci")))
+  | "record-gate-escape" =>
+    .ok (.recordGateEscape (← decGateEscape (← reqField "persisted_event" es "escape")))
+  | other => .error (errMsg "persisted_event" s!"unknown persisted event kind: {other}")
+
+def encodeJournalEntry (e : JournalEntry) (reviewIgnoreHint : List String := []) : JsonValue :=
+  .obj
+    [ ("seq_no", JsonValue.ofNat e.seqNo)
+    , ("repo", .str e.repo.value)
+    , ("timestamp_ms", JsonValue.ofNat e.timestampMs)
+    , ("event", encodePersistedEvent e.event reviewIgnoreHint) ]
+
+def decodeJournalEntry (v : JsonValue) : Except DecodeError JournalEntry := do
+  let es ← jsonObjectStrict "journal_entry" v ["seq_no", "repo", "timestamp_ms", "event"]
+  .ok
+    { seqNo := ← reqNat "journal_entry" es "seq_no"
+      repo := ← RepoId.parse (← reqStr "journal_entry" es "repo")
+      timestampMs := ← reqNat "journal_entry" es "timestamp_ms"
+      event := ← decodePersistedEvent (← reqField "journal_entry" es "event") }
+
+def encRepoLedger (l : RepoLedger) : JsonValue :=
+  .obj
+    [ ("repo", .str l.repo.value)
+    , ("ownership", encRepoOwnership l.ownership)
+    , ("sm1", encList encSM1Record l.sm1)
+    , ("change_authors", encList (fun (cid, as) => .obj [("change_id", .str cid.value), ("authors", encNel (fun a => .str a.value) as)]) l.changeAuthors)
+    , ("ejected_defects", encList encChangeDefect l.ejectedDefects)
+    , ("passed_changesets", encList (fun c => .str c.value) l.passedChangeSets)
+    , ("gate_escapes", encList encGateEscape l.gateEscapes)
+    , ("total_passed_changesets", JsonValue.ofNat l.totalPassedChangeSets)
+    , ("pass1_clean_changesets", JsonValue.ofNat l.pass1CleanChangeSets)
+    , ("total_confirmed_defects_observed", JsonValue.ofNat l.totalConfirmedDefectsObserved)
+    , ("total_fix_rework_rounds", JsonValue.ofNat l.totalFixReworkRounds)
+    , ("total_refuted_false_positives", JsonValue.ofNat l.totalRefutedFalsePositives)
+    , ("total_non_blocking_observations", JsonValue.ofNat l.totalNonBlockingObservations)
+    , ("false_positive_rule_targets", encList (fun (r?, n) => .obj [("repo", encOpt (fun r => .str r.value) r?), ("count", JsonValue.ofNat n)]) l.falsePositiveRuleTargets) ]
+
+def decRepoLedger (v : JsonValue) : Except DecodeError RepoLedger := do
+  let es ← jsonObjectStrict "repo_ledger" v
+    [ "repo", "ownership", "sm1", "change_authors", "ejected_defects",
+      "passed_changesets", "gate_escapes", "total_passed_changesets",
+      "pass1_clean_changesets", "total_confirmed_defects_observed",
+      "total_fix_rework_rounds", "total_refuted_false_positives",
+      "total_non_blocking_observations", "false_positive_rule_targets" ]
+  let changeAuthors ← reqList "repo_ledger" es "change_authors" fun item => do
+    let ces ← jsonObjectStrict "change_author_entry" item ["change_id", "authors"]
+    let cid ← ChangeId.parse (← reqStr "change_author_entry" ces "change_id")
+    let authors ← reqNel "change_author_entry" ces "authors" (decodeStringWith "actor_id" ActorId.parse)
+    .ok (cid, authors)
+  let fpTargets ← reqList "repo_ledger" es "false_positive_rule_targets" fun item => do
+    let fes ← jsonObjectStrict "fp_target_entry" item ["repo", "count"]
+    let r? ← decOpt (decodeStringWith "repo_id" RepoId.parse) (optField fes "repo")
+    let cnt ← reqNat "fp_target_entry" fes "count"
+    .ok (r?, cnt)
+  .ok
+    { repo := ← RepoId.parse (← reqStr "repo_ledger" es "repo")
+      ownership := ← decRepoOwnership (← reqField "repo_ledger" es "ownership")
+      sm1 := ← reqList "repo_ledger" es "sm1" decSM1Record
+      changeAuthors
+      ejectedDefects := ← reqList "repo_ledger" es "ejected_defects" decChangeDefect
+      passedChangeSets := ← reqList "repo_ledger" es "passed_changesets" (decodeStringWith "changeset_id" ChangeSetId.parse)
+      gateEscapes := ← reqList "repo_ledger" es "gate_escapes" decGateEscape
+      totalPassedChangeSets := ← reqNat "repo_ledger" es "total_passed_changesets"
+      pass1CleanChangeSets := ← reqNat "repo_ledger" es "pass1_clean_changesets"
+      totalConfirmedDefectsObserved := ← reqNat "repo_ledger" es "total_confirmed_defects_observed"
+      totalFixReworkRounds := ← reqNat "repo_ledger" es "total_fix_rework_rounds"
+      totalRefutedFalsePositives := ← reqNat "repo_ledger" es "total_refuted_false_positives"
+      totalNonBlockingObservations := ← reqNat "repo_ledger" es "total_non_blocking_observations"
+      falsePositiveRuleTargets := fpTargets }
+
+def encBranchRunState (br : BranchRunState) : JsonValue :=
+  .obj
+    [ ("branch", encBranchRef br.branch)
+    , ("run_id", .str br.runId.value)
+    , ("changeset_id", .str br.changeSetId.value)
+    , ("submitted_head", .str br.submittedHead.value)
+    , ("closing_refs", encList JsonValue.str br.closingRefs)
+    , ("policy", encOpt encTrustedPolicySnapshot br.policy)
+    , ("changes", encList encChangeRecord br.changes)
+    , ("ejected_changes", encList encChangeRecord br.ejectedChanges)
+    , ("swept_changes", encList (fun c => .str c.value) br.sweptChanges)
+    , ("last_observed_changed_paths", encList JsonValue.str br.lastObservedChangedPaths)
+    , ("custody", encOpt encWorktreeCustody br.custody)
+    , ("phase", encSM2Phase br.phase)
+    , ("defects", encList encChangeDefect br.defects)
+    , ("staged_closures", encList encPersistedClosureProposal br.stagedClosures)
+    , ("verified_upstream_commits", encList (fun s => .str s.value) br.verifiedUpstreamCommits)
+    , ("settled_effects", encList encIdempotencyKey br.settledEffects)
+    , ("review_repair_rounds", JsonValue.ofNat br.reviewRepairRounds)
+    , ("verify_repair_rounds", JsonValue.ofNat br.verifyRepairRounds)
+    , ("auto_fix_used", encAutoFixBudgets br.autoFixUsed)
+    , ("reconcile_attempts", JsonValue.ofNat br.reconcileAttempts)
+    , ("step_resume_attempts", JsonValue.ofNat br.stepResumeAttempts)
+    , ("ci_poll_attempts", JsonValue.ofNat br.ciPollAttempts)
+    , ("sweeps_completed", JsonValue.ofNat br.sweepsCompleted)
+    , ("passed_with_override", .bool br.passedWithOverride)
+    , ("ci_override_rationale", encOpt (fun r => .str r.text) br.ciOverrideRationale)
+    , ("step_started_at_ms", JsonValue.ofNat br.stepStartedAtMs)
+    , ("round_started_at_ms", JsonValue.ofNat br.roundStartedAtMs)
+    , ("last_activity_at_ms", JsonValue.ofNat br.lastActivityAtMs) ]
+
+def decBranchRunState (v : JsonValue) : Except DecodeError BranchRunState := do
+  let es ← jsonObjectStrict "branch_run_state" v
+    [ "branch", "run_id", "changeset_id", "submitted_head", "closing_refs", "policy",
+      "changes", "ejected_changes", "swept_changes", "last_observed_changed_paths",
+      "custody", "phase", "defects", "staged_closures", "verified_upstream_commits",
+      "settled_effects", "review_repair_rounds", "verify_repair_rounds",
+      "auto_fix_used", "reconcile_attempts", "step_resume_attempts",
+      "ci_poll_attempts", "sweeps_completed", "passed_with_override",
+      "ci_override_rationale", "step_started_at_ms", "round_started_at_ms",
+      "last_activity_at_ms" ]
+  .ok
+    { branch := ← decBranchRef (← reqField "branch_run_state" es "branch")
+      runId := ← RunId.parse (← reqStr "branch_run_state" es "run_id")
+      changeSetId := ← ChangeSetId.parse (← reqStr "branch_run_state" es "changeset_id")
+      submittedHead := ← CommitSha.parse (← reqStr "branch_run_state" es "submitted_head")
+      closingRefs := ← reqStrList "branch_run_state" es "closing_refs"
+      policy := ← decOpt decTrustedPolicySnapshot (optField es "policy")
+      changes := ← reqList "branch_run_state" es "changes" decChangeRecord
+      ejectedChanges := ← reqList "branch_run_state" es "ejected_changes" decChangeRecord
+      sweptChanges := ← reqList "branch_run_state" es "swept_changes" (decodeStringWith "change_id" ChangeId.parse)
+      lastObservedChangedPaths := ← reqStrList "branch_run_state" es "last_observed_changed_paths"
+      custody := ← decOpt decWorktreeCustody (optField es "custody")
+      phase := ← decSM2Phase (← reqField "branch_run_state" es "phase")
+      defects := ← reqList "branch_run_state" es "defects" decChangeDefect
+      stagedClosures := ← reqList "branch_run_state" es "staged_closures" decPersistedClosureProposal
+      verifiedUpstreamCommits := ← reqList "branch_run_state" es "verified_upstream_commits" (decodeStringWith "commit_sha" CommitSha.parse)
+      settledEffects := ← reqList "branch_run_state" es "settled_effects" decIdempotencyKey
+      reviewRepairRounds := ← reqNat "branch_run_state" es "review_repair_rounds"
+      verifyRepairRounds := ← reqNat "branch_run_state" es "verify_repair_rounds"
+      autoFixUsed := ← decAutoFixBudgets (← reqField "branch_run_state" es "auto_fix_used")
+      reconcileAttempts := ← reqNat "branch_run_state" es "reconcile_attempts"
+      stepResumeAttempts := ← reqNat "branch_run_state" es "step_resume_attempts"
+      ciPollAttempts := ← reqNat "branch_run_state" es "ci_poll_attempts"
+      sweepsCompleted := ← reqNat "branch_run_state" es "sweeps_completed"
+      passedWithOverride := ← reqBool "branch_run_state" es "passed_with_override"
+      ciOverrideRationale := ← decOpt (decodeStringWith "rationale" NonVacuousRationale.parse) (optField es "ci_override_rationale")
+      stepStartedAtMs := ← reqNat "branch_run_state" es "step_started_at_ms"
+      roundStartedAtMs := ← reqNat "branch_run_state" es "round_started_at_ms"
+      lastActivityAtMs := ← reqNat "branch_run_state" es "last_activity_at_ms" }
+
+def encKernelState (s : KernelState) : JsonValue :=
+  .obj
+    [ ("ledger", encRepoLedger s.ledger)
+    , ("seq_no", JsonValue.ofNat s.seqNo)
+    , ("last_timestamp_ms", JsonValue.ofNat s.lastTimestampMs)
+    , ("branch_runs", encList encBranchRunState s.branchRuns) ]
+
+def decKernelState (v : JsonValue) : Except DecodeError KernelState := do
+  let es ← jsonObjectStrict "kernel_state" v ["ledger", "seq_no", "last_timestamp_ms", "branch_runs"]
+  .ok
+    { ledger := ← decRepoLedger (← reqField "kernel_state" es "ledger")
+      seqNo := ← reqNat "kernel_state" es "seq_no"
+      lastTimestampMs := ← reqNat "kernel_state" es "last_timestamp_ms"
+      branchRuns := ← reqList "kernel_state" es "branch_runs" decBranchRunState }
+
+def encodeSnapshot (snap : Snapshot) : JsonValue :=
+  .obj
+    [ ("schema_version", JsonValue.ofNat snap.schemaVersion)
+    , ("repo", .str snap.repo.value)
+    , ("snapshot_seq", JsonValue.ofNat snap.snapshotSeq)
+    , ("state", encKernelState snap.state) ]
+
+def decodeSnapshot (v : JsonValue) : Except DecodeError Snapshot := do
+  let es ← jsonObjectStrict "snapshot" v ["schema_version", "repo", "snapshot_seq", "state"]
+  .ok
+    { schemaVersion := ← reqNat "snapshot" es "schema_version"
+      repo := ← RepoId.parse (← reqStr "snapshot" es "repo")
+      snapshotSeq := ← reqNat "snapshot" es "snapshot_seq"
+      state := ← decKernelState (← reqField "snapshot" es "state") }
+
+def encHonestLiveness (l : HonestLiveness) : JsonValue :=
+  .str l.wireName
+
+def decHonestLiveness (v : JsonValue) : Except DecodeError HonestLiveness :=
+  match v with
+  | .str "idle" => .ok .idle
+  | .str "working" => .ok .working
+  | .str "parked" => .ok .parked
+  | .str "terminal" => .ok .terminal
+  | _ => .error (errMsg "honest_liveness" "unknown liveness value")
+
+def encodeRunStatusView (v : RunStatusView) : JsonValue :=
+  .obj
+    [ ("repo", .str v.repo.value)
+    , ("branch", encOpt encBranchRef v.branch)
+    , ("run_id", encOpt (fun r => .str r.value) v.runId)
+    , ("changeset_id", encOpt (fun c => .str c.value) v.changeSetId)
+    , ("liveness", encHonestLiveness v.liveness)
+    , ("parked", .bool v.parked)
+    , ("awaiting_agent", .bool v.awaitingAgent)
+    , ("has_gate", .bool v.hasGate)
+    , ("active_step", encOpt encCheckStep v.activeStep)
+    , ("pending_recheck", encList encCheckStep v.pendingRecheck)
+    , ("sweeps_completed", JsonValue.ofNat v.sweepsCompleted)
+    , ("repair_rounds", JsonValue.ofNat v.repairRounds)
+    , ("fix_budget", JsonValue.ofNat v.fixBudget)
+    , ("open_defect_count", JsonValue.ofNat v.openDefectCount)
+    , ("passed_with_override", .bool v.passedWithOverride)
+    , ("step_started_at_ms", encOpt JsonValue.ofNat v.stepStartedAtMs)
+    , ("round_started_at_ms", encOpt JsonValue.ofNat v.roundStartedAtMs)
+    , ("last_activity_at_ms", encOpt JsonValue.ofNat v.lastActivityAtMs)
+    , ("awaiting_effect_key", encOpt encIdempotencyKey v.awaitingEffectKey)
+    , ("parking_reasons", encList encParkingReason v.parkingReasons) ]
+
+def decodeRunStatusView (v : JsonValue) : Except DecodeError RunStatusView := do
+  let es ← jsonObjectStrict "run_status_view" v
+    [ "repo", "branch", "run_id", "changeset_id", "liveness", "parked",
+      "awaiting_agent", "has_gate", "active_step", "pending_recheck",
+      "sweeps_completed", "repair_rounds", "fix_budget", "open_defect_count",
+      "passed_with_override", "step_started_at_ms", "round_started_at_ms",
+      "last_activity_at_ms", "awaiting_effect_key", "parking_reasons" ]
+  .ok
+    { repo := ← RepoId.parse (← reqStr "run_status_view" es "repo")
+      branch := ← decOpt decBranchRef (optField es "branch")
+      runId := ← decOpt (decodeStringWith "run_id" RunId.parse) (optField es "run_id")
+      changeSetId := ← decOpt (decodeStringWith "changeset_id" ChangeSetId.parse) (optField es "changeset_id")
+      liveness := ← decHonestLiveness (← reqField "run_status_view" es "liveness")
+      parked := ← reqBool "run_status_view" es "parked"
+      awaitingAgent := ← reqBool "run_status_view" es "awaiting_agent"
+      hasGate := ← reqBool "run_status_view" es "has_gate"
+      activeStep := ← decOpt decCheckStep (optField es "active_step")
+      pendingRecheck := ← reqList "run_status_view" es "pending_recheck" decCheckStep
+      sweepsCompleted := ← reqNat "run_status_view" es "sweeps_completed"
+      repairRounds := ← reqNat "run_status_view" es "repair_rounds"
+      fixBudget := ← reqNat "run_status_view" es "fix_budget"
+      openDefectCount := ← reqNat "run_status_view" es "open_defect_count"
+      passedWithOverride := ← reqBool "run_status_view" es "passed_with_override"
+      stepStartedAtMs := ← optNat "run_status_view" es "step_started_at_ms"
+      roundStartedAtMs := ← optNat "run_status_view" es "round_started_at_ms"
+      lastActivityAtMs := ← optNat "run_status_view" es "last_activity_at_ms"
+      awaitingEffectKey := ← decOpt decIdempotencyKey (optField es "awaiting_effect_key")
+      parkingReasons := ← reqList "run_status_view" es "parking_reasons" decParkingReason }
+
+def encodeFVWindowMetrics (w : FVWindowMetrics) : JsonValue :=
+  .obj
+    [ ("window_days", JsonValue.ofNat w.windowDays)
+    , ("changes_entered", JsonValue.ofNat w.changesEntered)
+    , ("confirmed_defects_observed", JsonValue.ofNat w.confirmedDefectsObserved)
+    , ("fix_rework_rounds", JsonValue.ofNat w.fixReworkRounds)
+    , ("gate_escapes", JsonValue.ofNat w.gateEscapes)
+    , ("confirmed_defects_per_1000_changes", JsonValue.ofNat w.confirmedDefectsPer1000Changes)
+    , ("fix_rework_per_1000_changes", JsonValue.ofNat w.fixReworkPer1000Changes)
+    , ("gate_escapes_per_1000_changes", JsonValue.ofNat w.gateEscapesPer1000Changes) ]
+
+def decodeFVWindowMetrics (v : JsonValue) : Except DecodeError FVWindowMetrics := do
+  let es ← jsonObjectStrict "fv_window_metrics" v
+    [ "window_days", "changes_entered", "confirmed_defects_observed",
+      "fix_rework_rounds", "gate_escapes", "confirmed_defects_per_1000_changes",
+      "fix_rework_per_1000_changes", "gate_escapes_per_1000_changes" ]
+  .ok
+    { windowDays := ← reqNat "fv_window_metrics" es "window_days"
+      changesEntered := ← reqNat "fv_window_metrics" es "changes_entered"
+      confirmedDefectsObserved := ← reqNat "fv_window_metrics" es "confirmed_defects_observed"
+      fixReworkRounds := ← reqNat "fv_window_metrics" es "fix_rework_rounds"
+      gateEscapes := ← reqNat "fv_window_metrics" es "gate_escapes"
+      confirmedDefectsPer1000Changes := ← reqNat "fv_window_metrics" es "confirmed_defects_per_1000_changes"
+      fixReworkPer1000Changes := ← reqNat "fv_window_metrics" es "fix_rework_per_1000_changes"
+      gateEscapesPer1000Changes := ← reqNat "fv_window_metrics" es "gate_escapes_per_1000_changes" }
+
+def encodeFVMetricsView (m : FVMetricsView) : JsonValue :=
+  .obj
+    [ ("repo", .str m.repo.value)
+    , ("total_passed_changesets", JsonValue.ofNat m.totalPassedChangeSets)
+    , ("pass1_clean_changesets", JsonValue.ofNat m.pass1CleanChangeSets)
+    , ("total_changes_observed", JsonValue.ofNat m.totalChangesObserved)
+    , ("total_confirmed_defects_observed", JsonValue.ofNat m.totalConfirmedDefectsObserved)
+    , ("total_fix_rework_rounds", JsonValue.ofNat m.totalFixReworkRounds)
+    , ("total_refuted_false_positives", JsonValue.ofNat m.totalRefutedFalsePositives)
+    , ("total_non_blocking_observations", JsonValue.ofNat m.totalNonBlockingObservations)
+    , ("false_positive_rule_targets", encList (fun (r?, n) => .obj [("repo", encOpt (fun r => .str r.value) r?), ("count", JsonValue.ofNat n)]) m.falsePositiveRuleTargets)
+    , ("standing_eliminated_count", JsonValue.ofNat m.standingEliminatedCount)
+    , ("standing_deferred_active_count", JsonValue.ofNat m.standingDeferredActiveCount)
+    , ("standing_deferred_expired_count", JsonValue.ofNat m.standingDeferredExpiredCount)
+    , ("standing_falsified_count", JsonValue.ofNat m.standingFalsifiedCount)
+    , ("standing_accepted_risk_count", JsonValue.ofNat m.standingAcceptedRiskCount)
+    , ("gate_escape_count", JsonValue.ofNat m.gateEscapeCount)
+    , ("confirmed_defects_per_1000_changes", JsonValue.ofNat m.confirmedDefectsPer1000Changes)
+    , ("fix_rework_per_1000_changes", JsonValue.ofNat m.fixReworkPer1000Changes)
+    , ("gate_escapes_per_1000_changes", JsonValue.ofNat m.gateEscapesPer1000Changes) ]
+
+def decodeFVMetricsView (v : JsonValue) : Except DecodeError FVMetricsView := do
+  let es ← jsonObjectStrict "fv_metrics_view" v
+    [ "repo", "total_passed_changesets", "pass1_clean_changesets",
+      "total_changes_observed", "total_confirmed_defects_observed",
+      "total_fix_rework_rounds", "total_refuted_false_positives",
+      "total_non_blocking_observations", "false_positive_rule_targets",
+      "standing_eliminated_count", "standing_deferred_active_count",
+      "standing_deferred_expired_count", "standing_falsified_count",
+      "standing_accepted_risk_count", "gate_escape_count",
+      "confirmed_defects_per_1000_changes", "fix_rework_per_1000_changes",
+      "gate_escapes_per_1000_changes" ]
+  let fpTargets ← reqList "fv_metrics_view" es "false_positive_rule_targets" fun item => do
+    let fes ← jsonObjectStrict "fp_target_entry" item ["repo", "count"]
+    let r? ← decOpt (decodeStringWith "repo_id" RepoId.parse) (optField fes "repo")
+    let cnt ← reqNat "fp_target_entry" fes "count"
+    .ok (r?, cnt)
+  .ok
+    { repo := ← RepoId.parse (← reqStr "fv_metrics_view" es "repo")
+      totalPassedChangeSets := ← reqNat "fv_metrics_view" es "total_passed_changesets"
+      pass1CleanChangeSets := ← reqNat "fv_metrics_view" es "pass1_clean_changesets"
+      totalChangesObserved := ← reqNat "fv_metrics_view" es "total_changes_observed"
+      totalConfirmedDefectsObserved := ← reqNat "fv_metrics_view" es "total_confirmed_defects_observed"
+      totalFixReworkRounds := ← reqNat "fv_metrics_view" es "total_fix_rework_rounds"
+      totalRefutedFalsePositives := ← reqNat "fv_metrics_view" es "total_refuted_false_positives"
+      totalNonBlockingObservations := ← reqNat "fv_metrics_view" es "total_non_blocking_observations"
+      falsePositiveRuleTargets := fpTargets
+      standingEliminatedCount := ← reqNat "fv_metrics_view" es "standing_eliminated_count"
+      standingDeferredActiveCount := ← reqNat "fv_metrics_view" es "standing_deferred_active_count"
+      standingDeferredExpiredCount := ← reqNat "fv_metrics_view" es "standing_deferred_expired_count"
+      standingFalsifiedCount := ← reqNat "fv_metrics_view" es "standing_falsified_count"
+      standingAcceptedRiskCount := ← reqNat "fv_metrics_view" es "standing_accepted_risk_count"
+      gateEscapeCount := ← reqNat "fv_metrics_view" es "gate_escape_count"
+      confirmedDefectsPer1000Changes := ← reqNat "fv_metrics_view" es "confirmed_defects_per_1000_changes"
+      fixReworkPer1000Changes := ← reqNat "fv_metrics_view" es "fix_rework_per_1000_changes"
+      gateEscapesPer1000Changes := ← reqNat "fv_metrics_view" es "gate_escapes_per_1000_changes" }
+
+def encodeRollingFVMetricsView (r : RollingFVMetricsView) : JsonValue :=
+  .obj
+    [ ("lifetime", encodeFVMetricsView r.lifetime)
+    , ("window_7d", encodeFVWindowMetrics r.window7d)
+    , ("window_30d", encodeFVWindowMetrics r.window30d) ]
+
+def decodeRollingFVMetricsView (v : JsonValue) : Except DecodeError RollingFVMetricsView := do
+  let es ← jsonObjectStrict "rolling_fv_metrics_view" v ["lifetime", "window_7d", "window_30d"]
+  .ok
+    { lifetime := ← decodeFVMetricsView (← reqField "rolling_fv_metrics_view" es "lifetime")
+      window7d := ← decodeFVWindowMetrics (← reqField "rolling_fv_metrics_view" es "window_7d")
+      window30d := ← decodeFVWindowMetrics (← reqField "rolling_fv_metrics_view" es "window_30d") }
+
+def parseAndDecode {α : Type} (boundary : String) (f : JsonValue → Except DecodeError α) (raw : String) :
+    Except DecodeError α := do
+  match parseJson raw with
+  | .error e => .error (errMsg boundary e.format)
+  | .ok v => f v
+
+def encodeSnapshotJson (snap : Snapshot) : String :=
+  renderJson (encodeSnapshot snap)
+
+def decodeSnapshotJson (raw : String) : Except DecodeError Snapshot :=
+  parseAndDecode "snapshot" decodeSnapshot raw
+
+def encodeJournalEntryJson (entry : JournalEntry) (reviewIgnoreHint : List String := []) : String :=
+  renderJson (encodeJournalEntry entry reviewIgnoreHint)
+
+def decodeJournalEntryJson (raw : String) : Except DecodeError JournalEntry :=
+  parseAndDecode "journal_entry" decodeJournalEntry raw
+
+def encodePersistedEventJson (ev : PersistedEvent) (reviewIgnoreHint : List String := []) : String :=
+  renderJson (encodePersistedEvent ev reviewIgnoreHint)
+
+def decodePersistedEventJson (raw : String) : Except DecodeError PersistedEvent :=
+  parseAndDecode "persisted_event" decodePersistedEvent raw
+
+def encodePendingEffectJson (p : PendingEffect) : String :=
+  renderJson (encodePendingEffect p)
+
+def decodePendingEffectJson (raw : String) : Except DecodeError PendingEffect :=
+  parseAndDecode "pending_effect" decodePendingEffect raw
+
+def encodeEffectCommandJson (cmd : EffectCommand) : String :=
+  renderJson (encodeEffectCommand cmd)
+
+def decodeEffectCommandJson (raw : String) : Except DecodeError EffectCommand :=
+  parseAndDecode "effect_command" decodeEffectCommand raw
+
+def encodeRunStatusViewJson (v : RunStatusView) : String :=
+  renderJson (encodeRunStatusView v)
+
+def decodeRunStatusViewJson (raw : String) : Except DecodeError RunStatusView :=
+  parseAndDecode "run_status_view" decodeRunStatusView raw
+
+def encodeFVMetricsViewJson (m : FVMetricsView) : String :=
+  renderJson (encodeFVMetricsView m)
+
+def decodeFVMetricsViewJson (raw : String) : Except DecodeError FVMetricsView :=
+  parseAndDecode "fv_metrics_view" decodeFVMetricsView raw
+
+def encodeRollingFVMetricsViewJson (r : RollingFVMetricsView) : String :=
+  renderJson (encodeRollingFVMetricsView r)
+
+def decodeRollingFVMetricsViewJson (raw : String) : Except DecodeError RollingFVMetricsView :=
+  parseAndDecode "rolling_fv_metrics_view" decodeRollingFVMetricsView raw
+
+end VandVShell.Store.Codec

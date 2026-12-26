@@ -1,0 +1,14 @@
+title = "vandv gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Allowlist verified upstream SQLite 3.55.0 amalgamation generic-api-key false positives in csrc/sqlite3/sqlite3.c"
+condition = "AND"
+paths = [
+  '''^csrc/sqlite3/sqlite3\.c$''',
+]
+regexes = [
+  '''^(column_bytes16|soft_heap_limit64|hard_heap_limit64|FTS5_AVERAGES_ROWID)$''',
+]
