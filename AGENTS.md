@@ -26,9 +26,13 @@ make build           # lake build --wfail
 make lint            # env -u REGULA_FULL lake lint (regula v0.20.1 standard-logical)
 make audit           # build all targets + vandv-audit, then run --self-test & full audit
 make smoke           # vandv --version, --help, capabilities --json, and <= 10 MiB size check
+make test-ffi        # C ASan/UBSan (+LSan on Linux) and Lean FFI POSIX OS integration tests
+make test-core-smoke # build and run dev-only vandv-core-smoke sanity driver (VandVCoreSmoke)
+make test-admit      # multi-process OS flock resource admission integration tests
+make test-agent      # multi-process agent harness, env scrubbing, and Fork 4 Owner auth tests
 make check-comments  # SHA-256-verified no-comments check + 0-comment inventory
 make check-hygiene   # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check           # runs all checks above plus test-ffi, test-core-smoke, and conditional check-spec
+make check           # runs all checks above plus conditional check-spec
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene

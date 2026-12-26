@@ -31,6 +31,7 @@ mkdir -p "$c_test_dir" "$lean_test_dir"
   -Wpedantic \
   -fstack-protector-strong \
   -fsanitize=address,undefined \
+  -pthread \
   -DVANDV_NO_LEAN_FFI \
   -I "${repo_root}/csrc" \
   -o "$c_test_bin" \

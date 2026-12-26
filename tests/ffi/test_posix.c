@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -428,6 +429,67 @@ static void test_pgid_reaping_and_env(const char *base) {
   CHECK(kill((pid_t)gp2, 0) == -1 && errno == ESRCH);
 }
 
+typedef struct {
+  const char *exe;
+  const char *cwd;
+  int iters;
+  int failed;
+  int first_rc;
+  int first_exit;
+  int first_sig;
+  int first_timed_out;
+  int first_errno;
+} mt_pgid_arg_t;
+
+static void *mt_pgid_worker(void *arg) {
+  mt_pgid_arg_t *a = (mt_pgid_arg_t *)arg;
+  char *argv_true[] = { (char *)a->exe, NULL };
+  for (int i = 0; i < a->iters; i++) {
+    vv_proc_result_t res;
+    int e = 0;
+    int rc = vv_run_pgid(a->exe, argv_true, NULL, a->cwd, -1, -1, 5000u, 200u, &res, &e);
+    if (rc != VV_OK || res.timed_out != 0 || res.term_sig != 0 || res.exit_code != 0) {
+      if (a->failed == 0) {
+        a->first_rc = rc;
+        a->first_exit = res.exit_code;
+        a->first_sig = res.term_sig;
+        a->first_timed_out = res.timed_out;
+        a->first_errno = e;
+      }
+      a->failed++;
+    }
+  }
+  return NULL;
+}
+
+static void test_pgid_multithreaded(const char *base) {
+  const char *exe = access("/usr/bin/true", X_OK) == 0 ? "/usr/bin/true" : "/bin/true";
+  CHECK(access(exe, X_OK) == 0);
+  pthread_t threads[4];
+  mt_pgid_arg_t args[4];
+  for (size_t i = 0; i < 4; i++) {
+    args[i].exe = exe;
+    args[i].cwd = base;
+    args[i].iters = 50;
+    args[i].failed = 0;
+    args[i].first_rc = 0;
+    args[i].first_exit = 0;
+    args[i].first_sig = 0;
+    args[i].first_timed_out = 0;
+    args[i].first_errno = 0;
+    CHECK(pthread_create(&threads[i], NULL, mt_pgid_worker, &args[i]) == 0);
+  }
+  for (size_t i = 0; i < 4; i++) {
+    CHECK(pthread_join(threads[i], NULL) == 0);
+    if (args[i].failed != 0) {
+      fprintf(stderr, "mt_pgid thread %zu failed %d/50 (first: rc=%d exit=%d sig=%d timed_out=%d errno=%d)\n",
+              i, args[i].failed, args[i].first_rc, args[i].first_exit,
+              args[i].first_sig, args[i].first_timed_out, args[i].first_errno);
+    }
+    CHECK(args[i].failed == 0);
+  }
+}
+
 static void test_rlimit_and_ancestry(void) {
   uint32_t pid = 0, ppid = 0, tty = 0, obs_ppid = 0, grand_ppid = 0;
   char comm[PATH_MAX] = "", pcomm[PATH_MAX] = "";
@@ -459,6 +521,7 @@ int main(int argc, char **argv) {
   test_flock_and_inode_mismatch(argv[1]);
   test_fsync_and_local_fs(argv[1]);
   test_pgid_reaping_and_env(argv[1]);
+  test_pgid_multithreaded(argv[1]);
   test_rlimit_and_ancestry();
   printf("test_posix (C/ASan+UBSan): all POSIX FFI checks passed\n");
   return 0;
