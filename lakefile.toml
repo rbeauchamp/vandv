@@ -97,3 +97,8 @@ root = "DriverTest"
 name = "vandv-cli-test"
 srcDir = "tests/cli"
 root = "CliTest"
+
+[[lean_exe]]
+name = "vandv-e2e-test"
+srcDir = "tests/e2e"
+root = "E2ETest"
