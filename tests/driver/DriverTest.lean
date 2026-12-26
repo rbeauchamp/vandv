@@ -242,7 +242,7 @@ def mkTestDriverConfig
           reservePolicy := .fixedBytes (512 * 1024 * 1024)
           physicalRamOverrideBytes := some (8 * 1024 * 1024 * 1024)
           pollIntervalMs := 10 }
-      authProbe := authProbe
+      authProbe := some authProbe
       harness := harness
       host := host
       checkerActor := checker
@@ -868,6 +868,202 @@ def scenarioD3_CrashBeforeReview (env : TestHarnessEnv) : IO Unit := do
   let (_, entriesD3) ← loadRehydratedState homeD3 ownership
   assertConsecutiveJournal "scen-d3" entriesD3 resD3.finalSeqNo
 
+def scenarioE_BlockerRegressions (env : TestHarnessEnv) : IO Unit := do
+  let yamlLintFail :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo VERIFY_OK'\"\n" ++
+    "  lint: \"exit 1\"\n"
+  let (remoteL1, srcL1, _) ← initBareAndWorkRepo env.workDir "scen-e1-lint-fail" yamlLintFail
+  let shaL1 ← checkoutNewBranchAndCommit srcL1 "feat/lint-fail"
+    [("src/app.txt", "lint_fail=true\n")] "feat: failing lint command"
+  let homeL1 ← mkSubDir env.workDir "scen-e1-lint-fail-home"
+  let ghL1 ← mkSubDir env.workDir "scen-e1-lint-fail-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgL1 ← mkTestDriverConfig env homeL1 srcL1 remoteL1 ghL1
+  let reqL1 : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-lint-fail"
+      runId := "run-lint-fail"
+      branch := "feat/lint-fail"
+      defaultBranch := "main"
+      submittedHeadSha := shaL1.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-lint-fail"
+            intent := "Verify failing commands.lint with empty lint findings fails closed"
+            authorsAndFixers := ["author-e"] } ]
+      nestedGateContext := false }
+  let errL1 ← expectErr "scen-e1a failing lint with empty findings fails closed" (← runGate cfgL1 reqL1)
+  match errL1 with
+  | .invalidConfig msg =>
+    requireTrue "scen-e1a mentions confirmed defect" (Host.containsSubstr msg "confirmed defect")
+  | other => failTest s!"scen-e1a expected invalidConfig, got {other.describe}"
+
+  let yamlLintMod :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo VERIFY_OK'\"\n" ++
+    "  lint: \"sh -c 'printf lint_auto_edit\\\\n >> src/app.txt'\"\n"
+  let (remoteL2, srcL2, _) ← initBareAndWorkRepo env.workDir "scen-e1-lint-mod" yamlLintMod
+  let shaL2 ← checkoutNewBranchAndCommit srcL2 "feat/lint-mod"
+    [("src/app.txt", "lint_mod=true\n")] "feat: pass-1 modifying lint command"
+  let homeL2 ← mkSubDir env.workDir "scen-e1-lint-mod-home"
+  let ghL2 ← mkSubDir env.workDir "scen-e1-lint-mod-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgL2 ← mkTestDriverConfig env homeL2 srcL2 remoteL2 ghL2
+  let reqL2 : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-lint-mod"
+      runId := "run-lint-mod"
+      branch := "feat/lint-mod"
+      defaultBranch := "main"
+      submittedHeadSha := shaL2.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-lint-mod"
+            intent := "Verify file-modifying commands.lint forwards modifiedPaths and fails closed without defect"
+            authorsAndFixers := ["author-e"] } ]
+      nestedGateContext := false }
+  let errL2 ← expectErr "scen-e1b modifying lint without confirmed defect fails closed" (← runGate cfgL2 reqL2)
+  match errL2 with
+  | .invalidConfig _ => pure ()
+  | other => failTest s!"scen-e1b expected invalidConfig, got {other.describe}"
+  let lintPrompt ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_lint_1.txt")
+  requireTrue "scen-e1b lint prompt includes Auto-modified paths src/app.txt"
+    (Host.containsSubstr lintPrompt "Auto-modified paths:\n- src/app.txt")
+
+  let yamlDocFlake :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDf, srcDf, _) ← initBareAndWorkRepo env.workDir "scen-e1-doc-flake" yamlDocFlake
+  let shaDf ← checkoutNewBranchAndCommit srcDf "feat/doc-flake"
+    [("src/app.txt", "doc_flake=true\n")] "feat: document flake test"
+  let homeDf ← mkSubDir env.workDir "scen-e1-doc-flake-home"
+  let ghDf ← mkSubDir env.workDir "scen-e1-doc-flake-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-flake"
+  let cfgDf ← mkTestDriverConfig env homeDf srcDf remoteDf ghDf
+  let reqDf : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-doc-flake"
+      runId := "run-doc-flake"
+      branch := "feat/doc-flake"
+      defaultBranch := "main"
+      submittedHeadSha := shaDf.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-doc-flake"
+            intent := "Verify document infrastructure flake is never silently swallowed as clean"
+            authorsAndFixers := ["author-e"] } ]
+      nestedGateContext := false }
+  let errDf ← expectErr "scen-e1c document flake fails closed" (← runGate cfgDf reqDf)
+  match errDf with
+  | .invalidConfig msg =>
+    requireTrue "scen-e1c mentions infrastructure flake" (Host.containsSubstr msg "infrastructure flake")
+  | other => failTest s!"scen-e1c expected invalidConfig, got {other.describe}"
+
+def scenarioE2_PrBaseBranchAndSymlinkWorktree (env : TestHarnessEnv) : IO Unit := do
+  let yamlRel :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "pr:\n" ++
+    "  base_branch: \"release/v1\"\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo REL_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteRel, srcRel, _) ← initBareAndWorkRepo env.workDir "scen-e2-base" yamlRel
+  let _ ← checkoutNewBranchAndCommit srcRel "release/v1"
+    [("release_only/base_file.txt", "release base file\n")] "chore: create diverged release/v1 base"
+  let _ ← runGitSetup srcRel #["push", "-q", "-u", "origin", "release/v1"]
+  let _ ← runGitSetup srcRel #["checkout", "-q", "-b", "feat/rel-change"]
+  writeText (srcRel ++ "/src/app.txt") "release_feature=true\n"
+  let _ ← runGitSetup srcRel #["add", "-A"]
+  let _ ← runGitSetup srcRel #["commit", "-q", "-m", "feat: targeted change on release/v1"]
+  let shaRelRaw ← runGitSetup srcRel #["rev-parse", "HEAD"]
+  let shaRel ← expectOk "scen-e2 rel sha" (CommitSha.parse shaRelRaw)
+  let homeRel ← mkSubDir env.workDir "scen-e2-base-home"
+  let ghRel ← mkSubDir env.workDir "scen-e2-base-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgRel ← mkTestDriverConfig env homeRel srcRel remoteRel ghRel
+  let reqRel : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-rel-base"
+      runId := "run-rel-base"
+      branch := "feat/rel-change"
+      defaultBranch := "main"
+      submittedHeadSha := shaRel.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-rel-base"
+            intent := "Verify pr.base_branch excludes unrelated release base files from allChangedPaths"
+            authorsAndFixers := ["author-e2"] } ]
+      nestedGateContext := false }
+  let resRel ← expectOk "scen-e2 pr.base_branch runGate" (← runGate cfgRel reqRel)
+  requireTrue "scen-e2 passed cleanly" (resRel.status.liveness == .terminal && resRel.receipt.passed)
+  let revPromptRel ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_review_1.txt")
+  requireTrue "scen-e2 allChangedPaths includes src/app.txt"
+    (Host.containsSubstr revPromptRel "- src/app.txt")
+  requireTrue "scen-e2 allChangedPaths excludes release_only/base_file.txt"
+    (!Host.containsSubstr revPromptRel "release_only/base_file.txt")
+
+  let yamlSym :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  prepare: \"touch pwned.marker\"\n" ++
+    "  verify: \"true\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteSym, srcSym, _) ← initBareAndWorkRepo env.workDir "scen-e3-sym" yamlSym
+  let shaSym ← checkoutNewBranchAndCommit srcSym "feat/sym-wt"
+    [("src/app.txt", "sym_wt=true\n")] "feat: test symlink worktree refusal"
+  let homeSym ← mkSubDir env.workDir "scen-e3-sym-home"
+  let ghSym ← mkSubDir env.workDir "scen-e3-sym-gh"
+  let outsideTarget ← mkSubDir env.workDir "scen-e3-outside-target"
+  let repoIdSym ← expectOk "scen-e3 repo" (RepoId.parse "example-org/example-repo")
+  let runIdSym ← expectOk "scen-e3 runId" (RunId.parse "run-sym-wt")
+  let pathsSym ← expectOk "scen-e3 paths" (resolveDriverPaths homeSym repoIdSym)
+  let wtNameSym ← expectOk "scen-e3 wtName" (worktreeNameForRun repoIdSym runIdSym)
+  let _ ← expectOk "scen-e3 mkdir wt root" (← Posix.mkdir0700 pathsSym.worktreesRootDir true)
+  let _ ← expectOk "scen-e3 mkdir wt parent" (← Posix.mkdir0700 pathsSym.worktreeParentDir true)
+  let symWtPath := worktreeDirForId pathsSym wtNameSym
+  let lnOut ← IO.Process.output { cmd := "ln", args := #["-s", outsideTarget, symWtPath] }
+  requireTrue "scen-e3 created symlink at wtDir" (lnOut.exitCode == 0)
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgSym ← mkTestDriverConfig env homeSym srcSym remoteSym ghSym
+  let reqSym : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-sym-wt"
+      runId := "run-sym-wt"
+      branch := "feat/sym-wt"
+      defaultBranch := "main"
+      submittedHeadSha := shaSym.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-sym-wt"
+            intent := "Verify pre-existing symlink at worktree path is refused before commands.prepare"
+            authorsAndFixers := ["author-e3"] } ]
+      nestedGateContext := false }
+  let resSym ← expectOk "scen-e3 runGate parks on symlink worktree refusal" (← runGate cfgSym reqSym)
+  requireTrue "scen-e3 parked fail-closed without passing"
+    (resSym.status.liveness == .parked && !resSym.receipt.passed)
+  let pwnedExists ← (System.FilePath.mk (outsideTarget ++ "/pwned.marker")).pathExists
+  requireTrue "scen-e3 commands.prepare never executed inside symlink target" (!pwnedExists)
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -881,7 +1077,9 @@ public def main (args : List String) : IO UInt32 := do
     scenarioD1_CrashAfterPublishPr env
     scenarioD2_CrashBeforePush env
     scenarioD3_CrashBeforeReview env
-    IO.println "DriverTest: ALL 4 SCENARIO GROUPS PASSED"
+    scenarioE_BlockerRegressions env
+    scenarioE2_PrBaseBranchAndSymlinkWorktree env
+    IO.println "DriverTest: ALL 5 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

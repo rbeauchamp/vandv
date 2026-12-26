@@ -368,8 +368,73 @@ def checkRebaseCustodyPreserved
         let lines := (txt.splitOn "\n").filter fun l => !(trimStr l).isEmpty
         return .ok (!lines.any fun l => l.startsWith "+ ")
 
+def verifyConfinedWorktreeDir
+    (cfg : DriverConfig)
+    (paths : DriverPaths)
+    (wtDir : String)
+    (verifyGitConfig : Bool := false) : IO (Except DriverError (Option String)) := do
+  match ← Posix.lstatPath wtDir with
+  | .error .notFound => return .ok none
+  | .error e => return .error (.posixError s!"lstat {wtDir}" e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.posixError s!"refusing symlink worktree path {wtDir}" .symlinkRefused)
+    if st.kind != .dir then
+      return .error (.posixError s!"refusing non-directory worktree path {wtDir}" .modeMismatch)
+    let confinedParent ← match ← Posix.resolveConfined paths.worktreeParentDir paths.worktreeParentDir with
+      | .ok p => pure p
+      | .error e => return .error (.posixError s!"resolve worktree parent {paths.worktreeParentDir}" e)
+    let confinedWt ← match ← Posix.resolveConfined confinedParent wtDir with
+      | .ok p => pure p
+      | .error e => return .error (.posixError s!"resolve worktree {wtDir}" e)
+    if confinedWt == confinedParent then
+      return .error (.posixError s!"worktree {wtDir} resolved to worktree parent root" .outsideRoot)
+    if verifyGitConfig then
+      let confinedBare ← match ← Posix.resolveConfined paths.reposDir paths.bareGateDir with
+        | .ok p => pure p
+        | .error e => return .error (.posixError s!"resolve bare gate repo {paths.bareGateDir}" e)
+      let layout ← match ← Git.resolveAndScanRepo cfg.gitConfig confinedWt with
+        | .ok l => pure l
+        | .error e => return .error (.gitError e)
+      if layout.isBare then
+        return .error (.gitError (.invalidGitDir confinedWt "existing worktree cannot be bare"))
+      if stripTrailingSlashesDriver layout.commonDir != stripTrailingSlashesDriver confinedBare then
+        return .error (.gitError (.invalidGitDir confinedWt "existing worktree commonDir does not match bare gate repo"))
+      match ← Git.scanLayoutHooks layout with
+      | .error e => return .error (.gitError e)
+      | .ok () => pure ()
+      match ← Git.runGitOnRepoChecked cfg.gitConfig confinedWt #["config", "--worktree", "core.bare", "false"] with
+      | .error e => return .error (.gitError e)
+      | .ok _ => pure ()
+      match ← Git.runGitOnRepoChecked cfg.gitConfig confinedWt #["config", "--worktree", "core.hooksPath", "/dev/null"] with
+      | .error e => return .error (.gitError e)
+      | .ok _ => pure ()
+    return .ok (some confinedWt)
+
+def resolveEffectiveDiffBaseSha
+    (cfg : DriverConfig)
+    (rt : DriverRuntime)
+    (worktreeDir : String)
+    (policy : TrustedPolicySnapshot) : IO (Except DriverError CommitSha) := do
+  match ← rt.effectiveBaseShaRef.get with
+  | some cachedSha =>
+    match ← Git.commitObjectExists cfg.gitConfig worktreeDir cachedSha with
+    | .ok true => return .ok cachedSha
+    | _ => pure ()
+  | none => pure ()
+  let remoteUrl ← match ← resolveEffectiveRemote cfg with
+    | .ok u => pure u
+    | .error e => return .error e
+  let baseBranch := policy.prBaseBranchOverride.getD policy.trustedDefaultBranch
+  match ← Git.fetchTrustedDefaultBranch cfg.gitConfig worktreeDir remoteUrl baseBranch cfg.transports with
+  | .error e => return .error (.gitError e)
+  | .ok sha =>
+    rt.effectiveBaseShaRef.set (some sha)
+    return .ok sha
+
 def executeRebaseOrMerge
     (cfg : DriverConfig)
+    (rt : DriverRuntime)
     (worktreeDir : String)
     (policy : TrustedPolicySnapshot)
     (beforeHead : CommitSha)
@@ -381,6 +446,7 @@ def executeRebaseOrMerge
   let targetBaseSha ← match ← Git.fetchTrustedDefaultBranch cfg.gitConfig worktreeDir remoteUrl baseBranch cfg.transports with
     | .ok sha => pure sha
     | .error e => return .error (.gitError e)
+  rt.effectiveBaseShaRef.set (some targetBaseSha)
   let alreadyAnc ← match ← Git.isAncestor cfg.gitConfig worktreeDir targetBaseSha beforeHead with
     | .ok b => pure b
     | .error e => return .error (.gitError e)

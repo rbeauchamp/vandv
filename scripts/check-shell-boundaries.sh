@@ -35,6 +35,69 @@ check_regex_in_file() {
   return 0
 }
 
+check_multiline_phase_and_destructure() {
+  cmp_file="$1"
+  cmp_out="$(awk '
+    function strip_strings(s,    out, i, c, in_str, esc) {
+      out = ""
+      in_str = 0
+      esc = 0
+      for (i = 1; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (in_str) {
+          if (esc) {
+            esc = 0
+          } else if (c == "\\") {
+            esc = 1
+          } else if (c == "\"") {
+            in_str = 0
+            out = out " "
+          }
+        } else {
+          if (c == "\"") {
+            in_str = 1
+            out = out " "
+          } else {
+            out = out c
+          }
+        }
+      }
+      return out
+    }
+    BEGIN { in_match = 0; match_line = 0; err = 0 }
+    {
+      clean = strip_strings($0)
+      if (clean ~ /(\{|,)[[:space:]]*phase[[:space:]]*(:=|[,}])/) {
+        printf "%d:%s\n", NR, $0
+        err = 1
+      }
+      n = split(clean, toks, /[[:space:](),;{}[\]]+/)
+      for (i = 1; i <= n; i++) {
+        t = toks[i]
+        if (t == "") continue
+        if (t == "match") {
+          in_match = 1
+          match_line = NR
+        } else if (in_match) {
+          if (t == "with" || t == "def" || t == "private" || t == "theorem" || t == "structure" || t == "inductive" || t == "namespace" || t == "end") {
+            in_match = 0
+          } else if (t == "phase" || t ~ /\.phase$/) {
+            printf "%d:%s (match started line %d)\n", NR, $0, match_line
+            err = 1
+            in_match = 0
+          }
+        }
+      }
+    }
+    END { exit err }
+  ' "$cmp_file")" || {
+    echo "check-shell-boundaries: forbidden multiline match on phase or phase destructuring in ${cmp_file}:" >&2
+    printf '%s\n' "$cmp_out" | head -n 10 >&2
+    return 1
+  }
+  return 0
+}
+
 run_boundary_checks() {
   repo_root="$(git rev-parse --show-toplevel)"
   cd "$repo_root"
@@ -60,9 +123,10 @@ run_boundary_checks() {
   phase_type_re='(^|[^[:alnum:]_])(BranchPhase|SM2Phase|SM1State)([^[:alnum:]_]|$)'
   phase_match_re='(^|[^[:alnum:]_])match[[:space:]](.*[^[:alnum:]_])?phase([^[:alnum:]_]|$)'
   phase_field_re='\.phase([^[:alnum:]_]|$)'
+  phase_pred_re='\.(isTerminal|isGatePassed)([^[:alnum:]_]|$)'
   phase_ctor_re='(\.|SM2Phase\.|SM1State\.)(awaitingEffect|sweeping|firstPrinciplesRCA|awaitingCI|parkedForOwner|cleanPass|passedWithClosure|aborted|defectDetected|eliminatedUpstream|eliminationFalsified|deferredActive|deferredExpired|ownerAcceptedRisk|reopenedByOwner)([^[:alnum:]_]|$)'
-  sqlite_ffi_re='(^|[^[:alnum:]_])VandVFFI\.Sqlite([^[:alnum:]_]|$)'
-  io_process_re='(^|[^[:alnum:]_])IO\.Process([^[:alnum:]_]|$)'
+  sqlite_ffi_re='(^|[^[:alnum:]_])(VandVFFI\.Sqlite|Sqlite\.|open[[:space:]]+([[:alnum:]_.]*[[:space:]]+)*VandVFFI([^[:alnum:]_.]|$))'
+  io_process_re='(^|[^[:alnum:]_])(IO\.Process|Process\.(output|spawn|Child|SpawnArgs|Stdio|Output)|open[[:space:]]+([[:alnum:]_.]*[[:space:]]+)*IO([^[:alnum:]_.]|$))'
   witness_ctor_re='(^|[^[:alnum:]_])(ValidatedRepoConfig|TrustedPolicySnapshot|PushSafetyWitness|PrePushSafetyPlan|ReviewStepReport|OwnerAuthorityProof|IndependentCheckerProof|NeutralizationDecision|OccurrenceKey|RootCause|BranchRef|NonVacuousIntent|NonVacuousRationale|CommitSha|RepoPathScope|VerifiedBlobPath|TrackingRef|RepoId|ChangeSetId|ChangeId|RunId|ActorId|FindingId|DefectId|PullRequestRef|PolicyDigest)\.mk([^[:alnum:]_]|$)'
 
   checked_shell=0
@@ -86,7 +150,9 @@ run_boundary_checks() {
       check_regex_in_file "BranchPhase/SM2Phase/SM1State reference" "$phase_type_re" "$lean_file" || failed=1
       check_regex_in_file "shell-side match on phase" "$phase_match_re" "$lean_file" || failed=1
       check_regex_in_file "direct .phase field inspection" "$phase_field_re" "$lean_file" || failed=1
+      check_regex_in_file "direct .isTerminal/.isGatePassed phase predicate" "$phase_pred_re" "$lean_file" || failed=1
       check_regex_in_file "SM2Phase/SM1State constructor switch" "$phase_ctor_re" "$lean_file" || failed=1
+      check_multiline_phase_and_destructure "$lean_file" || failed=1
     fi
 
     if ! is_sqlite_allowlisted "$lean_file"; then
@@ -115,7 +181,9 @@ run_boundary_checks() {
         check_regex_in_file "BranchPhase/SM2Phase/SM1State reference" "$phase_type_re" "$lean_file" || failed=1
         check_regex_in_file "shell-side match on phase" "$phase_match_re" "$lean_file" || failed=1
         check_regex_in_file "direct .phase field inspection" "$phase_field_re" "$lean_file" || failed=1
+        check_regex_in_file "direct .isTerminal/.isGatePassed phase predicate" "$phase_pred_re" "$lean_file" || failed=1
         check_regex_in_file "SM2Phase/SM1State constructor switch" "$phase_ctor_re" "$lean_file" || failed=1
+        check_multiline_phase_and_destructure "$lean_file" || failed=1
         check_regex_in_file "direct VandVFFI.Sqlite bypass outside VandVShell/Store.lean" "$sqlite_ffi_re" "$lean_file" || failed=1
         check_regex_in_file "IO.Process reference inside VandVCLI" "$io_process_re" "$lean_file" || failed=1
         ;;
@@ -315,6 +383,64 @@ def badCli : IO Unit := do
 EOF
   git -C "$st_case" add VandVCLI/Main.lean
   expect_fail_in_repo "injected-cli-io-process" "$st_case" "IO.Process reference inside VandVCLI" \
+    "$self_script"
+
+  st_case="${st_root}/case-open-io-process"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badOpenIo : IO Unit := do
+  open IO in
+  let _ ← Process.output { cmd := "true" }
+  pure ()
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-open-io-process" "$st_case" "IO.Process reference inside VandVShell" \
+    "$self_script"
+
+  st_case="${st_root}/case-open-vandvffi-sqlite"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+open VandVFFI in
+def badOpenSqlite : Nat :=
+  let _ := Sqlite.exec
+  0
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-open-vandvffi-sqlite" "$st_case" "direct VandVFFI.Sqlite bypass outside VandVShell/Store.lean" \
+    "$self_script"
+
+  st_case="${st_root}/case-phase-destructure"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badDestruct (br : Nat) : Bool :=
+  let { phase := p, .. } := br
+  p.isTerminal
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-phase-destructure" "$st_case" "phase destructuring" \
+    "$self_script"
+
+  st_case="${st_root}/case-phase-pred"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badPred (p : Nat) : Bool := p.isGatePassed
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-phase-pred" "$st_case" "direct .isTerminal/.isGatePassed phase predicate" \
+    "$self_script"
+
+  st_case="${st_root}/case-multiline-match-phase"
+  make_fixture_repo "$st_case"
+  cat <<'EOF' > "${st_case}/VandVShell/Driver.lean"
+def badMulti (phase : Nat) : Nat :=
+  match
+    phase
+  with
+  | 0 => 1
+  | _ => 2
+EOF
+  git -C "$st_case" add VandVShell/Driver.lean
+  expect_fail_in_repo "injected-multiline-match-phase" "$st_case" "multiline match on phase" \
     "$self_script"
 
   st_case="${st_root}/case-symlink-lean"

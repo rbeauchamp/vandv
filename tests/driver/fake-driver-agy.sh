@@ -144,7 +144,32 @@ case "$turn" in
     emit_stream_obj "$payload"
     ;;
   document)
-    if [ "$scenario" = "doc-factual-defect" ] && [ "$turn_n" -eq 1 ]; then
+    if [ "$scenario" = "doc-flake" ] && [ "$turn_n" -eq 1 ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        '{
+          head_sha: $sha,
+          findings: [{
+            finding_id: "f-doc-flake-1",
+            run_id: $rid,
+            category: "infrastructure-flake",
+            description: "transient external doc link check outage",
+            defect_class: null,
+            scope: null,
+            attributed_changes: [],
+            root_causes: [],
+            content_key: null,
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: "upstream-doc-service",
+            carries_risk_accept: false,
+            carries_closure: false
+          }],
+          auto_edit_kind: null,
+          modified_paths: []
+        }')"
+    elif [ "$scenario" = "doc-factual-defect" ] && [ "$turn_n" -eq 1 ]; then
       payload="$(jq -cn \
         --arg sha "$head_sha" \
         --arg rid "$run_id" \

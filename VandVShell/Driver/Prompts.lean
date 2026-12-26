@@ -90,12 +90,14 @@ def buildVerifyPrompt
 def buildLintPrompt
     (spec : AgentInvocationSpec)
     (allChangedPaths : List String)
-    (lintCmdRecords : List CommandExecRecord) : String :=
+    (lintCmdRecords : List CommandExecRecord)
+    (modifiedPaths : List String := []) : String :=
   "Perform an independent read-only lint classification.\n" ++
   s!"head_sha: {spec.headSha.value}\n" ++
   s!"run_id: {spec.runId.value}\n" ++
   "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
   "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
+  "Auto-modified paths:\n" ++ formatPathListBlock modifiedPaths ++ "\n" ++
   "Lint command outputs:\n" ++ formatCommandRecordsBlock lintCmdRecords ++ "\n" ++
   "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"lint-factual-defect\", \"modified_paths\": [...]}.\n"
 
