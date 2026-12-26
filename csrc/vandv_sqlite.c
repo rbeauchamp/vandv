@@ -34,6 +34,13 @@ static int vv_map_sq(int sq) {
   return (b == SQLITE_BUSY || b == SQLITE_LOCKED) ? VV_SQL_ERR_BUSY : b == SQLITE_CONSTRAINT ? VV_SQL_ERR_CONSTRAINT : VV_SQL_ERR_SQLITE;
 }
 static int vv_valid_db_path(const char *p) { size_t n; return p && p[0] && (n = strlen(p)) + 5u < (size_t)PATH_MAX && p[n - 1] != '/'; }
+static int vv_make_sidecars(const char *p, char *wal, size_t wcap, char *shm, size_t scap) {
+  int nw, ns;
+  if (!vv_valid_db_path(p)) return 0;
+  nw = snprintf(wal, wcap, "%s-wal", p);
+  ns = snprintf(shm, scap, "%s-shm", p);
+  return nw > 0 && (size_t)nw < wcap && ns > 0 && (size_t)ns < scap;
+}
 static int vv_open_r(const char *p, int fl, mode_t m) { int fd; do { fd = open(p, fl, m); } while (fd < 0 && errno == EINTR); return fd; }
 static int vv_harden_live_file(const char *p, int *oe) {
   struct stat st, st2;
@@ -84,9 +91,7 @@ static int vv_harden_preopen_file(const char *p, int create, int *oe) {
 int vv_sql_harden_sidecars(const char *path, int *out_os_err) {
   char wal[PATH_MAX], shm[PATH_MAX];
   int rc;
-  if (!vv_valid_db_path(path)) return VV_SQL_ERR_INVALID;
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
+  if (!vv_make_sidecars(path, wal, sizeof(wal), shm, sizeof(shm))) return VV_SQL_ERR_INVALID;
   if ((rc = vv_harden_live_file(path, out_os_err)) != VV_SQL_OK) return rc;
   if ((rc = vv_harden_live_file(wal, out_os_err)) != VV_SQL_OK) return rc;
   return vv_harden_live_file(shm, out_os_err);
@@ -126,10 +131,8 @@ int vv_sql_open_rw(const char *path, sqlite3 **out_db, int *out_rc, char *eb, si
   sqlite3 *db = NULL;
   char wal[PATH_MAX], shm[PATH_MAX];
   int rc, os_e = 0;
-  if (!out_db || !vv_valid_db_path(path)) return vv_fail(VV_SQL_ERR_INVALID, 0, "invalid database path", out_rc, eb, ecap);
+  if (!out_db || !vv_make_sidecars(path, wal, sizeof(wal), shm, sizeof(shm))) return vv_fail(VV_SQL_ERR_INVALID, 0, "invalid database path", out_rc, eb, ecap);
   *out_db = NULL;
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
   if ((rc = vv_harden_preopen_file(path, 1, &os_e)) != VV_SQL_OK ||
       (rc = vv_harden_preopen_file(wal, 0, &os_e)) != VV_SQL_OK ||
       (rc = vv_harden_preopen_file(shm, 0, &os_e)) != VV_SQL_OK) return vv_fail(rc, os_e, "db/sidecar pre-check failed", out_rc, eb, ecap);
@@ -156,10 +159,8 @@ int vv_sql_open_ro(const char *path, sqlite3 **out_db, int *out_rc, char *eb, si
   sqlite3 *db = NULL;
   char wal[PATH_MAX], shm[PATH_MAX];
   int rc, os_e = 0;
-  if (!out_db || !vv_valid_db_path(path)) return vv_fail(VV_SQL_ERR_INVALID, 0, "invalid database path", out_rc, eb, ecap);
+  if (!out_db || !vv_make_sidecars(path, wal, sizeof(wal), shm, sizeof(shm))) return vv_fail(VV_SQL_ERR_INVALID, 0, "invalid database path", out_rc, eb, ecap);
   *out_db = NULL;
-  snprintf(wal, sizeof(wal), "%s-wal", path);
-  snprintf(shm, sizeof(shm), "%s-shm", path);
   if ((rc = vv_check_ro_file(path, 1, &os_e)) != VV_SQL_OK ||
       (rc = vv_check_ro_file(wal, 0, &os_e)) != VV_SQL_OK ||
       (rc = vv_check_ro_file(shm, 0, &os_e)) != VV_SQL_OK) return vv_fail(rc, os_e, "read-only pre-check failed", out_rc, eb, ecap);

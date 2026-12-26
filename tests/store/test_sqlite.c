@@ -31,6 +31,11 @@ static void join2(char *dst, size_t cap, const char *a, const char *b) {
   CHECK(n > 0 && (size_t)n < cap);
 }
 
+static void append_suffix(char *dst, size_t cap, const char *a, const char *suffix) {
+  int n = snprintf(dst, cap, "%s%s", a, suffix);
+  CHECK(n > 0 && (size_t)n < cap);
+}
+
 static mode_t get_umask(void) {
   mode_t m = umask(0);
   umask(m);
@@ -130,8 +135,8 @@ static void test_pragmas_params_rollback_and_modes(const char *base) {
   join2(dirp, sizeof(dirp), base, "store-rw");
   CHECK(mkdir(dirp, 0700) == 0);
   join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
-  snprintf(walp, sizeof(walp), "%s-wal", dbp);
-  snprintf(shmp, sizeof(shmp), "%s-shm", dbp);
+  append_suffix(walp, sizeof(walp), dbp, "-wal");
+  append_suffix(shmp, sizeof(shmp), dbp, "-shm");
 
   /* Test hostile umask 0277 does not get mutated and files still end up exact 0600. */
   umask(0277);
@@ -233,7 +238,7 @@ static void test_concurrent_wal_multiprocess(const char *base) {
   join2(dirp, sizeof(dirp), base, "store-mp-wal");
   CHECK(mkdir(dirp, 0700) == 0);
   join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
-  snprintf(walp, sizeof(walp), "%s-wal", dbp);
+  append_suffix(walp, sizeof(walp), dbp, "-wal");
 
   CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_OK && db != NULL);
   CHECK(vv_sql_exec_params(db, "CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, v INTEGER NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
@@ -315,8 +320,8 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
   join2(dirp, sizeof(dirp), base, "store-preopen-fcntl");
   CHECK(mkdir(dirp, 0700) == 0);
   join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
-  snprintf(walp, sizeof(walp), "%s-wal", dbp);
-  snprintf(shmp, sizeof(shmp), "%s-shm", dbp);
+  append_suffix(walp, sizeof(walp), dbp, "-wal");
+  append_suffix(shmp, sizeof(shmp), dbp, "-shm");
 
   CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_OK && db != NULL);
   CHECK(vv_sql_exec_params(db, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
