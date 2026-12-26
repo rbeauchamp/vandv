@@ -182,7 +182,7 @@ static int vv_child_setpgid(void) {
   pid_t me = getpid();
   for (int i = 0; i < 64; i++) {
     if (setpgid(0, 0) == 0) return 0;
-    int e = errno; if (getpgrp() == me) return 0; if (e != EPERM) return -1;
+    int e = errno; if (getpgrp() == me) { return 0; } if (e != EPERM) { return -1; }
     if (i >= 16) { struct timeval tv = { .tv_sec = 0, .tv_usec = 1000 }; (void)select(0, NULL, NULL, NULL, &tv); }
   }
   return getpgrp() == me ? 0 : -1;
@@ -282,7 +282,7 @@ LEAN_EXPORT lean_obj_res lean_vandv_lstat_path(b_lean_obj_arg p) {
   const char *s; vv_stat_t st = {0}; int e = 0; lean_object *a = lean_alloc_array(6, 6);
   int rc = vv_lstr(p, &s) ? vv_lstat_path(s, &st, &e) : vv_err(VV_ERR_INVALID, EINVAL, &e);
   uint64_t v[6] = { st.dev, st.ino, st.size, st.mode, st.uid, st.kind };
-  for (size_t i = 0; i < 6; i++) lean_array_set_core(a, i, lean_box_uint64(v[i])); return vv_ok_p(rc, e, a); }
+  for (size_t i = 0; i < 6; i++) { lean_array_set_core(a, i, lean_box_uint64(v[i])); } return vv_ok_p(rc, e, a); }
 LEAN_EXPORT lean_obj_res lean_vandv_resolve_confined(b_lean_obj_arg r, b_lean_obj_arg c) { const char *rs, *cs; char out[PATH_MAX] = ""; int e = 0; int rc = (vv_lstr(r, &rs) && vv_lstr(c, &cs)) ? vv_resolve_confined(rs, cs, out, sizeof(out), &e) : vv_err(VV_ERR_INVALID, EINVAL, &e); return vv_ok_p(rc, e, lean_mk_string(out)); }
 LEAN_EXPORT lean_obj_res lean_vandv_fsync_fd(uint32_t fd) { int e = 0; int rc = vv_fsync_fd(vv_u32_fd(fd), &e); return vv_ok_c(rc, e); }
 LEAN_EXPORT lean_obj_res lean_vandv_fsync_dir(b_lean_obj_arg p) { return vv_lpath(p, vv_fsync_dir); }

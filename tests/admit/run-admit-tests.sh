@@ -115,11 +115,13 @@ echo "=== 3. Two concurrent claims fitting within budget proceed in parallel ===
 s3_dir="${work_dir}/s3-parallel"
 s3_home="${s3_dir}/home"
 mkdir -p "$s3_dir"
+# shellcheck disable=SC2016
 "$bin" run "$s3_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "parallel-a" --timeout 10s --poll 25ms --owner "worker-a" -- \
   /bin/sh -c 'touch "$1"; i=0; while [ ! -e "$2" ] && [ "$i" -lt 160 ]; do sleep 0.05; i=$((i + 1)); done; [ -e "$2" ] || exit 41; while [ ! -e "$3" ] && [ "$i" -lt 320 ]; do sleep 0.05; i=$((i + 1)); done; [ -e "$3" ]' \
   sh "${s3_dir}/a.entered" "${s3_dir}/b.entered" "${s3_dir}/release" &
 p_a=$!
 track_pid "$p_a"
+# shellcheck disable=SC2016
 "$bin" run "$s3_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "parallel-b" --timeout 10s --poll 25ms --owner "worker-b" -- \
   /bin/sh -c 'touch "$1"; i=0; while [ ! -e "$2" ] && [ "$i" -lt 160 ]; do sleep 0.05; i=$((i + 1)); done; [ -e "$2" ] || exit 42; while [ ! -e "$3" ] && [ "$i" -lt 320 ]; do sleep 0.05; i=$((i + 1)); done; [ -e "$3" ]' \
   sh "${s3_dir}/b.entered" "${s3_dir}/a.entered" "${s3_dir}/release" &
@@ -149,6 +151,7 @@ echo "=== 4. Exceeding available budget waits until holder exits cleanly ==="
 s4_dir="${work_dir}/s4-clean-exit"
 s4_home="${s4_dir}/home"
 mkdir -p "$s4_dir"
+# shellcheck disable=SC2016
 "$bin" run "$s4_home" --physical 4GiB --reserve 2GiB --memory 1536MiB --limit "holder" --timeout 10s --poll 25ms --owner "holder" -- \
   /bin/sh -c 'touch "$1"; while [ ! -e "$2" ]; do sleep 0.05; done; touch "$3"' \
   sh "${s4_dir}/holder.started" "${s4_dir}/holder.release" "${s4_dir}/holder.exiting" &
@@ -156,6 +159,7 @@ p_h4=$!
 track_pid "$p_h4"
 wait_for_file "${s4_dir}/holder.started"
 
+# shellcheck disable=SC2016
 "$bin" run "$s4_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "waiter" --timeout 10s --poll 25ms --owner "waiter" -- \
   /bin/sh -c 'touch "$1"' sh "${s4_dir}/waiter.started" &
 p_w4=$!
@@ -178,6 +182,7 @@ echo "=== 5. Exceeding available budget wakes immediately when holder is SIGKILL
 s5_dir="${work_dir}/s5-sigkill"
 s5_home="${s5_dir}/home"
 mkdir -p "$s5_dir"
+# shellcheck disable=SC2016
 "$bin" run "$s5_home" --physical 4GiB --reserve 2GiB --memory 1536MiB --limit "sigkill-holder" --timeout 30s --poll 25ms --owner "sigkill-holder" -- \
   /bin/sh -c 'echo "$$" > "$1"; touch "$2"; sleep 20' \
   sh "${s5_dir}/child.pid" "${s5_dir}/holder.started" &
@@ -185,6 +190,7 @@ p_h5=$!
 track_pid "$p_h5"
 wait_for_file "${s5_dir}/holder.started"
 
+# shellcheck disable=SC2016
 "$bin" run "$s5_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "sigkill-waiter" --timeout 10s --poll 25ms --owner "sigkill-waiter" -- \
   /bin/sh -c 'touch "$1"' sh "${s5_dir}/waiter.started" &
 p_w5=$!
@@ -212,6 +218,7 @@ echo "=== 6. Wait-queue timeout exits fail-closed (124) without leaking waiter f
 s6_dir="${work_dir}/s6-wait-timeout"
 s6_home="${s6_dir}/home"
 mkdir -p "$s6_dir"
+# shellcheck disable=SC2016
 "$bin" run "$s6_home" --physical 4GiB --reserve 2GiB --memory 1536MiB --limit "holder6" --timeout 10s --poll 25ms -- \
   /bin/sh -c 'touch "$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
   sh "${s6_dir}/holder.started" "${s6_dir}/holder.release" &
@@ -220,6 +227,7 @@ track_pid "$p_h6"
 wait_for_file "${s6_dir}/holder.started"
 
 w6_rc=0
+# shellcheck disable=SC2016
 "$bin" run "$s6_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "waiter6" --timeout 350ms --poll 25ms -- \
   /bin/sh -c 'touch "$1"' sh "${s6_dir}/should-not-run" >/dev/null 2>&1 || w6_rc=$?
 if [ "$w6_rc" -ne 124 ]; then
@@ -243,6 +251,7 @@ s7_dir="${work_dir}/s7-exec-timeout"
 s7_home="${s7_dir}/home"
 mkdir -p "$s7_dir"
 s7_rc=0
+# shellcheck disable=SC2016
 "$bin" run "$s7_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "exec-timeout" --timeout 350ms --poll 25ms -- \
   /bin/sh -c 'trap "" TERM; (trap "" TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo "$!" > "$1"; wait' \
   sh "${s7_dir}/gc.pid" >/dev/null 2>&1 || s7_rc=$?
@@ -306,6 +315,7 @@ if [ -e "$s8_noexec_home" ]; then
 fi
 
 s8_bare_home="${work_dir}/s8-bare-sh"
+# shellcheck disable=SC2016
 "$bin" run "$s8_bare_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "bare-sh" --timeout 5s -- \
   sh -c 'touch "$1"' sh "${work_dir}/s8-bare-sh.ok"
 test -e "${work_dir}/s8-bare-sh.ok"
@@ -429,6 +439,7 @@ ln -s "$s9_real_parent" "$s9_link_parent"
 s9_under_link_home="${s9_link_parent}/new-vandv-home"
 "$bin" status "$s9_under_link_home" --json | jq -e '.admitted_count == 0 and .waiting_count == 0' >/dev/null
 [ ! -e "$s9_under_link_home" ]
+# shellcheck disable=SC2016
 "$bin" run "$s9_under_link_home" --physical 4GiB --reserve 2GiB --memory 1GiB --limit "symlink-parent" --timeout 5s -- \
   /bin/sh -c 'touch "$1"' sh "${s9_dir}/symlink-parent.ok"
 test -e "${s9_dir}/symlink-parent.ok"
@@ -459,6 +470,7 @@ echo "=== 10. Heavy-step integration helper (runHeavyStepWithAdmission / matchHe
 s10_dir="${work_dir}/s10-heavy-step"
 s10_home="${s10_dir}/home"
 mkdir -p "$s10_dir"
+# shellcheck disable=SC2016
 "$bin" run "$s10_home" --physical 4GiB --reserve 2GiB --memory 1536MiB --limit "holder10" --timeout 10s --poll 25ms -- \
   /bin/sh -c 'touch "$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
   sh "${s10_dir}/holder.started" "${s10_dir}/holder.release" &
@@ -467,12 +479,14 @@ track_pid "$p_h10"
 wait_for_file "${s10_dir}/holder.started"
 
 s10_lint_err="${s10_dir}/lint.err"
+# shellcheck disable=SC2016
 "$bin" heavy "$s10_home" --physical 4GiB --reserve 2GiB --step lint --heavy verify:1024 --timeout 5s -- \
   /bin/sh -c 'touch "$1"' sh "${s10_dir}/lint.ran" 2>"$s10_lint_err"
 test -e "${s10_dir}/lint.ran"
 grep -Fq "heavy_step_admitted=false" "$s10_lint_err"
 
 s10_verify_err="${s10_dir}/verify.err"
+# shellcheck disable=SC2016
 "$bin" heavy "$s10_home" --physical 4GiB --reserve 2GiB --step " VERIFY " --heavy verify:1024 --timeout 10s --poll 25ms -- \
   /bin/sh -c 'touch "$1"' sh "${s10_dir}/verify.ran" 2>"$s10_verify_err" &
 p_v10=$!
