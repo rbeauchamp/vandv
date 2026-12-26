@@ -4,7 +4,7 @@
 
 `vandv` is a local, correct-by-construction **Verification** (*built correctly*) and **Validation** (*the right software is built*) gate for individual software owners directing one or many coding agents. Catching mistakes before a change is shared is the temporary job; driving every confirmed defect back to first principles so its root cause is eliminated permanently upstream is the real one.
 
-> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development (M2 machine-checked core proofs & isolated specifications complete; M3/M4 thin imperative shell and CLI driver in progress). Signed cross-platform release binaries (`darwin-arm64` and `linux-x86_64`) and the public `v0.1.0` launch are tracked on the repository roadmap.
+> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development (M2 machine-checked core proofs & isolated specifications and M3/M4 thin imperative shell, CLI driver, and compiled-binary E2E suite complete; M5 self-hosting ahead). Signed cross-platform release binaries (`darwin-arm64` and `linux-x86_64`) and the public `v0.1.0` launch are tracked on the repository roadmap.
 
 ## Why `vandv`
 
@@ -21,7 +21,7 @@ Building and verifying from source requires the pinned Lean 4 toolchain (`leanpr
 make check
 ```
 
-See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), TLA+/TLC spec, and hygiene targets.
+See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI/E2E integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`, `test-e2e`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), TLA+/TLC spec, and hygiene targets.
 
 ## Documentation & Governance
 

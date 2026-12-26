@@ -80,7 +80,8 @@ def exemptExecutables : List Lean.Name :=
   , `«vandv-git-test»
   , `«vandv-forge-test»
   , `«vandv-driver-test»
-  , `«vandv-cli-test» ]
+  , `«vandv-cli-test»
+  , `«vandv-e2e-test» ]
 
 def hasMatchComponent : Lean.Name → Bool
   | .anonymous => false
