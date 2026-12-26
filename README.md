@@ -15,7 +15,7 @@
 
 ## Local Install, Zero-Drain Upgrade & Agent Skill
 
-Install or upgrade `vandv` locally into `${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv` from a source checkout (with pre-swap and post-swap cold read-only `--version`, `--help`, `capabilities --json`, and `doctor` verification against an absent `VANDV_HOME`, plus automatic rollback on failure):
+Install or upgrade `vandv` locally into `${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv` from a source checkout (with pre-swap and post-swap cold read-only `--version`, `--help`, `capabilities --json`, and `doctor --json` verification against an absent `VANDV_HOME`, plus automatic rollback on failure):
 
 ```sh
 make install

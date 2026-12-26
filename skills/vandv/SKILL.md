@@ -108,10 +108,10 @@ If exit code is `11`, inspect the incumbent non-terminal run via `vandv status -
 
 Every confirmed Change Defect (including pass-1 factual documentation and lint auto-repairs; excluding deterministic mechanical formatting) requires **Two-Part Closure**:
 
-1. **Instance closure:** `fixed-before-landing` or Owner-approved `scoped-shipped-exception`.
+1. **Instance closure:** `fixed-before-landing` or Owner-approved `scoped-shipped-exception` (with non-vacuous `instance_rationale`).
 2. **Systemic closure (bound to the defect's scoped Defect Source):**
    - `eliminated-upstream` with at least one structural `forms` entry (`deleted-surface`, `unrepresentable-type`, `intent-spec-contract`, `formal-proof`, `deterministic-check`, `owned-versioned-contract`, or `fail-closed-edge`) and a verified `landed_commit` 40-hex SHA.
-   - `deferred-within-bounds` with at least one `bounds` entry (`guard-bloat`, `external-reality-limit`, `proportionality`, or `pending-cross-repo-landing` with a non-placeholder `tracking_ref`).
+   - `deferred-within-bounds` with at least one `bounds` object (`{"kind":"guard-bloat"}`, `{"kind":"external-reality-limit"}`, `{"kind":"proportionality"}`, or `{"kind":"pending-cross-repo-landing","tracking_ref":"<ref>"}`).
    - `owner-accepted-risk` with a non-vacuous `systemic_rationale`.
    - `keep-standing` when an existing standing systemic closure remains valid.
 
@@ -181,7 +181,7 @@ vandv respond \
   --json
 ```
 
-Structured `--owner-resolution` payloads accept `kind` values `clean-no-surface`, `scoped-shipped-exception`, `owner-accepted-risk`, `reopen-accepted-risk`, `eliminated-upstream`, `direct-repair` (optional `step`, `fixer_actor`, `churn_ack`), `resume-after-external-fix`, `retry-parked-step`, `retry-cleanup`, `override-blocking-ci`, `approve-protected-path`, and `abort-run`:
+Structured `--owner-resolution` / `--owner-resolutions-file` payloads (JSON object, array, or `{"resolutions":[...]}`) accept `kind` values `clean-no-surface`, `scoped-shipped-exception`, `owner-accepted-risk`, `reopen-accepted-risk`, `eliminated-upstream`, `direct-repair` (optional `step`, `fixer_actor`, `churn_ack`), `resume-after-external-fix`, `retry-parked-step`, `retry-cleanup`, `override-blocking-ci`, `approve-protected-path`, and `abort-run`:
 
 ```sh
 vandv respond \

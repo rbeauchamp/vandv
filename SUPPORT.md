@@ -4,13 +4,14 @@
 
 Need help understanding `vandv`'s Owner Contract, running local Lean 4 verification checks, or clarifying Trusted Computing Base boundaries? Start with the documentation and checks below before opening an issue.
 
-> **Pre-`v0.1.0` development notice:** `vandv` is currently in active M1–M6 development prior to its initial public release. Detailed runtime specification (`SPEC.md`) and portable agent skill (`skills/vandv/SKILL.md`) documentation will be added in upcoming milestones.
+> **Pre-`v0.1.0` development notice:** `vandv` is currently in active M1–M6 development prior to its initial public release. Detailed runtime specification (`SPEC.md`) documentation will be added in an upcoming milestone.
 
 ## 1. Check Existing Documentation First
 
 - **Project overview and status:** [README.md](README.md)
 - **Owner Contract, Core Invariants, Non-Functional Requirements, and Radical Simplicity:** [INTENT.md](INTENT.md)
 - **Conceptual ORM 2 domain model and SM1/SM2 state machines:** [docs/concepts/domain-model.md](docs/concepts/domain-model.md)
+- **Portable multi-harness coding-agent workflow:** [skills/vandv/SKILL.md](skills/vandv/SKILL.md)
 - **Local Lean `v4.37.1` build, lint, audit, and hygiene checks (`make check`):** [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) and [AGENTS.md](AGENTS.md)
 - **Trusted Computing Base and same-UID residual TCB disclosure:** [SECURITY.md](SECURITY.md#out-of-scope-and-trusted-computing-base)
 
