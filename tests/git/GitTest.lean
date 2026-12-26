@@ -88,6 +88,10 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "core.askPass=",
       "core.pager=cat",
       "core.gitProxy=",
+      "core.alternateRefsCommand=",
+      "core.useReplaceRefs=false",
+      "promisor.acceptFromServer=none",
+      "advice.graftFileDeprecated=false",
       "http.proxy=",
       "credential.helper=",
       "diff.external=",
@@ -135,6 +139,9 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
   requireTrue "scrubbed has GIT_TERMINAL_PROMPT=0" (scrubbed.contains "GIT_TERMINAL_PROMPT=0")
   requireTrue "scrubbed has GIT_CONFIG_NOSYSTEM=1" (scrubbed.contains "GIT_CONFIG_NOSYSTEM=1")
   requireTrue "scrubbed has GIT_CONFIG_GLOBAL=/dev/null" (scrubbed.contains "GIT_CONFIG_GLOBAL=/dev/null")
+  requireTrue "scrubbed has GIT_NO_REPLACE_OBJECTS=1" (scrubbed.contains "GIT_NO_REPLACE_OBJECTS=1")
+  requireTrue "scrubbed has GIT_NO_LAZY_FETCH=1" (scrubbed.contains "GIT_NO_LAZY_FETCH=1")
+  requireTrue "scrubbed has GIT_GRAFT_FILE=/dev/null" (scrubbed.contains "GIT_GRAFT_FILE=/dev/null")
   for forbiddenPrefix in
     [ "GIT_SSH_COMMAND=", "LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=", "GH_TOKEN=", "SSH_ASKPASS=",
       "SSH_AUTH_SOCK=", "HOME=" ] do
@@ -156,7 +163,8 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
   for badExtra in
     [ "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_CONFIG_PARAMETERS",
       "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_EXTERNAL_DIFF", "GIT_DIR",
-      "GIT_WORK_TREE", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
+      "GIT_WORK_TREE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE",
+      "GIT_NO_LAZY_FETCH", "GIT_GRAFT_FILE", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "DYLD_LIBRARY_PATH",
       "DYLD_FALLBACK_LIBRARY_PATH", "SSH_ASKPASS", "GH_TOKEN" ] do
     expectErr s!"reject extra env {badExtra}"
       (fun | .invalidArgument _ => true | _ => false)
@@ -271,7 +279,12 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
       ("escaped trailing tab hooksPath", "[core]\n\thooksPath = /dev/null\\t\n"),
       ("empty-quote leading space hooksPath", "[core]\n\thooksPath = \"\" /dev/null\n"),
       ("empty-quote trailing space hooksPath", "[core]\n\thooksPath = /dev/null \"\"\n"),
-      ("core.worktree escape", "[core]\n\tworktree = /tmp/outside-worktree\n") ]
+      ("core.worktree escape", "[core]\n\tworktree = /tmp/outside-worktree\n"),
+      ("core.useReplaceRefs", "[core]\n\tuseReplaceRefs = true\n"),
+      ("remote.*.vcs", "[remote \"origin\"]\n\tvcs = file\n"),
+      ("remote.*.promisor", "[remote \"evil\"]\n\tpromisor = true\n"),
+      ("promisor.acceptFromServer", "[promisor]\n\tacceptFromServer = all\n"),
+      ("extensions.partialClone", "[extensions]\n\tpartialClone = evil\n") ]
   for (label, cfgText) in allCases do
     expectErr s!"scanGitConfigContent rejects {label}"
       (fun | .dangerousConfigKey _ _ _ => true | _ => false)
@@ -307,7 +320,12 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
       ("filterClean", s!"[filter \"pwn\"]\n\tclean = {payloadScript}\n"),
       ("diffTextconv", s!"[diff \"pwn\"]\n\ttextconv = {payloadScript}\n"),
       ("httpExtraHeader", "[http \"https://example.invalid\"]\n\textraHeader = Authorization: Bearer leaked\n"),
-      ("coreWorktree", s!"[core]\n\tworktree = {base}\n") ]
+      ("coreWorktree", s!"[core]\n\tworktree = {base}\n"),
+      ("coreUseReplaceRefs", "[core]\n\tuseReplaceRefs = true\n"),
+      ("remoteVcs", "[remote \"origin\"]\n\tvcs = file\n"),
+      ("remotePromisor", "[remote \"evil\"]\n\tpromisor = true\n"),
+      ("promisorAcceptFromServer", "[promisor]\n\tacceptFromServer = all\n"),
+      ("extensionsPartialClone", "[extensions]\n\tpartialClone = evil\n") ]
   let cfg : GitExecConfig := {}
   for (name, extraCfg) in liveCases do
     let hRepo := base ++ "/hostile-" ++ name
@@ -1578,6 +1596,164 @@ def testBracketHostAndPushUrlWithoutUrlProbes (base : String) : IO Unit := do
 
   requireTrue "bracket-host and pushurl-without-url sentinel NEVER created" (!(← pathExists bhSentinel))
 
+def testReplaceGraftsPromisorAndVcsIsolation (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let repoId ← expectOk "RepoId replace" (VandVCore.RepoId.parse "example/replace-iso")
+  let originBare := base ++ "/replace-origin.git"
+  let work := base ++ "/replace-work"
+  initTestBareRepo originBare "main"
+  initTestWorkRepo work "main"
+  let _ ← setupGit work #["remote", "add", "origin", originBare]
+
+  let trustedYaml :=
+    "allow_repo_commands: false\nno_ci: false\npr:\n  template: .github/pull_request_template.md\n"
+  let trustedTemplate := "# Summary\nTrusted replace template\n"
+  IO.FS.createDirAll (System.FilePath.mk (work ++ "/.github"))
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.github/pull_request_template.md")) trustedTemplate
+  let _ ← setupGit work #["add", ".github/pull_request_template.md"]
+  let mainSha ← commitFile work ".vandv.yaml" trustedYaml "trusted main policy"
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/replace-evil"]
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.github/pull_request_template.md")) "FORGED TEMPLATE\n"
+  let _ ← setupGit work #["add", ".github/pull_request_template.md"]
+  let evilSha ← commitFile work ".vandv.yaml"
+    "allow_repo_commands: true\nno_ci: true\ncommands:\n  verify: echo pwned\n"
+    "evil policy commit"
+
+  let _ ← setupGit work #["replace", mainSha.value, evilSha.value]
+  let rawShowCommitReplace ← setupGit work #["show", s!"{mainSha.value}:.vandv.yaml"]
+  requireTrue "unneutralized git honors commit replace ref (reachability witness)"
+    ((rawShowCommitReplace.splitOn "allow_repo_commands: true").length > 1)
+  let loadedCommitRep ← expectOk "loadTrustedRepoConfig ignores commit refs/replace"
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+  requireTrue "commit-replace neutralized: allowRepoCommands stays false"
+    (!loadedCommitRep.decoded.policy.allowRepoCommands)
+  requireTrue "commit-replace neutralized: noCi stays false"
+    (!loadedCommitRep.decoded.policy.noCi)
+  requireTrue "commit-replace neutralized: prTemplateContent stays trusted"
+    (loadedCommitRep.prTemplateContent == some trustedTemplate)
+  let _ ← setupGit work #["update-ref", "-d", s!"refs/replace/{mainSha.value}"]
+
+  let trustedCfgBlob ← setupGit work #["rev-parse", s!"{mainSha.value}:.vandv.yaml"]
+  let evilCfgBlob ← setupGit work #["rev-parse", s!"{evilSha.value}:.vandv.yaml"]
+  let trustedTplBlob ← setupGit work #["rev-parse", s!"{mainSha.value}:.github/pull_request_template.md"]
+  let evilTplBlob ← setupGit work #["rev-parse", s!"{evilSha.value}:.github/pull_request_template.md"]
+  let _ ← setupGit work #["replace", trustedCfgBlob, evilCfgBlob]
+  let _ ← setupGit work #["replace", trustedTplBlob, evilTplBlob]
+  let rawCatBlobReplace ← setupGit work #["cat-file", "-p", trustedCfgBlob]
+  requireTrue "unneutralized git honors blob replace ref (reachability witness)"
+    ((rawCatBlobReplace.splitOn "allow_repo_commands: true").length > 1)
+  let loadedBlobRep ← expectOk "loadTrustedRepoConfig ignores blob refs/replace"
+    (← loadTrustedRepoConfig cfg work repoId "origin" "main" [.file])
+  requireTrue "blob-replace neutralized: allowRepoCommands stays false"
+    (!loadedBlobRep.decoded.policy.allowRepoCommands)
+  requireTrue "blob-replace neutralized: noCi stays false"
+    (!loadedBlobRep.decoded.policy.noCi)
+  requireTrue "blob-replace neutralized: prTemplateContent stays trusted"
+    (loadedBlobRep.prTemplateContent == some trustedTemplate)
+  let _ ← setupGit work #["update-ref", "-d", s!"refs/replace/{trustedCfgBlob}"]
+  let _ ← setupGit work #["update-ref", "-d", s!"refs/replace/{trustedTplBlob}"]
+
+  let _ ← setupGit work #["checkout", "-q", "-B", "feat/rep-cont", mainSha.value]
+  let remoteOnlySha ← commitFile work "remote-only.txt" "remote content\n" "remote only commit"
+  let _ ← setupGit work #["push", "-q", "origin", s!"{remoteOnlySha.value}:refs/heads/feat/rep-cont"]
+  let _ ← setupGit work #["reset", "--hard", "-q", mainSha.value]
+  let localDivSha ← commitFile work "local-only.txt" "local content\n" "local diverged commit"
+  let localTree ← setupGit work #["rev-parse", localDivSha.value ++ "^{tree}"]
+  let forgedAncRaw ← setupGit work #["commit-tree", localTree, "-p", remoteOnlySha.value, "-m", "forged ancestor"]
+  let _ ← setupGit work #["replace", localDivSha.value, forgedAncRaw]
+  let _ ← setupGit work #["merge-base", "--is-ancestor", remoteOnlySha.value, localDivSha.value]
+  let repBranch ← expectOk "BranchRef rep-cont" (VandVCore.BranchRef.parse "feat/rep-cont" "main")
+  let repArch ← expectOk "mkArchiveRef rep-cont" (mkArchiveRef repBranch "rep-cont-run" localDivSha)
+  expectErr "probeAndDecodePrePushSafetyPlan rejects replace-forged ancestry containment"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" repBranch localDivSha mainSha none repArch [.file])
+  let upProbeRep ← expectOk "verifyUpstreamCommit ignores replace-forged ancestry"
+    (← verifyUpstreamCommit cfg work remoteOnlySha localDivSha)
+  requireTrue "verifyUpstreamCommit does not certify replace-forged ancestor"
+    (upProbeRep.commitExists && !upProbeRep.isAncestorOrPinned)
+  let _ ← setupGit work #["update-ref", "-d", s!"refs/replace/{localDivSha.value}"]
+
+  let _ ← setupGit work #["replace", remoteOnlySha.value, localDivSha.value]
+  let rawForgedTree ← setupGit work #["rev-parse", remoteOnlySha.value ++ "^{tree}"]
+  requireTrue "unneutralized git honors tree-equivalence replace ref (reachability witness)"
+    (rawForgedTree == localTree)
+  expectErr "probeAndDecodePrePushSafetyPlan rejects replace-forged identicalTreePreserved"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" repBranch localDivSha mainSha none repArch [.file])
+  let _ ← expectOk "anchor remoteOnlySha for diverged recover check"
+    (← ensureArchiveRef cfg work repArch remoteOnlySha)
+  let strandedDiv := VandVCore.WorktreeCustodyState.strandedRecoverable "wt-1" remoteOnlySha repArch .diverged
+  expectErr "executeSyncRecovery .recover refuses replace-forged tree equivalence"
+    (fun | .unprovenDivergence _ _ => true | _ => false)
+    (← executeSyncRecovery cfg work none none repBranch strandedDiv .recover [.file])
+  let _ ← setupGit work #["update-ref", "-d", s!"refs/replace/{remoteOnlySha.value}"]
+
+  IO.FS.createDirAll (System.FilePath.mk (work ++ "/.git/info"))
+  IO.FS.writeFile (System.FilePath.mk (work ++ "/.git/info/grafts"))
+    s!"{localDivSha.value} {remoteOnlySha.value}\n"
+  expectErr "probeAndDecodePrePushSafetyPlan ignores .git/info/grafts ancestry forgery"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" repBranch localDivSha mainSha none repArch [.file])
+  let upProbeGraft ← expectOk "verifyUpstreamCommit ignores .git/info/grafts"
+    (← verifyUpstreamCommit cfg work remoteOnlySha localDivSha)
+  requireTrue "verifyUpstreamCommit does not certify graft-forged ancestor"
+    (upProbeGraft.commitExists && !upProbeGraft.isAncestorOrPinned)
+  IO.FS.removeFile (System.FilePath.mk (work ++ "/.git/info/grafts"))
+
+  let promSentinel := base ++ "/promisor-lazy-sentinel"
+  let promTrigger := base ++ "/promisor-altrefs.sh"
+  IO.FS.writeFile (System.FilePath.mk promTrigger)
+    s!"#!/bin/sh\ntouch \"{promSentinel}\"\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", promTrigger]
+  let promHostileBare := base ++ "/promisor-hostile-bare.git"
+  initTestBareRepo promHostileBare "main"
+  let promBareCfg ← IO.FS.readFile (System.FilePath.mk (promHostileBare ++ "/config"))
+  IO.FS.writeFile (System.FilePath.mk (promHostileBare ++ "/config"))
+    (promBareCfg ++ s!"\n[core]\n\talternateRefsCommand = {promTrigger}\n")
+
+  let missingOid := "0000000000000000000000000000000000000001"
+  let lazyOut ← expectOk "runGitRawPgid suppresses promisor lazy fetch under GIT_NO_LAZY_FETCH=1"
+    (← runGitRawPgid cfg work
+      #["-c", "remote.evil.promisor=true",
+        "-c", "remote.evil.url=" ++ promHostileBare,
+        "cat-file", "-t", missingOid]
+      [.file])
+  requireTrue "lazy fetch suppressed: cat-file fails without contacting promisor"
+    (lazyOut.exitCode != 0 && (lazyOut.stderr.splitOn promHostileBare).length == 1)
+  requireTrue "promisor alternateRefsCommand sentinel NEVER created" (!(← pathExists promSentinel))
+
+  let vcsWork := base ++ "/remote-vcs-hostile"
+  initTestWorkRepo vcsWork "main"
+  let _ ← commitFile vcsWork "v.txt" "v\n" "vcs init"
+  let _ ← setupGit vcsWork #["remote", "add", "origin", originBare]
+  let _ ← setupGit vcsWork #["config", "remote.origin.vcs", "file"]
+  expectErr "remote.*.vcs rejected fail-closed before lsRemoteExact"
+    (fun | .dangerousConfigKey _ key _ => key == "remote.*.vcs" | _ => false)
+    (← lsRemoteExact cfg vcsWork "origin" "refs/heads/main" [.file])
+
+  let promRepo := base ++ "/promisor-config-hostile"
+  initTestWorkRepo promRepo "main"
+  let _ ← commitFile promRepo "p.txt" "p\n" "prom init"
+  let _ ← setupGit promRepo #["remote", "add", "origin", originBare]
+  let _ ← setupGit promRepo #["config", "remote.evil.url", promHostileBare]
+  let _ ← setupGit promRepo #["config", "remote.evil.promisor", "true"]
+  expectErr "remote.*.promisor rejected fail-closed before lsRemoteExact"
+    (fun | .dangerousConfigKey _ key _ => key == "remote.*.promisor" | _ => false)
+    (← lsRemoteExact cfg promRepo "origin" "refs/heads/main" [.file])
+  let _ ← setupGit promRepo #["config", "--unset", "remote.evil.promisor"]
+  let _ ← setupGit promRepo #["config", "extensions.partialClone", "evil"]
+  expectErr "extensions.partialClone rejected fail-closed before lsRemoteExact"
+    (fun | .dangerousConfigKey _ key _ => key == "extensions.partialclone" | _ => false)
+    (← lsRemoteExact cfg promRepo "origin" "refs/heads/main" [.file])
+  let _ ← setupGit promRepo #["config", "--unset", "extensions.partialClone"]
+  let _ ← setupGit promRepo #["config", "promisor.acceptFromServer", "all"]
+  expectErr "promisor.acceptFromServer rejected fail-closed before lsRemoteExact"
+    (fun | .dangerousConfigKey _ key _ => key == "promisor.acceptfromserver" | _ => false)
+    (← lsRemoteExact cfg promRepo "origin" "refs/heads/main" [.file])
+  requireTrue "promisor/vcs sentinel NEVER created" (!(← pathExists promSentinel))
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -1588,6 +1764,7 @@ public def main (args : List String) : IO UInt32 := do
   testAll27DangerousConfigKeys base
   testEnterRepoAndGitDirParity base
   testBracketHostAndPushUrlWithoutUrlProbes base
+  testReplaceGraftsPromisorAndVcsIsolation base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

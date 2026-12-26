@@ -403,35 +403,57 @@ def stripAttestationLinesFromAppendix (inner : String) : String :=
   let kept := ((splitLines inner).foldl step ({}, [])).2.reverse
   trimRightNewlines (String.intercalate "\n" kept)
 
+def hasUnclosedCodeFence (body : String) : Bool :=
+  ((splitLines body).foldl updateFenceState {}).isOpen
+
 def stampPrePushAttestationBody
     (existingBody : String)
     (headSha : VandVCore.CommitSha)
     (policyDigest : VandVCore.PolicyDigest) : Except HostError String :=
-  let marker := renderAttestationMarker headSha policyDigest
-  match extractManagedAppendix existingBody with
-  | .error err => .error err
-  | .ok none =>
-    let cleanExisting := trimRightNewlines (normalizeNewlines existingBody)
-    let block := appendixStartMarker ++ "\n" ++ marker ++ "\n" ++ appendixEndMarker
-    if cleanExisting.isEmpty then .ok block
-    else .ok (cleanExisting ++ "\n\n" ++ block)
-  | .ok (some (before, inner, after)) =>
-    let existingMarkers := collectAttestationLines inner
-    if existingMarkers.length > 1 then
-      .error (.attestationFailed "duplicate attestation markers in existing vandv appendix")
-    else
-      let keptInner := stripAttestationLinesFromAppendix inner
-      let updatedInner :=
-        if keptInner.isEmpty then marker
-        else keptInner ++ "\n" ++ marker
-      let block := appendixStartMarker ++ "\n" ++ updatedInner ++ "\n" ++ appendixEndMarker
-      let beforeClean := trimRightNewlines before
-      let afterClean := trimLeftNewlines after
-      let withBefore :=
-        if beforeClean.isEmpty then block
-        else beforeClean ++ "\n\n" ++ block
-      if afterClean.isEmpty then .ok withBefore
-      else .ok (withBefore ++ "\n\n" ++ afterClean)
+  if hasUnclosedCodeFence existingBody then
+    .error (.attestationFailed "existing PR body contains an unclosed Markdown code fence")
+  else
+    let marker := renderAttestationMarker headSha policyDigest
+    let candidateRes : Except HostError String :=
+      match extractManagedAppendix existingBody with
+      | .error err => .error err
+      | .ok none =>
+        let cleanExisting := trimRightNewlines (normalizeNewlines existingBody)
+        let block := appendixStartMarker ++ "\n" ++ marker ++ "\n" ++ appendixEndMarker
+        if cleanExisting.isEmpty then .ok block
+        else .ok (cleanExisting ++ "\n\n" ++ block)
+      | .ok (some (before, inner, after)) =>
+        let existingMarkers := collectAttestationLines inner
+        if existingMarkers.length > 1 then
+          .error (.attestationFailed "duplicate attestation markers in existing vandv appendix")
+        else
+          let keptInner := stripAttestationLinesFromAppendix inner
+          let updatedInner :=
+            if keptInner.isEmpty then marker
+            else keptInner ++ "\n" ++ marker
+          let block := appendixStartMarker ++ "\n" ++ updatedInner ++ "\n" ++ appendixEndMarker
+          let beforeClean := trimRightNewlines before
+          let afterClean := trimLeftNewlines after
+          let withBefore :=
+            if beforeClean.isEmpty then block
+            else beforeClean ++ "\n\n" ++ block
+          if afterClean.isEmpty then .ok withBefore
+          else .ok (withBefore ++ "\n\n" ++ afterClean)
+    match candidateRes with
+    | .error err => .error err
+    | .ok updatedBody =>
+      if hasUnclosedCodeFence updatedBody then
+        .error (.attestationFailed "updated PR body contains an unclosed Markdown code fence")
+      else
+        match extractLiveAttestation updatedBody with
+        | .error err => .error err
+        | .ok none =>
+          .error (.attestationFailed "stamped PR body failed attestation round-trip: marker not parseable")
+        | .ok (some parsed) =>
+          if parsed != { headSha := headSha, policyDigest := policyDigest } then
+            .error (.attestationFailed "stamped PR body failed attestation round-trip: marker mismatch")
+          else
+            .ok updatedBody
 
 def isPositiveDecimal (s : String) : Bool :=
   match s.toList with

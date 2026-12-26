@@ -428,6 +428,49 @@ def testScenario2PrePushAttestation (base fakeGh : String) : IO Unit := do
     requireTrue s!"s2f zero patches on {closedState} PR" ((← readCounter stateClosed "api_patch") == 0)
     requireTrue s!"s2f zero pushes on {closedState} PR" ((← pushCountClosed.get) == 0)
 
+  let existingAppWithTrailingFence :=
+    "Summary.\n\n" ++
+    appendixStartMarker ++ "\n" ++
+    renderAttestationMarker oldSha digest ++ "\n" ++
+    appendixEndMarker ++ "\n\nNotes:\n```sh\necho unclosed"
+  for (label, unclosedBody) in
+      [ ("backtick", "Notes:\n```sh\necho hi"),
+        ("tilde", "Notes:\n~~~sh\necho hi"),
+        ("after-appendix", existingAppWithTrailingFence) ] do
+    let pureErr ← expectErr s!"s2g stampPrePushAttestationBody rejects unclosed {label} fence"
+      (stampPrePushAttestationBody unclosedBody newSha digest)
+    match pureErr with
+    | .attestationFailed _ => pure ()
+    | other => failTest s!"s2g expected attestationFailed on {label}, got {reprStr other}"
+    let stateFence ← mkStateDir base ("s2-attest-unclosed-" ++ label)
+    writePrFixture stateFence 42 "feat/alpha" "main" oldSha.value "feat: alpha" unclosedBody
+    let hostFence := mkHost (mkCfg fakeGh stateFence) noSleep
+    let pushCountFence ← IO.mkRef (0 : Nat)
+    let fenceErr ← expectErr s!"s2g publishWithPrePushAttestation refuses unclosed {label} fence PR"
+      (← publishWithPrePushAttestation hostFence (some existingPr) runId newSha digest
+        (fun _ => do
+          pushCountFence.modify (· + 1)
+          return .ok "pushed"))
+    match fenceErr with
+    | .attestationFailed _ => pure ()
+    | other => failTest s!"s2g expected attestationFailed on live {label}, got {reprStr other}"
+    requireTrue s!"s2g zero patches on unclosed {label} fence PR"
+      ((← readCounter stateFence "api_patch") == 0)
+    requireTrue s!"s2g zero pushes on unclosed {label} fence PR" ((← pushCountFence.get) == 0)
+
+  let stateClosedFence ← mkStateDir base "s2-attest-closed-fence-ok"
+  writePrFixture stateClosedFence 42 "feat/alpha" "main" oldSha.value "feat: alpha"
+    "Notes:\n```sh\necho hi\n```\n\nCloses #17."
+  let hostClosedFence := mkHost (mkCfg fakeGh stateClosedFence) noSleep
+  let pushCountClosedFence ← IO.mkRef (0 : Nat)
+  let (attClosedFence?, _) ← expectOk "s2h properly closed code fence stamps and verifies cleanly"
+    (← publishWithPrePushAttestation hostClosedFence (some existingPr) runId newSha digest
+      (fun sha => do
+        pushCountClosedFence.modify (· + 1)
+        return .ok sha.value))
+  requireTrue "s2h stamped and pushed once for closed fence PR"
+    (attClosedFence?.isSome && (← pushCountClosedFence.get) == 1)
+
 def testScenario3Reconciliation (base fakeGh : String) : IO Unit := do
   let prRef ← expectOk "s3 prRef"
     (VandVCore.PullRequestRef.parse "https://github.com/example-org/example-repo/pull/42")

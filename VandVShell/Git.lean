@@ -126,6 +126,10 @@ inductive RefTxnOp where
        "-c", "core.askPass=",
        "-c", "core.pager=cat",
        "-c", "core.gitProxy=",
+       "-c", "core.alternateRefsCommand=",
+       "-c", "core.useReplaceRefs=false",
+       "-c", "promisor.acceptFromServer=none",
+       "-c", "advice.graftFileDeprecated=false",
        "-c", "http.proxy=",
        "-c", "https.proxy=",
        "-c", "credential.helper=",
@@ -172,6 +176,10 @@ inductive RefTxnOp where
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_LAZY_FETCH",
+    "GIT_GRAFT_FILE",
     "GIT_PAGER",
     "GIT_PROXY_COMMAND",
     "GIT_TEMPLATE_DIR",
@@ -224,6 +232,9 @@ inductive RefTxnOp where
     |>.push "GIT_TERMINAL_PROMPT=0"
     |>.push "GIT_CONFIG_NOSYSTEM=1"
     |>.push "GIT_CONFIG_GLOBAL=/dev/null"
+    |>.push "GIT_NO_REPLACE_OBJECTS=1"
+    |>.push "GIT_NO_LAZY_FETCH=1"
+    |>.push "GIT_GRAFT_FILE=/dev/null"
     |>.push "GIT_OPTIONAL_LOCKS=0"
     |>.push "GIT_EDITOR=true"
     |>.push "GIT_SEQUENCE_EDITOR=true"
@@ -246,7 +257,8 @@ inductive RefTxnOp where
   else if sectionLower == "core" then
     if keyLower == "sshcommand" || keyLower == "askpass" || keyLower == "gitproxy" ||
        keyLower == "alternaterefscommand" || keyLower == "editor" || keyLower == "sequenceeditor" ||
-       keyLower == "fsmonitor" || keyLower == "pager" || keyLower == "worktree" then true
+       keyLower == "fsmonitor" || keyLower == "pager" || keyLower == "worktree" ||
+       keyLower == "usereplacerefs" then true
     else if keyLower == "hookspath" then
       hasSubsection || valueTrimmed != "/dev/null"
     else false
@@ -257,7 +269,9 @@ inductive RefTxnOp where
   else if sectionLower == "diff" && (keyLower == "external" || keyLower == "textconv" || keyLower == "command") then true
   else if sectionLower == "filter" && (keyLower == "clean" || keyLower == "smudge" || keyLower == "process") then true
   else if sectionLower == "merge" && keyLower == "driver" then true
-  else if sectionLower == "remote" && (keyLower == "uploadpack" || keyLower == "receivepack" || keyLower == "proxy") then true
+  else if sectionLower == "remote" && (keyLower == "uploadpack" || keyLower == "receivepack" || keyLower == "proxy" || keyLower == "vcs" || keyLower == "promisor") then true
+  else if sectionLower == "promisor" && keyLower == "acceptfromserver" then true
+  else if sectionLower == "extensions" && keyLower == "partialclone" then true
   else if sectionLower == "protocol" && keyLower == "allow" then true
   else if sectionLower == "submodule" && keyLower == "update" then true
   else if sectionLower == "gpg" && (keyLower == "program" || keyLower == "defaultkeycommand") then true
