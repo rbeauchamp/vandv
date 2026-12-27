@@ -4,7 +4,7 @@ This guide defines the machine-readable CLI contracts for external supervisors, 
 
 ## Environment Variables & Binary Discovery
 
-- **`VANDV_HOME`** *(read by `vandv`; default `$HOME/.vandv`):* Owner-only (`0700`) state directory holding `state.sqlite3`, `locks/`, `admission/`, `artifacts/`, `worktrees/`, `gates/`, `backups/`, and `config.yaml`. Must be a non-empty local-filesystem path without `.` or `..` segments and never `/`.
+- **`VANDV_HOME`** *(read by `vandv`; default `$HOME/.vandv`):* Owner-only (`0700`) state directory holding `state.sqlite3`, `locks/`, `admission/`, `artifacts/`, `repos/`, `worktrees/`, `gates/`, `backups/`, and `config.yaml`. Must be a non-empty local-filesystem path without `.` or `..` segments and never `/`.
 - **`VANDV_BIN`** *(recommended supervisor override convention):* Optional absolute path to the compiled `vandv` executable used by wrapper scripts, capability probes, and `make test-supervisor` / `scripts/check-skill-drift.sh` before falling back to `command -v vandv` or `${PREFIX:-$HOME/.local}/bin/vandv`.
 - **Nested-gate markers (`VANDV_AGENT_TURN`, `VANDV_REPO_COMMAND`, `NO_MISTAKES_GATE`):** Reserved for inner gate turns and repository commands. External top-level supervisors should not export these markers when invoking `vandv`; inner gate agents must never unset or spoof them.
 
@@ -16,7 +16,7 @@ This guide defines the machine-readable CLI contracts for external supervisors, 
 
 ## Exit Codes & JSON Error Envelope
 
-Every unified command emits deterministic TOON by default and typed JSON with `--json`. When `--json` is supplied before `--`, failures emit a single JSON error envelope on stdout alongside the exit code:
+Unified inspection and control commands emit deterministic TOON by default and typed JSON with `--json` (`vandv admit -- <cmd...>` forwards wrapped-command stdio directly and rejects `--json`; preview `vandv migrate config` without `--write` or `--json` prints canonical YAML). When `--json` is supplied before `--`, failures emit a single JSON error envelope on stdout alongside the exit code:
 
 ```json
 {"ok":false,"exit_code":11,"error":"branch 'feat/example' is currently locked by an active gate run"}
@@ -28,9 +28,9 @@ Every unified command emits deterministic TOON by default and typed JSON with `-
 | `1` | `failed` | Execution, verification, Fork 4 auth, Git custody, SQLite/lock, or config error. |
 | `2` | `usage` | Invalid subcommand, missing required flag, retired v1 flag/command (`--wait`, `axi`, `daemon`, `update`, `tui`, `wizard`, `help`), or malformed argument. |
 | `10` | `parked` | Gate run parked fail-closed awaiting explicit authorized Owner resolution via `vandv respond` (inspect `parking_reasons`). |
-| `11` | `contention` | `FailFast` same-branch lock contention or an existing non-terminal (`working`, `parked`, or `dead`) run on the branch; inspect `vandv status --json` instead of retrying blindly. |
+| `11` | `contention` | `FailFast` same-branch lock contention, an existing non-terminal (`working`, `parked`, or `dead`) run on the branch, or live `vandv migrate db` lock contention; inspect `vandv status --json` instead of retrying blindly. |
 | `124` | `admit` timed out | `vandv admit -- <cmd...>` wait or command execution exceeded `--timeout` / `--timeout-ms`. |
-| `125` | `admit` refused | `vandv admit -- <cmd...>` rejected invalid settings or a claim exceeding machine memory budget. |
+| `125` | `admit` refused | `vandv admit -- <cmd...>` rejected invalid runtime settings, a claim exceeding machine memory budget, or an admission/signal error (CLI flag or memory-syntax errors exit `2`). |
 | `126` | `admit` cannot run | Wrapped command under `vandv admit -- <cmd...>` exists but is not executable. |
 | `127` | `admit` not found | Wrapped command under `vandv admit -- <cmd...>` was not found on `PATH`. |
 
@@ -119,10 +119,10 @@ Run once at supervisor startup to confirm `vandv` runtime semantics and exit cod
 Supervisor decision rules on `status --json`:
 
 - **`idle` (`has_gate: false`, `lock_state: "missing"`):** No run recorded for the repository/branch (including when `VANDV_HOME` is absent). Safe to launch `vandv run`.
-- **`working` (`lock_state: "held"`):** Active foreground writer holds the kernel `flock` lease. Monitor `active_steps[0].active_seconds`, `round_active_seconds`, and `last_activity`; never launch an overlapping same-branch run or mutate the worktree.
+- **`working` (`lock_state: "held"`):** Active foreground writer holds the kernel `flock` lease. Monitor `active_steps[0].active_seconds`, `round_active_seconds`, and `last_activity` when `active_steps` is non-empty (plus `awaiting_effect_key` and `awaiting_agent` during effect, RCA, or CI phases); never launch an overlapping same-branch run or mutate the worktree.
 - **`parked` (`parked: true`):** Run paused fail-closed awaiting explicit authorized Owner action (`vandv respond` over an interactive TTY per Fork 4). Surface `parking_reasons` and `open_defect_count` to the Owner or authorized coordinator.
-- **`dead` (`lock_state: "unlocked"` or `"missing"` while persisted run was non-terminal):** Foreground writer terminated abnormally (for example `SIGKILL`). Recover explicitly via `vandv respond --run <id> --action retry` or cancel via `vandv abort --run <id> --reason "..."`.
-- **`terminal` (`active_steps: []`):** Run finished (`checks-passed`, `passed-with-closure`, or `aborted`). Reclaim old lock/artifact files periodically via `vandv gc --json`.
+- **`dead` (`lock_state: "unlocked"` or `"missing"` while persisted run was `working`):** Foreground writer terminated abnormally (for example `SIGKILL`). Recover explicitly via `vandv respond --run <id> --action retry` or cancel via `vandv abort --run <id> --reason "..."`.
+- **`terminal` (`active_steps: []`):** Run finished (`clean-pass` or `passed-with-closure` — both reported as `outcome: "checks-passed"` by `vandv run`/`vandv respond` — or `aborted`). Reclaim old lock/artifact files periodically via `vandv gc --json`.
 
 ### 3. Per-Change FV Telemetry (`vandv stats --fv [--repo <path>] [--remote <name>] --json`)
 
