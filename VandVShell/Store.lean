@@ -1290,8 +1290,17 @@ def loadV1OptionalReposDb (db : VandVFFI.Sqlite.DbHandle) : IO (Except StoreErro
   | .error e => return .error e
   | .ok false => return .ok []
   | .ok true =>
-    match ← querySql db
-        "SELECT id, working_path, upstream_url, default_branch, created_at FROM repos ORDER BY id ASC" #[] with
+    let cols ← match ← v1TableColumns db "repos" with | .ok c => pure c | .error e => return .error e
+    if !cols.contains "id" || !cols.contains "upstream_url" then
+      return .ok []
+    let sql :=
+      "SELECT id, " ++
+      v1OptColExpr cols "working_path" "COALESCE(working_path, '')" "''" ++ ", " ++
+      "COALESCE(upstream_url, ''), " ++
+      v1OptColExpr cols "default_branch" "COALESCE(default_branch, 'main')" "'main'" ++ ", " ++
+      v1OptColExpr cols "created_at" "COALESCE(created_at, 0)" "0" ++
+      " FROM repos ORDER BY id ASC"
+    match ← querySql db sql #[] with
     | .error e => return .error e
     | .ok rows =>
       let mut out : List V1RepoRow := []
@@ -1628,9 +1637,13 @@ def upsertV1PlanCoreTablesInTx (db : VandVFFI.Sqlite.DbHandle) (plan : V1RepoMig
           sqlOptStr d.systemicClosureJson, sqlBool d.settled, sqlNat d.createdAt, sqlNat d.updatedAt] with
     | .error e => return .error e | .ok () => pure ()
   for a in plan.defectAttributions do
+    let attRepoId :=
+      match plan.changeDefects.find? (fun d => d.id == a.defectId) with
+      | some d => d.repoId
+      | none => plan.repo.value
     match ← execSql db
         "INSERT OR REPLACE INTO migrated_domain_change_defect_attributions (defect_id, change_id, repo_id) VALUES (?1, ?2, ?3)"
-        #[.text a.defectId, .text a.changeId, .text plan.rawRepoId] with
+        #[.text a.defectId, .text a.changeId, .text attRepoId] with
     | .error e => return .error e | .ok () => pure ()
   return .ok ()
 
@@ -1662,9 +1675,13 @@ def upsertV1PlanClosureAndEscapeTablesInTx (db : VandVFFI.Sqlite.DbHandle) (plan
           .text g.defectScope, .text g.description, sqlNat g.recordedAt] with
     | .error e => return .error e | .ok () => pure ()
   for gc in plan.gateEscapeChanges do
+    let escRepoId :=
+      match plan.gateEscapes.find? (fun g => g.id == gc.escapeId) with
+      | some g => g.repoId
+      | none => plan.repo.value
     match ← execSql db
         "INSERT OR REPLACE INTO migrated_domain_gate_escape_changes (escape_id, change_id, repo_id) VALUES (?1, ?2, ?3)"
-        #[.text gc.escapeId, .text gc.changeId, .text plan.rawRepoId] with
+        #[.text gc.escapeId, .text gc.changeId, .text escRepoId] with
     | .error e => return .error e | .ok () => pure ()
   return .ok ()
 
@@ -1701,6 +1718,15 @@ def readMigratedRepoTableCountsInTx (db : VandVFFI.Sqlite.DbHandle) (rawRepoId :
       domainGateEscapes := c8
       domainGateEscapeChanges := c9 }
 
+def readMigratedRepoTableCountsForRawIdsInTx (db : VandVFFI.Sqlite.DbHandle) (rawRepoIds : List String) :
+    IO (Except StoreError V1TableCounts) := do
+  let mut total : V1TableCounts := {}
+  for rawRepoId in rawRepoIds.eraseDups do
+    match ← readMigratedRepoTableCountsInTx db rawRepoId with
+    | .error e => return .error e
+    | .ok c => total := V1TableCounts.add total c
+  return .ok total
+
 structure V1MigrationCommitResult where
   idempotentReplay : Bool
   destinationCounts : V1TableCounts
@@ -1712,7 +1738,7 @@ def verifyMigratedRepoInTx
     (db : VandVFFI.Sqlite.DbHandle)
     (plan : V1RepoMigrationPlan)
     (hasLiveJournal : Bool) : IO (Except StoreError (V1TableCounts × V1PerChangeFVTelemetry)) := do
-  let destCounts ← match ← readMigratedRepoTableCountsInTx db plan.rawRepoId with
+  let destCounts ← match ← readMigratedRepoTableCountsForRawIdsInTx db plan.rawRepoIds with
     | .ok c => pure c | .error e => return .error e
   if destCounts != plan.tableCounts then
     return .error (.schemaMismatch s!"parity discrepancy on migrated 10-table counts for repo '{plan.repo.value}'")

@@ -164,7 +164,9 @@ fi
 
 e2e_iso_root="${clean_dir}/iso-tmp"
 e2e_sigkill_tmp="${clean_dir}/sigkill-tmp"
-mkdir -p "$e2e_iso_root" "$e2e_sigkill_tmp"
+e2e_iso_home="${clean_dir}/iso-home"
+e2e_iso_xdg="${clean_dir}/iso-xdg"
+mkdir -p "$e2e_iso_root" "$e2e_sigkill_tmp" "$e2e_iso_home" "$e2e_iso_xdg"
 
 env \
   -u VANDV_AGENT_TURN \
@@ -178,6 +180,8 @@ env \
   -u GIT_WORK_TREE \
   -u GIT_OBJECT_DIRECTORY \
   -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  HOME="$e2e_iso_home" \
+  XDG_CONFIG_HOME="$e2e_iso_xdg" \
   ASAN_OPTIONS="$asan_opts" \
   UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   GH_TOKEN="e2e-default-gh-token" \

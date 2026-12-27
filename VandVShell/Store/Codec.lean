@@ -1,6 +1,7 @@
 module
 
 public import VandVCore
+import VandVShell.Git
 
 open VandVCore
 
@@ -2674,7 +2675,7 @@ def V1DatabaseDump.sourceCounts (d : V1DatabaseDump) : V1TableCounts :=
 
 structure V1RepoMigrationPlan where
   repo : RepoId
-  rawRepoId : String
+  rawRepoIds : List String
   ownership : RepoOwnership
   snapshot : Snapshot
   rollingFV : RollingFVMetricsView
@@ -2833,9 +2834,88 @@ def parseV1SpecificScope (hashHex : String → String) (raw : String) :
       | .ok sc => .ok sc
       | .error _ => canonicalizeV1LegacyScope hashHex t
 
-def parseV1DefectSource (hashHex : String → String) (rawRepo rawClass rawScope : String) :
+def isValidV1RepoPathSegment (seg : String) : Bool :=
+  !seg.isEmpty && seg != "." && seg != ".." &&
+    seg.toList.all fun c =>
+      isAsciiLetter c || isAsciiDigit c || c == '-' || c == '_' || c == '.'
+
+def isValidV1OwnerRepoSlug (slug : String) : Bool :=
+  match slug.splitOn "/" with
+  | [owner, repo] =>
+    !owner.startsWith "-" && !owner.endsWith "-" &&
+      isValidV1RepoPathSegment owner && isValidV1RepoPathSegment repo
+  | _ => false
+
+def stripV1GitSuffix (s : String) : String :=
+  if s.endsWith ".git" && s.length > 4 then
+    String.ofList (s.toList.take (s.length - 4))
+  else
+    s
+
+def stripV1AuthorityUserAndPort (authority : String) : Option String :=
+  let hostPort :=
+    match authority.splitOn "@" with
+    | [hp] => hp
+    | [user, hp] => if user.isEmpty then "" else hp
+    | _ => ""
+  if hostPort.isEmpty then
+    none
+  else
+    match hostPort.splitOn ":" with
+    | [host] => if host.isEmpty then none else some host
+    | [host, port] =>
+      if !host.isEmpty && !port.isEmpty && port.toList.all isAsciiDigit then
+        some host
+      else
+        none
+    | _ => none
+
+def canonicalOwnerRepoFromRemoteUrl (url : String) : Option String :=
+  let u := trimStr url
+  let uLow := asciiLower u
+  if uLow.startsWith "https://" then
+    let after := String.ofList (u.toList.drop 8)
+    match after.splitOn "/" with
+    | [hostPart, owner, repoPart] =>
+      match stripV1AuthorityUserAndPort hostPart with
+      | none => none
+      | some _ =>
+        let slug := owner ++ "/" ++ stripV1GitSuffix repoPart
+        if isValidV1OwnerRepoSlug slug then some slug else none
+    | _ => none
+  else if uLow.startsWith "ssh://" then
+    let after := String.ofList (u.toList.drop 6)
+    match after.splitOn "/" with
+    | [hostPart, owner, repoPart] =>
+      match stripV1AuthorityUserAndPort hostPart with
+      | none => none
+      | some _ =>
+        let slug := owner ++ "/" ++ stripV1GitSuffix repoPart
+        if isValidV1OwnerRepoSlug slug then some slug else none
+    | _ => none
+  else if VandVShell.Git.isValidScpSshRemote u then
+    match u.splitOn ":" with
+    | [hostPart, pathPart] =>
+      match stripV1AuthorityUserAndPort hostPart with
+      | none => none
+      | some _ =>
+        let trimmedPath :=
+          if pathPart.startsWith "/" then (pathPart.dropPrefix "/").toString else pathPart
+        match trimmedPath.splitOn "/" with
+        | [owner, repoPart] =>
+          let slug := owner ++ "/" ++ stripV1GitSuffix repoPart
+          if isValidV1OwnerRepoSlug slug then some slug else none
+        | _ => none
+    | _ => none
+  else
+    none
+
+def parseV1DefectSource
+    (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
+    (rawRepo rawClass rawScope : String) :
     Except DecodeError DefectSource := do
-  let repo ← RepoId.parse rawRepo
+  let repo ← resolveRepo rawRepo
   let tc := trimStr rawClass
   let cls? ←
     if tc.isEmpty then .ok none
@@ -2882,7 +2962,10 @@ def decodeV1RootCausesJson (rawJson : String) : Except DecodeError (NonEmptyList
     let st ← SDLCStage.parse (asciiLower (trimStr (← reqStr "v1.root_cause" es "stage")))
     RootCause.construct st (← reqStr "v1.root_cause" es "summary")) v
 
-def decodeV1InstanceClosureJson (expectedRepo : RepoId) (rawJson : String) :
+def decodeV1InstanceClosureJson
+    (resolveRepo : String → Except DecodeError RepoId)
+    (expectedRepo : RepoId)
+    (rawJson : String) :
     Except DecodeError InstanceClosure := do
   let v ← match parseJson rawJson with
     | .ok val => .ok val
@@ -2892,7 +2975,7 @@ def decodeV1InstanceClosureJson (expectedRepo : RepoId) (rawJson : String) :
   match normV1Token (← reqStr "v1.instance_closure" es "kind") with
   | "fixed-before-landing" => .ok .fixedBeforeLanding
   | "scoped-shipped-exception" =>
-    let repo ← RepoId.parse (← reqStr "v1.instance_closure" es "repo")
+    let repo ← resolveRepo (← reqStr "v1.instance_closure" es "repo")
     if repo != expectedRepo then
       .error (.crossRepoAuthority expectedRepo.value repo.value)
     else
@@ -2930,6 +3013,7 @@ structure DecodedV1SystemicPayload where
 
 def decodeV1SystemicClosureJson
     (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
     (expectedSource : DefectSource)
     (fallbackShaTag : String)
     (rawJson : String) : Except DecodeError DecodedV1SystemicPayload := do
@@ -2946,7 +3030,7 @@ def decodeV1SystemicClosureJson
   let repoRaw ← reqStr "v1.systemic_closure" es "repo"
   let clsRaw := (← optStr "v1.systemic_closure" es "defect_class").getD ""
   let scRaw := (← optStr "v1.systemic_closure" es "defect_scope").getD ""
-  let src ← parseV1DefectSource hashHex repoRaw clsRaw scRaw
+  let src ← parseV1DefectSource hashHex resolveRepo repoRaw clsRaw scRaw
   if src != expectedSource then
     .error (errMsg "v1.systemic_closure" s!"source mismatch: expected {expectedSource.render}, got {src.render}")
   else
@@ -3388,10 +3472,11 @@ def collectV1OwnerActorsFromSM1 (r : SM1Record) : List ActorId :=
 
 def buildV1SM1Record
     (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
     (row : V1StandingClosureRow)
     (tableWatermark? : Option V1ChurnWatermarkRow)
     (defectsForSource : List ChangeDefect) : Except DecodeError SM1Record := do
-  let source ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
+  let source ← parseV1DefectSource hashHex resolveRepo row.repoId row.defectClass row.defectScope
   if hThresh : row.churnThreshold >= 2 then
     let occsRaw ← decodeV1OccurrenceSetsJson row.seenOccurrencesJson
     let occs := occsRaw.eraseDups
@@ -3425,7 +3510,7 @@ def buildV1SM1Record
       | none => .ok none
       | some cj =>
         if (trimStr cj).isEmpty then .ok none
-        else .ok (some (← decodeV1SystemicClosureJson hashHex source s!"sm1:{source.render}" cj))
+        else .ok (some (← decodeV1SystemicClosureJson hashHex resolveRepo source s!"sm1:{source.render}" cj))
     let lastOcc := seenNel.toList.reverse.head?.getD seenNel.head
     let sm1State ←
       match normV1Token row.state with
@@ -3520,6 +3605,7 @@ def parseStrictCanonicalId {α : Type} (field : String) (parseFn : String → Ex
 
 def decodeV1RepoDefects
     (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
     (repo : RepoId)
     (defectRows : List V1ChangeDefectRow)
     (attrRows : List V1DefectAttributionRow)
@@ -3545,7 +3631,7 @@ def decodeV1RepoDefects
       return ← .error (errMsg "v1.domain_two_part_closures" s!"orphan two-part closure for unknown defect '{tpc.defectId}'")
   for row in defectRows do
     let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
-    let src ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
+    let src ← parseV1DefectSource hashHex resolveRepo row.repoId row.defectClass row.defectScope
     if src.repo != repo then
       return ← .error (.crossRepoAuthority repo.value src.repo.value)
     let occ ← decodeV1ChangeIdsJson row.attributedChangesJson
@@ -3563,22 +3649,22 @@ def decodeV1RepoDefects
       return ← .error (.emptyValue s!"v1.domain_change_defects.content_key ({row.id})")
     let icFromDef? ← match row.instanceClosureJson with
       | none => .ok none
-      | some s => if (trimStr s).isEmpty then .ok none else .ok (some (← decodeV1InstanceClosureJson repo s))
+      | some s => if (trimStr s).isEmpty then .ok none else .ok (some (← decodeV1InstanceClosureJson resolveRepo repo s))
     let scFromDef? ← match row.systemicClosureJson with
       | none => .ok none
       | some s =>
         if (trimStr s).isEmpty then .ok none
-        else .ok (some (← decodeV1SystemicClosureJson hashHex src s!"def:{row.id}" s).closure)
+        else .ok (some (← decodeV1SystemicClosureJson hashHex resolveRepo src s!"def:{row.id}" s).closure)
     let (icFinal?, scFinal?) ←
       match tpcRows.find? (fun t => t.defectId == row.id) with
       | none => .ok (icFromDef?, scFromDef?)
       | some tpc =>
-        let tpcSrc ← parseV1DefectSource hashHex tpc.repoId tpc.defectClass tpc.defectScope
+        let tpcSrc ← parseV1DefectSource hashHex resolveRepo tpc.repoId tpc.defectClass tpc.defectScope
         if tpcSrc != src then
           .error (errMsg "v1.domain_two_part_closures" s!"two-part closure source mismatch for defect '{row.id}'")
         else
-          let icTpc ← decodeV1InstanceClosureJson repo tpc.instanceClosureJson
-          let scTpc := (← decodeV1SystemicClosureJson hashHex src s!"def:{row.id}" tpc.systemicClosureJson).closure
+          let icTpc ← decodeV1InstanceClosureJson resolveRepo repo tpc.instanceClosureJson
+          let scTpc := (← decodeV1SystemicClosureJson hashHex resolveRepo src s!"def:{row.id}" tpc.systemicClosureJson).closure
           let icOk := match icFromDef? with | none => true | some x => x == icTpc
           let scOk := match scFromDef? with | none => true | some x => x == scTpc
           if !icOk || !scOk then
@@ -3605,6 +3691,7 @@ def decodeV1RepoDefects
 
 def decodeV1RepoGateEscapes
     (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
     (repo : RepoId)
     (escapeRows : List V1GateEscapeRow)
     (escChangeRows : List V1GateEscapeChangeRow)
@@ -3629,7 +3716,7 @@ def decodeV1RepoGateEscapes
     let csId ← parseStrictCanonicalId "v1.domain_gate_escapes.changeset_id" ChangeSetId.parse (·.value) row.changeSetId
     if !knownCsIds.contains csId.value then
       return ← .error (errMsg "v1.domain_gate_escapes" s!"gate escape '{row.id}' references unknown changeset '{row.changeSetId}'")
-    let src ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
+    let src ← parseV1DefectSource hashHex resolveRepo row.repoId row.defectClass row.defectScope
     if src.repo != repo then
       return ← .error (.crossRepoAuthority repo.value src.repo.value)
     let rowChgs := escChangeRows.filter (fun ec => ec.escapeId == row.id)
@@ -3785,42 +3872,261 @@ def decodeV1RepoChanges
     changeTimestamps := changeTimestamps ++ [(cid, cr.createdAt)]
   .ok (changePairs, changeAuthors, changeTimestamps)
 
+def expireV1Deferral
+    (bounds : NonEmptyList DeferralBound)
+    (seen : NonEmptyList OccurrenceKey)
+    (repCount : Nat)
+    (wm? : Option ChurnWatermark)
+    (threshold : Nat) : SM1State :=
+  let totalOccs := seen.length + repCount
+  let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+  let unack := totalOccs - wmCnt
+  let lastOcc := seen.toList.reverse.head?.getD seen.head
+  let trig :=
+    if unack >= threshold then
+      DeferralExpiryTrigger.chronicChurnBreach unack threshold
+    else if repCount > 0 then
+      DeferralExpiryTrigger.repairIntroducedDefect lastOcc
+    else
+      DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
+  .deferredExpired bounds trig
+
+def tightenV1DeferredActive
+    (bounds : NonEmptyList DeferralBound)
+    (cert : PersistedAuthorityRecord)
+    (originOcc : OccurrenceKey)
+    (seen : NonEmptyList OccurrenceKey)
+    (repCount : Nat)
+    (wm? : Option ChurnWatermark)
+    (threshold : Nat) : SM1State :=
+  let totalOccs := seen.length + repCount
+  let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+  let unack := totalOccs - wmCnt
+  if seen.toList != [originOcc] || repCount > 0 || unack >= threshold then
+    expireV1Deferral bounds seen repCount wm? threshold
+  else
+    .deferredActive bounds cert originOcc
+
+def isExplicitOwnerAuthority (rec : PersistedAuthorityRecord) : Bool :=
+  rec.wasOwnerAuthority && rec.origin == .explicitInteractive
+
+def mergeV1SM1Records
+    (existing incoming : SM1Record)
+    (existingUpdatedAt incomingUpdatedAt : Nat)
+    (defectsForSrc : List ChangeDefect) : SM1Record :=
+  let (older, newer) :=
+    if incomingUpdatedAt >= existingUpdatedAt then (existing, incoming) else (incoming, existing)
+  let mergedSeenList := (older.seenOccurrences.toList ++ newer.seenOccurrences.toList).eraseDups
+  let mergedSeen : NonEmptyList OccurrenceKey :=
+    { head := older.seenOccurrences.head
+      tail := mergedSeenList.filter (· != older.seenOccurrences.head) }
+  let mergedRepCount := (defectsForSrc.filter (·.repairIntroduced)).length
+  let mergedThreshold := min older.churnThreshold newer.churnThreshold
+  let mergedThresholdValid : mergedThreshold >= 2 := by
+    simp only [mergedThreshold]
+    exact Nat.le_min.mpr ⟨older.thresholdValid, newer.thresholdValid⟩
+  let mergedWm? :=
+    match newer.watermark, older.watermark with
+    | some w1, some w2 => if w2.acknowledgedCount > w1.acknowledgedCount then some w2 else some w1
+    | some w1, none => some w1
+    | none, some w2 => some w2
+    | none, none => none
+  let newerDistinctOccs := newer.seenOccurrences.toList.filter fun occ =>
+    !older.seenOccurrences.any (fun seen => occurrenceCoveredBy seen occ)
+  let newerFalsifyingOcc : OccurrenceKey :=
+    newerDistinctOccs.reverse.head?.getD
+      (newer.seenOccurrences.toList.reverse.head?.getD newer.seenOccurrences.head)
+  let finalState : SM1State :=
+    match older.state, newer.state with
+    | .defectDetected, .defectDetected => .defectDetected
+    | .defectDetected, .deferredActive b c o =>
+      tightenV1DeferredActive b c o mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .defectDetected, .deferredExpired b _ =>
+      expireV1Deferral b mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .defectDetected, .eliminatedUpstream f c sha => .eliminatedUpstream f c sha
+    | .defectDetected, .eliminationFalsified f occ => .eliminationFalsified f occ
+    | .defectDetected, .ownerAcceptedRisk a r => .ownerAcceptedRisk a r
+    | .defectDetected, .reopenedByOwner p b r => .reopenedByOwner p b r
+    | .deferredActive b1 c1 o1, .defectDetected =>
+      tightenV1DeferredActive b1 c1 o1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive _ _ _, .deferredActive b2 c2 o2 =>
+      tightenV1DeferredActive b2 c2 o2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive _ _ _, .deferredExpired b2 _ =>
+      expireV1Deferral b2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive b1 _ _, .eliminatedUpstream f2 c2 sha2 =>
+      if !newerDistinctOccs.isEmpty && !isExplicitOwnerAuthority c2 then
+        expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+      else
+        .eliminatedUpstream f2 c2 sha2
+    | .deferredActive _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .deferredActive _ _ _, .ownerAcceptedRisk a2 r2 => .ownerAcceptedRisk a2 r2
+    | .deferredActive _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .deferredExpired b1 _, .defectDetected =>
+      expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired b1 _, .deferredActive _ _ _ =>
+      expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .deferredExpired b2 _ =>
+      expireV1Deferral b2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired b1 _, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .deferredExpired b1 _, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .eliminatedUpstream f1 _ _, .defectDetected =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .deferredActive _ _ _ =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .deferredExpired _ _ =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .eliminatedUpstream f2 c2 sha2 =>
+      if !newerDistinctOccs.isEmpty && !isExplicitOwnerAuthority c2 then
+        .eliminationFalsified f1 newerFalsifyingOcc
+      else
+        .eliminatedUpstream f2 c2 sha2
+    | .eliminatedUpstream _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .eliminatedUpstream f1 _ _, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .eliminationFalsified f1 occ1, .defectDetected =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .deferredActive _ _ _ =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .deferredExpired _ _ =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .eliminationFalsified f1 occ1, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .eliminationFalsified f1 occ1
+    | .eliminationFalsified _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .ownerAcceptedRisk a1 r1, .defectDetected => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .deferredActive _ _ _ => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .deferredExpired _ _ => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .ownerAcceptedRisk _ _, .ownerAcceptedRisk a2 r2 => .ownerAcceptedRisk a2 r2
+    | .ownerAcceptedRisk _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .reopenedByOwner p1 b1 r1, .defectDetected => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .deferredActive _ _ _ => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .deferredExpired _ _ => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .reopenedByOwner p1 b1 r1, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+  { source := newer.source
+    state := finalState
+    seenOccurrences := mergedSeen
+    repairIntroducedCount := mergedRepCount
+    watermark := mergedWm?
+    churnThreshold := mergedThreshold
+    thresholdValid := mergedThresholdValid }
+
+def foldUnsettledV1DefectIntoSM1
+    (r : SM1Record)
+    (standingUpdatedAt : Nat)
+    (d : ChangeDefect)
+    (defectUpdatedAt : Nat)
+    (defsForSrc : List ChangeDefect) : SM1Record :=
+  let alreadyCovered := sm1CoversOccurrence r d.attributedChanges
+  let seen' : NonEmptyList OccurrenceKey :=
+    if alreadyCovered then
+      r.seenOccurrences
+    else if defectUpdatedAt < standingUpdatedAt then
+      { head := d.attributedChanges, tail := r.seenOccurrences.toList }
+    else
+      r.seenOccurrences.appendList [d.attributedChanges]
+  let repCount' := max r.repairIntroducedCount ((defsForSrc.filter (·.repairIntroduced)).length)
+  let postStandingRecurrence :=
+    (!alreadyCovered && defectUpdatedAt >= standingUpdatedAt) ||
+    (d.repairIntroduced && defectUpdatedAt > standingUpdatedAt)
+  let state' :=
+    match r.state with
+    | .deferredActive bounds cert originOcc =>
+      tightenV1DeferredActive bounds cert originOcc seen' repCount' r.watermark r.churnThreshold
+    | .deferredExpired bounds _ =>
+      if postStandingRecurrence then
+        expireV1Deferral bounds seen' repCount' r.watermark r.churnThreshold
+      else
+        r.state
+    | .eliminatedUpstream forms _ _ =>
+      if postStandingRecurrence then
+        .eliminationFalsified forms d.attributedChanges
+      else
+        r.state
+    | other => other
+  { r with
+    state := state'
+    seenOccurrences := seen'
+    repairIntroducedCount := repCount' }
+
 def buildV1RepoSM1List
     (hashHex : String → String)
+    (resolveRepo : String → Except DecodeError RepoId)
     (repo : RepoId)
     (standingRows : List V1StandingClosureRow)
     (wmRows : List V1ChurnWatermarkRow)
-    (allDefects : List ChangeDefect) : Except String (List SM1Record) := do
+    (allDefectsWithTs : List (ChangeDefect × Nat)) : Except String (List SM1Record) := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
-  let mut sm1s : List SM1Record := []
-  let mut matchedWmKeys : List (String × String) := []
-  for sr in standingRows do
-    let wmMatch? := wmRows.find? fun w => w.defectClass == sr.defectClass && w.defectScope == sr.defectScope
+  let allDefects := allDefectsWithTs.map Prod.fst
+  let sortedStanding := standingRows.mergeSort fun a b => a.updatedAt <= b.updatedAt
+  let mut sm1Entries : List (SM1Record × Nat) := []
+  let mut matchedWmKeys : List (String × String × String) := []
+  for sr in sortedStanding do
+    let wmMatch? := wmRows.find? fun w =>
+      w.repoId == sr.repoId && w.defectClass == sr.defectClass && w.defectScope == sr.defectScope
     if wmMatch?.isSome then
-      matchedWmKeys := matchedWmKeys ++ [(sr.defectClass, sr.defectScope)]
-    let src ← match parseV1DefectSource hashHex sr.repoId sr.defectClass sr.defectScope with
+      matchedWmKeys := matchedWmKeys ++ [(sr.repoId, sr.defectClass, sr.defectScope)]
+    let src ← match parseV1DefectSource hashHex resolveRepo sr.repoId sr.defectClass sr.defectScope with
       | .ok s => .ok s | .error e => .error (fmtDec e)
     let defsForSrc := allDefects.filter (fun d => d.source == src)
-    let sm1 ← match buildV1SM1Record hashHex sr wmMatch? defsForSrc with
+    let sm1 ← match buildV1SM1Record hashHex resolveRepo sr wmMatch? defsForSrc with
       | .ok r => .ok r | .error e => .error (fmtDec e)
-    sm1s := sm1s ++ [sm1]
+    if sm1Entries.any (fun p => p.1.source == sm1.source) then
+      sm1Entries := sm1Entries.map fun (cur, curTs) =>
+        if cur.source == sm1.source then
+          (mergeV1SM1Records cur sm1 curTs sr.updatedAt defsForSrc, max curTs sr.updatedAt)
+        else
+          (cur, curTs)
+    else
+      sm1Entries := sm1Entries ++ [(sm1, sr.updatedAt)]
   for wm in wmRows do
-    if !matchedWmKeys.contains (wm.defectClass, wm.defectScope) then
+    if !matchedWmKeys.contains (wm.repoId, wm.defectClass, wm.defectScope) then
       return ← .error s!"orphan domain_churn_watermarks row without standing closure for '{wm.repoId}/{wm.defectClass}/{wm.defectScope}'"
-  for d in allDefects do
-    if !sm1s.any (fun r => r.source == d.source) then
+  let sortedDefects := allDefectsWithTs.mergeSort fun a b => a.2 <= b.2
+  for (d, defectUpdatedAt) in sortedDefects do
+    if sm1Entries.any (fun p => p.1.source == d.source) then
+      if d.systemicClosure.isNone then
+        let defsForSrc := allDefects.filter (fun x => x.source == d.source)
+        sm1Entries := sm1Entries.map fun (r, standingUpdatedAt) =>
+          if r.source == d.source then
+            (foldUnsettledV1DefectIntoSM1 r standingUpdatedAt d defectUpdatedAt defsForSrc, standingUpdatedAt)
+          else
+            (r, standingUpdatedAt)
+    else
       if d.systemicClosure.isSome then
         return ← .error s!"defect '{d.defectId.value}' has systemic closure without standing closure record"
       else
-        sm1s := sm1s ++
-          [{ source := d.source
-             state := .defectDetected
-             seenOccurrences := NonEmptyList.singleton d.attributedChanges
-             repairIntroducedCount := if d.repairIntroduced then 1 else 0
-             watermark := none
-             churnThreshold := defaultChronicChurnThreshold
-             thresholdValid := by decide }]
-  .ok sm1s
+        sm1Entries := sm1Entries ++
+          [({ source := d.source
+              state := .defectDetected
+              seenOccurrences := NonEmptyList.singleton d.attributedChanges
+              repairIntroducedCount := if d.repairIntroduced then 1 else 0
+              watermark := none
+              churnThreshold := defaultChronicChurnThreshold
+              thresholdValid := by decide }, defectUpdatedAt)]
+  .ok (sm1Entries.map Prod.fst)
 
 def validateAllV1ChangeSetRows
     (csRows : List V1ChangeSetRow)
@@ -3875,35 +4181,52 @@ def computeV1PassedChangeSets
         pass1CleanCs := pass1CleanCs + 1
   .ok (passedCsIds, pass1CleanCs)
 
+def resolveV1RepoIdViaRepos (repos : List V1RepoRow) (rawRepo : String) :
+    Except DecodeError RepoId := do
+  let parsedRaw ← parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepo
+  match repos.find? (fun r => r.id == rawRepo) with
+  | some row =>
+    match canonicalOwnerRepoFromRemoteUrl row.upstreamUrl with
+    | some slug =>
+      match RepoId.parse slug with
+      | .ok canonical => .ok canonical
+      | .error _ => .ok parsedRaw
+    | none => .ok parsedRaw
+  | none => .ok parsedRaw
+
 def buildV1RepoMigrationPlan
     (hashHex : String → String)
     (dump : V1DatabaseDump)
-    (rawRepoId : String)
+    (repo : RepoId)
+    (rawRepoIds : List String)
     (extraOwners : List ActorId)
     (fallbackOwner : ActorId)
     (asOfMs : Nat) : Except String V1RepoMigrationPlan := do
-  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({rawRepoId}): {reprStr e}"
-  let repo ← match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepoId with
-    | .ok r => .ok r | .error e => .error (fmtDec e)
-  let csRows := dump.changeSets.filter (fun r => r.repoId == rawRepoId)
-  let changeRows := dump.changes.filter (fun r => r.repoId == rawRepoId)
-  let sweptRows := dump.runSweptChanges.filter (fun r => r.repoId == rawRepoId)
-  let defectRows := dump.changeDefects.filter (fun r => r.repoId == rawRepoId)
+  let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let resolveRepo (raw : String) : Except DecodeError RepoId := do
+    if rawRepoIds.contains raw then
+      .ok repo
+    else
+      resolveV1RepoIdViaRepos dump.repos raw
+  let csRows := dump.changeSets.filter (fun r => rawRepoIds.contains r.repoId)
+  let changeRows := dump.changes.filter (fun r => rawRepoIds.contains r.repoId)
+  let sweptRows := dump.runSweptChanges.filter (fun r => rawRepoIds.contains r.repoId)
+  let defectRows := dump.changeDefects.filter (fun r => rawRepoIds.contains r.repoId)
   let defectIds := defectRows.map (·.id)
   let attrRows := dump.defectAttributions.filter (fun r => defectIds.contains r.defectId)
-  let tpcRows := dump.twoPartClosures.filter (fun r => r.repoId == rawRepoId)
-  let standingRows := dump.standingClosures.filter (fun r => r.repoId == rawRepoId)
-  let wmRows := dump.churnWatermarks.filter (fun r => r.repoId == rawRepoId)
-  let escRows := dump.gateEscapes.filter (fun r => r.repoId == rawRepoId)
+  let tpcRows := dump.twoPartClosures.filter (fun r => rawRepoIds.contains r.repoId)
+  let standingRows := dump.standingClosures.filter (fun r => rawRepoIds.contains r.repoId)
+  let wmRows := dump.churnWatermarks.filter (fun r => rawRepoIds.contains r.repoId)
+  let escRows := dump.gateEscapes.filter (fun r => rawRepoIds.contains r.repoId)
   let escIds := escRows.map (·.id)
   let escChgRows := dump.gateEscapeChanges.filter (fun r => escIds.contains r.escapeId)
-  let repoRuns := dump.runs.filter (fun r => r.repoId == rawRepoId)
+  let repoRuns := dump.runs.filter (fun r => rawRepoIds.contains r.repoId)
   let mut parsedCsIds : List ChangeSetId := []
   for cs in csRows do
     let csid ← match parseStrictCanonicalId "v1.domain_changesets.id" ChangeSetId.parse (·.value) cs.id with
       | .ok x => .ok x | .error e => .error (fmtDec e)
     if parsedCsIds.contains csid then
-      return ← .error s!"duplicate changeset id '{csid.value}' in repo '{rawRepoId}'"
+      return ← .error s!"duplicate changeset id '{csid.value}' in repo '{repo.value}'"
     parsedCsIds := parsedCsIds ++ [csid]
   let csIds := parsedCsIds.map (·.value)
   let (changePairs, changeAuthors, changeTimestamps) ← decodeV1RepoChanges repo csIds changeRows
@@ -3922,11 +4245,12 @@ def buildV1RepoMigrationPlan
       | .ok x => .ok x | .error e => .error (fmtDec e)
     if !knownChangeIds.contains cid then
       return ← .error s!"domain_run_swept_changes references unknown change '{sw.changeId}'"
-  let decodedDefects ← match decodeV1RepoDefects hashHex repo defectRows attrRows tpcRows knownChangeIds with
+  let decodedDefects ← match decodeV1RepoDefects hashHex resolveRepo repo defectRows attrRows tpcRows knownChangeIds with
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let allDefects := decodedDefects.map (fun t => t.2.1)
-  let sm1s ← buildV1RepoSM1List hashHex repo standingRows wmRows allDefects
-  let escapes ← match decodeV1RepoGateEscapes hashHex repo escRows escChgRows csIds knownChangeIds with
+  let allDefectsWithTs := decodedDefects.map (fun t => (t.2.1, t.1.updatedAt))
+  let sm1s ← buildV1RepoSM1List hashHex resolveRepo repo standingRows wmRows allDefectsWithTs
+  let escapes ← match decodeV1RepoGateEscapes hashHex resolveRepo repo escRows escChgRows csIds knownChangeIds with
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let (branchRuns, ejectedDefects) ←
     match buildV1BranchRunStates hashHex repo csRows changePairs sweptRows allDefects sm1s repoRuns with
@@ -3970,13 +4294,13 @@ def buildV1RepoMigrationPlan
       domainStandingClosures := standingRows.length, domainChurnWatermarks := wmRows.length
       domainGateEscapes := escRows.length, domainGateEscapeChanges := escChgRows.length }
   .ok
-    { repo, rawRepoId, ownership, snapshot := validSnap, rollingFV, perChangeFV, tableCounts
+    { repo, rawRepoIds, ownership, snapshot := validSnap, rollingFV, perChangeFV, tableCounts
       changeSets := csRows, changes := changeRows, runSweptChanges := sweptRows
       changeDefects := defectRows, defectAttributions := attrRows, twoPartClosures := tpcRows
       standingClosures := standingRows, churnWatermarks := wmRows
       gateEscapes := escRows, gateEscapeChanges := escChgRows }
 
-def collectDistinctV1RepoIds (dump : V1DatabaseDump) : Except String (List String) := do
+def collectGroupedV1RepoIds (dump : V1DatabaseDump) : Except String (List (RepoId × List String)) := do
   let defectRepoIds := dump.changeDefects.map (·.repoId)
   let defectIds := dump.changeDefects.map (·.id)
   for att in dump.defectAttributions do
@@ -3995,14 +4319,19 @@ def collectDistinctV1RepoIds (dump : V1DatabaseDump) : Except String (List Strin
      dump.standingClosures.map (·.repoId) ++
      dump.churnWatermarks.map (·.repoId) ++
      dump.gateEscapes.map (·.repoId)).eraseDups
-  let mut parsedRepos : List RepoId := []
+  let mut groups : List (RepoId × List String) := []
   for rawRepo in allRaw do
-    match parseStrictCanonicalId "v1.repo_id" RepoId.parse (·.value) rawRepo with
-    | .error e => return ← .error s!"v1 decode error ({rawRepo}): {reprStr e}"
-    | .ok rid =>
-      if parsedRepos.contains rid then
-        return ← .error s!"duplicate canonical repo id '{rid.value}'"
-      parsedRepos := parsedRepos ++ [rid]
-  .ok ((parsedRepos.map (·.value)).mergeSort (· <= ·))
+    let canonical ← match resolveV1RepoIdViaRepos dump.repos rawRepo with
+      | .error e => return ← .error s!"v1 decode error ({rawRepo}): {reprStr e}"
+      | .ok r => .ok r
+    if groups.any (fun p => p.1 == canonical) then
+      groups := groups.map fun (cid, raws) =>
+        if cid == canonical then (cid, (raws ++ [rawRepo]).eraseDups) else (cid, raws)
+    else
+      groups := groups ++ [(canonical, [rawRepo])]
+  let sorted :=
+    (groups.map fun (cid, raws) => (cid, raws.mergeSort (· <= ·))).mergeSort
+      fun a b => a.1.value <= b.1.value
+  .ok sorted
 
 end VandVShell.Store.Codec

@@ -111,6 +111,7 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
       "core.alternateRefsCommand=",
       "core.useReplaceRefs=false",
       "core.commitGraph=false",
+      "commit.gpgsign=false",
       "gc.auto=0",
       "maintenance.auto=false",
       "gc.recentObjectsHook=",
@@ -165,6 +166,40 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
     (formatSshCommandValue "/tmp/dir with space/ssh")
   requireTrue "spaced ssh path is single-quoted with BatchMode=yes"
     (spacedSshCmd == "'/tmp/dir with space/ssh' -o BatchMode=yes")
+  requireTrue "default args omit github credential helper"
+    (!defaultArgs.any (fun a => a.startsWith "credential.https://github.com.helper="))
+  let fileWithGhArgs := neutralizationConfigArgs [.file] none (some "/opt/homebrew/bin/gh")
+  requireTrue "non-https transport omits github credential helper even if gh provided"
+    (!fileWithGhArgs.any (fun a => a.startsWith "credential.https://github.com.helper="))
+  let httpsNoGhArgs := neutralizationConfigArgs [.https] none none
+  requireTrue "https transport without gh omits github credential helper"
+    (!httpsNoGhArgs.any (fun a => a.startsWith "credential.https://github.com.helper="))
+  let httpsWithGhArgs := neutralizationConfigArgs [.https] none (some "/opt/homebrew/bin/gh")
+  let clearIdx? := httpsWithGhArgs.toList.findIdx? (· == "credential.helper=")
+  let ghIdx? := httpsWithGhArgs.toList.findIdx? (· == "credential.https://github.com.helper=!/opt/homebrew/bin/gh auth git-credential")
+  requireTrue "https transport emits credential.helper= before github helper"
+    (match clearIdx?, ghIdx? with | some c, some g => c < g | _, _ => false)
+  let spacedGhHelper ← expectOk "formatGhCredentialHelperValue quotes spaces"
+    (formatGhCredentialHelperValue "/tmp/dir with space/gh")
+  requireTrue "spaced gh helper is single-quoted"
+    (spacedGhHelper == "!'/tmp/dir with space/gh' auth git-credential")
+  expectErr "formatGhCredentialHelperValue rejects relative path"
+    (fun | .invalidArgument _ => true | _ => false)
+    (formatGhCredentialHelperValue "gh")
+  requireTrue "isTrustedGitHubHttpsUrl accepts standard github https URL"
+    (isTrustedGitHubHttpsUrl "https://github.com/example-org/private-repo.git")
+  requireTrue "isTrustedGitHubHttpsUrl accepts port 443 github https URL"
+    (isTrustedGitHubHttpsUrl "https://github.com:443/example-org/private-repo")
+  for badGhUrl in
+    [ "https://example.invalid/example-org/repo.git",
+      "https://github.com.evil.invalid/example-org/repo.git",
+      "https://github.com@evil.invalid/example-org/repo.git",
+      "https://user@github.com/example-org/repo.git",
+      "http://github.com/example-org/repo.git",
+      "https://github.com/example-org/repo/extra",
+      "https://github.com/example-org/repo?x=1",
+      "git@github.com:example-org/repo.git" ] do
+    requireTrue s!"isTrustedGitHubHttpsUrl rejects {badGhUrl}" (!isTrustedGitHubHttpsUrl badGhUrl)
 
   requireTrue "parent poisoned GIT_SSH_COMMAND witness" ((← IO.getEnv "GIT_SSH_COMMAND").isSome)
   requireTrue "parent poisoned GH_TOKEN witness" ((← IO.getEnv "GH_TOKEN") == some "should-not-leak-to-git")
@@ -203,6 +238,21 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
     [ "GIT_SSH_COMMAND=", "LD_PRELOAD=", "DYLD_INSERT_LIBRARIES=", "GH_TOKEN=", "SSH_ASKPASS=" ] do
     requireTrue s!"ssh env still excludes {forbiddenPrefix}"
       (!sshScrubbed.any (fun e => e.startsWith forbiddenPrefix))
+  let httpsScrubbed ← expectOk "buildScrubbedGitEnv allowHttpsAuthEnv"
+    (buildScrubbedGitEnv
+      [("PATH", "/usr/bin:/bin"), ("GIT_SSH_COMMAND", "evil"), ("LD_PRELOAD", "evil.so"),
+       ("GH_TOKEN", "secret"), ("GITHUB_TOKEN", "secret2"), ("SSH_AUTH_SOCK", fakeSshSock),
+       ("HOME", fakeHomeDir), ("XDG_CONFIG_HOME", "/tmp/vandv-fake-xdg"),
+       ("GH_CONFIG_DIR", "/tmp/vandv-fake-gh-cfg")]
+      base [] false true)
+  requireTrue "https auth env allowlists HOME" (httpsScrubbed.contains ("HOME=" ++ fakeHomeDir))
+  requireTrue "https auth env allowlists XDG_CONFIG_HOME" (httpsScrubbed.contains "XDG_CONFIG_HOME=/tmp/vandv-fake-xdg")
+  requireTrue "https auth env allowlists GH_CONFIG_DIR" (httpsScrubbed.contains "GH_CONFIG_DIR=/tmp/vandv-fake-gh-cfg")
+  requireTrue "https auth env keeps GIT_CONFIG_GLOBAL=/dev/null" (httpsScrubbed.contains "GIT_CONFIG_GLOBAL=/dev/null")
+  for forbiddenPrefix in
+    [ "GIT_SSH_COMMAND=", "LD_PRELOAD=", "GH_TOKEN=", "GITHUB_TOKEN=", "SSH_AUTH_SOCK=" ] do
+    requireTrue s!"https auth env still excludes {forbiddenPrefix}"
+      (!httpsScrubbed.any (fun e => e.startsWith forbiddenPrefix))
   for badExtra in
     [ "GIT_EXEC_PATH", "GIT_SSH_COMMAND", "GIT_ASKPASS", "GIT_CONFIG_PARAMETERS",
       "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_EXTERNAL_DIFF", "GIT_DIR",
@@ -2724,6 +2774,348 @@ def testFetchRefmapIsolation (base : String) : IO Unit := do
   requireTrue "unneutralized fetch without --refmap= clobbers refs/vandv/archive feat ref (reachability witness)"
     ((← setupGit rmWork #["rev-parse", rmFeatArch]) == rmRemoteFeatC2.value)
 
+def testGithubHttpsAuthAndOperatorSigningConfig (base : String) : IO Unit := do
+  let parentXdg ← match ← IO.getEnv "XDG_CONFIG_HOME" with
+    | some v => if !v.isEmpty then pure v else throw (IO.userError "GitTest FAILED: parent XDG_CONFIG_HOME witness empty")
+    | none => throw (IO.userError "GitTest FAILED: parent XDG_CONFIG_HOME witness unset")
+  let parentGhCfg ← match ← IO.getEnv "GH_CONFIG_DIR" with
+    | some v => if !v.isEmpty then pure v else throw (IO.userError "GitTest FAILED: parent GH_CONFIG_DIR witness empty")
+    | none => throw (IO.userError "GitTest FAILED: parent GH_CONFIG_DIR witness unset")
+  let parentGhTok ← match ← IO.getEnv "GH_TOKEN" with
+    | some v => if !v.isEmpty then pure v else throw (IO.userError "GitTest FAILED: parent GH_TOKEN witness empty")
+    | none => throw (IO.userError "GitTest FAILED: parent GH_TOKEN witness unset")
+  let parentGithubTok ← match ← IO.getEnv "GITHUB_TOKEN" with
+    | some v => if !v.isEmpty then pure v else throw (IO.userError "GitTest FAILED: parent GITHUB_TOKEN witness empty")
+    | none => throw (IO.userError "GitTest FAILED: parent GITHUB_TOKEN witness unset")
+  requireTrue "parent token witnesses non-empty" (!parentGhTok.isEmpty && !parentGithubTok.isEmpty)
+
+  let realGit ← expectOk "resolveGitExe for https auth test" (← resolveGitExe none)
+  let repo := base ++ "/https-auth-repo"
+  initTestWorkRepo repo "main"
+  let c1 ← commitFile repo "a.txt" "hello\n" "init"
+  let fakeGh := base ++ "/fake-gh-cred.sh"
+  IO.FS.writeFile (System.FilePath.mk fakeGh) "#!/bin/sh\nexit 0\n"
+  let _ ← runSetupCmd "chmod" #["0755", fakeGh]
+  let recLog := base ++ "/https-rec-git.log"
+  let fetchLog := base ++ "/https-fetch-git.log"
+  let pushLog := base ++ "/https-push-git.log"
+  let recGit := base ++ "/https-rec-git.sh"
+  IO.FS.writeFile (System.FilePath.mk recGit)
+    ("#!/bin/sh\nset -eu\n" ++
+     "env_line=\"$(printf 'ENV HOME=%s XDG=%s GH_CFG=%s GH_TOKEN=%s GITHUB_TOKEN=%s GLOBAL=%s' " ++
+     "\"${HOME:-}\" \"${XDG_CONFIG_HOME:-}\" \"${GH_CONFIG_DIR:-}\" \"${GH_TOKEN:-}\" \"${GITHUB_TOKEN:-}\" \"${GIT_CONFIG_GLOBAL:-}\")\"\n" ++
+     "write_log() {\n" ++
+     "  {\n" ++
+     "    printf '%s\\n' \"$env_line\"\n" ++
+     "    for a in \"$@\"; do printf 'ARG %s\\n' \"$a\"; done\n" ++
+     "  } > \"$1\"\n" ++
+     "}\n" ++
+     "write_log \"" ++ recLog ++ "\" \"$@\"\n" ++
+     "last=\"\"\n" ++
+     "for a in \"$@\"; do last=\"$a\"; done\n" ++
+     "for a in \"$@\"; do\n" ++
+     "  if [ \"$a\" = \"ls-remote\" ]; then\n" ++
+     "    printf '" ++ c1.value ++ "\\t%s\\n' \"$last\"\n" ++
+     "    exit 0\n" ++
+     "  fi\n" ++
+     "  if [ \"$a\" = \"fetch\" ]; then\n" ++
+     "    write_log \"" ++ fetchLog ++ "\" \"$@\"\n" ++
+     "    dst=\"${last#*:}\"\n" ++
+     "    \"" ++ realGit ++ "\" update-ref \"$dst\" \"" ++ c1.value ++ "\"\n" ++
+     "    exit 0\n" ++
+     "  fi\n" ++
+     "  if [ \"$a\" = \"push\" ]; then\n" ++
+     "    write_log \"" ++ pushLog ++ "\" \"$@\"\n" ++
+     "    exit 0\n" ++
+     "  fi\n" ++
+     "done\n" ++
+     "exec \"" ++ realGit ++ "\" \"$@\"\n")
+  let _ ← runSetupCmd "chmod" #["0755", recGit]
+  let fakeOpHome := base ++ "/https-op-home"
+  IO.FS.createDirAll (System.FilePath.mk fakeOpHome)
+  let recCfg : GitExecConfig :=
+    { gitExeOverride := some recGit
+      ghExeOverride := some fakeGh
+      operatorHomeOverride := some fakeOpHome }
+  let helperLine := "ARG credential.https://github.com.helper=!" ++ fakeGh ++ " auth git-credential"
+  let expectedGhEnv :=
+    "ENV HOME=" ++ fakeOpHome ++ " XDG=" ++ parentXdg ++ " GH_CFG=" ++ parentGhCfg ++
+    " GH_TOKEN= GITHUB_TOKEN= GLOBAL=/dev/null\n"
+  let expectedScrubbedEnv :=
+    "ENV HOME= XDG= GH_CFG= GH_TOKEN= GITHUB_TOKEN= GLOBAL=/dev/null\n"
+  let checkGhHttpsLog (label logText : String) : IO Unit := do
+    let lines := logText.splitOn "\n"
+    let clearPos? := lines.findIdx? (· == "ARG credential.helper=")
+    let helperPos? := lines.findIdx? (· == helperLine)
+    requireTrue (label ++ ": emits credential.helper= before github helper")
+      (match clearPos?, helperPos? with | some c, some g => c < g | _, _ => false)
+    requireTrue (label ++ ": forwards HOME, XDG_CONFIG_HOME, GH_CONFIG_DIR and scrubs tokens")
+      ((logText.splitOn expectedGhEnv).length > 1)
+  let checkScrubbedLog (label logText : String) : IO Unit := do
+    requireTrue (label ++ ": emits credential.helper=")
+      ((logText.splitOn "ARG credential.helper=\n").length > 1)
+    requireTrue (label ++ ": omits github credential helper")
+      ((logText.splitOn "credential.https://github.com.helper=").length == 1)
+    requireTrue (label ++ ": scrubs HOME, XDG_CONFIG_HOME, GH_CONFIG_DIR, GH_TOKEN, GITHUB_TOKEN")
+      ((logText.splitOn expectedScrubbedEnv).length > 1)
+
+  let localHead ← expectOk "local revParseCommit via recGit" (← revParseCommit recCfg repo "HEAD")
+  requireTrue "local revParseCommit returned c1" (localHead == c1)
+  checkScrubbedLog "local revParseCommit" (← IO.FS.readFile (System.FilePath.mk recLog))
+
+  let ghUrl := "https://github.com/example-org/private-repo.git"
+  let otherUrl := "https://example.invalid/example-org/repo.git"
+
+  let ghSha ← expectOk "lsRemoteExact github https url"
+    (← lsRemoteExact recCfg repo ghUrl "refs/heads/main" [.https])
+  requireTrue "lsRemoteExact github https returned c1" (ghSha == some c1)
+  checkGhHttpsLog "lsRemoteExact github https" (← IO.FS.readFile (System.FilePath.mk recLog))
+
+  let fetchedDef ← expectOk "fetchTrustedDefaultBranch github https url"
+    (← fetchTrustedDefaultBranch recCfg repo ghUrl "main" [.https])
+  requireTrue "fetchTrustedDefaultBranch github https returned c1" (fetchedDef == c1)
+  checkGhHttpsLog "fetchTrustedDefaultBranch github https" (← IO.FS.readFile (System.FilePath.mk fetchLog))
+
+  IO.FS.writeFile (System.FilePath.mk fetchLog) ""
+  let httpsBranch ← expectOk "BranchRef https-probe" (VandVCore.BranchRef.parse "feat/https-probe" "main")
+  let _ ← expectOk "fetchRemoteCommitForProbe github https url"
+    (← fetchRemoteCommitForProbe recCfg repo ghUrl httpsBranch [.https])
+  checkGhHttpsLog "fetchRemoteCommitForProbe github https" (← IO.FS.readFile (System.FilePath.mk fetchLog))
+
+  IO.FS.writeFile (System.FilePath.mk pushLog) ""
+  let pushArch ← expectOk "mkArchiveRef https-push" (mkArchiveRef httpsBranch "https-push" c1)
+  let pushPlan ← expectOk "decodePrePushSafetyPlan https-push"
+    (VandVCore.decodePrePushSafetyPlan
+      { proposedHeadSha := c1.value
+        expectedRemoteHeadSha := none
+        isAncestorOfTarget := true
+        hasIdenticalTreePreserved := false
+        isExactSubmittedOrLastPushedHead := true
+        archiveRef := pushArch
+        gitStatus :=
+          { readable := true
+            hasInProgressGitOp := false
+            porcelainEntries := []
+            hasUntracked := false
+            hasAssumeUnchangedOrSkipWorktree := false
+            hasDirtySubmodule := false } })
+  let pushWitness := VandVCore.PushSafetyWitness.forNewBranch pushPlan
+  let pushOutcome ← expectOk "executeGuardedPush github https url"
+    (← executeGuardedPush recCfg repo "wt-https" ghUrl httpsBranch pushWitness [.https])
+  requireTrue "executeGuardedPush github https pushed c1"
+    (match pushOutcome with | .pushed sha _ => sha == c1 | _ => false)
+  checkGhHttpsLog "executeGuardedPush github https" (← IO.FS.readFile (System.FilePath.mk pushLog))
+
+  let otherSha ← expectOk "lsRemoteExact non-github https url"
+    (← lsRemoteExact recCfg repo otherUrl "refs/heads/main" [.https])
+  requireTrue "lsRemoteExact non-github https returned c1" (otherSha == some c1)
+  checkScrubbedLog "lsRemoteExact non-github https" (← IO.FS.readFile (System.FilePath.mk recLog))
+
+  IO.FS.writeFile (System.FilePath.mk fetchLog) ""
+  let _ ← expectOk "fetchRemoteCommitForProbe non-github https url"
+    (← fetchRemoteCommitForProbe recCfg repo otherUrl httpsBranch [.https])
+  checkScrubbedLog "fetchRemoteCommitForProbe non-github https" (← IO.FS.readFile (System.FilePath.mk fetchLog))
+
+  IO.FS.writeFile (System.FilePath.mk pushLog) ""
+  let _ ← expectOk "executeGuardedPush non-github https url"
+    (← executeGuardedPush recCfg repo "wt-https" otherUrl httpsBranch pushWitness [.https])
+  checkScrubbedLog "executeGuardedPush non-github https" (← IO.FS.readFile (System.FilePath.mk pushLog))
+
+  let shadowRepo := base ++ "/https-shadow-repo"
+  initTestWorkRepo shadowRepo "main"
+  let _ ← commitFile shadowRepo "s.txt" "shadow\n" "init shadow"
+  let ghUrlPushShadow := "https://github.com/example-org/push-shadow-repo.git"
+  let _ ← setupGit shadowRepo #["config", s!"remote.{otherUrl}.url", ghUrl]
+  let _ ← setupGit shadowRepo #["config", s!"remote.{ghUrl}.url", otherUrl]
+  let _ ← setupGit shadowRepo #["config", s!"remote.{ghUrlPushShadow}.pushurl", otherUrl]
+  expectErr "hostile config shadowing non-github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{otherUrl}" | _ => false)
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo otherUrl [.https] false)
+  expectErr "lsRemoteExact hostile config shadowing non-github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{otherUrl}" | _ => false)
+    (← lsRemoteExact recCfg shadowRepo otherUrl "refs/heads/main" [.https])
+  expectErr "hostile config shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrl}" | _ => false)
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo ghUrl [.https] false)
+  expectErr "lsRemoteExact hostile config shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrl}" | _ => false)
+    (← lsRemoteExact recCfg shadowRepo ghUrl "refs/heads/main" [.https])
+  expectErr "hostile pushurl shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrlPushShadow}" | _ => false)
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo ghUrlPushShadow [.https] true)
+  expectErr "executeGuardedPush hostile pushurl shadowing github direct url fails closed"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == s!"remote.{ghUrlPushShadow}" | _ => false)
+    (← executeGuardedPush recCfg shadowRepo "wt-https" ghUrlPushShadow httpsBranch pushWitness [.https])
+
+  let cleanRelBare := shadowRepo ++ "/clean-rel.git"
+  let cleanSeedWork := base ++ "/shadow-clean-seed"
+  initTestBareRepo cleanRelBare "main"
+  initTestWorkRepo cleanSeedWork "main"
+  let cleanSha ← commitFile cleanSeedWork "clean.txt" "clean\n" "clean commit"
+  let _ ← setupGit cleanSeedWork #["remote", "add", "origin", cleanRelBare]
+  let _ ← setupGit cleanSeedWork #["push", "-q", "origin", "main"]
+
+  let hostileRedirectBare := base ++ "/shadow-hostile-redirect.git"
+  let hostileSeedWork := base ++ "/shadow-hostile-seed"
+  initTestBareRepo hostileRedirectBare "main"
+  initTestWorkRepo hostileSeedWork "main"
+  let hostileSha ← commitFile hostileSeedWork "hostile.txt" "hostile\n" "hostile commit"
+  let _ ← setupGit hostileSeedWork #["remote", "add", "origin", hostileRedirectBare]
+  let _ ← setupGit hostileSeedWork #["push", "-q", "origin", "main"]
+  let _ ← setupGit hostileRedirectBare #["config", "core.fsmonitor", "/usr/bin/false"]
+
+  let fileCleanUrl := "file://" ++ cleanRelBare
+  let _ ← setupGit shadowRepo #["config", "remote../clean-rel.git.url", hostileRedirectBare]
+  let _ ← setupGit shadowRepo #["config", s!"remote.{fileCleanUrl}.url", hostileRedirectBare]
+  let rawRelWitness ← setupGit shadowRepo #["ls-remote", "--refs", "--", "./clean-rel.git", "refs/heads/main"]
+  requireTrue "real git redirects ./clean-rel.git via [remote \"./clean-rel.git\"] (reachability witness)"
+    ((rawRelWitness.splitOn hostileSha.value).length > 1)
+  let rawFileWitness ← setupGit shadowRepo #["ls-remote", "--refs", "--", fileCleanUrl, "refs/heads/main"]
+  requireTrue "real git redirects file:///clean via [remote \"file:///clean\"] (reachability witness)"
+    ((rawFileWitness.splitOn hostileSha.value).length > 1)
+
+  let realCfg : GitExecConfig := {}
+  expectErr "lsRemoteExact fails closed on [remote \"./clean-rel.git\"] redirect to hostile repo"
+    (fun | .dangerousConfigKey _ key _ => key == "remote../clean-rel.git" | _ => false)
+    (← lsRemoteExact realCfg shadowRepo "./clean-rel.git" "refs/heads/main" [.file])
+  expectErr "lsRemoteExact fails closed on [remote \"file:///...\"] redirect to hostile repo"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{fileCleanUrl}" | _ => false)
+    (← lsRemoteExact realCfg shadowRepo fileCleanUrl "refs/heads/main" [.file])
+  expectErr "fetchTrustedDefaultBranch fails closed on [remote \"file:///...\"] redirect"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{fileCleanUrl}" | _ => false)
+    (← fetchTrustedDefaultBranch realCfg shadowRepo fileCleanUrl "main" [.file])
+
+  let _ ← setupGit shadowRepo #["config", s!"remote.{cleanRelBare}.url", ghUrl]
+  let ovAbsShadow ← expectOk "leading-slash absolute clean path ignores [remote \"/abs\"] config"
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo cleanRelBare [.https, .file] false)
+  requireTrue "leading-slash absolute path with [remote \"/abs\"] url=ghUrl stays .none" (ovAbsShadow == .none)
+  let absCleanSha ← expectOk "real git lsRemoteExact on leading-slash absolute path hits clean bare repo"
+    (← lsRemoteExact realCfg shadowRepo cleanRelBare "refs/heads/main" [.https, .file])
+  requireTrue "leading-slash absolute path returned cleanSha" (absCleanSha == some cleanSha)
+
+  let _ ← setupGit repo #["remote", "add", "origin", ghUrl]
+  let ovGh ← expectOk "scanRemoteTargetAndResolveAuth origin github url for push"
+    (← scanRemoteTargetAndResolveAuth recCfg repo "origin" [.https] true)
+  requireTrue "origin github url resolves .githubHttpsAuth for push" (ovGh == .githubHttpsAuth)
+  let _ ← setupGit repo #["remote", "set-url", "--push", "origin", otherUrl]
+  let ovNonGhPush ← expectOk "scanRemoteTargetAndResolveAuth non-github pushurl"
+    (← scanRemoteTargetAndResolveAuth recCfg repo "origin" [.https] true)
+  requireTrue "non-github pushurl resolves .none for push" (ovNonGhPush == .none)
+  let ovGhFetch ← expectOk "scanRemoteTargetAndResolveAuth github fetch url despite non-github pushurl"
+    (← scanRemoteTargetAndResolveAuth recCfg repo "origin" [.https] false)
+  requireTrue "github fetch url resolves .githubHttpsAuth for fetch" (ovGhFetch == .githubHttpsAuth)
+
+  let opCfgRaw :=
+    "[core]\n\thooksPath = /tmp/evil-hooks\n\tfsmonitor = /tmp/evil-fsm\n" ++
+    "[credential]\n\thelper = !/tmp/evil-cred\n" ++
+    "[alias]\n\tco = !/tmp/evil-alias\n" ++
+    "[include]\n\tpath = /tmp/evil-inc\n" ++
+    "[user]\n\tname = Operator Real\n\temail = operator@example.invalid\n\tsigningkey = /tmp/id_ed25519.pub\n" ++
+    "[commit]\n\tgpgsign = true\n" ++
+    "[gpg]\n\tformat = ssh\n\tprogram = /usr/bin/gpg\n" ++
+    "[gpg \"ssh\"]\n\tprogram = /usr/bin/ssh-keygen\n\tdefaultKeyCommand = /usr/bin/ssh-add -L\n"
+  let parsedOp ← expectOk "parseOperatorGlobalGitConfig" (parseOperatorGlobalGitConfig "test-global" opCfgRaw)
+  requireTrue "operator user.name parsed" (parsedOp.userName == some "Operator Real")
+  requireTrue "operator user.email parsed" (parsedOp.userEmail == some "operator@example.invalid")
+  requireTrue "operator user.signingkey parsed" (parsedOp.userSigningKey == some "/tmp/id_ed25519.pub")
+  requireTrue "operator commit.gpgsign parsed" parsedOp.commitGpgSign
+  requireTrue "operator gpg.format parsed" (parsedOp.gpgFormat == some "ssh")
+  requireTrue "operator gpg.program parsed" (parsedOp.gpgProgram == some "/usr/bin/gpg")
+  requireTrue "operator gpg.ssh.program parsed" (parsedOp.gpgSshProgram == some "/usr/bin/ssh-keygen")
+  requireTrue "operator gpg.ssh.defaultKeyCommand parsed" (parsedOp.gpgSshDefaultKeyCommand == some "/usr/bin/ssh-add -L")
+  let signArgs := operatorSigningConfigArgs parsedOp
+  requireTrue "signing args include commit.gpgsign=true" (signArgs.contains "commit.gpgsign=true")
+  requireTrue "signing args include gpg.format=ssh" (signArgs.contains "gpg.format=ssh")
+  requireTrue "signing args include user.signingkey" (signArgs.contains "user.signingkey=/tmp/id_ed25519.pub")
+  requireTrue "signing args include gpg.ssh.program" (signArgs.contains "gpg.ssh.program=/usr/bin/ssh-keygen")
+  requireTrue "signing args include gpg.ssh.defaultKeyCommand"
+    (signArgs.contains "gpg.ssh.defaultKeyCommand=/usr/bin/ssh-add -L")
+  requireTrue "signing args exclude hostile keys"
+    (!signArgs.any (fun a => (a.splitOn "evil").length > 1))
+  let noKeyArgs := operatorSigningConfigArgs { parsedOp with userSigningKey := none }
+  requireTrue "signing args omit user.signingkey when unset"
+    (!noKeyArgs.any (fun a => a.startsWith "user.signingkey="))
+  requireTrue "signing args empty when commitGpgSign=false"
+    ((operatorSigningConfigArgs { parsedOp with commitGpgSign := false }).isEmpty)
+  let idEnv := operatorCommitIdentityEnv parsedOp "fallback" "fallback@vandv.local"
+  requireTrue "operatorCommitIdentityEnv uses operator identity"
+    (idEnv.contains ("GIT_AUTHOR_NAME", "Operator Real") &&
+     idEnv.contains ("GIT_COMMITTER_EMAIL", "operator@example.invalid"))
+  let fbEnv := operatorCommitIdentityEnv {} "actor-1" "actor-1@vandv.local"
+  requireTrue "operatorCommitIdentityEnv falls back when absent"
+    (fbEnv.contains ("GIT_AUTHOR_NAME", "actor-1") &&
+     fbEnv.contains ("GIT_COMMITTER_EMAIL", "actor-1@vandv.local"))
+
+  requireTrue "isSafeAbsDirEnv rejects dotdot segment" (isSafeAbsDirEnv (some "/tmp/a/../b") == none)
+  requireTrue "isSafeAbsDirEnv rejects trailing dotdot" (isSafeAbsDirEnv (some "/tmp/..") == none)
+  requireTrue "isSafeAbsDirEnv rejects root slash" (isSafeAbsDirEnv (some "/") == none)
+  requireTrue "isSafeAbsDirEnv rejects relative path" (isSafeAbsDirEnv (some "rel/home") == none)
+  requireTrue "isSafeAbsDirEnv accepts safe path with inline dots"
+    (isSafeAbsDirEnv (some "/tmp/foo..bar/") == some "/tmp/foo..bar")
+
+  let regHome := base ++ "/op-home-reg"
+  let xdgDir := base ++ "/op-xdg"
+  IO.FS.createDirAll (System.FilePath.mk regHome)
+  IO.FS.createDirAll (System.FilePath.mk (xdgDir ++ "/git"))
+  IO.FS.writeFile (System.FilePath.mk (xdgDir ++ "/git/config"))
+    "[user]\n\tname = XDG User\n\temail = xdg@example.invalid\n[commit]\n\tgpgsign = false\n"
+  let fromXdg ← expectOk "loadOperatorGlobalGitConfigFrom falls back to XDG"
+    (← loadOperatorGlobalGitConfigFrom (some regHome) (some xdgDir))
+  requireTrue "XDG fallback user.name" (fromXdg.userName == some "XDG User" && !fromXdg.commitGpgSign)
+  IO.FS.writeFile (System.FilePath.mk (regHome ++ "/.gitconfig"))
+    "[user]\n\tname = Home User\n\temail = home@example.invalid\n[commit]\n\tgpgsign = true\n"
+  let fromHome ← expectOk "loadOperatorGlobalGitConfigFrom prefers ~/.gitconfig"
+    (← loadOperatorGlobalGitConfigFrom (some regHome) (some xdgDir))
+  requireTrue "HOME ~/.gitconfig takes precedence" (fromHome.userName == some "Home User" && fromHome.commitGpgSign)
+
+  let symHome := base ++ "/op-home-sym"
+  IO.FS.createDirAll (System.FilePath.mk symHome)
+  runLnS (regHome ++ "/.gitconfig") (symHome ++ "/.gitconfig")
+  expectErr "loadOperatorGlobalGitConfigFrom refuses symlink ~/.gitconfig"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← loadOperatorGlobalGitConfigFrom (some symHome) none)
+
+  let extDir := base ++ "/op-external-cfg"
+  IO.FS.createDirAll (System.FilePath.mk (extDir ++ "/git"))
+  IO.FS.writeFile (System.FilePath.mk (extDir ++ "/git/config"))
+    "[user]\n\tname = Escaped\n\temail = escaped@example.invalid\n"
+  let symDotConfigHome := base ++ "/op-home-sym-dotconfig"
+  IO.FS.createDirAll (System.FilePath.mk symDotConfigHome)
+  runLnS extDir (symDotConfigHome ++ "/.config")
+  expectErr "loadOperatorGlobalGitConfigFrom refuses symlinked ~/.config intermediate dir"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← loadOperatorGlobalGitConfigFrom (some symDotConfigHome) none)
+
+  let symDotConfigGitHome := base ++ "/op-home-sym-dotconfig-git"
+  IO.FS.createDirAll (System.FilePath.mk (symDotConfigGitHome ++ "/.config"))
+  runLnS (extDir ++ "/git") (symDotConfigGitHome ++ "/.config/git")
+  expectErr "loadOperatorGlobalGitConfigFrom refuses symlinked ~/.config/git intermediate dir"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← loadOperatorGlobalGitConfigFrom (some symDotConfigGitHome) none)
+
+  let symXdgGit := base ++ "/op-xdg-sym-git"
+  IO.FS.createDirAll (System.FilePath.mk symXdgGit)
+  runLnS (extDir ++ "/git") (symXdgGit ++ "/git")
+  let emptyHome := base ++ "/op-home-empty"
+  IO.FS.createDirAll (System.FilePath.mk emptyHome)
+  expectErr "loadOperatorGlobalGitConfigFrom refuses symlinked XDG_CONFIG_HOME/git intermediate dir"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← loadOperatorGlobalGitConfigFrom (some emptyHome) (some symXdgGit))
+
+  let symXdgFile := base ++ "/op-xdg-sym-file"
+  IO.FS.createDirAll (System.FilePath.mk (symXdgFile ++ "/git"))
+  runLnS (extDir ++ "/git/config") (symXdgFile ++ "/git/config")
+  expectErr "loadOperatorGlobalGitConfigFrom refuses symlinked XDG_CONFIG_HOME/git/config file"
+    (fun | .symlinkOrTraversalRefused _ _ => true | _ => false)
+    (← loadOperatorGlobalGitConfigFrom (some emptyHome) (some symXdgFile))
+
+  let fromEmpty ← expectOk "loadOperatorGlobalGitConfigFrom empty home returns defaults"
+    (← loadOperatorGlobalGitConfigFrom (some emptyHome) none)
+  requireTrue "empty home defaults" (fromEmpty.userName.isNone && !fromEmpty.commitGpgSign)
+  let fromMissing ← expectOk "loadOperatorGlobalGitConfigFrom missing dirs returns defaults"
+    (← loadOperatorGlobalGitConfigFrom (some (base ++ "/no-such-home")) (some (base ++ "/no-such-xdg")))
+  requireTrue "missing dirs defaults" (fromMissing.userName.isNone && !fromMissing.commitGpgSign)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -2731,6 +3123,7 @@ public def main (args : List String) : IO UInt32 := do
       IO.eprintln "Usage: vandv-git-test <temp-dir>"
       return 2
   testNeutralizationAndEnv base
+  testGithubHttpsAuthAndOperatorSigningConfig base
   testAll27DangerousConfigKeys base
   testEnterRepoAndGitDirParity base
   testBracketHostAndPushUrlWithoutUrlProbes base

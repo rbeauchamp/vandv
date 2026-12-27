@@ -936,6 +936,10 @@ pty_runner="${outer_dir}/pty_runner"
   "${repo_root}/tests/cli/pty_runner.c"
 chmod 0755 "$pty_runner"
 
+iso_home="${outer_dir}/iso-home"
+iso_xdg="${outer_dir}/iso-xdg"
+mkdir -p "$iso_home" "$iso_xdg"
+
 run_rc=0
 env \
   -u VANDV_HOME \
@@ -952,6 +956,8 @@ env \
   -u GIT_INDEX_FILE \
   -u GIT_OBJECT_DIRECTORY \
   -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  HOME="$iso_home" \
+  XDG_CONFIG_HOME="$iso_xdg" \
   GH_TOKEN="fake-gh-auth-ok" \
   "$pty_runner" \
     --detach \

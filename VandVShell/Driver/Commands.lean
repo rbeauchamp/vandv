@@ -329,11 +329,20 @@ def commitWorktreeChanges
       | .ok ms => pure ms
       | .error e => return .error e
     return .ok (curHead, .clean, mods)
+  let opCfg ← match ← Git.loadOperatorGlobalGitConfig cfg.gitConfig with
+    | .ok c => pure c
+    | .error e => return .error (.gitError e)
+  let idEnv := Git.operatorCommitIdentityEnv opCfg actor.value s!"{actor.value}@vandv.local"
+  let signOverlay := Git.operatorSigningOverlay opCfg
+  let commitArgs : Array String :=
+    if opCfg.commitGpgSign then
+      #["commit", "--no-verify", "-m", commitMsg]
+    else
+      #["commit", "--no-gpg-sign", "--no-verify", "-m", commitMsg]
   match ← Git.runGitOnRepoChecked cfg.gitConfig worktreeDir #["add", "-A"] with
   | .error e => return .error (.gitError e)
   | .ok _ =>
-    match ← Git.runGitOnRepoChecked cfg.gitConfig worktreeDir
-        #["commit", "--no-gpg-sign", "--no-verify", "-m", commitMsg] [] (gitIdentityEnv actor) with
+    match ← Git.runGitOnRepoChecked cfg.gitConfig worktreeDir commitArgs [] idEnv none signOverlay with
     | .error e => return .error (.gitError e)
     | .ok _ =>
       let newHead ← match ← Git.revParseCommit cfg.gitConfig worktreeDir "HEAD" with
@@ -455,12 +464,20 @@ def executeRebaseOrMerge
       | .ok c => pure c
       | .error e => return .error (.gitError e)
     return .ok (beforeHead, cl, true, true, [])
+  let opCfg ← match ← Git.loadOperatorGlobalGitConfig cfg.gitConfig with
+    | .ok c => pure c
+    | .error e => return .error (.gitError e)
+  let idEnv := Git.operatorCommitIdentityEnv opCfg cfg.checkerActor.value s!"{cfg.checkerActor.value}@vandv.local"
+  let signOverlay := Git.operatorSigningOverlay opCfg
   let gitArgs : Array String :=
     if cmdStr == "git merge" then
-      #["merge", "--no-edit", "--no-gpg-sign", targetBaseSha.value]
+      if opCfg.commitGpgSign then
+        #["merge", "--no-edit", targetBaseSha.value]
+      else
+        #["merge", "--no-edit", "--no-gpg-sign", targetBaseSha.value]
     else
       #["rebase", targetBaseSha.value]
-  let runOut ← match ← Git.runGitOnRepo cfg.gitConfig worktreeDir gitArgs [] (gitIdentityEnv cfg.checkerActor) with
+  let runOut ← match ← Git.runGitOnRepo cfg.gitConfig worktreeDir gitArgs [] idEnv none signOverlay with
     | .ok o => pure o
     | .error e => return .error (.gitError e)
   let curHead ← match ← Git.revParseCommit cfg.gitConfig worktreeDir "HEAD" with

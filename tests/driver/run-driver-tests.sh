@@ -26,6 +26,10 @@ fake_driver_gh="${repo_root}/tests/driver/fake-driver-gh.sh"
 fake_base_gh="${repo_root}/tests/forge/fake-gh.sh"
 chmod 0755 "$fake_agy" "$fake_driver_gh" "$fake_base_gh"
 
+iso_home="${clean_dir}/iso-home"
+iso_xdg="${clean_dir}/iso-xdg"
+mkdir -p "$iso_home" "$iso_xdg"
+
 env \
   -u VANDV_AGENT_TURN \
   -u VANDV_REPO_COMMAND \
@@ -37,6 +41,8 @@ env \
   -u GIT_DIR \
   -u GIT_WORK_TREE \
   -u UNRELATED_SECRET \
+  HOME="$iso_home" \
+  XDG_CONFIG_HOME="$iso_xdg" \
   GH_TOKEN="fake-gh-auth-ok" \
   VANDV_DRIVER_FAKE_DIR="$fake_agy_dir" \
   VANDV_FAKE_AGY_MODEL="gemini-4-neon-xhigh" \
