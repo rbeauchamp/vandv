@@ -1,6 +1,6 @@
 # External Supervisor Integration Guide
 
-This guide defines the machine-readable CLI contracts for external supervisors, watchdogs, and multi-repository orchestrators (such as `portfolio-swarm`) integrating with `vandv`. All contracts below are continuously verified against the compiled `vandv` binary under both normal and hostile (`>= 92`-byte git-parented) `TMPDIR` by `make test-supervisor` ([tests/supervisor/run-supervisor-tests.sh](../../tests/supervisor/run-supervisor-tests.sh)).
+This guide defines the machine-readable CLI contracts for external supervisors, watchdogs, and multi-repository orchestrators integrating with `vandv`. All contracts below are continuously verified against the compiled `vandv` binary under both normal and hostile (`>= 92`-byte git-parented) `TMPDIR` by `make test-supervisor` ([tests/supervisor/run-supervisor-tests.sh](../../tests/supervisor/run-supervisor-tests.sh)).
 
 ## Environment Variables & Binary Discovery
 
