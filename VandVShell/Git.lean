@@ -2170,7 +2170,7 @@ def scanRemoteTargetAndResolveAuth
     | .ok l => pure l
     | .error e => return .error e
   let effectiveUrls ←
-    if !isValidRefName remote then
+    if remote.startsWith "/" then
       match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
       | .error e => return .error e
       | .ok () => pure [remote]
@@ -2181,27 +2181,34 @@ def scanRemoteTargetAndResolveAuth
       let pushUrls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.pushurl" with
         | .ok ps => pure ps
         | .error e => return .error e
-      for rawUrl in urls do
-        match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
-        | .error e => return .error e
-        | .ok () => pure ()
-      for rawPushUrl in pushUrls do
-        match ← scanLocalRemoteIfPath cfg layout.repoDir rawPushUrl with
-        | .error e => return .error e
-        | .ok () => pure ()
-      if urls.isEmpty then
+      if !isValidRefName remote then
+        if !urls.isEmpty || !pushUrls.isEmpty then
+          return .error (.dangerousConfigKey (joinPath layout.gitDir "config") s!"remote.{remote}" 1)
         match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
         | .error e => return .error e
-        | .ok () => pure ()
-      let resolved :=
-        if forPush then
-          if !pushUrls.isEmpty then pushUrls
-          else if !urls.isEmpty then urls
-          else [remote]
-        else
-          if !urls.isEmpty then urls
-          else [remote]
-      pure resolved
+        | .ok () => pure [remote]
+      else
+        for rawUrl in urls do
+          match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
+          | .error e => return .error e
+          | .ok () => pure ()
+        for rawPushUrl in pushUrls do
+          match ← scanLocalRemoteIfPath cfg layout.repoDir rawPushUrl with
+          | .error e => return .error e
+          | .ok () => pure ()
+        if urls.isEmpty then
+          match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
+          | .error e => return .error e
+          | .ok () => pure ()
+        let resolved :=
+          if forPush then
+            if !pushUrls.isEmpty then pushUrls
+            else if !urls.isEmpty then urls
+            else [remote]
+          else
+            if !urls.isEmpty then urls
+            else [remote]
+        pure resolved
   if !transports.contains .https then
     return .ok .none
   if !effectiveUrls.isEmpty && effectiveUrls.all isTrustedGitHubHttpsUrl then

@@ -1132,6 +1132,28 @@ def testMigrateHashRepoIdsAndMerge (vandvBin fixturesDir workDir : String) : IO 
     requireTrue "SQL-reversed deferredActive expiry trigger cites newer occ1"
       (match rRevDefer.state with | .deferredExpired _ (.recurrenceOnDistinctChange o) => o == occ1 | _ => false)
 
+    let rPreElimSingle ← findSm1 "file:src/pre_elim_single.rs"
+    requireEq "pre-elimination covered unsettled defect preserves seenOccurrences"
+      rPreElimSingle.seenOccurrences.toList [occ2, occ1]
+    requireTrue "pre-elimination covered unsettled defect preserves eliminatedUpstream"
+      (match rPreElimSingle.state with | .eliminatedUpstream _ _ _ => true | _ => false)
+
+    let rPreElimMulti ← findSm1 "file:src/pre_elim_multi.rs"
+    requireEq "multi-hash older defectDetected + later eliminatedUpstream orders seenOccurrences [occ2, occ1]"
+      rPreElimMulti.seenOccurrences.toList [occ2, occ1]
+    requireTrue "multi-hash older unsettled repair defect before elimination preserves eliminatedUpstream"
+      (match rPreElimMulti.state with | .eliminatedUpstream _ _ _ => true | _ => false)
+
+    let rPreElimUnseen ← findSm1 "file:src/pre_elim_unseen.rs"
+    requireEq "pre-elimination unseen unsettled defect prepends chronologically [occ2, occ1]"
+      rPreElimUnseen.seenOccurrences.toList [occ2, occ1]
+    requireTrue "pre-elimination unseen unsettled defect preserves eliminatedUpstream"
+      (match rPreElimUnseen.state with | .eliminatedUpstream _ _ _ => true | _ => false)
+
+    let rPostElimRepair ← findSm1 "file:src/post_elim_repair.rs"
+    requireTrue "post-elimination repair-introduced unsettled defect falsifies eliminatedUpstream citing chg-sm-2"
+      (match rPostElimRepair.state with | .eliminationFalsified _ fOcc => fOcc == occ2 | _ => false)
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, fixturesDir, workDir, repoRoot, fixtureBin] =>

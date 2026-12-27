@@ -4035,27 +4035,36 @@ def mergeV1SM1Records
 
 def foldUnsettledV1DefectIntoSM1
     (r : SM1Record)
+    (standingUpdatedAt : Nat)
     (d : ChangeDefect)
+    (defectUpdatedAt : Nat)
     (defsForSrc : List ChangeDefect) : SM1Record :=
   let alreadyCovered := sm1CoversOccurrence r d.attributedChanges
-  let seen' :=
-    if alreadyCovered then r.seenOccurrences
-    else r.seenOccurrences.appendList [d.attributedChanges]
+  let seen' : NonEmptyList OccurrenceKey :=
+    if alreadyCovered then
+      r.seenOccurrences
+    else if defectUpdatedAt < standingUpdatedAt then
+      { head := d.attributedChanges, tail := r.seenOccurrences.toList }
+    else
+      r.seenOccurrences.appendList [d.attributedChanges]
   let repCount' := max r.repairIntroducedCount ((defsForSrc.filter (·.repairIntroduced)).length)
+  let postStandingRecurrence :=
+    (!alreadyCovered && defectUpdatedAt >= standingUpdatedAt) ||
+    (d.repairIntroduced && defectUpdatedAt > standingUpdatedAt)
   let state' :=
     match r.state with
     | .deferredActive bounds cert originOcc =>
-      if !alreadyCovered || d.repairIntroduced then
-        expireV1Deferral bounds seen' repCount' r.watermark r.churnThreshold
-      else
-        tightenV1DeferredActive bounds cert originOcc seen' repCount' r.watermark r.churnThreshold
+      tightenV1DeferredActive bounds cert originOcc seen' repCount' r.watermark r.churnThreshold
     | .deferredExpired bounds _ =>
-      if !alreadyCovered || d.repairIntroduced then
+      if postStandingRecurrence then
         expireV1Deferral bounds seen' repCount' r.watermark r.churnThreshold
       else
         r.state
     | .eliminatedUpstream forms _ _ =>
-      .eliminationFalsified forms d.attributedChanges
+      if postStandingRecurrence then
+        .eliminationFalsified forms d.attributedChanges
+      else
+        r.state
     | other => other
   { r with
     state := state'
@@ -4068,8 +4077,9 @@ def buildV1RepoSM1List
     (repo : RepoId)
     (standingRows : List V1StandingClosureRow)
     (wmRows : List V1ChurnWatermarkRow)
-    (allDefects : List ChangeDefect) : Except String (List SM1Record) := do
+    (allDefectsWithTs : List (ChangeDefect × Nat)) : Except String (List SM1Record) := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let allDefects := allDefectsWithTs.map Prod.fst
   let sortedStanding := standingRows.mergeSort fun a b => a.updatedAt <= b.updatedAt
   let mut sm1Entries : List (SM1Record × Nat) := []
   let mut matchedWmKeys : List (String × String × String) := []
@@ -4091,29 +4101,32 @@ def buildV1RepoSM1List
           (cur, curTs)
     else
       sm1Entries := sm1Entries ++ [(sm1, sr.updatedAt)]
-  let mut sm1s : List SM1Record := sm1Entries.map Prod.fst
   for wm in wmRows do
     if !matchedWmKeys.contains (wm.repoId, wm.defectClass, wm.defectScope) then
       return ← .error s!"orphan domain_churn_watermarks row without standing closure for '{wm.repoId}/{wm.defectClass}/{wm.defectScope}'"
-  for d in allDefects do
-    if sm1s.any (fun r => r.source == d.source) then
+  let sortedDefects := allDefectsWithTs.mergeSort fun a b => a.2 <= b.2
+  for (d, defectUpdatedAt) in sortedDefects do
+    if sm1Entries.any (fun p => p.1.source == d.source) then
       if d.systemicClosure.isNone then
         let defsForSrc := allDefects.filter (fun x => x.source == d.source)
-        sm1s := sm1s.map fun r =>
-          if r.source == d.source then foldUnsettledV1DefectIntoSM1 r d defsForSrc else r
+        sm1Entries := sm1Entries.map fun (r, standingUpdatedAt) =>
+          if r.source == d.source then
+            (foldUnsettledV1DefectIntoSM1 r standingUpdatedAt d defectUpdatedAt defsForSrc, standingUpdatedAt)
+          else
+            (r, standingUpdatedAt)
     else
       if d.systemicClosure.isSome then
         return ← .error s!"defect '{d.defectId.value}' has systemic closure without standing closure record"
       else
-        sm1s := sm1s ++
-          [{ source := d.source
-             state := .defectDetected
-             seenOccurrences := NonEmptyList.singleton d.attributedChanges
-             repairIntroducedCount := if d.repairIntroduced then 1 else 0
-             watermark := none
-             churnThreshold := defaultChronicChurnThreshold
-             thresholdValid := by decide }]
-  .ok sm1s
+        sm1Entries := sm1Entries ++
+          [({ source := d.source
+              state := .defectDetected
+              seenOccurrences := NonEmptyList.singleton d.attributedChanges
+              repairIntroducedCount := if d.repairIntroduced then 1 else 0
+              watermark := none
+              churnThreshold := defaultChronicChurnThreshold
+              thresholdValid := by decide }, defectUpdatedAt)]
+  .ok (sm1Entries.map Prod.fst)
 
 def validateAllV1ChangeSetRows
     (csRows : List V1ChangeSetRow)
@@ -4235,7 +4248,8 @@ def buildV1RepoMigrationPlan
   let decodedDefects ← match decodeV1RepoDefects hashHex resolveRepo repo defectRows attrRows tpcRows knownChangeIds with
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let allDefects := decodedDefects.map (fun t => t.2.1)
-  let sm1s ← buildV1RepoSM1List hashHex resolveRepo repo standingRows wmRows allDefects
+  let allDefectsWithTs := decodedDefects.map (fun t => (t.2.1, t.1.updatedAt))
+  let sm1s ← buildV1RepoSM1List hashHex resolveRepo repo standingRows wmRows allDefectsWithTs
   let escapes ← match decodeV1RepoGateEscapes hashHex resolveRepo repo escRows escChgRows csIds knownChangeIds with
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let (branchRuns, ejectedDefects) ←

@@ -2924,26 +2924,74 @@ def testGithubHttpsAuthAndOperatorSigningConfig (base : String) : IO Unit := do
   let shadowRepo := base ++ "/https-shadow-repo"
   initTestWorkRepo shadowRepo "main"
   let _ ← commitFile shadowRepo "s.txt" "shadow\n" "init shadow"
+  let ghUrlPushShadow := "https://github.com/example-org/push-shadow-repo.git"
   let _ ← setupGit shadowRepo #["config", s!"remote.{otherUrl}.url", ghUrl]
   let _ ← setupGit shadowRepo #["config", s!"remote.{ghUrl}.url", otherUrl]
-  let ovShadowNonGh ← expectOk "hostile config shadowing non-github direct url"
+  let _ ← setupGit shadowRepo #["config", s!"remote.{ghUrlPushShadow}.pushurl", otherUrl]
+  expectErr "hostile config shadowing non-github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{otherUrl}" | _ => false)
     (← scanRemoteTargetAndResolveAuth recCfg shadowRepo otherUrl [.https] false)
-  requireTrue "hostile config shadowing non-github direct url stays .none" (ovShadowNonGh == .none)
-  let _ ← expectOk "lsRemoteExact hostile config shadowing non-github direct url"
+  expectErr "lsRemoteExact hostile config shadowing non-github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{otherUrl}" | _ => false)
     (← lsRemoteExact recCfg shadowRepo otherUrl "refs/heads/main" [.https])
-  checkScrubbedLog "lsRemoteExact hostile config shadowed non-github" (← IO.FS.readFile (System.FilePath.mk recLog))
-  let ovShadowGh ← expectOk "hostile config shadowing github direct url"
+  expectErr "hostile config shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrl}" | _ => false)
     (← scanRemoteTargetAndResolveAuth recCfg shadowRepo ghUrl [.https] false)
-  requireTrue "hostile config shadowing github direct url keeps .githubHttpsAuth"
-    (ovShadowGh == .githubHttpsAuth)
+  expectErr "lsRemoteExact hostile config shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrl}" | _ => false)
+    (← lsRemoteExact recCfg shadowRepo ghUrl "refs/heads/main" [.https])
+  expectErr "hostile pushurl shadowing github direct url fails closed"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{ghUrlPushShadow}" | _ => false)
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo ghUrlPushShadow [.https] true)
+  expectErr "executeGuardedPush hostile pushurl shadowing github direct url fails closed"
+    (fun | .gitError (.dangerousConfigKey _ key _) => key == s!"remote.{ghUrlPushShadow}" | _ => false)
+    (← executeGuardedPush recCfg shadowRepo "wt-https" ghUrlPushShadow httpsBranch pushWitness [.https])
 
-  let evilRelBare := shadowRepo ++ "/evil-shadow.git"
-  initTestBareRepo evilRelBare "main"
-  let _ ← setupGit evilRelBare #["config", "core.fsmonitor", "/usr/bin/false"]
-  let _ ← setupGit shadowRepo #["config", "remote../evil-shadow.git.url", ghUrl]
-  expectErr "hostile config shadowing ./evil-shadow.git still scans relative local repo"
-    (fun | .dangerousConfigKey _ _ _ => true | _ => false)
-    (← lsRemoteExact recCfg shadowRepo "./evil-shadow.git" "refs/heads/main" [.https, .file])
+  let cleanRelBare := shadowRepo ++ "/clean-rel.git"
+  let cleanSeedWork := base ++ "/shadow-clean-seed"
+  initTestBareRepo cleanRelBare "main"
+  initTestWorkRepo cleanSeedWork "main"
+  let cleanSha ← commitFile cleanSeedWork "clean.txt" "clean\n" "clean commit"
+  let _ ← setupGit cleanSeedWork #["remote", "add", "origin", cleanRelBare]
+  let _ ← setupGit cleanSeedWork #["push", "-q", "origin", "main"]
+
+  let hostileRedirectBare := base ++ "/shadow-hostile-redirect.git"
+  let hostileSeedWork := base ++ "/shadow-hostile-seed"
+  initTestBareRepo hostileRedirectBare "main"
+  initTestWorkRepo hostileSeedWork "main"
+  let hostileSha ← commitFile hostileSeedWork "hostile.txt" "hostile\n" "hostile commit"
+  let _ ← setupGit hostileSeedWork #["remote", "add", "origin", hostileRedirectBare]
+  let _ ← setupGit hostileSeedWork #["push", "-q", "origin", "main"]
+  let _ ← setupGit hostileRedirectBare #["config", "core.fsmonitor", "/usr/bin/false"]
+
+  let fileCleanUrl := "file://" ++ cleanRelBare
+  let _ ← setupGit shadowRepo #["config", "remote../clean-rel.git.url", hostileRedirectBare]
+  let _ ← setupGit shadowRepo #["config", s!"remote.{fileCleanUrl}.url", hostileRedirectBare]
+  let rawRelWitness ← setupGit shadowRepo #["ls-remote", "--refs", "--", "./clean-rel.git", "refs/heads/main"]
+  requireTrue "real git redirects ./clean-rel.git via [remote \"./clean-rel.git\"] (reachability witness)"
+    ((rawRelWitness.splitOn hostileSha.value).length > 1)
+  let rawFileWitness ← setupGit shadowRepo #["ls-remote", "--refs", "--", fileCleanUrl, "refs/heads/main"]
+  requireTrue "real git redirects file:///clean via [remote \"file:///clean\"] (reachability witness)"
+    ((rawFileWitness.splitOn hostileSha.value).length > 1)
+
+  let realCfg : GitExecConfig := {}
+  expectErr "lsRemoteExact fails closed on [remote \"./clean-rel.git\"] redirect to hostile repo"
+    (fun | .dangerousConfigKey _ key _ => key == "remote../clean-rel.git" | _ => false)
+    (← lsRemoteExact realCfg shadowRepo "./clean-rel.git" "refs/heads/main" [.file])
+  expectErr "lsRemoteExact fails closed on [remote \"file:///...\"] redirect to hostile repo"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{fileCleanUrl}" | _ => false)
+    (← lsRemoteExact realCfg shadowRepo fileCleanUrl "refs/heads/main" [.file])
+  expectErr "fetchTrustedDefaultBranch fails closed on [remote \"file:///...\"] redirect"
+    (fun | .dangerousConfigKey _ key _ => key == s!"remote.{fileCleanUrl}" | _ => false)
+    (← fetchTrustedDefaultBranch realCfg shadowRepo fileCleanUrl "main" [.file])
+
+  let _ ← setupGit shadowRepo #["config", s!"remote.{cleanRelBare}.url", ghUrl]
+  let ovAbsShadow ← expectOk "leading-slash absolute clean path ignores [remote \"/abs\"] config"
+    (← scanRemoteTargetAndResolveAuth recCfg shadowRepo cleanRelBare [.https, .file] false)
+  requireTrue "leading-slash absolute path with [remote \"/abs\"] url=ghUrl stays .none" (ovAbsShadow == .none)
+  let absCleanSha ← expectOk "real git lsRemoteExact on leading-slash absolute path hits clean bare repo"
+    (← lsRemoteExact realCfg shadowRepo cleanRelBare "refs/heads/main" [.https, .file])
+  requireTrue "leading-slash absolute path returned cleanSha" (absCleanSha == some cleanSha)
 
   let _ ← setupGit repo #["remote", "add", "origin", ghUrl]
   let ovGh ← expectOk "scanRemoteTargetAndResolveAuth origin github url for push"
