@@ -222,6 +222,19 @@ def testWalSourceReadOnlyIsolation (vandvBin fixturesDir workDir : String) : IO 
     requireEq s!"live uncheckpointed WAL import exit (out={wOut.stdout}, err={wOut.stderr})" wOut.exitCode 0
     let wEs ← expectObj "wal-live" (← expectJson "wal-live" wOut.stdout)
     checkTableCountsObj "wal-live.destination_counts" (← expectField "wal-live" wEs "destination_counts") 2 2 2 0 0 0 0 0 0 0
+    let wBakEs ← expectObj "wal-live.backup" (← expectField "wal-live" wEs "backup")
+    let wBakPath ← expectStrField "wal-live.backup" wBakEs "path"
+    let wBakSha ← expectStrField "wal-live.backup" wBakEs "sha256"
+    let wWalBakPath ← expectStrField "wal-live.backup" wBakEs "wal_path"
+    let wWalBakSha ← expectStrField "wal-live.backup" wBakEs "wal_sha256"
+    requireEq "wal-live fresh source backup sha matches source DB" wBakSha liveDbSha
+    requireEq "wal-live fresh source wal backup sha matches source -wal" wWalBakSha liveWalSha
+    match ← lstatPath wBakPath with
+    | .ok st => requireEq "wal-live backup mode 0600" (st.mode &&& 0o777) 0o600
+    | .error e => failTest s!"lstat wal-live backup failed: {reprStr e}"
+    match ← lstatPath wWalBakPath with
+    | .ok wst => requireEq "wal-live wal backup mode 0600" (wst.mode &&& 0o777) 0o600
+    | .error e => failTest s!"lstat wal-live wal backup failed: {reprStr e}"
     requireTrue "live WAL RO dir has zero -shm created" (!(← pathExists (liveWalDb ++ "-shm")))
     requireEq "live WAL source DB sha unchanged" (← fileSha256 liveWalDb) liveDbSha
     requireEq "live WAL source -wal sha unchanged" (← fileSha256 liveWalSidecar) liveWalSha
@@ -267,7 +280,21 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   requireEq "live dry_run false" (← expectBoolField "live" liveEs "dry_run") false
   requireEq "live parity_ok" (← expectBoolField "live" liveEs "parity_ok") true
   requireEq "live idempotent_replay false" (← expectBoolField "live" liveEs "idempotent_replay") false
-  requireEq "live backup null on fresh home" (← expectField "live" liveEs "backup") .null
+  let freshBakEs ← expectObj "live.backup" (← expectField "live" liveEs "backup")
+  let freshBakPath ← expectStrField "live.backup" freshBakEs "path"
+  let freshBakSha ← expectStrField "live.backup" freshBakEs "sha256"
+  requireEq "live fresh source backup sha matches source DB" freshBakSha origSha
+  let freshBakBytes ← IO.FS.readBinFile (System.FilePath.mk freshBakPath)
+  let srcOrigBytes ← IO.FS.readBinFile (System.FilePath.mk srcDb)
+  requireTrue "live fresh source backup bytes match source DB byte-for-byte" (freshBakBytes == srcOrigBytes)
+  match ← lstatPath freshBakPath with
+  | .error e => failTest s!"lstat fresh source backup failed: {reprStr e}"
+  | .ok st =>
+    requireEq "fresh source backup is regular file" st.kind .file
+    requireEq "fresh source backup mode is 0600" (st.mode &&& 0o777) 0o600
+  let freshBakEntries ← (System.FilePath.mk (liveHome ++ "/backups")).readDir
+  requireTrue "zero leftover .tmp files in fresh backups dir"
+    (freshBakEntries.toList.all fun e => !(hasSubstr e.fileName ".tmp."))
   requireEq "live dropped_yaml_config_blobs" (← expectNatField "live" liveEs "dropped_yaml_config_blobs") 2
   checkTableCountsObj "live.source_counts" (← expectField "live" liveEs "source_counts") 5 6 6 4 4 4 4 1 1 1
   checkTableCountsObj "live.destination_counts" (← expectField "live" liveEs "destination_counts") 5 6 6 4 4 4 4 1 1 1
@@ -392,6 +419,7 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   requireEq "stats 30d changes" (← expectNatField "stats.w30" w30Es "changes_entered") 3
   requireEq "stats 30d escapes" (← expectNatField "stats.w30" w30Es "gate_escapes") 1
 
+  let backupsBeforeContend := (← (System.FilePath.mk (liveHome ++ "/backups")).readDir).size
   let lockRoot ← match ← Locks.ensureLockRoot liveHome with | .ok r => pure r | .error e => failTest (reprStr e)
   let repoALockName ← match Locks.repoLockFileName repoAId with | .ok f => pure f | .error e => failTest (reprStr e)
   match ← Locks.acquireExclusiveFd lockRoot repoALockName true with
@@ -400,7 +428,8 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
     try
       let contendedOut ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
       requireEq "held repo-*.lock causes exitContention (11)" contendedOut.exitCode 11
-      requireTrue "contended migrate created no backups dir" (!(← pathExists (liveHome ++ "/backups")))
+      let backupsAfterContend := (← (System.FilePath.mk (liveHome ++ "/backups")).readDir).size
+      requireEq "contended migrate created zero new backup files" backupsAfterContend backupsBeforeContend
     finally
       Locks.releaseLockFd heldRepoFd
 
@@ -949,12 +978,94 @@ def testMigrateConfigRefusalsAndNoFallback (vandvBin workDir : String) : IO Unit
   requireEq "runAlias passed false" (← expectBoolField "runAlias.receipt" aliasRecEs "passed") false
   requireEq "runAlias policy_digest null" (← expectField "runAlias.receipt" aliasRecEs "policy_digest") .null
 
+def testMigrateHashRepoIdsAndMerge (vandvBin fixturesDir workDir : String) : IO Unit := do
+  let hashDb := fixturesDir ++ "/v1_hash_repo_ids.sqlite3"
+  let hashSha ← fileSha256 hashDb
+  let asOfStr := "1770000000000"
+  let dryHome := workDir ++ "/home-hash-dry"
+  let dryOut ← runVandv vandvBin #["migrate", "db", "--from", hashDb, "--dry-run", "--as-of-ms", asOfStr, "--json"] dryHome
+  requireEq s!"hash repo ids dry-run exit (out={dryOut.stdout}, err={dryOut.stderr})" dryOut.exitCode 0
+  requireTrue "hash repo ids dry-run creates zero files in VANDV_HOME" (!(← pathExists dryHome))
+  let dryEs ← expectObj "hash-dry" (← expectJson "hash-dry" dryOut.stdout)
+  requireEq "hash-dry parity_ok" (← expectBoolField "hash-dry" dryEs "parity_ok") true
+  requireEq "hash-dry repo_count" (← expectNatField "hash-dry" dryEs "repo_count") 3
+  let dryRepos ← expectArrField "hash-dry" dryEs "repos"
+  requireEq "hash-dry canonical repos" dryRepos
+    [.str "acme/hash-https", .str "acme/hash-ssh", .str "acme/merged-hashes"]
+  checkTableCountsObj "hash-dry.source_counts" (← expectField "hash-dry" dryEs "source_counts") 4 4 4 5 5 5 5 1 1 1
+  checkTableCountsObj "hash-dry.destination_counts" (← expectField "hash-dry" dryEs "destination_counts") 4 4 4 5 5 5 5 1 1 1
+
+  let liveHome := workDir ++ "/home-hash-live"
+  let liveOut ← runVandv vandvBin #["migrate", "db", "--from", hashDb, "--as-of-ms", asOfStr, "--json"] liveHome
+  requireEq s!"hash repo ids live migrate exit (out={liveOut.stdout}, err={liveOut.stderr})" liveOut.exitCode 0
+  let liveEs ← expectObj "hash-live" (← expectJson "hash-live" liveOut.stdout)
+  requireEq "hash-live parity_ok" (← expectBoolField "hash-live" liveEs "parity_ok") true
+  requireEq "hash-live repo_count" (← expectNatField "hash-live" liveEs "repo_count") 3
+  let bakEs ← expectObj "hash-live.backup" (← expectField "hash-live" liveEs "backup")
+  let bakPath ← expectStrField "hash-live.backup" bakEs "path"
+  let bakSha ← expectStrField "hash-live.backup" bakEs "sha256"
+  requireEq "hash-live backup sha matches source" bakSha hashSha
+  match ← lstatPath bakPath with
+  | .ok st => requireEq "hash-live backup mode 0600" (st.mode &&& 0o777) 0o600
+  | .error e => failTest s!"lstat hash-live backup failed: {reprStr e}"
+
+  let perRepo ← expectArrField "hash-live" liveEs "per_repo"
+  requireEq "hash-live per_repo count" perRepo.length 3
+  for rj in perRepo do
+    let res ← expectObj "hash-live.per_repo" rj
+    requireEq "hash-live counts_match" (← expectBoolField "hash-live.per_repo" res "counts_match") true
+    requireEq "hash-live fv_match" (← expectBoolField "hash-live.per_repo" res "fv_match") true
+
+  let owner1 ← match ActorId.parse "owner-1" with | .ok a => pure a | .error e => failTest (reprStr e)
+  let mergedRepoId ← match RepoId.parse "acme/merged-hashes" with | .ok r => pure r | .error e => failTest (reprStr e)
+  match ← Store.withReadOnlyStore liveHome Store.defaultDbFileName (fun ro =>
+      Store.rehydrateRepoStateReadOnly ro
+        { repo := mergedRepoId, owners := NonEmptyList.singleton owner1, humanOnlyGovernance := false }) with
+  | .error e => failTest s!"rehydrate merged acme/merged-hashes failed: {reprStr e}"
+  | .ok stM =>
+    requireEq "merged repo passed changesets == 2" stM.ledger.totalPassedChangeSets 2
+    requireEq "merged repo confirmed defects == 3" stM.ledger.totalConfirmedDefectsObserved 3
+    requireEq "merged repo distinct SM1 count == 2 (shared.rs merged across 2 legacy hashes)" stM.ledger.sm1.length 2
+    requireTrue "all merged SM1 sources carry canonical acme/merged-hashes prefix"
+      (stM.ledger.sm1.all fun r => r.source.repo == mergedRepoId && r.source.render.startsWith "acme/merged-hashes/")
+    let sharedSm1 ← match stM.ledger.sm1.find? (fun r => hasSubstr r.source.render "file:src/shared.rs") with
+      | some r => pure r
+      | none => failTest "missing merged SM1 for file:src/shared.rs"
+    requireEq "merged shared.rs SM1 combines both occurrences" sharedSm1.seenOccurrences.length 2
+    requireTrue "merged shared.rs SM1 tightened deferred-active to deferred-expired"
+      (match sharedSm1.state with | .deferredExpired _ _ => true | _ => false)
+    requireEq "merged repo gate escape count == 1" stM.ledger.gateEscapes.length 1
+    match stM.ledger.gateEscapes with
+    | [esc] =>
+      requireEq "merged gate escape canonical repo" esc.repo mergedRepoId
+      requireEq "merged gate escape source canonical repo" esc.source.repo mergedRepoId
+    | _ => failTest "expected 1 gate escape on merged repo"
+
+  for (label, remoteUrl, expCs, expDef, expEsc) in
+      [ ("hash-https", "https://github.com/acme/hash-https.git", 1, 1, 0)
+      , ("hash-ssh", "git@github.com:acme/hash-ssh.git", 1, 1, 0)
+      , ("merged-hashes", "https://github.com/acme/merged-hashes.git", 2, 3, 1) ] do
+    let repoDir := workDir ++ "/repo-" ++ label
+    initGitRepoWithRemote repoDir remoteUrl
+    let stOut ← runVandv vandvBin #["stats", "--fv", "--repo", repoDir, "--json"] liveHome
+    requireEq s!"stats --fv {label} exit (stderr={stOut.stderr})" stOut.exitCode 0
+    let stEs ← expectObj s!"stats-{label}" (← expectJson s!"stats-{label}" stOut.stdout)
+    let lifeEs ← expectObj s!"stats-{label}.lifetime" (← expectField s!"stats-{label}" stEs "lifetime")
+    requireEq s!"stats-{label} repo" (← expectStrField s!"stats-{label}.lifetime" lifeEs "repo") ("acme/" ++ label)
+    requireEq s!"stats-{label} total_passed_changesets"
+      (← expectNatField s!"stats-{label}.lifetime" lifeEs "total_passed_changesets") expCs
+    requireEq s!"stats-{label} total_confirmed_defects_observed"
+      (← expectNatField s!"stats-{label}.lifetime" lifeEs "total_confirmed_defects_observed") expDef
+    requireEq s!"stats-{label} gate_escape_count"
+      (← expectNatField s!"stats-{label}.lifetime" lifeEs "gate_escape_count") expEsc
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, fixturesDir, workDir, repoRoot, fixtureBin] =>
     testCliArgValidation vandvBin workDir
     testWalSourceReadOnlyIsolation vandvBin fixturesDir workDir
     testMigrateDbDryRunLiveBackupAndLocks vandvBin fixturesDir workDir fixtureBin
+    testMigrateHashRepoIdsAndMerge vandvBin fixturesDir workDir
     testMigrateDbRefusalsAndRollback vandvBin fixturesDir workDir
     testMigrateConfigPositive vandvBin workDir repoRoot
     testMigrateConfigRefusalsAndNoFallback vandvBin workDir

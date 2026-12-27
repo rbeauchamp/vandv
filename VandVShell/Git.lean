@@ -38,11 +38,30 @@ inductive TrustedTransport where
 structure GitExecConfig where
   gitExeOverride : Option String := none
   sshExeOverride : Option String := none
+  ghExeOverride : Option String := none
+  operatorHomeOverride : Option String := none
   timeoutMs : UInt64 := 30000
   graceMs : UInt64 := 1000
   maxOutputBytes : UInt64 := 4194304
   maxBlobBytes : UInt64 := 1048576
   maxConfigBytes : UInt64 := 262144
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+structure OperatorGitConfig where
+  userName : Option String := none
+  userEmail : Option String := none
+  userSigningKey : Option String := none
+  commitGpgSign : Bool := false
+  gpgFormat : Option String := none
+  gpgProgram : Option String := none
+  gpgSshProgram : Option String := none
+  gpgSshDefaultKeyCommand : Option String := none
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+inductive GitAuthOverlay where
+  | none
+  | githubHttpsAuth
+  | operatorSigning (opCfg : OperatorGitConfig)
   deriving @[expose] DecidableEq, @[expose] Repr
 
 structure GitOutput where
@@ -94,21 +113,118 @@ inductive RefTxnOp where
   VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c ||
     c == '/' || c == '.' || c == '_' || c == '-' || c == '+' || c == '@'
 
-@[expose] def formatSshCommandValue (sshExe : String) : Except GitError String :=
-  if !sshExe.startsWith "/" || hasNulChar sshExe || VandVCore.hasForbiddenControl sshExe false then
-    .error (.invalidArgument s!"invalid ssh executable path: {sshExe}")
+@[expose] def quoteSafeExecPath (label exe : String) : Except GitError String :=
+  if !exe.startsWith "/" || hasNulChar exe || VandVCore.hasForbiddenControl exe false then
+    .error (.invalidArgument s!"invalid {label} executable path: {exe}")
+  else if exe.toList.all isSafeSshPathChar then
+    .ok exe
   else
-    let quoted :=
-      if sshExe.toList.all isSafeSshPathChar then
-        sshExe
+    let escaped := String.intercalate "'\\''" (exe.splitOn "'")
+    .ok ("'" ++ escaped ++ "'")
+
+@[expose] def formatSshCommandValue (sshExe : String) : Except GitError String := do
+  let quoted ← quoteSafeExecPath "ssh" sshExe
+  .ok (quoted ++ " -o BatchMode=yes")
+
+@[expose] def formatGhCredentialHelperValue (ghExe : String) : Except GitError String := do
+  let quoted ← quoteSafeExecPath "gh" ghExe
+  .ok ("!" ++ quoted ++ " auth git-credential")
+
+@[expose] def isValidGitHubPathSegment (seg : String) : Bool :=
+  !seg.isEmpty && seg != "." && seg != ".." &&
+    seg.toList.all fun c =>
+      VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c ||
+        c == '-' || c == '_' || c == '.'
+
+@[expose] def isTrustedGitHubHttpsUrl (rawUrl : String) : Bool :=
+  if rawUrl.isEmpty || hasNulChar rawUrl || VandVCore.hasForbiddenControl rawUrl false ||
+     rawUrl.toList.any isHorizSpace then
+    false
+  else
+    let low := VandVCore.asciiLower rawUrl
+    if !low.startsWith "https://" then
+      false
+    else
+      let afterScheme := String.ofList (rawUrl.toList.drop 8)
+      match afterScheme.splitOn "/" with
+      | [hostPart, owner, repoPart] =>
+        let hostLow := VandVCore.asciiLower hostPart
+        let hostOk := hostLow == "github.com" || hostLow == "github.com:443"
+        hostOk &&
+          !owner.startsWith "-" && !owner.endsWith "-" &&
+          isValidGitHubPathSegment owner &&
+          isValidGitHubPathSegment repoPart
+      | _ => false
+
+@[expose] def isAllowedGpgFormat (fmt : String) : Bool :=
+  let low := VandVCore.asciiLower fmt
+  low == "openpgp" || low == "ssh" || low == "x509"
+
+@[expose] def isSafeConfigScalar (s : String) : Bool :=
+  !hasNulChar s && !VandVCore.hasForbiddenControl s false
+
+@[expose] def operatorSigningConfigArgs (opCfg : OperatorGitConfig) : Array String :=
+  if !opCfg.commitGpgSign then
+    #[]
+  else
+    let fmt :=
+      match opCfg.gpgFormat with
+      | some f => if isAllowedGpgFormat f then VandVCore.asciiLower f else "openpgp"
+      | none => "openpgp"
+    let base : Array String :=
+      #[ "-c", "commit.gpgsign=true",
+         "-c", "gpg.format=" ++ fmt ]
+    let withKey :=
+      match opCfg.userSigningKey with
+      | some k =>
+        if !k.isEmpty && isSafeConfigScalar k then
+          base |>.push "-c" |>.push ("user.signingkey=" ++ k)
+        else base
+      | none => base
+    let withGpgProg :=
+      match opCfg.gpgProgram with
+      | some p =>
+        if !p.isEmpty && isSafeConfigScalar p then
+          withKey |>.push "-c" |>.push ("gpg.program=" ++ p)
+        else withKey
+      | none => withKey
+    let withSshProg :=
+      match opCfg.gpgSshProgram with
+      | some p =>
+        if !p.isEmpty && isSafeConfigScalar p then
+          withGpgProg |>.push "-c" |>.push ("gpg.ssh.program=" ++ p)
+        else withGpgProg
+      | none => withGpgProg
+    match opCfg.gpgSshDefaultKeyCommand with
+    | some cmd =>
+      if !cmd.isEmpty && isSafeConfigScalar cmd then
+        withSshProg |>.push "-c" |>.push ("gpg.ssh.defaultKeyCommand=" ++ cmd)
+      else withSshProg
+    | none => withSshProg
+
+@[expose] def operatorCommitIdentityEnv
+    (opCfg : OperatorGitConfig)
+    (fallbackName fallbackEmail : String) : List (String × String) :=
+  let (name, email) :=
+    match opCfg.userName, opCfg.userEmail with
+    | some n, some e =>
+      if !n.isEmpty && !e.isEmpty && isSafeConfigScalar n && isSafeConfigScalar e then
+        (n, e)
       else
-        let escaped := String.intercalate "'\\''" (sshExe.splitOn "'")
-        "'" ++ escaped ++ "'"
-    .ok (quoted ++ " -o BatchMode=yes")
+        (fallbackName, fallbackEmail)
+    | _, _ => (fallbackName, fallbackEmail)
+  [ ("GIT_AUTHOR_NAME", name)
+  , ("GIT_AUTHOR_EMAIL", email)
+  , ("GIT_COMMITTER_NAME", name)
+  , ("GIT_COMMITTER_EMAIL", email) ]
+
+@[expose] def operatorSigningOverlay (opCfg : OperatorGitConfig) : GitAuthOverlay :=
+  if opCfg.commitGpgSign then .operatorSigning opCfg else .none
 
 @[expose] def neutralizationConfigArgs
     (transports : List TrustedTransport := [])
-    (sshExe? : Option String := none) : Array String :=
+    (sshExe? : Option String := none)
+    (ghCredExe? : Option String := none) : Array String :=
   let sshCmdVal :=
     if transports.contains .ssh then
       match sshExe? with
@@ -129,6 +245,7 @@ inductive RefTxnOp where
        "-c", "core.alternateRefsCommand=",
        "-c", "core.useReplaceRefs=false",
        "-c", "core.commitGraph=false",
+       "-c", "commit.gpgsign=false",
        "-c", "gc.auto=0",
        "-c", "maintenance.auto=false",
        "-c", "gc.recentObjectsHook=",
@@ -158,15 +275,29 @@ inductive RefTxnOp where
        "-c", "core.protectHFS=true",
        "-c", "core.protectNTFS=true",
        "-c", "protocol.allow=never" ]
-  transports.eraseDups.foldl
-    (fun acc t => acc.push "-c" |>.push s!"protocol.{t.protocolName}.allow=always")
-    base
+  let withTransports :=
+    transports.eraseDups.foldl
+      (fun acc t => acc.push "-c" |>.push s!"protocol.{t.protocolName}.allow=always")
+      base
+  if transports.contains .https then
+    match ghCredExe? with
+    | some ghExe =>
+      match formatGhCredentialHelperValue ghExe with
+      | .ok helperVal =>
+        withTransports |>.push "-c" |>.push ("credential.https://github.com.helper=" ++ helperVal)
+      | .error _ => withTransports
+    | none => withTransports
+  else
+    withTransports
 
 @[expose] def allowedAmbientEnvKeys : List String :=
   ["PATH", "TMPDIR", "TZ", "USER", "LOGNAME"]
 
 @[expose] def sshTransportAmbientEnvKeys : List String :=
   ["SSH_AUTH_SOCK", "HOME"]
+
+@[expose] def httpsAuthAmbientEnvKeys : List String :=
+  ["HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR"]
 
 @[expose] def allowedExtraEnvKeys : List String :=
   [ "GIT_AUTHOR_NAME",
@@ -227,7 +358,8 @@ inductive RefTxnOp where
     (ambient : List (String × String))
     (cwd : String := "")
     (extraSafe : List (String × String) := [])
-    (allowSshAuthEnv : Bool := false) : Except GitError (Array String) := do
+    (allowSshAuthEnv : Bool := false)
+    (allowHttpsAuthEnv : Bool := false) : Except GitError (Array String) := do
   let mut env : Array String := #[]
   let mut hasPath := false
   for (k, v) in ambient do
@@ -237,7 +369,13 @@ inductive RefTxnOp where
       sshTransportAmbientEnvKeys.contains k &&
       !v.isEmpty &&
       !VandVCore.hasForbiddenControl v false
-    if (allowBase || allowSsh) && !hasNulChar k && !hasNulChar v && !k.toList.contains '=' then
+    let allowHttps :=
+      allowHttpsAuthEnv &&
+      httpsAuthAmbientEnvKeys.contains k &&
+      !isForbiddenGitEnvKey k &&
+      !v.isEmpty &&
+      !VandVCore.hasForbiddenControl v false
+    if (allowBase || allowSsh || allowHttps) && !hasNulChar k && !hasNulChar v && !k.toList.contains '=' then
       if k == "PATH" then
         hasPath := true
       env := env.push s!"{k}={v}"
@@ -1294,15 +1432,237 @@ def resolveSshExe (override? : Option String := none) : IO (Except GitError Stri
         | .error _ => pure ()
     return .error (.gitNotFound "could not locate ssh executable on absolute PATH or standard locations")
 
-def collectAmbientGitEnv (allowSshAuthEnv : Bool := false) : IO (List (String × String)) := do
+@[expose] def parseGitBoolValue (raw : String) : Option Bool :=
+  match VandVCore.asciiLower (VandVCore.trimStr raw) with
+  | "true" | "yes" | "on" | "1" => some true
+  | "false" | "no" | "off" | "0" | "" => some false
+  | _ => none
+
+@[expose] def applyOperatorGitConfigEntry
+    (configPath : String)
+    (line : Nat)
+    (secLower : String)
+    (sub? : Option String)
+    (keyLower : String)
+    (val : String)
+    (acc : OperatorGitConfig) : Except GitError OperatorGitConfig :=
+  match secLower, sub?, keyLower with
+  | "user", none, "name" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in user.name at line {line}")
+    else
+      .ok { acc with userName := if val.isEmpty then none else some val }
+  | "user", none, "email" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in user.email at line {line}")
+    else
+      .ok { acc with userEmail := if val.isEmpty then none else some val }
+  | "user", none, "signingkey" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in user.signingkey at line {line}")
+    else
+      .ok { acc with userSigningKey := if val.isEmpty then none else some val }
+  | "commit", none, "gpgsign" =>
+    match parseGitBoolValue val with
+    | some b => .ok { acc with commitGpgSign := b }
+    | none => .error (.configUnreadable configPath s!"invalid boolean for commit.gpgsign at line {line}")
+  | "gpg", none, "format" =>
+    if val.isEmpty then
+      .ok { acc with gpgFormat := none }
+    else if isAllowedGpgFormat val then
+      .ok { acc with gpgFormat := some (VandVCore.asciiLower val) }
+    else
+      .error (.configUnreadable configPath s!"unsupported gpg.format '{val}' at line {line}")
+  | "gpg", none, "program" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in gpg.program at line {line}")
+    else
+      .ok { acc with gpgProgram := if val.isEmpty then none else some val }
+  | "gpg", some "ssh", "program" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in gpg.ssh.program at line {line}")
+    else
+      .ok { acc with gpgSshProgram := if val.isEmpty then none else some val }
+  | "gpg", some "ssh", "defaultkeycommand" =>
+    if !isSafeConfigScalar val then
+      .error (.configUnreadable configPath s!"control character in gpg.ssh.defaultkeycommand at line {line}")
+    else
+      .ok { acc with gpgSshDefaultKeyCommand := if val.isEmpty then none else some val }
+  | _, _, _ => .ok acc
+
+@[expose] def parseOperatorGlobalGitConfig (configPath raw : String) : Except GitError OperatorGitConfig :=
+  if hasNulChar raw then
+    .error (.configUnreadable configPath "NUL byte forbidden in operator global git config")
+  else
+    let chars0 :=
+      match raw.toList with
+      | c :: rest => if c.val == 0xFEFF then rest else c :: rest
+      | [] => []
+    let rec readKey (xs : List Char) (acc : List Char) : List Char × List Char :=
+      match xs with
+      | c :: rest =>
+        if isKeyNameChar c then readKey rest (c :: acc)
+        else (acc.reverse, xs)
+      | [] => (acc.reverse, [])
+    let rec loop (fuel : Nat) (xs : List Char) (line : Nat)
+        (curSec : Option (String × Option String)) (acc : OperatorGitConfig) :
+        Except GitError OperatorGitConfig :=
+      match fuel with
+      | 0 => .error (.configUnreadable configPath s!"operator global git config scan fuel exhausted at line {line}")
+      | fuel' + 1 =>
+        match xs with
+        | [] => .ok acc
+        | '\r' :: '\n' :: rest => loop fuel' rest (line + 1) curSec acc
+        | '\n' :: rest => loop fuel' rest (line + 1) curSec acc
+        | '\r' :: rest => loop fuel' rest line curSec acc
+        | ' ' :: rest | '\t' :: rest => loop fuel' rest line curSec acc
+        | '#' :: rest | ';' :: rest => loop fuel' (skipCommentToEol rest) line curSec acc
+        | '[' :: rest =>
+          match parseConfigSectionHeaderWithSub configPath line rest with
+          | .error e => .error e
+          | .ok (secLower, sub?, afterHeader) =>
+            loop fuel' afterHeader line (some (secLower, sub?)) acc
+        | c :: _ =>
+          if !VandVCore.isAsciiLetter c then
+            .error (.configUnreadable configPath s!"malformed operator global git config syntax at line {line}")
+          else
+            match curSec with
+            | none =>
+              .error (.configUnreadable configPath s!"operator global git config entry outside section at line {line}")
+            | some (secLower, sub?) =>
+              let (keyChars, afterKey) := readKey xs []
+              let keyLower := VandVCore.asciiLower (String.ofList keyChars)
+              let afterSpace := afterKey.dropWhile isHorizSpace
+              match afterSpace with
+              | [] =>
+                applyOperatorGitConfigEntry configPath line secLower sub? keyLower "true" acc
+              | '\r' :: '\n' :: rest =>
+                match applyOperatorGitConfigEntry configPath line secLower sub? keyLower "true" acc with
+                | .error e => .error e
+                | .ok acc' => loop fuel' rest (line + 1) curSec acc'
+              | '\n' :: rest =>
+                match applyOperatorGitConfigEntry configPath line secLower sub? keyLower "true" acc with
+                | .error e => .error e
+                | .ok acc' => loop fuel' rest (line + 1) curSec acc'
+              | '#' :: rest | ';' :: rest =>
+                match applyOperatorGitConfigEntry configPath line secLower sub? keyLower "true" acc with
+                | .error e => .error e
+                | .ok acc' => loop fuel' (skipCommentToEol rest) line curSec acc'
+              | '=' :: valStart =>
+                match parseConfigValue configPath line valStart with
+                | .error e => .error e
+                | .ok (valTrimmed, nextLine, restAfterVal) =>
+                  match applyOperatorGitConfigEntry configPath line secLower sub? keyLower valTrimmed acc with
+                  | .error e => .error e
+                  | .ok acc' => loop fuel' restAfterVal nextLine curSec acc'
+              | _ =>
+                .error (.configUnreadable configPath s!"malformed operator global git config assignment at line {line}")
+    loop (chars0.length + 2) chars0 1 none {}
+
+def isSafeAbsDirEnv (raw? : Option String) : Option String :=
+  match raw? with
+  | none => none
+  | some raw =>
+    let trimmed := stripTrailingSlashes raw
+    if trimmed.startsWith "/" && !hasNulChar trimmed && !VandVCore.hasForbiddenControl trimmed false then
+      some trimmed
+    else
+      none
+
+def tryLoadOperatorGitConfigFile (path : String) (maxBytes : UInt64) :
+    IO (Except GitError (Option OperatorGitConfig)) := do
+  match ← Posix.lstatPath path with
+  | .error .notFound => return .ok none
+  | .error .symlinkRefused =>
+    return .error (.symlinkOrTraversalRefused path "symlinked operator global gitconfig refused")
+  | .error e => return .error (.posixError e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.symlinkOrTraversalRefused path "symlinked operator global gitconfig refused")
+    if st.kind != .file then
+      return .error (.configUnreadable path "operator global gitconfig is not a regular file")
+    match ← readUtf8FileNoFollowBounded path maxBytes with
+    | .error e => return .error e
+    | .ok raw =>
+      match parseOperatorGlobalGitConfig path raw with
+      | .error e => return .error e
+      | .ok parsed => return .ok (some parsed)
+
+def loadOperatorGlobalGitConfigFrom
+    (home? xdgConfigHome? : Option String)
+    (maxBytes : UInt64 := 262144) : IO (Except GitError OperatorGitConfig) := do
+  let mut candidates : List String := []
+  if let some h := isSafeAbsDirEnv home? then
+    candidates := candidates ++ [joinPath h ".gitconfig"]
+  match isSafeAbsDirEnv xdgConfigHome? with
+  | some x =>
+    candidates := candidates ++ [joinPath x "git/config"]
+  | none =>
+    if let some h := isSafeAbsDirEnv home? then
+      candidates := candidates ++ [joinPath h ".config/git/config"]
+  for cand in candidates do
+    match ← tryLoadOperatorGitConfigFile cand maxBytes with
+    | .error e => return .error e
+    | .ok (some parsed) => return .ok parsed
+    | .ok none => pure ()
+  return .ok {}
+
+def loadOperatorGlobalGitConfig (cfg : GitExecConfig) : IO (Except GitError OperatorGitConfig) := do
+  match cfg.operatorHomeOverride with
+  | some h => loadOperatorGlobalGitConfigFrom (some h) none cfg.maxConfigBytes
+  | none =>
+    let home? ← IO.getEnv "HOME"
+    let xdg? ← IO.getEnv "XDG_CONFIG_HOME"
+    loadOperatorGlobalGitConfigFrom home? xdg? cfg.maxConfigBytes
+
+def resolveGhExe (override? : Option String := none) : IO (Option String) := do
+  match override? with
+  | some p =>
+    if ← isExecutableCandidate p then
+      match formatGhCredentialHelperValue p with
+      | .ok _ => return some p
+      | .error _ => return none
+    else
+      return none
+  | none =>
+    let mut candidates : List String := []
+    match ← IO.getEnv "PATH" with
+    | some pathVal =>
+      for seg in pathVal.splitOn ":" do
+        if seg.startsWith "/" && !hasNulChar seg then
+          candidates := candidates ++ [joinPath seg "gh"]
+    | none => pure ()
+    for fallback in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] do
+      if !candidates.contains fallback then
+        candidates := candidates ++ [fallback]
+    for cand in candidates do
+      if ← isExecutableCandidate cand then
+        match formatGhCredentialHelperValue cand with
+        | .ok _ => return some cand
+        | .error _ => pure ()
+    return none
+
+def collectAmbientGitEnv
+    (allowSshAuthEnv : Bool := false)
+    (allowHttpsAuthEnv : Bool := false)
+    (homeOverride? : Option String := none) : IO (List (String × String)) := do
   let mut acc : List (String × String) := []
   let keys :=
-    if allowSshAuthEnv then allowedAmbientEnvKeys ++ sshTransportAmbientEnvKeys
-    else allowedAmbientEnvKeys
+    (allowedAmbientEnvKeys ++
+      (if allowSshAuthEnv then sshTransportAmbientEnvKeys else []) ++
+      (if allowHttpsAuthEnv then httpsAuthAmbientEnvKeys else [])).eraseDups
   for k in keys do
-    match ← IO.getEnv k with
-    | some v => acc := acc ++ [(k, v)]
-    | none => pure ()
+    if k == "HOME" then
+      match homeOverride? with
+      | some h => acc := acc ++ [(k, h)]
+      | none =>
+        match ← IO.getEnv k with
+        | some v => acc := acc ++ [(k, v)]
+        | none => pure ()
+    else
+      match ← IO.getEnv k with
+      | some v => acc := acc ++ [(k, v)]
+      | none => pure ()
   return acc
 
 def createPrivateScratchDir : IO (Except GitError String) := do
@@ -1340,23 +1700,40 @@ def runGitRawPgid
     (gitArgs : Array String)
     (transports : List TrustedTransport := [])
     (extraSafeEnv : List (String × String) := [])
-    (stdinPayload? : Option String := none) : IO (Except GitError GitOutput) := do
+    (stdinPayload? : Option String := none)
+    (authOverlay : GitAuthOverlay := .none) : IO (Except GitError GitOutput) := do
   let gitExe ← match ← resolveGitExe cfg.gitExeOverride with
     | .ok p => pure p
     | .error e => return .error e
-  let allowSsh := transports.contains .ssh
+  let allowSshTransport := transports.contains .ssh
   let sshExe? ←
-    if allowSsh then
+    if allowSshTransport then
       match ← resolveSshExe cfg.sshExeOverride with
       | .ok p => pure (some p)
       | .error e => return .error e
     else
       pure none
-  let ambient ← collectAmbientGitEnv allowSsh
-  let envArr ← match buildScrubbedGitEnv ambient cwd extraSafeEnv allowSsh with
+  let (ghCredExe?, allowHttpsAuth, allowSigningEnv, signingArgs) ←
+    match authOverlay with
+    | .none => pure (none, false, false, #[])
+    | .githubHttpsAuth =>
+      if transports.contains .https then
+        match ← resolveGhExe cfg.ghExeOverride with
+        | some ghExe => pure (some ghExe, true, false, #[])
+        | none => pure (none, false, false, #[])
+      else
+        pure (none, false, false, #[])
+    | .operatorSigning opCfg =>
+      if opCfg.commitGpgSign then
+        pure (none, false, true, operatorSigningConfigArgs opCfg)
+      else
+        pure (none, false, false, #[])
+  let allowSshEnv := allowSshTransport || allowSigningEnv
+  let ambient ← collectAmbientGitEnv allowSshEnv allowHttpsAuth cfg.operatorHomeOverride
+  let envArr ← match buildScrubbedGitEnv ambient cwd extraSafeEnv allowSshEnv allowHttpsAuth with
     | .ok arr => pure arr
     | .error e => return .error e
-  let fullGitArgs := neutralizationConfigArgs transports sshExe? ++ gitArgs
+  let fullGitArgs := neutralizationConfigArgs transports sshExe? ghCredExe? ++ signingArgs ++ gitArgs
   let scratchDir ← match ← createPrivateScratchDir with
     | .ok d => pure d
     | .error e => return .error e
@@ -1658,13 +2035,14 @@ def runGitOnVerifiedLayout
     (args : Array String)
     (transports : List TrustedTransport := [])
     (extraSafeEnv : List (String × String) := [])
-    (stdinPayload? : Option String := none) : IO (Except GitError GitOutput) :=
+    (stdinPayload? : Option String := none)
+    (authOverlay : GitAuthOverlay := .none) : IO (Except GitError GitOutput) :=
   let scopedArgs :=
     if layout.isBare then
       #["--git-dir=" ++ layout.gitDir] ++ args
     else
       #["--git-dir=" ++ layout.gitDir, "--work-tree=" ++ layout.repoDir] ++ args
-  runGitRawPgid cfg layout.repoDir scopedArgs transports extraSafeEnv stdinPayload?
+  runGitRawPgid cfg layout.repoDir scopedArgs transports extraSafeEnv stdinPayload? authOverlay
 
 def runGitOnRepo
     (cfg : GitExecConfig)
@@ -1672,11 +2050,12 @@ def runGitOnRepo
     (args : Array String)
     (transports : List TrustedTransport := [])
     (extraSafeEnv : List (String × String) := [])
-    (stdinPayload? : Option String := none) : IO (Except GitError GitOutput) := do
+    (stdinPayload? : Option String := none)
+    (authOverlay : GitAuthOverlay := .none) : IO (Except GitError GitOutput) := do
   let layout ← match ← resolveAndScanRepo cfg repoDir with
     | .ok l => pure l
     | .error e => return .error e
-  runGitOnVerifiedLayout cfg layout args transports extraSafeEnv stdinPayload?
+  runGitOnVerifiedLayout cfg layout args transports extraSafeEnv stdinPayload? authOverlay
 
 def runGitOnRepoChecked
     (cfg : GitExecConfig)
@@ -1684,8 +2063,9 @@ def runGitOnRepoChecked
     (args : Array String)
     (transports : List TrustedTransport := [])
     (extraSafeEnv : List (String × String) := [])
-    (stdinPayload? : Option String := none) : IO (Except GitError String) := do
-  match ← runGitOnRepo cfg repoDir args transports extraSafeEnv stdinPayload? with
+    (stdinPayload? : Option String := none)
+    (authOverlay : GitAuthOverlay := .none) : IO (Except GitError String) := do
+  match ← runGitOnRepo cfg repoDir args transports extraSafeEnv stdinPayload? authOverlay with
   | .error e => return .error e
   | .ok out =>
     if out.exitCode != 0 then
@@ -1739,8 +2119,12 @@ def readConfiguredRemoteUrls (cfg : GitExecConfig) (repoDir : String) (configKey
     !VandVCore.hasForbiddenControl remote false &&
     !hasLeadingOrTrailingHorizSpace remote
 
-def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : String) :
-    IO (Except GitError Unit) := do
+def scanRemoteTargetAndResolveAuth
+    (cfg : GitExecConfig)
+    (repoDir : String)
+    (remote : String)
+    (transports : List TrustedTransport)
+    (forPush : Bool := false) : IO (Except GitError GitAuthOverlay) := do
   if !isValidRemoteToken remote then
     return .error (.invalidArgument s!"invalid remote: {remote}")
   let layout ← match ← resolveAndScanRepo cfg repoDir with
@@ -1761,9 +2145,29 @@ def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : S
     | .error e => return .error e
     | .ok () => pure ()
   if urls.isEmpty || remote.startsWith "/" then
-    scanLocalRemoteIfPath cfg layout.repoDir remote
+    match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
+    | .error e => return .error e
+    | .ok () => pure ()
+  if !transports.contains .https then
+    return .ok .none
+  let effectiveUrls :=
+    if forPush then
+      if !pushUrls.isEmpty then pushUrls
+      else if !urls.isEmpty then urls
+      else [remote]
+    else
+      if !urls.isEmpty then urls
+      else [remote]
+  if !effectiveUrls.isEmpty && effectiveUrls.all isTrustedGitHubHttpsUrl then
+    return .ok .githubHttpsAuth
   else
-    return .ok ()
+    return .ok .none
+
+def scanRemoteTargetIfLocal (cfg : GitExecConfig) (repoDir : String) (remote : String) :
+    IO (Except GitError Unit) := do
+  match ← scanRemoteTargetAndResolveAuth cfg repoDir remote [] false with
+  | .ok _ => return .ok ()
+  | .error e => return .error e
 
 @[expose] def parseLsRemoteExactOutput (raw : String) (fullRef : String) :
     Except GitError (Option VandVCore.CommitSha) := do
@@ -1796,10 +2200,10 @@ def lsRemoteExact
     return .error (.invalidArgument s!"invalid remote: {remote}")
   if !isValidRefName fullRef then
     return .error (.invalidArgument s!"invalid ref: {fullRef}")
-  match ← scanRemoteTargetIfLocal cfg repoDir remote with
+  match ← scanRemoteTargetAndResolveAuth cfg repoDir remote transports false with
   | .error e => return .error e
-  | .ok () =>
-    match ← runGitOnRepoChecked cfg repoDir #["ls-remote", "--refs", "--", remote, fullRef] transports with
+  | .ok authOverlay =>
+    match ← runGitOnRepoChecked cfg repoDir #["ls-remote", "--refs", "--", remote, fullRef] transports [] none authOverlay with
     | .error e => return .error e
     | .ok out => return parseLsRemoteExactOutput out fullRef
 
@@ -1879,10 +2283,10 @@ def fetchTrustedDefaultBranch
   let ns ← IO.monoNanosNow
   let localTrackingRef := s!"refs/vandv/trusted/tmp-{pid}-{ns}/{branch}"
   let refspec := s!"+{remoteRef}:{localTrackingRef}"
-  match ← scanRemoteTargetIfLocal cfg repoDir remote with
+  match ← scanRemoteTargetAndResolveAuth cfg repoDir remote transports false with
   | .error e => return .error e
-  | .ok () =>
-    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", remote, refspec] transports with
+  | .ok authOverlay =>
+    match ← runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", remote, refspec] transports [] none authOverlay with
     | .error e => return .error e
     | .ok _ =>
       let fetchedRes ← revParseCommit cfg repoDir localTrackingRef

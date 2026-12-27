@@ -171,10 +171,10 @@ def fetchRemoteCommitForProbe
   let ns ← IO.monoNanosNow
   let probeRef := s!"refs/vandv/probe/tmp-{pid}-{ns}/{branch.branch}"
   let refspec := s!"+refs/heads/{branch.branch}:{probeRef}"
-  match ← Git.scanRemoteTargetIfLocal cfg repoDir remote with
+  match ← Git.scanRemoteTargetAndResolveAuth cfg repoDir remote transports false with
   | .error e => return .error e
-  | .ok () =>
-    match ← Git.runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", remote, refspec] transports with
+  | .ok authOverlay =>
+    match ← Git.runGitOnRepoChecked cfg repoDir #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", remote, refspec] transports [] none authOverlay with
     | .error e => return .error e
     | .ok _ =>
       match ← Git.directRefTarget cfg repoDir probeRef with
@@ -259,9 +259,9 @@ def executeGuardedPush
   let fullRef := "refs/heads/" ++ branch.branch
   if !Git.isValidRefName fullRef then
     return .error (.gitError (.invalidArgument s!"invalid branch ref: {fullRef}"))
-  match ← Git.scanRemoteTargetIfLocal cfg worktreeDir remote with
-  | .error e => return .error (.gitError e)
-  | .ok () => pure ()
+  let authOverlay ← match ← Git.scanRemoteTargetAndResolveAuth cfg worktreeDir remote transports true with
+    | .error e => return .error (.gitError e)
+    | .ok ov => pure ov
   match ← ensureArchiveRef cfg worktreeDir witness.archiveRef witness.proposedHead with
   | .error e => return .error e
   | .ok () => pure ()
@@ -270,7 +270,7 @@ def executeGuardedPush
     | some exp => s!"--force-with-lease={fullRef}:{exp.value}"
     | none => s!"--force-with-lease={fullRef}:"
   let refspec := s!"{witness.proposedHead.value}:{fullRef}"
-  match ← Git.runGitOnRepo cfg worktreeDir #["push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags", leaseArg, "--", remote, refspec] transports with
+  match ← Git.runGitOnRepo cfg worktreeDir #["push", "--no-verify", "--no-recurse-submodules", "--no-follow-tags", leaseArg, "--", remote, refspec] transports [] none authOverlay with
   | .error e => return .error (.gitError e)
   | .ok pushOut =>
     if pushOut.exitCode == 0 then

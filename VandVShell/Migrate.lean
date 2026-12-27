@@ -88,11 +88,8 @@ def writeTempFile0600Verified
           let _ ← closeFd fd
           return .ok ()
 
-def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
+def writeBytesAtomicVerified0600 (srcBytes : ByteArray) (backupsDir destName : String) :
     IO (Except MigrateError (String × String × Nat)) := do
-  let srcBytes ← match ← Git.readFileNoFollowBounded srcPath maxBackupFileBytes with
-    | .ok bs => pure bs
-    | .error e => return .error (.backupFailed s!"cannot read '{srcPath}': {reprStr e}")
   let expectedSha := Locks.sha256BytesHex srcBytes
   let pid ← getPid
   let rnd ← IO.rand 0 0xFFFFFF
@@ -138,6 +135,13 @@ def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
               return .error (.backupFailed s!"final backup mode mismatch on '{finalPath}'")
             return .ok (finalPath, expectedSha, srcBytes.size)
 
+def copyFileAtomicVerified0600 (srcPath backupsDir destName : String) :
+    IO (Except MigrateError (String × String × Nat)) := do
+  let srcBytes ← match ← Git.readFileNoFollowBounded srcPath maxBackupFileBytes with
+    | .ok bs => pure bs
+    | .error e => return .error (.backupFailed s!"cannot read '{srcPath}': {reprStr e}")
+  writeBytesAtomicVerified0600 srcBytes backupsDir destName
+
 def ensureBackupsDir (resolvedHome : String) : IO (Except MigrateError String) := do
   let rawDir := joinPath resolvedHome "backups"
   match ← mkdir0700 rawDir true with
@@ -150,12 +154,40 @@ def ensureBackupsDir (resolvedHome : String) : IO (Except MigrateError String) :
       | .error e => return .error (.backupFailed s!"backups directory confinement failed: {reprStr e}")
       | .ok confined => return .ok confined
 
-def createPreMigrationBackupIfExists
+def createPreMigrationBackup
     (resolvedHome dbRelName : String)
-    (nowMs : Nat) : IO (Except MigrateError (Option DbBackupInfo)) := do
+    (sourceDbBytes : ByteArray)
+    (sourceWalBytes? : Option ByteArray)
+    (nowMs : Nat) : IO (Except MigrateError DbBackupInfo) := do
   let rawDbPath := joinPath resolvedHome dbRelName
   match ← lstatPath rawDbPath with
-  | .error .notFound => return .ok none
+  | .error .notFound =>
+    let backupsDir ← match ← ensureBackupsDir resolvedHome with
+      | .ok d => pure d
+      | .error e => return .error e
+    let pid ← getPid
+    let rnd ← IO.rand 0 0xFFFF
+    let baseName := s!"{dbRelName}.pre-migrate-source-{nowMs}-{pid}-{rnd}.bak"
+    let (bakPath, bakSha, bakBytes) ←
+      match ← writeBytesAtomicVerified0600 sourceDbBytes backupsDir baseName with
+      | .ok t => pure t
+      | .error e => return .error e
+    let (walBakPath?, walBakSha?) ←
+      match sourceWalBytes? with
+      | none => pure (none, none)
+      | some wbs =>
+        if wbs.isEmpty then
+          pure (none, none)
+        else
+          match ← writeBytesAtomicVerified0600 wbs backupsDir (baseName ++ "-wal") with
+          | .ok (wp, ws, _) => pure (some wp, some ws)
+          | .error e => return .error e
+    return .ok
+      { backupPath := bakPath
+        backupSha256 := bakSha
+        backupBytes := bakBytes
+        walBackupPath := walBakPath?
+        walBackupSha256 := walBakSha? }
   | .error e => return .error (.posix e)
   | .ok st =>
     if st.kind == .symlink then
@@ -192,12 +224,12 @@ def createPreMigrationBackupIfExists
             match ← copyFileAtomicVerified0600 walPath backupsDir (baseName ++ "-wal") with
             | .ok (wp, ws, _) => pure (some wp, some ws)
             | .error e => return .error e
-      return .ok (some
+      return .ok
         { backupPath := bakPath
           backupSha256 := bakSha
           backupBytes := bakBytes
           walBackupPath := walBakPath?
-          walBackupSha256 := walBakSha? })
+          walBackupSha256 := walBakSha? }
 
 structure MigrateDbRequest where
   vandvHome : String
@@ -313,14 +345,14 @@ def buildAllV1MigrationPlans
     (extraOwners : List ActorId)
     (fallbackOwner : ActorId)
     (asOfMs : Nat) : Except MigrateError (List V1RepoMigrationPlan × V1TableCounts) := do
-  let rawRepoIds ← match collectDistinctV1RepoIds dump with
-    | .ok rs => .ok rs
+  let groupedRepos ← match collectGroupedV1RepoIds dump with
+    | .ok gs => .ok gs
     | .error msg => .error (.corruptSource msg)
   let mut plans : List V1RepoMigrationPlan := []
   let mut seenRepos : List RepoId := []
   let mut sumCounts : V1TableCounts := {}
-  for rawRepoId in rawRepoIds do
-    match buildV1RepoMigrationPlan Locks.sha256Hex dump rawRepoId extraOwners fallbackOwner asOfMs with
+  for (canonicalRepo, rawRepoIds) in groupedRepos do
+    match buildV1RepoMigrationPlan Locks.sha256Hex dump canonicalRepo rawRepoIds extraOwners fallbackOwner asOfMs with
     | .error msg => return ← .error (.corruptSource msg)
     | .ok plan =>
       if seenRepos.contains plan.repo then
@@ -407,7 +439,7 @@ def runMigrateDbWithHook
     | .ok fds => pure fds
     | .error e => return .error e
   try
-    let backup? ← match ← createPreMigrationBackupIfExists lockRoot.vandvHome req.dbRelName req.nowMs with
+    let backup ← match ← createPreMigrationBackup lockRoot.vandvHome req.dbRelName dbBytes walBytes? req.nowMs with
       | .ok b => pure b
       | .error e => return .error e
     let commitRes ←
@@ -425,7 +457,7 @@ def runMigrateDbWithHook
         sourcePath := confinedSource
         sourceSha256
         destinationDbPath := joinPath lockRoot.vandvHome req.dbRelName
-        backup := backup?
+        backup := some backup
         idempotentReplay := commitRes.idempotentReplay
         parityOk := true
         asOfMs

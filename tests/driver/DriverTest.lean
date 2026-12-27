@@ -1520,6 +1520,136 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   requireTrue "scen-f2k terminal passed with cleaned worktree"
     (resClDone.status.liveness == .terminal && resClDone.receipt.passed && resClDone.worktreeDir.isNone)
 
+def runVerifySshCommit (repoDir allowedSignersFile commitRef : String) : IO Unit := do
+  let out ← IO.Process.output
+    { cmd := "git"
+      args := #["-C", repoDir, "-c", "gpg.format=ssh",
+                "-c", "gpg.ssh.allowedSignersFile=" ++ allowedSignersFile,
+                "verify-commit", commitRef]
+      env := #[("GIT_CONFIG_NOSYSTEM", some "1"),
+               ("GIT_CONFIG_GLOBAL", some "/dev/null"),
+               ("GIT_TERMINAL_PROMPT", some "0")] }
+  if out.exitCode != 0 then
+    failTest s!"verify-commit failed for {commitRef}: {out.stderr}"
+
+def scenarioG_OperatorSigningAndIdentity (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: false\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n"
+  let (remoteDir, srcDir, mainSha) ← initBareAndWorkRepo env.workDir "scen-g-sign" yaml
+  let featSha ← checkoutNewBranchAndCommit srcDir "feat/op-sign"
+    [("src/app.txt", "feature-v1\n")] "feat: base feature commit"
+  let _ ← runGitSetup srcDir #["checkout", "-q", "main"]
+  writeText (srcDir ++ "/docs/main_advance.md") "main advance\n"
+  let _ ← runGitSetup srcDir #["add", "-A"]
+  let _ ← runGitSetup srcDir #["commit", "-q", "-m", "chore: advance main"]
+  let _ ← runGitSetup srcDir #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcDir #["checkout", "-q", "feat/op-sign"]
+
+  let opHome ← mkSubDir env.workDir "scen-g-op-home"
+  let emptyHome ← mkSubDir env.workDir "scen-g-empty-home"
+  let symHome ← mkSubDir env.workDir "scen-g-sym-home"
+  let keyPath := opHome ++ "/id_ed25519"
+  let keyGenOut ← IO.Process.output
+    { cmd := "ssh-keygen", args := #["-q", "-t", "ed25519", "-N", "", "-f", keyPath] }
+  requireTrue s!"scen-g ssh-keygen ok ({keyGenOut.stderr})" (keyGenOut.exitCode == 0)
+  let pubKey ← IO.FS.readFile (System.FilePath.mk (keyPath ++ ".pub"))
+  let allowedSigners := opHome ++ "/allowed_signers"
+  writeText allowedSigners ("operator@example.invalid " ++ trimStr pubKey ++ "\n")
+  let hostileSentinel := opHome ++ "/hostile-triggered"
+  let hostileScript := opHome ++ "/evil.sh"
+  writeText hostileScript s!"#!/bin/sh\ntouch \"{hostileSentinel}\"\nexit 0\n"
+  let _ ← IO.Process.output { cmd := "chmod", args := #["0755", hostileScript] }
+  writeText (opHome ++ "/.gitconfig")
+    ("[core]\n\thooksPath = " ++ opHome ++ "\n\tfsmonitor = " ++ hostileScript ++ "\n" ++
+     "[credential]\n\thelper = !" ++ hostileScript ++ "\n" ++
+     "[alias]\n\tcommit = !" ++ hostileScript ++ "\n" ++
+     "[user]\n\tname = Operator Real\n\temail = operator@example.invalid\n\tsigningkey = " ++ keyPath ++ "\n" ++
+     "[commit]\n\tgpgsign = true\n" ++
+     "[gpg]\n\tformat = ssh\n")
+  let _ ← IO.Process.output { cmd := "ln", args := #["-s", opHome ++ "/.gitconfig", symHome ++ "/.gitconfig"] }
+
+  let vandvHome ← mkSubDir env.workDir "scen-g-home"
+  let ghState ← mkSubDir env.workDir "scen-g-gh"
+  let baseCfg ← mkTestDriverConfig env vandvHome srcDir remoteDir ghState
+  let signedCfg : DriverConfig :=
+    { baseCfg with gitConfig := { baseCfg.gitConfig with operatorHomeOverride := some opHome } }
+  let unsignedCfg : DriverConfig :=
+    { baseCfg with gitConfig := { baseCfg.gitConfig with operatorHomeOverride := some emptyHome } }
+  let symCfg : DriverConfig :=
+    { baseCfg with gitConfig := { baseCfg.gitConfig with operatorHomeOverride := some symHome } }
+
+  let repoId ← expectOk "scen-g repoId" (RepoId.parse "example-org/example-repo")
+  let paths ← expectOk "scen-g paths" (resolveDriverPaths vandvHome repoId)
+  let _ ← expectOk "scen-g ensureBareGateRepo" (← ensureBareGateRepo signedCfg paths)
+  let _ ← expectOk "scen-g fetch feat"
+    (← Custody.fetchCommitBetweenLocalRepos signedCfg.gitConfig paths.bareGateDir srcDir featSha "refs/vandv/probe/scen-g")
+  let wtSigned ← expectOk "scen-g wtSigned"
+    (← Git.addDetachedWorktree signedCfg.gitConfig paths.bareGateDir paths.worktreeParentDir "wt-signed" featSha)
+  writeText (wtSigned ++ "/src/app.txt") "feature-v2-signed\n"
+  let (signedHead, clSigned, _) ← expectOk "scen-g commitWorktreeChanges signed"
+    (← commitWorktreeChanges signedCfg wtSigned featSha signedCfg.fixerActor "fix: signed repair commit")
+  requireTrue "scen-g signed worktree clean" (clSigned == .clean && signedHead != featSha)
+  let signedObj ← runGitSetup wtSigned #["cat-file", "-p", signedHead.value]
+  requireTrue "scen-g signed commit has operator author"
+    (Host.containsSubstr signedObj "author Operator Real <operator@example.invalid>")
+  requireTrue "scen-g signed commit has operator committer"
+    (Host.containsSubstr signedObj "committer Operator Real <operator@example.invalid>")
+  requireTrue "scen-g signed commit has SSH gpgsig"
+    (Host.containsSubstr signedObj "gpgsig -----BEGIN SSH SIGNATURE-----")
+  runVerifySshCommit wtSigned allowedSigners signedHead.value
+
+  let polDig ← expectOk "scen-g polDig" (PolicyDigest.parse "scen-g-digest")
+  let policy ← expectOk "scen-g policy"
+    (TrustedPolicySnapshot.construct true repoId "main" mainSha polDig
+      false ⟨none, none, none, none⟩ .allow .park defaultNoSurfaceFastPath .allow false
+      1 1 [] [] false none none true false [] true false .rebase defaultAutoFixBudgets 2)
+  let rt ← mkDriverRuntime paths
+  let (rebasedHead, clReb, ancReb, custReb, _) ← expectOk "scen-g executeRebaseOrMerge rebase signed"
+    (← executeRebaseOrMerge signedCfg rt wtSigned policy signedHead "git rebase")
+  requireTrue "scen-g rebase succeeded cleanly" (clReb == .clean && ancReb && custReb && rebasedHead != signedHead)
+  let rebasedObj ← runGitSetup wtSigned #["cat-file", "-p", rebasedHead.value]
+  requireTrue "scen-g rebased commit has operator committer and SSH gpgsig"
+    (Host.containsSubstr rebasedObj "committer Operator Real <operator@example.invalid>" &&
+     Host.containsSubstr rebasedObj "gpgsig -----BEGIN SSH SIGNATURE-----")
+  runVerifySshCommit wtSigned allowedSigners rebasedHead.value
+
+  let wtMerge ← expectOk "scen-g wtMerge"
+    (← Git.addDetachedWorktree signedCfg.gitConfig paths.bareGateDir paths.worktreeParentDir "wt-merge-signed" signedHead)
+  let (mergedHead, clMrg, ancMrg, custMrg, _) ← expectOk "scen-g executeRebaseOrMerge merge signed"
+    (← executeRebaseOrMerge signedCfg rt wtMerge policy signedHead "git merge")
+  requireTrue "scen-g merge succeeded cleanly" (clMrg == .clean && ancMrg && custMrg && mergedHead != signedHead)
+  let mergedObj ← runGitSetup wtMerge #["cat-file", "-p", mergedHead.value]
+  requireTrue "scen-g merge commit has operator author/committer and SSH gpgsig"
+    (Host.containsSubstr mergedObj "author Operator Real <operator@example.invalid>" &&
+     Host.containsSubstr mergedObj "gpgsig -----BEGIN SSH SIGNATURE-----")
+  runVerifySshCommit wtMerge allowedSigners mergedHead.value
+  requireTrue "scen-g hostile global keys NEVER executed" (!(← (System.FilePath.mk hostileSentinel).pathExists))
+
+  let wtUnsigned ← expectOk "scen-g wtUnsigned"
+    (← Git.addDetachedWorktree unsignedCfg.gitConfig paths.bareGateDir paths.worktreeParentDir "wt-unsigned" featSha)
+  writeText (wtUnsigned ++ "/src/app.txt") "feature-v2-unsigned\n"
+  let (unsignedHead, clUns, _) ← expectOk "scen-g commitWorktreeChanges unsigned fallback"
+    (← commitWorktreeChanges unsignedCfg wtUnsigned featSha unsignedCfg.fixerActor "fix: unsigned fallback commit")
+  requireTrue "scen-g unsigned worktree clean" (clUns == .clean && unsignedHead != featSha)
+  let unsignedObj ← runGitSetup wtUnsigned #["cat-file", "-p", unsignedHead.value]
+  requireTrue "scen-g fallback commit uses actor@vandv.local"
+    (Host.containsSubstr unsignedObj "author fixer-indep <fixer-indep@vandv.local>")
+  requireTrue "scen-g fallback commit is unsigned" (!Host.containsSubstr unsignedObj "gpgsig ")
+  let (unsMergedHead, clUnsMrg, ancUnsMrg, custUnsMrg, _) ← expectOk "scen-g executeRebaseOrMerge unsigned fallback"
+    (← executeRebaseOrMerge unsignedCfg rt wtUnsigned policy unsignedHead "git merge")
+  requireTrue "scen-g unsigned merge succeeded" (clUnsMrg == .clean && ancUnsMrg && custUnsMrg)
+  let unsMergedObj ← runGitSetup wtUnsigned #["cat-file", "-p", unsMergedHead.value]
+  requireTrue "scen-g unsigned merge has no gpgsig" (!Host.containsSubstr unsMergedObj "gpgsig ")
+
+  writeText (wtUnsigned ++ "/src/app.txt") "feature-v3-symlink-refuse\n"
+  let symErr ← expectErr "scen-g symlink ~/.gitconfig fails closed"
+    (← commitWorktreeChanges symCfg wtUnsigned unsMergedHead symCfg.fixerActor "fix: must fail")
+  match symErr with
+  | .gitError (.symlinkOrTraversalRefused _ _) => pure ()
+  | other => failTest s!"scen-g expected symlinkOrTraversalRefused, got {other.describe}"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -1537,6 +1667,7 @@ public def main (args : List String) : IO UInt32 := do
     scenarioE2_PrBaseBranchAndSymlinkWorktree env
     scenarioF1_ConfinementBranchLeaseAndRecoveryDiff env
     scenarioF2_DocLintRcaCommandsAndPublishCleanup env
+    scenarioG_OperatorSigningAndIdentity env
     IO.println "DriverTest: ALL 6 SCENARIO GROUPS PASSED"
     return 0
   | _ =>

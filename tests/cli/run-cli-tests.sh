@@ -63,6 +63,10 @@ if command -v nm >/dev/null 2>&1; then
   fi
 fi
 
+iso_home="${clean_dir}/iso-home"
+iso_xdg="${clean_dir}/iso-xdg"
+mkdir -p "$iso_home" "$iso_xdg"
+
 env \
   -u VANDV_AGENT_TURN \
   -u VANDV_REPO_COMMAND \
@@ -75,6 +79,8 @@ env \
   -u GIT_WORK_TREE \
   -u GIT_OBJECT_DIRECTORY \
   -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
+  HOME="$iso_home" \
+  XDG_CONFIG_HOME="$iso_xdg" \
   GH_TOKEN="fake-gh-auth-ok" \
   VANDV_FAKE_AGY_MODEL="gemini-4-neon-xhigh" \
   VANDV_CLI_BASE_AGY="$fake_driver_agy" \
