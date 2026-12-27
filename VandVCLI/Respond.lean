@@ -729,6 +729,14 @@ def isAbortPayload : Driver.OwnerCommandPayload → Bool
   | .abortRun _ => true
   | _ => false
 
+def classifyActorOwnershipError (optsActor : Option String) (optsOwners : List String) : UInt32 :=
+  let effectiveActor? := optsActor.orElse (fun _ => optsOwners.head?)
+  let actorBad := match effectiveActor? with
+    | some raw => !(ActorId.parse raw).isOk
+    | none => false
+  let ownersBad := !optsOwners.isEmpty && !(decodeActorList "owners" optsOwners).isOk
+  if actorBad || ownersBad then exitUsage else exitFailed
+
 def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
   let vandvHome ← match ← Context.resolveVandvHomeCli with
     | .ok h => pure h
@@ -749,9 +757,10 @@ def runRespond (opts : RespondOptions) (nofileLimit? : Option UInt64) : IO UInt3
   let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  let (actor, ownership) ← match ← Context.resolveActorAndOwnership ctx.repoId opts.actor opts.owners opts.humanOnly with
+  let (actor, ownership) ← match ← Context.resolveActorAndOwnership vandvHome ctx.repoId opts.actor opts.owners opts.humanOnly with
     | .ok pair => pure pair
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
+    | .error msg =>
+      return ← Format.emitError opts.json nofileLimit? (classifyActorOwnershipError opts.actor opts.owners) msg
   let principal := opts.principal.getD .humanOwner
   let (runId, branchRef, probe) ← match ← resolveRunAndBranchTarget vandvHome ctx opts.runId opts.branch defaultBranch with
     | .ok v => pure v
@@ -834,9 +843,10 @@ def runAbort (opts : AbortOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
   let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  let (actor, ownership) ← match ← Context.resolveActorAndOwnership ctx.repoId opts.actor opts.owners opts.humanOnly with
+  let (actor, ownership) ← match ← Context.resolveActorAndOwnership vandvHome ctx.repoId opts.actor opts.owners opts.humanOnly with
     | .ok pair => pure pair
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
+    | .error msg =>
+      return ← Format.emitError opts.json nofileLimit? (classifyActorOwnershipError opts.actor opts.owners) msg
   let principal := opts.principal.getD .humanOwner
   let (runId, branchRef, _) ← match ← resolveRunAndBranchTarget vandvHome ctx opts.runId opts.branch defaultBranch with
     | .ok v => pure v
@@ -874,9 +884,10 @@ def runEjectChange (opts : EjectChangeOptions) (nofileLimit? : Option UInt64) : 
   let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  let (actor, ownership) ← match ← Context.resolveActorAndOwnership ctx.repoId opts.actor opts.owners opts.humanOnly with
+  let (actor, ownership) ← match ← Context.resolveActorAndOwnership vandvHome ctx.repoId opts.actor opts.owners opts.humanOnly with
     | .ok pair => pure pair
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
+    | .error msg =>
+      return ← Format.emitError opts.json nofileLimit? (classifyActorOwnershipError opts.actor opts.owners) msg
   let principal := opts.principal.getD .humanOwner
   let changeId ← match ChangeId.parse opts.changeId with
     | .ok c => pure c

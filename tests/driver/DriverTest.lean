@@ -280,6 +280,39 @@ def assertConsecutiveJournal (label : String) (entries : List JournalEntry) (exp
     requireTrue s!"{label} seqNo {e.seqNo} == {expected}" (e.seqNo == expected)
     expected := expected + 1
 
+def scenarioA0_DriverConfigDefaults (env : TestHarnessEnv) : IO Unit := do
+  let checker ← expectOk "def checker actor" (ActorId.parse "checker-indep")
+  let fixer ← expectOk "def fixer actor" (ActorId.parse "fixer-indep")
+  let docEd ← expectOk "def doc actor" (ActorId.parse "doc-indep")
+  let lintEd ← expectOk "def lint actor" (ActorId.parse "lint-indep")
+  let fmtEd ← expectOk "def fmt actor" (ActorId.parse "fmt-indep")
+  let ghCfg : GitHub.GitHubConfig :=
+    { host := "github.com"
+      repoSlug := "example-org/example-repo"
+      workDir := env.workDir }
+  let host := GitHub.mkHost ghCfg (fun _ => pure ())
+  let harness := Agent.mkAgyHarness { binPath := some env.fakeAgy }
+  let defCfg : DriverConfig :=
+    { vandvHome := env.workDir
+      sourceRepoDir := env.workDir
+      repoSlug := "example-org/example-repo"
+      admitConfig := { vandvHome := env.workDir }
+      harness := harness
+      host := host
+      checkerActor := checker
+      fixerActor := fixer
+      docEditorActor := docEd
+      lintEditorActor := lintEd
+      formatterActor := fmtEd }
+  requireTrue s!"default ciPollIntervalMs == 15000 (got {defCfg.ciPollIntervalMs})"
+    (defCfg.ciPollIntervalMs == 15000)
+  requireTrue s!"default repoCommandTimeoutMs == 1800000 (got {defCfg.repoCommandTimeoutMs})"
+    (defCfg.repoCommandTimeoutMs == 1800000)
+  requireTrue s!"default agentTimeoutMs == 1800000 (got {defCfg.agentTimeoutMs})"
+    (defCfg.agentTimeoutMs == 1800000)
+  requireTrue s!"default maxDriverSteps == 512 (got {defCfg.maxDriverSteps})"
+    (defCfg.maxDriverSteps == 512)
+
 def scenarioA_CleanPassAndFeatures (env : TestHarnessEnv) : IO Unit := do
   let yaml :=
     "allow_repo_commands: true\n" ++
@@ -1655,6 +1688,7 @@ public def main (args : List String) : IO UInt32 := do
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
     let env : TestHarnessEnv :=
       { workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh }
+    scenarioA0_DriverConfigDefaults env
     scenarioA_CleanPassAndFeatures env
     scenarioA2_LintCoveredAndForbidTests env
     let (bcHome, bcSrc, bcRemote) ← scenarioB_DefectClosureAndDocDefect env

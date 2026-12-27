@@ -86,7 +86,12 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
     | .ok v => pure v
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
   let defOwner ← Context.resolveDefaultOwnerActor
-  let owners := if opts.owners.isEmpty then [defOwner.value] else opts.owners
+  let ownership ← match ← Context.resolveOwnership vandvHome ctx.repoId opts.owners opts.humanOnly with
+    | .ok o => pure o
+    | .error msg =>
+      let code := if opts.owners.isEmpty then exitFailed else exitUsage
+      return ← Format.emitError opts.json nofileLimit? code msg
+  let owners := ownership.owners.toList.map (·.value)
   let authors := if opts.authors.isEmpty then [defOwner.value] else opts.authors
   let rawChanges ← match buildRawChangeEntries branchName headSha fallbackIntent? opts.changes authors with
     | .ok cs => pure cs
@@ -102,7 +107,7 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
       defaultBranch := defaultBranch
       submittedHeadSha := headSha.value
       repoOwners := owners
-      humanOnlyGovernance := opts.humanOnly
+      humanOnlyGovernance := ownership.humanOnlyGovernance
       changes := rawChanges
       nestedGateContext := nestedReason?.isSome
       closingRefs := opts.closes }
@@ -315,9 +320,11 @@ def runSyncCmd (opts : SyncOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
   let paths ← match Driver.resolveDriverPaths vandvHome ctx.repoId with
     | .ok p => pure p
     | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed e.describe
-  let ownership ← match ← Context.resolveOwnership ctx.repoId opts.owners opts.humanOnly with
+  let ownership ← match ← Context.resolveOwnership vandvHome ctx.repoId opts.owners opts.humanOnly with
     | .ok o => pure o
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    | .error msg =>
+      let code := if opts.owners.isEmpty then exitFailed else exitUsage
+      return ← Format.emitError opts.json nofileLimit? code msg
   let outRef ← IO.mkRef (Except.error "uninitialized" : Except String Custody.SyncRecoveryOutcome)
   match ← Locks.withBranchLease vandvHome ctx.repoId branchRef.branch .failFastRun (fun _ => do
     let expectedFullRef := "refs/heads/" ++ branchRef.branch
@@ -460,9 +467,11 @@ def runGateEscapeCmd (opts : GateEscapeOptions) (nofileLimit? : Option UInt64) :
   let source ← match ← deriveEscapeScope ctx.layout.repoDir ctx.repoId commitSha opts.defectClass opts.scope with
     | .ok s => pure s
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitUsage msg
-  let ownership ← match ← Context.resolveOwnership ctx.repoId opts.owners opts.humanOnly with
+  let ownership ← match ← Context.resolveOwnership vandvHome ctx.repoId opts.owners opts.humanOnly with
     | .ok o => pure o
-    | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    | .error msg =>
+      let code := if opts.owners.isEmpty then exitFailed else exitUsage
+      return ← Format.emitError opts.json nofileLimit? code msg
   let outRef ← IO.mkRef (Except.error "uninitialized" : Except String JsonValue)
   match ← Locks.withRepoCommitLeaseStandalone vandvHome ctx.repoId (fun _ => do
     let store ← match ← Store.openReadWrite vandvHome Store.defaultDbFileName {} with

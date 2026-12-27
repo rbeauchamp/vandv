@@ -123,10 +123,10 @@ structure DriverConfig where
   callerPublishIntent : Bool := true
   prTitleOverride : Option String := none
   prSummaryOverride : Option String := none
-  ciPollIntervalMs : Nat := 2000
-  repoCommandTimeoutMs : Nat := 300000
-  agentTimeoutMs : UInt64 := 300000
-  maxDriverSteps : Nat := 128
+  ciPollIntervalMs : Nat := 15000
+  repoCommandTimeoutMs : Nat := 1800000
+  agentTimeoutMs : UInt64 := 1800000
+  maxDriverSteps : Nat := 512
   tempRootOverride : Option String := none
   nowMs : IO Nat := IO.monoMsNow
   sleepMs : Nat → IO Unit := fun ms => IO.sleep (Admit.clampSleepMs ms)

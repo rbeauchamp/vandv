@@ -67,11 +67,60 @@ def resolveDefaultOwnerActor : IO ActorId := do
     | .ok a => return a
     | .error _ => throw (IO.userError "failed to parse fallback owner actor")
 
-def resolveOwnership (repo : RepoId) (explicitOwners : List String) (humanOnly : Bool := false) :
-    IO (Except String RepoOwnership) := do
+@[expose] def adoptPersistedOwnership (repo : RepoId) (persisted : RepoOwnership) (humanOnly : Bool) :
+    RepoOwnership :=
+  { repo := repo
+    owners := persisted.owners
+    humanOnlyGovernance := humanOnly || persisted.humanOnlyGovernance }
+
+def loadPersistedOwnershipReadOnly (vandvHome : String) (repo : RepoId) :
+    IO (Except String (Option RepoOwnership)) := do
+  match ← Locks.inspectReadOnlyHome vandvHome with
+  | .error e => return .error s!"inspect VANDV_HOME failed: {reprStr e}"
+  | .ok none => return .ok none
+  | .ok (some resolvedHome) =>
+    let readRes ← Store.withReadOnlyStore resolvedHome Store.defaultDbFileName fun ro =>
+      Store.withReadTx ro.db do
+        match ← Store.loadLatestSnapshotFromDb ro.db repo with
+        | .error e => return .error e
+        | .ok (some snap) =>
+          if snap.schemaVersion != currentSchemaVersion then
+            return .error (.schemaMismatch s!"unsupported snapshot schema version {snap.schemaVersion}, expected {currentSchemaVersion}")
+          else if snap.repo != repo || snap.state.ledger.repo != repo || snap.state.ledger.ownership.repo != repo then
+            return .error (.schemaMismatch s!"persisted snapshot repo mismatch for '{repo.value}'")
+          else
+            return .ok (some snap.state.ledger.ownership)
+        | .ok none =>
+          match ← Store.loadJournalEntriesFromDb ro.db repo 0 with
+          | .error e => return .error e
+          | .ok entries =>
+            match entries.findSome? fun e =>
+              match e.event with
+              | .enterChangeSet req => some (e.repo, req)
+              | _ => none with
+            | none => return .ok none
+            | some (entryRepo, req) =>
+              if entryRepo != repo || req.repo != repo || req.ownership.repo != repo then
+                return .error (.schemaMismatch s!"persisted journal entry repo mismatch for '{repo.value}'")
+              else
+                return .ok (some req.ownership)
+    match readRes with
+    | .error .notFound => return .ok none
+    | .error e => return .error s!"failed reading persisted ownership: {reprStr e}"
+    | .ok own? => return .ok own?
+
+def resolveOwnership
+    (vandvHome : String)
+    (repo : RepoId)
+    (explicitOwners : List String)
+    (humanOnly : Bool := false) : IO (Except String RepoOwnership) := do
   if explicitOwners.isEmpty then
-    let defOwner ← resolveDefaultOwnerActor
-    return .ok { repo := repo, owners := NonEmptyList.singleton defOwner, humanOnlyGovernance := humanOnly }
+    match ← loadPersistedOwnershipReadOnly vandvHome repo with
+    | .error e => return .error e
+    | .ok (some persisted) => return .ok (adoptPersistedOwnership repo persisted humanOnly)
+    | .ok none =>
+      let defOwner ← resolveDefaultOwnerActor
+      return .ok { repo := repo, owners := NonEmptyList.singleton defOwner, humanOnlyGovernance := humanOnly }
   else
     match decodeActorList "owners" explicitOwners with
     | .ok nel => return .ok { repo := repo, owners := nel, humanOnlyGovernance := humanOnly }
@@ -86,6 +135,7 @@ def parseActorOrDefault (explicit? : Option String) : IO (Except String ActorId)
     | .error e => return .error s!"invalid actor '{raw}': {reprStr e}"
 
 def resolveActorAndOwnership
+    (vandvHome : String)
     (repo : RepoId)
     (actorOpt? : Option String)
     (ownersOpt : List String)
@@ -94,15 +144,21 @@ def resolveActorAndOwnership
   let actor ← match ← parseActorOrDefault effectiveActor? with
     | .ok a => pure a
     | .error e => return .error e
-  let effectiveOwners :=
-    if !ownersOpt.isEmpty then ownersOpt
-    else match actorOpt? with
-      | some a => [a]
-      | none => []
-  let ownership ← match ← resolveOwnership repo effectiveOwners humanOnly with
-    | .ok o => pure o
+  if !ownersOpt.isEmpty then
+    match ← resolveOwnership vandvHome repo ownersOpt humanOnly with
+    | .ok ownership => return .ok (actor, ownership)
     | .error e => return .error e
-  return .ok (actor, ownership)
+  else
+    match ← loadPersistedOwnershipReadOnly vandvHome repo with
+    | .error e => return .error e
+    | .ok (some persisted) =>
+      return .ok (actor, adoptPersistedOwnership repo persisted humanOnly)
+    | .ok none =>
+      return .ok
+        ( actor
+        , { repo := repo
+            owners := NonEmptyList.singleton actor
+            humanOnlyGovernance := humanOnly } )
 
 @[expose] def nestedGateAncestryCommands : List String :=
   ["vandv", "no-mistakes"]
@@ -430,6 +486,9 @@ def buildDriverConfig
     (vandvHome : String)
     (ctx : RepoContext)
     (gcfg : GlobalConfig) : IO (Except String Driver.DriverConfig) := do
+  let admitCfg := admitConfigFromGlobal vandvHome gcfg
+  if admitCfg.defaultTimeoutMs == 0 || admitCfg.defaultTimeoutMs > Admit.maxDurationMs then
+    return .error s!"heavy_work.default_timeout ({admitCfg.defaultTimeoutMs}ms) must be positive and <= {Admit.maxDurationMs}ms"
   let checker ← match ActorId.parse "vandv-checker" with
     | .ok a => pure a | .error e => return .error (reprStr e)
   let fixer ← match ActorId.parse "vandv-fixer" with
@@ -453,7 +512,7 @@ def buildDriverConfig
       remote := ctx.remoteName
       repoSlug := ctx.repoSlug
       transports := ctx.transports
-      admitConfig := admitConfigFromGlobal vandvHome gcfg
+      admitConfig := admitCfg
       authConfig := { channel := .interactiveTty }
       authProbe := none
       harness := harness
@@ -466,6 +525,10 @@ def buildDriverConfig
       callerPublishIntent := gcfg.publishIntent
       prTitleOverride := none
       prSummaryOverride := none
+      ciPollIntervalMs := 15000
+      repoCommandTimeoutMs := admitCfg.defaultTimeoutMs
+      agentTimeoutMs := admitCfg.defaultTimeoutMs.toUInt64
+      maxDriverSteps := 512
       nowMs := currentWallClockMs }
 
 def generateRunId (branchName : String) : IO String := do
