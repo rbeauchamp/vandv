@@ -847,6 +847,7 @@ EOF
   admit_hold="${clean_root}/admit_hold"
   printf '1' > "$admit_hold"
   rm -f -- "$admit_entered"
+  # shellcheck disable=SC2016
   TMPDIR="$normal_tmp" VANDV_HOME="$live_home" \
     "$vandv_bin" admit --memory 64MiB --limit "supervisor active claim probe" --timeout 30s -- \
       /bin/sh -c ': > "$1"; while [ -f "$2" ]; do sleep 0.05; done' _ "$admit_entered" "$admit_hold" &
