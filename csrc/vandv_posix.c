@@ -63,7 +63,7 @@ int vv_open_nofollow(const char *path, uint32_t flags, int *out_fd, int *oe) {
   int fd = -1, rc, fl, cr = (flags & VV_OPEN_CREATE_0600) != 0; struct stat st;
   if (!out_fd || (flags & ~7u) != 0 || (!cr && (flags & (VV_OPEN_EXCL | VV_OPEN_TRUNC)) != 0)) return vv_err(VV_ERR_INVALID, EINVAL, oe);
   *out_fd = -1; fl = (cr ? (O_RDWR | O_CREAT | ((flags & VV_OPEN_EXCL) ? O_EXCL : 0)) : O_RDONLY) | O_NONBLOCK;
-  if ((rc = vv_strip_open(path, fl, cr ? 0600 : 0, &fd, oe)) != VV_OK) return rc;
+  if ((rc = vv_strip_open(path, fl, cr ? (mode_t)0600 : (mode_t)0, &fd, oe)) != VV_OK) return rc;
   if (cr) { if ((rc = vv_enforce_mode(fd, 0, 0600, oe)) != VV_OK) { close(fd); return rc; } }
   else if (fstat(fd, &st) != 0) { int e = errno; close(fd); return vv_err(VV_ERR_OS, e, oe); }
   else if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) { close(fd); return vv_err(VV_ERR_MODE_MISMATCH, EPERM, oe); }
@@ -223,9 +223,9 @@ void vv_caller_ids(uint32_t *out_pid, uint32_t *out_ppid, uint32_t *out_tty) {
 #if defined(__linux__)
 static ssize_t vv_read_proc(uint32_t pid, int is_cmd, char *buf, size_t cap, int *oe) {
   char p[64]; int fd, e = 0; ssize_t n;
-  snprintf(p, sizeof(p), is_cmd ? "/proc/%u/cmdline" : "/proc/%u/stat", pid);
+  if (is_cmd) { snprintf(p, sizeof(p), "/proc/%u/cmdline", pid); } else { snprintf(p, sizeof(p), "/proc/%u/stat", pid); }
   if ((fd = vv_open_r(p, O_RDONLY | O_CLOEXEC, 0)) < 0) { vv_err(0, errno, oe); return -1; }
-  do { n = read(fd, buf, cap - 1); } while (n < 0 && errno == EINTR);
+  do { n = read(fd, buf, cap - 1u); } while (n < 0 && errno == EINTR);
   if (n < 0) { e = errno; } close(fd);
   if (n >= 0) { buf[n] = '\0'; } else { vv_err(0, e, oe); } return n;
 }
