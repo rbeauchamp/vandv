@@ -1011,6 +1011,88 @@ static void build_hash_repo_ids_db(const char *dir) {
   sqlite3_close(db);
 }
 
+static void build_hash_sm1_merge_invariants_db(const char *dir) {
+  sqlite3 *db = open_fresh_db(dir, "v1_hash_sm1_merge_invariants.sqlite3", 1);
+  init_full_schema(db);
+  exec_sql(db,
+    "INSERT INTO repos (id, working_path, upstream_url, default_branch, created_at) VALUES "
+    "('aaaa1111bbbb', '/tmp/fixture-sm1-m1', 'https://github.com/acme/sm1-merge.git', 'main', 1769900000),"
+    "('cccc2222dddd', '/tmp/fixture-sm1-m2', 'git@github.com:acme/sm1-merge.git', 'main', 1769900000),"
+    "('eeee3333ffff', '/tmp/fixture-sm1-badscp', '-evilhost:acme/evil.git', 'main', 1769900000);"
+    "INSERT INTO domain_changesets (id, repo_id, branch, default_branch, mode, pull_request, created_at, updated_at) VALUES "
+    "('cs-sm-1', 'aaaa1111bbbb', 'feat/sm-1', 'main', 'single-implicit', 'https://github.com/acme/sm1-merge/pull/1', 1769901000, 1769901100),"
+    "('cs-sm-2', 'cccc2222dddd', 'feat/sm-2', 'main', 'single-implicit', NULL, 1769902000, 1769902100),"
+    "('cs-sm-3', 'eeee3333ffff', 'feat/bad-scp', 'main', 'single-implicit', 'https://github.com/acme/evil/pull/1', 1769903000, 1769903100);"
+    "INSERT INTO domain_changes (id, repo_id, intent, authors_and_fixers_json, active_changeset_id, bundle_order, created_at, updated_at) VALUES "
+    "('chg-sm-1', 'aaaa1111bbbb', 'First legacy hash change for SM1 merge invariants', '[\"alice\"]', 'cs-sm-1', 0, 1769901000, 1769901100),"
+    "('chg-sm-2', 'cccc2222dddd', 'Second legacy hash change for SM1 merge invariants', '[\"bob\"]', 'cs-sm-2', 0, 1769902000, 1769902100),"
+    "('chg-sm-3', 'eeee3333ffff', 'Malformed SCP host stays raw repo id', '[\"carol\"]', 'cs-sm-3', 0, 1769903000, 1769903100);"
+    "INSERT INTO runs (id, repo_id, branch, head_sha, base_sha, submitted_head_sha, status, pr_url, pr_state, ci_ready_at, parked_ms, local_only, changeset_id, created_at, updated_at) VALUES "
+    "('run-sm-1', 'aaaa1111bbbb', 'feat/sm-1', 'b100000000000000000000000000000000000001', '0000000000000000000000000000000000000001', 'b100000000000000000000000000000000000001', 'completed', 'https://github.com/acme/sm1-merge/pull/1', 'merged', 1769901050, 0, 0, 'cs-sm-1', 1769901000, 1769901100),"
+    "('run-sm-2', 'cccc2222dddd', 'feat/sm-2', 'b200000000000000000000000000000000000002', '0000000000000000000000000000000000000002', 'b200000000000000000000000000000000000002', 'failed', NULL, NULL, NULL, 0, 1, 'cs-sm-2', 1769902000, 1769902100),"
+    "('run-sm-3', 'eeee3333ffff', 'feat/bad-scp', 'b300000000000000000000000000000000000003', '0000000000000000000000000000000000000003', 'b300000000000000000000000000000000000003', 'completed', 'https://github.com/acme/evil/pull/1', 'merged', 1769903050, 0, 0, 'cs-sm-3', 1769903000, 1769903100);"
+    "INSERT INTO domain_run_swept_changes (run_id, changeset_id, repo_id, change_id) VALUES "
+    "('run-sm-1', 'cs-sm-1', 'aaaa1111bbbb', 'chg-sm-1'),"
+    "('run-sm-2', 'cs-sm-2', 'cccc2222dddd', 'chg-sm-2'),"
+    "('run-sm-3', 'cs-sm-3', 'eeee3333ffff', 'chg-sm-3');");
+
+  exec_sql(db,
+    "INSERT INTO domain_change_defects "
+    "(id, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at) VALUES "
+    "('def-sm-1a', 'aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/elim_recur.rs', '[\"chg-sm-1\"]', '[\"run-sm-1\"]', "
+    "'[{\"stage\":\"code\",\"summary\":\"Eliminated under first hash\"}]', 'ck-sm-1a', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/elim_recur.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769901010, 1769901050),"
+    "('def-sm-5a', 'aaaa1111bbbb', 'unvalidated-boundary-input', 'file:src/elim_unsettled.rs', '[\"chg-sm-1\"]', '[\"run-sm-1\"]', "
+    "'[{\"stage\":\"design\",\"summary\":\"Eliminated before unmatched unsettled recurrence\"}]', 'ck-sm-5a', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"file:src/elim_unsettled.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769901020, 1769901060),"
+    "('def-sm-5b', 'cccc2222dddd', 'unvalidated-boundary-input', 'file:src/elim_unsettled.rs', '[\"chg-sm-2\"]', '[\"run-sm-2\"]', "
+    "'[{\"stage\":\"design\",\"summary\":\"Unmatched unsettled recurrence under second hash\"}]', 'ck-sm-5b', 0, NULL, NULL, 0, 1769902020, 1769902060);"
+    "INSERT INTO domain_change_defect_attributions (defect_id, change_id) VALUES "
+    "('def-sm-1a', 'chg-sm-1'),('def-sm-5a', 'chg-sm-1'),('def-sm-5b', 'chg-sm-2');"
+    "INSERT INTO domain_two_part_closures "
+    "(defect_id, repo_id, defect_class, defect_scope, instance_closure_json, systemic_closure_json, created_at, updated_at) VALUES "
+    "('def-sm-1a', 'aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/elim_recur.rs', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/elim_recur.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', 1769901050, 1769901050),"
+    "('def-sm-5a', 'aaaa1111bbbb', 'unvalidated-boundary-input', 'file:src/elim_unsettled.rs', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"file:src/elim_unsettled.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', 1769901060, 1769901060);");
+
+  exec_sql(db,
+    "INSERT INTO domain_standing_closures "
+    "(repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at) VALUES "
+    "('aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/elim_recur.rs', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/elim_recur.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', '[[\"chg-sm-1\"]]', NULL, 2, 1, NULL, 1769901000),"
+    "('cccc2222dddd', 'missing-exhaustiveness', 'file:src/elim_recur.rs', 'defect-detected', NULL, '[[\"chg-sm-2\"]]', NULL, 5, 0, NULL, 1769902000),"
+    "('aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/elim_defer.rs', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/elim_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"unrepresentable-type\"],\"elimination_state\":\"valid\"}', '[[\"chg-sm-1\"]]', NULL, 3, 1, NULL, 1769901000),"
+    "('cccc2222dddd', 'missing-exhaustiveness', 'file:src/elim_defer.rs', 'deferred-active', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"cccc2222dddd\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/elim_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', '[[\"chg-sm-2\"]]', NULL, 3, 0, NULL, 1769902000),"
+    "('aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/falsified_vs_defer.rs', 'elimination-falsified', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/falsified_vs_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"falsified\"}', '[[\"chg-sm-1\"]]', NULL, 3, 0, NULL, 1769901000),"
+    "('cccc2222dddd', 'missing-exhaustiveness', 'file:src/falsified_vs_defer.rs', 'deferred-expired', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"cccc2222dddd\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/falsified_vs_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"expired\"}', '[[\"chg-sm-2\"]]', NULL, 3, 0, NULL, 1769902000);");
+
+  exec_sql(db,
+    "INSERT INTO domain_standing_closures "
+    "(repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at) VALUES "
+    "('aaaa1111bbbb', 'vacuous-assertion', 'file:src/reopened_vs_defer.rs', 'reopened-by-owner', "
+    "'{\"kind\":\"owner-accepted-risk\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"vacuous-assertion\",\"defect_scope\":\"file:src/reopened_vs_defer.rs\",\"owner_actor\":\"owner-1\",\"owner_kind\":\"authorized-owner-agent\",\"owner_origin\":\"interactive_cli\",\"rationale\":\"Owner accepted prior risk before reopening\",\"acceptance_state\":\"reopened\"}', '[[\"chg-sm-1\"]]', NULL, 3, 0, 'Owner reopened risk for upstream elimination', 1769901000),"
+    "('cccc2222dddd', 'vacuous-assertion', 'file:src/reopened_vs_defer.rs', 'deferred-expired', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"cccc2222dddd\",\"defect_class\":\"vacuous-assertion\",\"defect_scope\":\"file:src/reopened_vs_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"expired\"}', '[[\"chg-sm-2\"]]', NULL, 3, 0, NULL, 1769902000),"
+    "('aaaa1111bbbb', 'unvalidated-boundary-input', 'file:src/elim_unsettled.rs', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"file:src/elim_unsettled.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', '[[\"chg-sm-1\"]]', NULL, 3, 1, NULL, 1769901000),"
+    "('aaaa1111bbbb', 'missing-exhaustiveness', 'file:src/reverse_order_defer.rs', 'deferred-active', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"aaaa1111bbbb\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/reverse_order_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', '[[\"chg-sm-1\"]]', NULL, 3, 0, NULL, 1769903000),"
+    "('cccc2222dddd', 'missing-exhaustiveness', 'file:src/reverse_order_defer.rs', 'deferred-active', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"cccc2222dddd\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"file:src/reverse_order_defer.rs\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', '[[\"chg-sm-2\"]]', NULL, 3, 0, NULL, 1769901000);");
+
+  exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE);");
+  sqlite3_close(db);
+}
+
 static int add_uncheckpointed_wal_marker(const char *db_path) {
   sqlite3 *db = NULL;
   int rc = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL);
@@ -1089,5 +1171,6 @@ int main(int argc, char **argv) {
   build_corrupt_untrimmed_esc_db(out_dir);
   build_fv_stage_origin_db(out_dir);
   build_hash_repo_ids_db(out_dir);
+  build_hash_sm1_merge_invariants_db(out_dir);
   return 0;
 }

@@ -1059,6 +1059,79 @@ def testMigrateHashRepoIdsAndMerge (vandvBin fixturesDir workDir : String) : IO 
     requireEq s!"stats-{label} gate_escape_count"
       (← expectNatField s!"stats-{label}.lifetime" lifeEs "gate_escape_count") expEsc
 
+  requireEq "canonicalOwnerRepoFromRemoteUrl valid https"
+    (Store.Codec.canonicalOwnerRepoFromRemoteUrl "https://github.com/acme/repo.git") (some "acme/repo")
+  requireEq "canonicalOwnerRepoFromRemoteUrl valid ssh"
+    (Store.Codec.canonicalOwnerRepoFromRemoteUrl "ssh://git@github.com/acme/repo.git") (some "acme/repo")
+  requireEq "canonicalOwnerRepoFromRemoteUrl valid scp"
+    (Store.Codec.canonicalOwnerRepoFromRemoteUrl "git@github.com:acme/repo.git") (some "acme/repo")
+  requireEq "canonicalOwnerRepoFromRemoteUrl valid scp leading slash"
+    (Store.Codec.canonicalOwnerRepoFromRemoteUrl "git@github.com:/acme/repo.git") (some "acme/repo")
+  for badUrl in
+      [ "-evilhost:acme/repo.git"
+      , "bad host:acme/repo.git"
+      , "bad user@github.com:acme/repo.git"
+      , "@github.com:acme/repo.git"
+      , "[::1]:acme/repo.git"
+      , "ext::sh -c evil:acme/repo.git"
+      , "file:///tmp/acme/repo.git" ] do
+    requireEq s!"canonicalOwnerRepoFromRemoteUrl rejects {badUrl}"
+      (Store.Codec.canonicalOwnerRepoFromRemoteUrl badUrl) none
+
+  let invDb := fixturesDir ++ "/v1_hash_sm1_merge_invariants.sqlite3"
+  let invHome := workDir ++ "/home-hash-sm1-invariants"
+  let invOut ← runVandv vandvBin #["migrate", "db", "--from", invDb, "--as-of-ms", asOfStr, "--json"] invHome
+  requireEq s!"sm1 merge invariants migrate exit (out={invOut.stdout}, err={invOut.stderr})" invOut.exitCode 0
+  let invEs ← expectObj "sm1-inv" (← expectJson "sm1-inv" invOut.stdout)
+  requireEq "sm1-inv parity_ok" (← expectBoolField "sm1-inv" invEs "parity_ok") true
+  let invRepos ← expectArrField "sm1-inv" invEs "repos"
+  requireEq "sm1-inv repos (malformed SCP stays raw hash)" invRepos
+    [.str "acme/sm1-merge", .str "eeee3333ffff"]
+
+  let sm1RepoId ← match RepoId.parse "acme/sm1-merge" with | .ok r => pure r | .error e => failTest (reprStr e)
+  match ← Store.withReadOnlyStore invHome Store.defaultDbFileName (fun ro =>
+      Store.rehydrateRepoStateReadOnly ro
+        { repo := sm1RepoId, owners := NonEmptyList.singleton owner1, humanOnlyGovernance := false }) with
+  | .error e => failTest s!"rehydrate acme/sm1-merge failed: {reprStr e}"
+  | .ok stInv =>
+    let chg1 ← match ChangeId.parse "chg-sm-1" with | .ok c => pure c | .error e => failTest (reprStr e)
+    let chg2 ← match ChangeId.parse "chg-sm-2" with | .ok c => pure c | .error e => failTest (reprStr e)
+    let occ1 := OccurrenceKey.normalize (NonEmptyList.singleton chg1)
+    let occ2 := OccurrenceKey.normalize (NonEmptyList.singleton chg2)
+    let findSm1 (needle : String) : IO SM1Record := do
+      match stInv.ledger.sm1.find? (fun r => hasSubstr r.source.render needle) with
+      | some r => pure r
+      | none => failTest s!"missing merged SM1 record for {needle}"
+
+    let rElimRecur ← findSm1 "file:src/elim_recur.rs"
+    requireEq "elim+defectDetected takes min churnThreshold" rElimRecur.churnThreshold 2
+    requireEq "elim+defectDetected chronological seenOccurrences" rElimRecur.seenOccurrences.toList [occ1, occ2]
+    requireTrue "elim+defectDetected transitions to eliminationFalsified citing chg-sm-2"
+      (match rElimRecur.state with | .eliminationFalsified _ fOcc => fOcc == occ2 | _ => false)
+
+    let rElimDefer ← findSm1 "file:src/elim_defer.rs"
+    requireTrue "elim+deferredActive transitions to eliminationFalsified citing chg-sm-2"
+      (match rElimDefer.state with | .eliminationFalsified _ fOcc => fOcc == occ2 | _ => false)
+
+    let rFalsVsDefer ← findSm1 "file:src/falsified_vs_defer.rs"
+    requireTrue "eliminationFalsified+deferredExpired never downgrades to deferral"
+      (match rFalsVsDefer.state with | .eliminationFalsified _ _ => true | _ => false)
+
+    let rReopVsDefer ← findSm1 "file:src/reopened_vs_defer.rs"
+    requireTrue "reopenedByOwner+deferredExpired never downgrades to deferral"
+      (match rReopVsDefer.state with | .reopenedByOwner _ _ _ => true | _ => false)
+
+    let rElimUnsettled ← findSm1 "file:src/elim_unsettled.rs"
+    requireEq "elim+unsettled defect folds chg-sm-2 into seenOccurrences" rElimUnsettled.seenOccurrences.toList [occ1, occ2]
+    requireTrue "elim+unsettled defect falsifies elimination citing chg-sm-2"
+      (match rElimUnsettled.state with | .eliminationFalsified _ fOcc => fOcc == occ2 | _ => false)
+
+    let rRevDefer ← findSm1 "file:src/reverse_order_defer.rs"
+    requireEq "SQL-reversed deferredActive orders seenOccurrences chronologically [occ2, occ1]"
+      rRevDefer.seenOccurrences.toList [occ2, occ1]
+    requireTrue "SQL-reversed deferredActive expiry trigger cites newer occ1"
+      (match rRevDefer.state with | .deferredExpired _ (.recurrenceOnDistinctChange o) => o == occ1 | _ => false)
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, fixturesDir, workDir, repoRoot, fixtureBin] =>

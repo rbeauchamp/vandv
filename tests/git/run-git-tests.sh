@@ -29,6 +29,8 @@ GIT_DIR="/nonexistent-git-dir" \
 GIT_WORK_TREE="/nonexistent-work-tree" \
 SSH_ASKPASS="/usr/bin/false-poisoned" \
 SSH_AUTH_SOCK="${work_dir}/fake-ssh-agent.sock" \
+XDG_CONFIG_HOME="${work_dir}/parent-xdg-config" \
+GH_CONFIG_DIR="${work_dir}/parent-gh-config" \
 GH_TOKEN="should-not-leak-to-git" \
 GITHUB_TOKEN="should-not-leak-to-git" \
   ./.lake/build/bin/vandv-git-test "$work_dir"

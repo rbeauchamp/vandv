@@ -1,6 +1,7 @@
 module
 
 public import VandVCore
+import VandVShell.Git
 
 open VandVCore
 
@@ -2892,14 +2893,12 @@ def canonicalOwnerRepoFromRemoteUrl (url : String) : Option String :=
         let slug := owner ++ "/" ++ stripV1GitSuffix repoPart
         if isValidV1OwnerRepoSlug slug then some slug else none
     | _ => none
-  else if !u.isEmpty && !u.startsWith "/" && !u.startsWith "~" &&
-          (u.splitOn "://").length == 1 && (u.splitOn "::").length == 1 then
+  else if VandVShell.Git.isValidScpSshRemote u then
     match u.splitOn ":" with
     | [hostPart, pathPart] =>
-      if hostPart.isEmpty || hostPart.toList.contains '/' ||
-         (stripV1AuthorityUserAndPort hostPart).isNone then
-        none
-      else
+      match stripV1AuthorityUserAndPort hostPart with
+      | none => none
+      | some _ =>
         let trimmedPath :=
           if pathPart.startsWith "/" then (pathPart.dropPrefix "/").toString else pathPart
         match trimmedPath.splitOn "/" with
@@ -3873,54 +3872,195 @@ def decodeV1RepoChanges
     changeTimestamps := changeTimestamps ++ [(cid, cr.createdAt)]
   .ok (changePairs, changeAuthors, changeTimestamps)
 
+def expireV1Deferral
+    (bounds : NonEmptyList DeferralBound)
+    (seen : NonEmptyList OccurrenceKey)
+    (repCount : Nat)
+    (wm? : Option ChurnWatermark)
+    (threshold : Nat) : SM1State :=
+  let totalOccs := seen.length + repCount
+  let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+  let unack := totalOccs - wmCnt
+  let lastOcc := seen.toList.reverse.head?.getD seen.head
+  let trig :=
+    if unack >= threshold then
+      DeferralExpiryTrigger.chronicChurnBreach unack threshold
+    else if repCount > 0 then
+      DeferralExpiryTrigger.repairIntroducedDefect lastOcc
+    else
+      DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
+  .deferredExpired bounds trig
+
+def tightenV1DeferredActive
+    (bounds : NonEmptyList DeferralBound)
+    (cert : PersistedAuthorityRecord)
+    (originOcc : OccurrenceKey)
+    (seen : NonEmptyList OccurrenceKey)
+    (repCount : Nat)
+    (wm? : Option ChurnWatermark)
+    (threshold : Nat) : SM1State :=
+  let totalOccs := seen.length + repCount
+  let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+  let unack := totalOccs - wmCnt
+  if seen.toList != [originOcc] || repCount > 0 || unack >= threshold then
+    expireV1Deferral bounds seen repCount wm? threshold
+  else
+    .deferredActive bounds cert originOcc
+
+def isExplicitOwnerAuthority (rec : PersistedAuthorityRecord) : Bool :=
+  rec.wasOwnerAuthority && rec.origin == .explicitInteractive
+
 def mergeV1SM1Records
     (existing incoming : SM1Record)
     (existingUpdatedAt incomingUpdatedAt : Nat)
     (defectsForSrc : List ChangeDefect) : SM1Record :=
-  let mergedSeenList := (existing.seenOccurrences.toList ++ incoming.seenOccurrences.toList).eraseDups
+  let (older, newer) :=
+    if incomingUpdatedAt >= existingUpdatedAt then (existing, incoming) else (incoming, existing)
+  let mergedSeenList := (older.seenOccurrences.toList ++ newer.seenOccurrences.toList).eraseDups
   let mergedSeen : NonEmptyList OccurrenceKey :=
-    { head := existing.seenOccurrences.head
-      tail := mergedSeenList.filter (· != existing.seenOccurrences.head) }
+    { head := older.seenOccurrences.head
+      tail := mergedSeenList.filter (· != older.seenOccurrences.head) }
   let mergedRepCount := (defectsForSrc.filter (·.repairIntroduced)).length
-  let (primary, secondary) :=
-    if incomingUpdatedAt >= existingUpdatedAt then (incoming, existing) else (existing, incoming)
+  let mergedThreshold := min older.churnThreshold newer.churnThreshold
+  let mergedThresholdValid : mergedThreshold >= 2 := by
+    simp only [mergedThreshold]
+    exact Nat.le_min.mpr ⟨older.thresholdValid, newer.thresholdValid⟩
   let mergedWm? :=
-    match primary.watermark, secondary.watermark with
+    match newer.watermark, older.watermark with
     | some w1, some w2 => if w2.acknowledgedCount > w1.acknowledgedCount then some w2 else some w1
     | some w1, none => some w1
     | none, some w2 => some w2
     | none, none => none
-  let rawState :=
-    if primary.state == .defectDetected && secondary.state != .defectDetected then
-      secondary.state
-    else
-      primary.state
-  let finalState :=
-    match rawState with
-    | .deferredActive bounds cert originOcc =>
-      let totalOccs := mergedSeen.length + mergedRepCount
-      let wmCnt := (mergedWm?.map (·.acknowledgedCount)).getD 0
-      let unack := totalOccs - wmCnt
-      if mergedSeen.toList != [originOcc] || mergedRepCount > 0 || unack >= primary.churnThreshold then
-        let lastOcc := mergedSeen.toList.reverse.head?.getD mergedSeen.head
-        let trig :=
-          if unack >= primary.churnThreshold then
-            DeferralExpiryTrigger.chronicChurnBreach unack primary.churnThreshold
-          else if mergedRepCount > 0 then
-            DeferralExpiryTrigger.repairIntroducedDefect lastOcc
-          else
-            DeferralExpiryTrigger.recurrenceOnDistinctChange lastOcc
-        .deferredExpired bounds trig
+  let newerDistinctOccs := newer.seenOccurrences.toList.filter fun occ =>
+    !older.seenOccurrences.any (fun seen => occurrenceCoveredBy seen occ)
+  let newerFalsifyingOcc : OccurrenceKey :=
+    newerDistinctOccs.reverse.head?.getD
+      (newer.seenOccurrences.toList.reverse.head?.getD newer.seenOccurrences.head)
+  let finalState : SM1State :=
+    match older.state, newer.state with
+    | .defectDetected, .defectDetected => .defectDetected
+    | .defectDetected, .deferredActive b c o =>
+      tightenV1DeferredActive b c o mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .defectDetected, .deferredExpired b _ =>
+      expireV1Deferral b mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .defectDetected, .eliminatedUpstream f c sha => .eliminatedUpstream f c sha
+    | .defectDetected, .eliminationFalsified f occ => .eliminationFalsified f occ
+    | .defectDetected, .ownerAcceptedRisk a r => .ownerAcceptedRisk a r
+    | .defectDetected, .reopenedByOwner p b r => .reopenedByOwner p b r
+    | .deferredActive b1 c1 o1, .defectDetected =>
+      tightenV1DeferredActive b1 c1 o1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive _ _ _, .deferredActive b2 c2 o2 =>
+      tightenV1DeferredActive b2 c2 o2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive _ _ _, .deferredExpired b2 _ =>
+      expireV1Deferral b2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredActive b1 _ _, .eliminatedUpstream f2 c2 sha2 =>
+      if !newerDistinctOccs.isEmpty && !isExplicitOwnerAuthority c2 then
+        expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
       else
-        .deferredActive bounds cert originOcc
-    | other => other
-  { source := primary.source
+        .eliminatedUpstream f2 c2 sha2
+    | .deferredActive _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .deferredActive _ _ _, .ownerAcceptedRisk a2 r2 => .ownerAcceptedRisk a2 r2
+    | .deferredActive _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .deferredExpired b1 _, .defectDetected =>
+      expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired b1 _, .deferredActive _ _ _ =>
+      expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .deferredExpired b2 _ =>
+      expireV1Deferral b2 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired b1 _, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .deferredExpired b1 _, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else expireV1Deferral b1 mergedSeen mergedRepCount mergedWm? mergedThreshold
+    | .deferredExpired _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .eliminatedUpstream f1 _ _, .defectDetected =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .deferredActive _ _ _ =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .deferredExpired _ _ =>
+      .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream f1 _ _, .eliminatedUpstream f2 c2 sha2 =>
+      if !newerDistinctOccs.isEmpty && !isExplicitOwnerAuthority c2 then
+        .eliminationFalsified f1 newerFalsifyingOcc
+      else
+        .eliminatedUpstream f2 c2 sha2
+    | .eliminatedUpstream _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .eliminatedUpstream f1 _ _, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .eliminationFalsified f1 newerFalsifyingOcc
+    | .eliminatedUpstream _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .eliminationFalsified f1 occ1, .defectDetected =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .deferredActive _ _ _ =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .deferredExpired _ _ =>
+      .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified f1 occ1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .eliminationFalsified f1 (if !newerDistinctOccs.isEmpty then newerFalsifyingOcc else occ1)
+    | .eliminationFalsified _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .eliminationFalsified f1 occ1, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .eliminationFalsified f1 occ1
+    | .eliminationFalsified _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .ownerAcceptedRisk a1 r1, .defectDetected => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .deferredActive _ _ _ => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .deferredExpired _ _ => .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk a1 r1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .ownerAcceptedRisk a1 r1
+    | .ownerAcceptedRisk _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .ownerAcceptedRisk _ _, .ownerAcceptedRisk a2 r2 => .ownerAcceptedRisk a2 r2
+    | .ownerAcceptedRisk _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+    | .reopenedByOwner p1 b1 r1, .defectDetected => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .deferredActive _ _ _ => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .deferredExpired _ _ => .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner p1 b1 r1, .eliminatedUpstream f2 c2 sha2 =>
+      if isExplicitOwnerAuthority c2 then .eliminatedUpstream f2 c2 sha2
+      else .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner _ _ _, .eliminationFalsified f2 occ2 => .eliminationFalsified f2 occ2
+    | .reopenedByOwner p1 b1 r1, .ownerAcceptedRisk a2 r2 =>
+      if isExplicitOwnerAuthority a2 then .ownerAcceptedRisk a2 r2
+      else .reopenedByOwner p1 b1 r1
+    | .reopenedByOwner _ _ _, .reopenedByOwner p2 b2 r2 => .reopenedByOwner p2 b2 r2
+  { source := newer.source
     state := finalState
     seenOccurrences := mergedSeen
     repairIntroducedCount := mergedRepCount
     watermark := mergedWm?
-    churnThreshold := primary.churnThreshold
-    thresholdValid := primary.thresholdValid }
+    churnThreshold := mergedThreshold
+    thresholdValid := mergedThresholdValid }
+
+def foldUnsettledV1DefectIntoSM1
+    (r : SM1Record)
+    (d : ChangeDefect)
+    (defsForSrc : List ChangeDefect) : SM1Record :=
+  let alreadyCovered := sm1CoversOccurrence r d.attributedChanges
+  let seen' :=
+    if alreadyCovered then r.seenOccurrences
+    else r.seenOccurrences.appendList [d.attributedChanges]
+  let repCount' := max r.repairIntroducedCount ((defsForSrc.filter (·.repairIntroduced)).length)
+  let state' :=
+    match r.state with
+    | .deferredActive bounds cert originOcc =>
+      if !alreadyCovered || d.repairIntroduced then
+        expireV1Deferral bounds seen' repCount' r.watermark r.churnThreshold
+      else
+        tightenV1DeferredActive bounds cert originOcc seen' repCount' r.watermark r.churnThreshold
+    | .deferredExpired bounds _ =>
+      if !alreadyCovered || d.repairIntroduced then
+        expireV1Deferral bounds seen' repCount' r.watermark r.churnThreshold
+      else
+        r.state
+    | .eliminatedUpstream forms _ _ =>
+      .eliminationFalsified forms d.attributedChanges
+    | other => other
+  { r with
+    state := state'
+    seenOccurrences := seen'
+    repairIntroducedCount := repCount' }
 
 def buildV1RepoSM1List
     (hashHex : String → String)
@@ -3930,9 +4070,10 @@ def buildV1RepoSM1List
     (wmRows : List V1ChurnWatermarkRow)
     (allDefects : List ChangeDefect) : Except String (List SM1Record) := do
   let fmtDec (e : DecodeError) : String := s!"v1 decode error ({repo.value}): {reprStr e}"
+  let sortedStanding := standingRows.mergeSort fun a b => a.updatedAt <= b.updatedAt
   let mut sm1Entries : List (SM1Record × Nat) := []
   let mut matchedWmKeys : List (String × String × String) := []
-  for sr in standingRows do
+  for sr in sortedStanding do
     let wmMatch? := wmRows.find? fun w =>
       w.repoId == sr.repoId && w.defectClass == sr.defectClass && w.defectScope == sr.defectScope
     if wmMatch?.isSome then
@@ -3955,7 +4096,12 @@ def buildV1RepoSM1List
     if !matchedWmKeys.contains (wm.repoId, wm.defectClass, wm.defectScope) then
       return ← .error s!"orphan domain_churn_watermarks row without standing closure for '{wm.repoId}/{wm.defectClass}/{wm.defectScope}'"
   for d in allDefects do
-    if !sm1s.any (fun r => r.source == d.source) then
+    if sm1s.any (fun r => r.source == d.source) then
+      if d.systemicClosure.isNone then
+        let defsForSrc := allDefects.filter (fun x => x.source == d.source)
+        sm1s := sm1s.map fun r =>
+          if r.source == d.source then foldUnsettledV1DefectIntoSM1 r d defsForSrc else r
+    else
       if d.systemicClosure.isSome then
         return ← .error s!"defect '{d.defectId.value}' has systemic closure without standing closure record"
       else

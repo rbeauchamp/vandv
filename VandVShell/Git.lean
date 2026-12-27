@@ -1116,6 +1116,7 @@ def scanConfigFileIfExists
 
 @[expose] def isValidRefName (ref : String) : Bool :=
   VandVCore.isStrictToken ref VandVCore.maxTrackingRefBytes &&
+    ref != "@" &&
     !ref.startsWith "-" &&
     !ref.startsWith "/" &&
     !ref.endsWith "/" &&
@@ -1564,44 +1565,82 @@ def isSafeAbsDirEnv (raw? : Option String) : Option String :=
   | none => none
   | some raw =>
     let trimmed := stripTrailingSlashes raw
-    if trimmed.startsWith "/" && !hasNulChar trimmed && !VandVCore.hasForbiddenControl trimmed false then
+    let segs := trimmed.splitOn "/"
+    if trimmed.startsWith "/" && trimmed != "/" && !hasNulChar trimmed &&
+       !VandVCore.hasForbiddenControl trimmed false && !segs.contains ".." then
       some trimmed
     else
       none
 
-def tryLoadOperatorGitConfigFile (path : String) (maxBytes : UInt64) :
+def tryLoadOperatorGitConfigFile (baseDir : String) (relSegs : List String) (maxBytes : UInt64) :
     IO (Except GitError (Option OperatorGitConfig)) := do
-  match ← Posix.lstatPath path with
-  | .error .notFound => return .ok none
-  | .error .symlinkRefused =>
-    return .error (.symlinkOrTraversalRefused path "symlinked operator global gitconfig refused")
-  | .error e => return .error (.posixError e)
-  | .ok st =>
-    if st.kind == .symlink then
-      return .error (.symlinkOrTraversalRefused path "symlinked operator global gitconfig refused")
-    if st.kind != .file then
-      return .error (.configUnreadable path "operator global gitconfig is not a regular file")
-    match ← readUtf8FileNoFollowBounded path maxBytes with
-    | .error e => return .error e
-    | .ok raw =>
-      match parseOperatorGlobalGitConfig path raw with
+  if relSegs.any (fun s =>
+      s.isEmpty || s == "." || s == ".." || s.toList.contains '/' || s.toList.contains '\\' ||
+      hasNulChar s || VandVCore.hasForbiddenControl s false) then
+    return .error (.symlinkOrTraversalRefused baseDir "invalid relative operator global gitconfig path")
+  match relSegs.reverse with
+  | [] =>
+    return .error (.symlinkOrTraversalRefused baseDir "empty relative operator global gitconfig path")
+  | fileSeg :: dirSegsRev =>
+    match ← Posix.lstatPath baseDir with
+    | .error .notFound => return .ok none
+    | .error e => return .error (.posixError e)
+    | .ok baseSt =>
+      if baseSt.kind != .dir && baseSt.kind != .symlink then
+        return .ok none
+    let mut cur := baseDir
+    for seg in dirSegsRev.reverse do
+      cur := joinPath cur seg
+      match ← Posix.lstatPath cur with
+      | .error .notFound => return .ok none
+      | .error .symlinkRefused =>
+        return .error (.symlinkOrTraversalRefused cur "symlinked operator global gitconfig directory refused")
+      | .error e => return .error (.posixError e)
+      | .ok st =>
+        if st.kind == .symlink then
+          return .error (.symlinkOrTraversalRefused cur "symlinked operator global gitconfig directory refused")
+        if st.kind != .dir then
+          return .ok none
+    let cand := joinPath cur fileSeg
+    match ← Posix.lstatPath cand with
+    | .error .notFound => return .ok none
+    | .error .symlinkRefused =>
+      return .error (.symlinkOrTraversalRefused cand "symlinked operator global gitconfig refused")
+    | .error e => return .error (.posixError e)
+    | .ok st =>
+      if st.kind == .symlink then
+        return .error (.symlinkOrTraversalRefused cand "symlinked operator global gitconfig refused")
+      if st.kind != .file then
+        return .error (.configUnreadable cand "operator global gitconfig is not a regular file")
+      let resolved ← match ← Posix.resolveConfined baseDir cand with
+        | .ok p => pure p
+        | .error .notFound => return .ok none
+        | .error .symlinkRefused =>
+          return .error (.symlinkOrTraversalRefused cand "symlinked operator global gitconfig refused")
+        | .error .outsideRoot =>
+          return .error (.symlinkOrTraversalRefused cand "operator global gitconfig escaped base directory")
+        | .error e => return .error (.posixError e)
+      match ← readUtf8FileNoFollowBounded resolved maxBytes with
       | .error e => return .error e
-      | .ok parsed => return .ok (some parsed)
+      | .ok raw =>
+        match parseOperatorGlobalGitConfig resolved raw with
+        | .error e => return .error e
+        | .ok parsed => return .ok (some parsed)
 
 def loadOperatorGlobalGitConfigFrom
     (home? xdgConfigHome? : Option String)
     (maxBytes : UInt64 := 262144) : IO (Except GitError OperatorGitConfig) := do
-  let mut candidates : List String := []
+  let mut candidates : List (String × List String) := []
   if let some h := isSafeAbsDirEnv home? then
-    candidates := candidates ++ [joinPath h ".gitconfig"]
+    candidates := candidates ++ [(h, [".gitconfig"])]
   match isSafeAbsDirEnv xdgConfigHome? with
   | some x =>
-    candidates := candidates ++ [joinPath x "git/config"]
+    candidates := candidates ++ [(x, ["git", "config"])]
   | none =>
     if let some h := isSafeAbsDirEnv home? then
-      candidates := candidates ++ [joinPath h ".config/git/config"]
-  for cand in candidates do
-    match ← tryLoadOperatorGitConfigFile cand maxBytes with
+      candidates := candidates ++ [(h, [".config", "git", "config"])]
+  for (baseDir, relSegs) in candidates do
+    match ← tryLoadOperatorGitConfigFile baseDir relSegs maxBytes with
     | .error e => return .error e
     | .ok (some parsed) => return .ok parsed
     | .ok none => pure ()
@@ -2130,34 +2169,41 @@ def scanRemoteTargetAndResolveAuth
   let layout ← match ← resolveAndScanRepo cfg repoDir with
     | .ok l => pure l
     | .error e => return .error e
-  let urls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.url" with
-    | .ok us => pure us
-    | .error e => return .error e
-  let pushUrls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.pushurl" with
-    | .ok ps => pure ps
-    | .error e => return .error e
-  for rawUrl in urls do
-    match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
-    | .error e => return .error e
-    | .ok () => pure ()
-  for rawPushUrl in pushUrls do
-    match ← scanLocalRemoteIfPath cfg layout.repoDir rawPushUrl with
-    | .error e => return .error e
-    | .ok () => pure ()
-  if urls.isEmpty || remote.startsWith "/" then
-    match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
-    | .error e => return .error e
-    | .ok () => pure ()
+  let effectiveUrls ←
+    if !isValidRefName remote then
+      match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
+      | .error e => return .error e
+      | .ok () => pure [remote]
+    else
+      let urls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.url" with
+        | .ok us => pure us
+        | .error e => return .error e
+      let pushUrls ← match ← readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.pushurl" with
+        | .ok ps => pure ps
+        | .error e => return .error e
+      for rawUrl in urls do
+        match ← scanLocalRemoteIfPath cfg layout.repoDir rawUrl with
+        | .error e => return .error e
+        | .ok () => pure ()
+      for rawPushUrl in pushUrls do
+        match ← scanLocalRemoteIfPath cfg layout.repoDir rawPushUrl with
+        | .error e => return .error e
+        | .ok () => pure ()
+      if urls.isEmpty then
+        match ← scanLocalRemoteIfPath cfg layout.repoDir remote with
+        | .error e => return .error e
+        | .ok () => pure ()
+      let resolved :=
+        if forPush then
+          if !pushUrls.isEmpty then pushUrls
+          else if !urls.isEmpty then urls
+          else [remote]
+        else
+          if !urls.isEmpty then urls
+          else [remote]
+      pure resolved
   if !transports.contains .https then
     return .ok .none
-  let effectiveUrls :=
-    if forPush then
-      if !pushUrls.isEmpty then pushUrls
-      else if !urls.isEmpty then urls
-      else [remote]
-    else
-      if !urls.isEmpty then urls
-      else [remote]
   if !effectiveUrls.isEmpty && effectiveUrls.all isTrustedGitHubHttpsUrl then
     return .ok .githubHttpsAuth
   else
