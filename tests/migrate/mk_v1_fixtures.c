@@ -701,6 +701,14 @@ static void build_legacy_scopes_db(const char *dir) {
     "(repo_id, defect_class, defect_scope, acknowledged_count, acknowledged_by, rationale, updated_at) VALUES "
     "('acme/legacy-scopes', '', 'README.md,SUPPORT.md,skills/vandv', 1, 'owner-1', 'Owner verified multi-file doc drift guard', 1769827700);");
 
+  exec_sql(db,
+    "INSERT INTO domain_gate_escapes "
+    "(id, repo_id, changeset_id, defect_class, defect_scope, description, recorded_at) VALUES "
+    "('esc-leg-1', 'acme/legacy-scopes', 'cs-leg-1', '', 'README.md,SUPPORT.md,skills/vandv', "
+    "'Post-merge multi-file doc drift escaped gate review', 1769828000);"
+    "INSERT INTO domain_gate_escape_changes (escape_id, change_id) VALUES "
+    "('esc-leg-1', 'chg-leg-1');");
+
   exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE);");
   sqlite3_close(db);
 }

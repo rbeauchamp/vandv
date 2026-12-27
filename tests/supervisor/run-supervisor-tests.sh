@@ -13,7 +13,7 @@ fail() {
 }
 
 require_tools() {
-  for rt_tool in cc git jq ruby mktemp chmod rm; do
+  for rt_tool in cc git jq ps ruby mktemp chmod rm; do
     if ! command -v "$rt_tool" >/dev/null 2>&1; then
       fail "required tool missing on PATH: ${rt_tool}"
     fi
@@ -330,26 +330,43 @@ assert_usage_exit2() {
   aue_tmp="$1"
   aue_home="$2"
   aue_label="$3"
-  shift 3
+  aue_expect="$4"
+  shift 4
+  [ -n "$aue_expect" ] || fail "${aue_label}: assert_usage_exit2 requires non-empty expected substring"
   aue_rc=0
-  TMPDIR="$aue_tmp" VANDV_HOME="$aue_home" "$@" >/dev/null 2>&1 || aue_rc=$?
-  [ "$aue_rc" -eq 2 ] || fail "${aue_label}: expected exit 2, got ${aue_rc}"
+  aue_out="$(TMPDIR="$aue_tmp" VANDV_HOME="$aue_home" "$@" 2>&1)" || aue_rc=$?
+  [ "$aue_rc" -eq 2 ] || {
+    printf '%s\n' "--- ${aue_label} output (rc=${aue_rc}) ---" >&2
+    printf '%s\n' "$aue_out" >&2
+    fail "${aue_label}: expected exit 2, got ${aue_rc}"
+  }
+  case "$aue_out" in
+    *"$aue_expect"*)
+      ;;
+    *)
+      printf '%s\n' "--- ${aue_label} output ---" >&2
+      printf '%s\n' "$aue_out" >&2
+      fail "${aue_label}: expected output containing '${aue_expect}'"
+      ;;
+  esac
 }
 
 assert_json_error() {
   aje_file="$1"
   aje_code="$2"
-  aje_label="$3"
-  jq -e --argjson code "$aje_code" '
+  aje_expect="$3"
+  aje_label="$4"
+  [ -n "$aje_expect" ] || fail "${aje_label}: assert_json_error requires non-empty expected substring"
+  jq -e --argjson code "$aje_code" --arg expect "$aje_expect" '
     type == "object" and
     (keys | sort) == ["error", "exit_code", "ok"] and
     .ok == false and
     .exit_code == $code and
-    (.error | type == "string" and length > 0)
+    (.error | type == "string" and contains($expect))
   ' "$aje_file" >/dev/null 2>&1 || {
     printf '%s\n' "--- ${aje_label} error payload ---" >&2
     cat "$aje_file" >&2
-    fail "${aje_label}: expected JSON error envelope with exit_code=${aje_code}"
+    fail "${aje_label}: expected JSON error envelope with exit_code=${aje_code} and error containing '${aje_expect}'"
   }
 }
 
@@ -462,12 +479,23 @@ run_inner_suite() {
   active_bg_pid=""
   active_admit_pid=""
   active_fake_dir=""
+  fake_cli_agy=""
 
   kill_recorded_agy() {
     if [ -n "$active_fake_dir" ] && [ -f "${active_fake_dir}/agy.pid" ]; then
       kra_pid="$(cat "${active_fake_dir}/agy.pid" 2>/dev/null || true)"
-      if [ -n "$kra_pid" ]; then
-        kill -KILL "$kra_pid" 2>/dev/null || true
+      case "$kra_pid" in
+        ''|0*|*[!0-9]*)
+          kra_pid=""
+          ;;
+      esac
+      if [ -n "$kra_pid" ] && [ "${#kra_pid}" -le 10 ] && [ "$kra_pid" -gt 1 ]; then
+        kra_cmd="$(ps -ww -p "$kra_pid" -o args= 2>/dev/null || ps -p "$kra_pid" -o args= 2>/dev/null || true)"
+        case "$kra_cmd" in
+          *"${fake_cli_agy:-fake-cli-agy.sh}"*)
+            kill -KILL "$kra_pid" 2>/dev/null || true
+            ;;
+        esac
       fi
       rm -f -- "${active_fake_dir}/agy.pid" 2>/dev/null || true
     fi
@@ -578,16 +606,22 @@ run_inner_suite() {
     rc=0
     TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" capabilities --bogus --json > "${out_dir}/err_caps_${mode}.json" 2>/dev/null || rc=$?
     [ "$rc" -eq 2 ] || fail "${mode}: capabilities --bogus expected exit 2, got ${rc}"
-    assert_json_error "${out_dir}/err_caps_${mode}.json" 2 "${mode}-caps-bogus"
+    assert_json_error "${out_dir}/err_caps_${mode}.json" 2 "unexpected argument '--bogus' for capabilities" "${mode}-caps-bogus"
 
     rc=0
     TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" stats --json > "${out_dir}/err_stats_${mode}.json" 2>/dev/null || rc=$?
     [ "$rc" -eq 2 ] || fail "${mode}: stats without --fv expected exit 2, got ${rc}"
-    assert_json_error "${out_dir}/err_stats_${mode}.json" 2 "${mode}-stats-no-fv"
+    assert_json_error "${out_dir}/err_stats_${mode}.json" 2 "stats requires --fv" "${mode}-stats-no-fv"
 
-    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-wait" "$vandv_bin" run --wait --intent valid
-    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-axi" "$vandv_bin" axi status
-    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-daemon" "$vandv_bin" daemon status
+    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-wait" \
+      "'--wait' polling flag does not exist in vandv" \
+      "$vandv_bin" run --wait --intent valid
+    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-axi" \
+      "subcommand 'axi' does not exist" \
+      "$vandv_bin" axi status
+    assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-daemon" \
+      "daemon/update/TUI/wizard commands are intentionally absent" \
+      "$vandv_bin" daemon status
     assert_cold_home_absent "$cold_home" "${mode}-negative-probes"
 
     measure_status_latency "$vandv_bin" "$cold_home" "$cur_tmp" "$cold_src" "" "idle" "cold-${mode}"
@@ -616,10 +650,12 @@ EOF
   cat <<EOF > "${shim_bin_dir}/fake-agy-wrapped"
 #!/bin/sh
 set -eu
-printf '%s\n' "\$\$" > '${fake_agy_dir}/agy.pid'
 export VANDV_DRIVER_FAKE_DIR='${fake_agy_dir}'
 export VANDV_CLI_BASE_AGY='${fake_driver_agy}'
 export VANDV_FAKE_AGY_MODEL='gemini-4-neon-xhigh'
+if [ -f '${fake_agy_dir}/pause_on_review' ]; then
+  printf '%s\n' "\$\$" > '${fake_agy_dir}/agy.pid'
+fi
 exec '${fake_cli_agy}' "\$@"
 EOF
   chmod 0755 "${shim_bin_dir}/fake-agy-wrapped"
@@ -655,7 +691,7 @@ EOF
   printf 'clean-pass' > "${fake_agy_dir}/scenario"
   checkout_branch "$live_src" "feat/sup-working" "working=1" "feat: supervisor working probe"
   printf '1' > "${fake_agy_dir}/pause_on_review"
-  rm -f -- "${fake_agy_dir}/review_entered"
+  rm -f -- "${fake_agy_dir}/review_entered" "${fake_agy_dir}/agy.pid"
   active_fake_dir="$fake_agy_dir"
 
   TMPDIR="$normal_tmp" VANDV_HOME="$live_home" PATH="$live_path" \
@@ -672,6 +708,7 @@ EOF
     rm -f -- "${fake_agy_dir}/pause_on_review"
     wait "$active_bg_pid" || true
     active_bg_pid=""
+    rm -f -- "${fake_agy_dir}/agy.pid"
     cat "${out_dir}/run_working.json" "${out_dir}/run_working.err" >&2
     fail "background vandv run never entered paused review turn"
   fi
@@ -695,12 +732,13 @@ EOF
       --owner "owner-alice" \
       --json > "${out_dir}/contend_working.json" 2>/dev/null || rc=$?
   [ "$rc" -eq 11 ] || fail "contending run on working branch expected exit 11, got ${rc}"
-  assert_json_error "${out_dir}/contend_working.json" 11 "contend-working"
+  assert_json_error "${out_dir}/contend_working.json" 11 "contentionRejected" "contend-working"
 
   rm -f -- "${fake_agy_dir}/pause_on_review"
   rc=0
   wait "$active_bg_pid" || rc=$?
   active_bg_pid=""
+  rm -f -- "${fake_agy_dir}/agy.pid"
   [ "$rc" -eq 0 ] || {
     cat "${out_dir}/run_working.json" "${out_dir}/run_working.err" >&2
     fail "clean-pass run expected exit 0, got ${rc}"
@@ -722,7 +760,7 @@ EOF
   done
 
   printf 'review-defect-then-clean' > "${fake_agy_dir}/scenario"
-  rm -f -- "${fake_agy_dir}"/count_* "${fake_agy_dir}/review_entered" "${fake_agy_dir}/pause_on_review"
+  rm -f -- "${fake_agy_dir}"/count_* "${fake_agy_dir}/review_entered" "${fake_agy_dir}/pause_on_review" "${fake_agy_dir}/agy.pid"
   checkout_branch "$live_src" "feat/sup-parked" "needs_validation=1" "feat: supervisor parked probe"
   rc=0
   TMPDIR="$normal_tmp" VANDV_HOME="$live_home" PATH="$live_path" \
@@ -733,6 +771,7 @@ EOF
       --author "author-carol" \
       --owner "owner-alice" \
       --json > "${out_dir}/run_parked.json" 2> "${out_dir}/run_parked.err" || rc=$?
+  rm -f -- "${fake_agy_dir}/agy.pid"
   [ "$rc" -eq 10 ] || {
     cat "${out_dir}/run_parked.json" "${out_dir}/run_parked.err" >&2
     fail "parked run expected exit 10, got ${rc}"
@@ -752,7 +791,7 @@ EOF
   measure_status_latency "$vandv_bin" "$live_home" "$hostile_tmp" "$live_src" "feat/sup-parked" "parked" "live-parked-hostile"
 
   printf 'clean-pass' > "${fake_agy_dir}/scenario"
-  rm -f -- "${fake_agy_dir}"/count_* "${fake_agy_dir}/review_entered"
+  rm -f -- "${fake_agy_dir}"/count_* "${fake_agy_dir}/review_entered" "${fake_agy_dir}/agy.pid"
   printf '1' > "${fake_agy_dir}/pause_on_review"
   checkout_branch "$live_src" "feat/sup-dead" "dead_probe=1" "feat: supervisor dead probe"
 
@@ -770,6 +809,7 @@ EOF
     rm -f -- "${fake_agy_dir}/pause_on_review"
     wait "$active_bg_pid" || true
     active_bg_pid=""
+    rm -f -- "${fake_agy_dir}/agy.pid"
     cat "${out_dir}/run_dead.json" "${out_dir}/run_dead.err" >&2
     fail "SIGKILL target vandv run never entered paused review turn"
   fi
@@ -801,7 +841,7 @@ EOF
       --owner "owner-alice" \
       --json > "${out_dir}/contend_dead.json" 2>/dev/null || rc=$?
   [ "$rc" -eq 11 ] || fail "contending run on dead branch expected exit 11, got ${rc}"
-  assert_json_error "${out_dir}/contend_dead.json" 11 "contend-dead"
+  assert_json_error "${out_dir}/contend_dead.json" 11 "branchHasNonTerminalRun" "contend-dead"
 
   admit_entered="${clean_root}/admit_entered"
   admit_hold="${clean_root}/admit_hold"
@@ -834,10 +874,9 @@ EOF
   jq -e '.admitted_count == 0 and .waiting_count == 0' "${out_dir}/admit_live_status.json" >/dev/null || \
     fail "live-admit-status: expected 0 active claims after release"
 
-  rc=0
-  TMPDIR="$normal_tmp" VANDV_HOME="$live_home" \
-    "$vandv_bin" admit --memory 0B --limit "invalid zero" -- /bin/sh -c 'exit 0' >/dev/null 2>&1 || rc=$?
-  [ "$rc" -ne 0 ] || fail "admit --memory 0B expected non-zero exit"
+  assert_usage_exit2 "$normal_tmp" "$live_home" "admit-zero-memory" \
+    "claim memory bound must be greater than zero" \
+    "$vandv_bin" admit --memory 0B --limit "invalid zero" -- /bin/sh -c 'exit 0'
 
   printf 'SupervisorTest: all capabilities, cold/live status (idle/working/terminal/parked/dead), <50ms warm latency, stats --fv, admit, and 0-file cold-RO contracts passed (normal + hostile TMPDIR)\n'
   trap - EXIT INT TERM

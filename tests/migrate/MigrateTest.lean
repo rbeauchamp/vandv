@@ -419,6 +419,7 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
     try
       let contendedMig ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
       requireEq "held migrate.lock causes exitContention (11)" contendedMig.exitCode 11
+      requireJsonErrorContains "held migrate.lock contention reason" contendedMig "wouldBlock"
     finally
       Locks.releaseLockFd heldMigFd
 
@@ -431,7 +432,7 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
   requireEq s!"legacy scopes live migrate exit (out={legacyLiveOut.stdout}, err={legacyLiveOut.stderr})" legacyLiveOut.exitCode 0
   let legEs ← expectObj "legacy-scopes" (← expectJson "legacy-scopes" legacyLiveOut.stdout)
   requireEq "legacy-scopes parity_ok" (← expectBoolField "legacy-scopes" legEs "parity_ok") true
-  checkTableCountsObj "legacy-scopes.destination_counts" (← expectField "legacy-scopes" legEs "destination_counts") 1 1 1 6 6 6 6 1 0 0
+  checkTableCountsObj "legacy-scopes.destination_counts" (← expectField "legacy-scopes" legEs "destination_counts") 1 1 1 6 6 6 6 1 1 1
   let legRepoId ← match RepoId.parse "acme/legacy-scopes" with | .ok r => pure r | .error e => failTest (reprStr e)
   let legOwn : RepoOwnership := { repo := legRepoId, owners := NonEmptyList.singleton owner1, humanOnlyGovernance := false }
   match ← Store.withReadOnlyStore legacyHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro legOwn) with
@@ -443,8 +444,18 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
       (sm1Renders.all fun s => hasSubstr s "dir:v1-legacy-scope/")
     requireTrue "legacy scopes never persist raw verify/test-verdict scope"
       (sm1Renders.all fun s => !(hasSubstr s "@dir:verify/test-verdict") && !(hasSubstr s "@file:verify/test-verdict"))
-    requireTrue "comma multi-path scope matched watermark across all 4 tables"
-      (stLeg.ledger.sm1.any fun r => hasSubstr r.source.render "readme-md-support-md-skills-vandv-" && r.watermark.isSome)
+    let multiPathSm1 ← match stLeg.ledger.sm1.find? (fun r =>
+        hasSubstr r.source.render "dir:v1-legacy-scope/readme-md-support-md-skills-vandv-" && r.watermark.isSome) with
+      | some r => pure r
+      | none => failTest "comma multi-path scope did not match watermark across standing/watermark tables"
+    requireEq "legacy-scopes rehydrated 1 gate escape" stLeg.ledger.gateEscapes.length 1
+    match stLeg.ledger.gateEscapes with
+    | [escLeg] =>
+      requireTrue "legacy gate escape scope canonicalized under dir:v1-legacy-scope/readme-md-support-md-skills-vandv-"
+        (hasSubstr escLeg.source.render "dir:v1-legacy-scope/readme-md-support-md-skills-vandv-")
+      requireEq "legacy gate escape source matches canonicalized SM1 source across all 5 v1 tables"
+        escLeg.source multiPathSm1.source
+    | _ => failTest "expected exactly 1 legacy gate escape"
     requireTrue "slash and comma variants of config.toml/section remain 2 distinct SM1 sources"
       ((sm1Renders.filter fun s => hasSubstr s "config-toml-section-").length == 2)
     requireTrue "repair-introduced deferred-active historical row tightens to deferredExpired"
