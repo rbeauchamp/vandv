@@ -808,15 +808,52 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   validateYamlWithCore (← expectStrField "empty-pr" epEs "canonical_yaml") false
 
   let dogfoodDir := workDir ++ "/dogfood-vandv"
-  let srcVandvCfg ← IO.FS.readFile (System.FilePath.mk (repoRoot ++ "/.no-mistakes.yaml"))
-  writeText (dogfoodDir ++ "/.no-mistakes.yaml") srcVandvCfg
+  let srcVandvCfg ← IO.FS.readFile (System.FilePath.mk (repoRoot ++ "/.vandv.yaml"))
+  writeText (dogfoodDir ++ "/.vandv.yaml") srcVandvCfg
   writeText (dogfoodDir ++ "/.github/pull_request_template.md") "## Dogfood\n"
   let dogOut ← runVandv vandvBin #["migrate", "config", "--from", dogfoodDir, "--write", "--json"] home
-  requireEq s!"dogfood repo .no-mistakes.yaml exit (stderr={dogOut.stderr})" dogOut.exitCode 0
-  let dogYaml ← IO.FS.readFile (System.FilePath.mk (dogfoodDir ++ "/.vandv.yaml"))
+  requireEq s!"dogfood repo .vandv.yaml exit (stderr={dogOut.stderr})" dogOut.exitCode 0
+  let dogEs ← expectObj "dogfood" (← expectJson "dogfood" dogOut.stdout)
+  requireEq "dogfood source_was_canonical true" (← expectBoolField "dogfood" dogEs "source_was_canonical") true
+  requireEq "dogfood already_canonical true" (← expectBoolField "dogfood" dogEs "already_canonical") true
+  requireEq "dogfood written false" (← expectBoolField "dogfood" dogEs "written") false
+  let dogYaml ← expectStrField "dogfood" dogEs "canonical_yaml"
+  requireEq "dogfood canonical_yaml matches committed .vandv.yaml" dogYaml srcVandvCfg
   validateYamlWithCore dogYaml true
-  requireTrue "dogfood renamed covered_by_verify" (hasSubstr dogYaml "covered_by_verify: true")
-  requireTrue "dogfood dropped retired fv section" (!(hasSubstr dogYaml "premise_attack_churn"))
+  requireTrue "dogfood uses covered_by_verify" (hasSubstr dogYaml "covered_by_verify: true")
+  requireTrue "dogfood has no retired fv section" (!(hasSubstr dogYaml "premise_attack_churn"))
+
+  let mixedLegacyDir := workDir ++ "/mixed-legacy-vandv"
+  let mixedLegacyCfg :=
+    "commands:\n" ++
+    "  verify: \"make check\"\n" ++
+    "lint:\n" ++
+    "  covered_by_test: true\n" ++
+    "heavy_steps:\n" ++
+    "  verify:\n" ++
+    "    memory: 8GiB\n" ++
+    "    limit: \"none; Lean build and audit\"\n" ++
+    "    timeout: 15m\n" ++
+    "fv:\n" ++
+    "  ecosystem: lean\n" ++
+    "  premise_attack_churn: true\n" ++
+    "verify:\n" ++
+    "  no_surface: proceed\n" ++
+    "  tests_as_evidence:\n" ++
+    "    policy: allow\n" ++
+    "pr:\n" ++
+    "  template: .github/pull_request_template.md\n" ++
+    "  appendix: minimal\n"
+  writeText (mixedLegacyDir ++ "/.no-mistakes.yaml") mixedLegacyCfg
+  writeText (mixedLegacyDir ++ "/.github/pull_request_template.md") "## Mixed Legacy\n"
+  let mixOut ← runVandv vandvBin #["migrate", "config", "--from", mixedLegacyDir, "--write", "--json"] home
+  requireEq s!"mixed legacy .no-mistakes.yaml exit (stderr={mixOut.stderr})" mixOut.exitCode 0
+  let mixYaml ← IO.FS.readFile (System.FilePath.mk (mixedLegacyDir ++ "/.vandv.yaml"))
+  validateYamlWithCore mixYaml true
+  requireTrue "mixed legacy renamed covered_by_verify" (hasSubstr mixYaml "covered_by_verify: true")
+  requireTrue "mixed legacy dropped retired fv section" (!(hasSubstr mixYaml "premise_attack_churn"))
+  requireTrue "mixed legacy preserved pr.appendix minimal" (hasSubstr mixYaml "appendix: minimal")
+  requireTrue "mixed legacy preserved verify.tests_as_evidence.policy allow" (hasSubstr mixYaml "policy: allow")
 
   let retiredOnlyDir := workDir ++ "/retired-only-cfg"
   writeText (retiredOnlyDir ++ "/.no-mistakes.yaml") "build_outputs:\n  - \"dist/**\"\nci:\n  release_after_checks_pass: true\n"
