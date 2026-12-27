@@ -16,7 +16,7 @@ This guide defines the machine-readable CLI contracts for external supervisors, 
 
 ## Exit Codes & JSON Error Envelope
 
-Unified inspection and control commands emit deterministic TOON by default and typed JSON with `--json` (`vandv admit -- <cmd...>` forwards wrapped-command stdio directly and rejects `--json`; preview `vandv migrate config` without `--write` or `--json` prints canonical YAML). When `--json` is supplied before `--`, failures emit a single JSON error envelope on stdout alongside the exit code:
+Unified inspection and control commands emit deterministic TOON by default and typed JSON with `--json` (`vandv admit -- <cmd...>` forwards wrapped-command stdout/stderr directly (stdin is bound to /dev/null) and rejects `--json`; preview `vandv migrate config` without `--write` or `--json` prints canonical YAML). When `--json` is supplied before `--`, failures emit a single JSON error envelope on stdout alongside the exit code:
 
 ```json
 {"ok":false,"exit_code":11,"error":"branch 'feat/example' is currently locked by an active gate run"}
