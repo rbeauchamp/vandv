@@ -413,6 +413,45 @@ def testMigrateDbDryRunLiveBackupAndLocks (vandvBin fixturesDir workDir fixtureB
     finally
       Locks.releaseLockFd heldGcFd
 
+  match ← Locks.acquireExclusiveFd lockRoot "migrate.lock" true with
+  | .error e => failTest s!"failed acquiring test migrate lock: {reprStr e}"
+  | .ok (heldMigFd, _) =>
+    try
+      let contendedMig ← runVandv vandvBin #["migrate", "db", "--from", srcDb, "--as-of-ms", asOfStr, "--json"] liveHome
+      requireEq "held migrate.lock causes exitContention (11)" contendedMig.exitCode 11
+    finally
+      Locks.releaseLockFd heldMigFd
+
+  let legacyHome := workDir ++ "/home-legacy-scopes"
+  let legacyDb := fixturesDir ++ "/v1_legacy_scopes.sqlite3"
+  let legacyDryOut ← runVandv vandvBin #["migrate", "db", "--from", legacyDb, "--dry-run", "--as-of-ms", asOfStr, "--json"] legacyHome
+  requireEq s!"legacy scopes dry-run exit (out={legacyDryOut.stdout}, err={legacyDryOut.stderr})" legacyDryOut.exitCode 0
+  requireTrue "legacy scopes dry-run creates zero files in VANDV_HOME" (!(← pathExists legacyHome))
+  let legacyLiveOut ← runVandv vandvBin #["migrate", "db", "--from", legacyDb, "--as-of-ms", asOfStr, "--json"] legacyHome
+  requireEq s!"legacy scopes live migrate exit (out={legacyLiveOut.stdout}, err={legacyLiveOut.stderr})" legacyLiveOut.exitCode 0
+  let legEs ← expectObj "legacy-scopes" (← expectJson "legacy-scopes" legacyLiveOut.stdout)
+  requireEq "legacy-scopes parity_ok" (← expectBoolField "legacy-scopes" legEs "parity_ok") true
+  checkTableCountsObj "legacy-scopes.destination_counts" (← expectField "legacy-scopes" legEs "destination_counts") 1 1 1 6 6 6 6 1 0 0
+  let legRepoId ← match RepoId.parse "acme/legacy-scopes" with | .ok r => pure r | .error e => failTest (reprStr e)
+  let legOwn : RepoOwnership := { repo := legRepoId, owners := NonEmptyList.singleton owner1, humanOnlyGovernance := false }
+  match ← Store.withReadOnlyStore legacyHome Store.defaultDbFileName (fun ro => Store.rehydrateRepoStateReadOnly ro legOwn) with
+  | .error e => failTest s!"rehydrate acme/legacy-scopes failed: {reprStr e}"
+  | .ok stLeg =>
+    requireEq "legacy-scopes rehydrated 6 distinct SM1 records (injective canonicalization)" stLeg.ledger.sm1.length 6
+    let sm1Renders := stLeg.ledger.sm1.map (fun r => r.source.render)
+    requireTrue "all 6 legacy SM1 scopes live under dir:v1-legacy-scope/"
+      (sm1Renders.all fun s => hasSubstr s "dir:v1-legacy-scope/")
+    requireTrue "legacy scopes never persist raw verify/test-verdict scope"
+      (sm1Renders.all fun s => !(hasSubstr s "@dir:verify/test-verdict") && !(hasSubstr s "@file:verify/test-verdict"))
+    requireTrue "comma multi-path scope matched watermark across all 4 tables"
+      (stLeg.ledger.sm1.any fun r => hasSubstr r.source.render "readme-md-support-md-skills-vandv-" && r.watermark.isSome)
+    requireTrue "slash and comma variants of config.toml/section remain 2 distinct SM1 sources"
+      ((sm1Renders.filter fun s => hasSubstr s "config-toml-section-").length == 2)
+    requireTrue "repair-introduced deferred-active historical row tightens to deferredExpired"
+      (stLeg.ledger.sm1.any fun r =>
+        hasSubstr r.source.render "spec-a-b-lean-" &&
+        match r.state with | .deferredExpired _ (.repairIntroducedDefect _) => true | _ => false)
+
   let destDbPath := liveHome ++ "/state.sqlite3"
   let destWalPath := destDbPath ++ "-wal"
   let walMkOut ← runProc fixtureBin #["--add-wal-marker", destDbPath]
@@ -513,7 +552,13 @@ def testMigrateDbRefusalsAndRollback (vandvBin fixturesDir workDir : String) : I
     , ("v1_corrupt_deferred_2occ.sqlite3", "sm1.deferredActive violates deferral-expiry irreversibility")
     , ("v1_corrupt_attr_mismatch.sqlite3", "emptyCollection \"v1.domain_change_defect_attributions (def-am-1)\"")
     , ("v1_corrupt_unpassed_escape.sqlite3", "gate escape references unpassed ChangeSet in snapshot")
-    , ("v1_corrupt_synthetic_scope.sqlite3", "forbiddenSyntheticScope \"verify/test-verdict\"")
+    , ("v1_corrupt_scope_ctrl.sqlite3", "controlCharacters \"defect_scope\"")
+    , ("v1_corrupt_scope_newline.sqlite3", "controlCharacters \"defect_scope\"")
+    , ("v1_corrupt_scope_dotdot.sqlite3", "unsafe v1 scope path refused")
+    , ("v1_corrupt_scope_dotdot_comma.sqlite3", "unsafe v1 scope path refused")
+    , ("v1_corrupt_scope_leading_slash.sqlite3", "unsafe v1 scope path refused")
+    , ("v1_corrupt_scope_backslash.sqlite3", "unsafe v1 scope path refused")
+    , ("v1_corrupt_scope_too_long.sqlite3", "tooLong \"defect_scope\"")
     , ("v1_corrupt_unscoped_unclassified.sqlite3", "unscopedUnclassifiedSource")
     , ("v1_corrupt_older_cs_mode.sqlite3", "unknown v1 changeset mode: bogus-mode")
     , ("v1_corrupt_sm1_substate.sqlite3", "unknown elimination_state 'bogus-state'")

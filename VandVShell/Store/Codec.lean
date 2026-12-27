@@ -2748,37 +2748,107 @@ def parseV1AuthorityRecord (repo : RepoId) (actorRaw kindRaw originRaw : String)
       origin := originWire
       wasOwnerAuthority := wasOwner }
 
-def parseV1SpecificScope (raw : String) : Except DecodeError SpecificScope :=
-  let t := trimStr raw
-  let low := asciiLower t
-  if low.startsWith "file:" then
-    SpecificScope.parseRepoFile (String.ofList (t.toList.drop 5)) true
-  else if low.startsWith "dir:" then
-    SpecificScope.parsePackageDir (String.ofList (t.toList.drop 4)) true
-  else if low.startsWith "rule:" then
-    SpecificScope.parseKnownRule t
-  else if t.isEmpty || low == "repo-wide" || low == "repo_wide" then
-    .error (.invalidScope "empty or repo-wide scope cannot parse as SpecificScope")
-  else
-    let segs := t.splitOn "/"
-    let lastSeg := segs.reverse.head?.getD ""
-    if lastSeg.toList.contains '.' && !lastSeg.startsWith "." then
-      SpecificScope.parseRepoFile t true
-    else
-      SpecificScope.parsePackageDir t true
+def maxV1LegacyScopeBytes : Nat := 256
 
-def parseV1DefectSource (rawRepo rawClass rawScope : String) : Except DecodeError DefectSource := do
+def hasV1TraversalSegment (s : String) : Bool :=
+  (s.splitOn "/").any fun seg =>
+    let norm := String.ofList (seg.toList.map fun c =>
+      if c == ',' || c == ';' || c == ' ' || c == '{' || c == '}' ||
+         c == '(' || c == ')' || c == '[' || c == ']' || c == ':' then '\n' else c)
+    (norm.splitOn "\n").any (fun p => p == "..")
+
+def hasV1UnsafeScopeChar (s : String) : Bool :=
+  s.toList.any fun c => isControlChar c || (isUnicodeWhitespace c && c != ' ')
+
+def buildV1LegacySlug (s : String) : String :=
+  let rec collapse : List Char → Bool → List Char → List Char
+    | [], _, acc => acc.reverse
+    | c :: rest, prevDash, acc =>
+      let keep := ('a' <= c && c <= 'z') || ('0' <= c && c <= '9')
+      if keep then
+        collapse rest false (c :: acc)
+      else if prevDash || acc.isEmpty then
+        collapse rest true acc
+      else
+        collapse rest true ('-' :: acc)
+  let raw := collapse (asciiLower s).toList true []
+  let trimmed := (raw.take 48).reverse.dropWhile (· == '-') |>.reverse
+  if trimmed.isEmpty then "scope" else String.ofList trimmed
+
+def canonicalizeV1LegacyScope (hashHex : String → String) (t : String) :
+    Except DecodeError SpecificScope :=
+  let slug := buildV1LegacySlug t
+  let h16 := String.ofList ((hashHex ("vandv-v1-legacy-scope:" ++ t)).toList.take 16)
+  SpecificScope.parsePackageDir ("v1-legacy-scope/" ++ slug ++ "-" ++ h16) true
+
+def parseV1SpecificScope (hashHex : String → String) (raw : String) :
+    Except DecodeError SpecificScope :=
+  if hasV1UnsafeScopeChar raw then
+    .error (.controlCharacters "defect_scope")
+  else
+    let t := trimStr raw
+    let low := asciiLower t
+    if t.isEmpty || low == "repo-wide" || low == "repo_wide" then
+      .error (.invalidScope "empty or repo-wide scope cannot parse as SpecificScope")
+    else if t.utf8ByteSize > maxV1LegacyScopeBytes then
+      .error (.tooLong "defect_scope" t.utf8ByteSize maxV1LegacyScopeBytes)
+    else if t.startsWith "/" ||
+            (t.splitOn ",").any (fun p => (trimStr p).startsWith "/") ||
+            t.toList.contains '\\' ||
+            hasV1TraversalSegment t then
+      .error (.invalidScope s!"unsafe v1 scope path refused: {raw}")
+    else if low.startsWith "file:" then
+      let inner := trimStr (String.ofList (t.toList.drop 5))
+      if inner.isEmpty || inner.startsWith "/" then
+        .error (.invalidScope s!"invalid v1 file scope: {raw}")
+      else
+        match SpecificScope.parseRepoFile inner true with
+        | .ok sc => .ok sc
+        | .error _ => canonicalizeV1LegacyScope hashHex t
+    else if low.startsWith "dir:" then
+      let inner := trimStr (String.ofList (t.toList.drop 4))
+      if inner.isEmpty || inner.startsWith "/" then
+        .error (.invalidScope s!"invalid v1 dir scope: {raw}")
+      else
+        match SpecificScope.parsePackageDir inner true with
+        | .ok sc => .ok sc
+        | .error _ => canonicalizeV1LegacyScope hashHex t
+    else if low.startsWith "rule:" then
+      let inner := trimStr (String.ofList (t.toList.drop 5))
+      if inner.isEmpty then
+        .error (.invalidScope s!"invalid v1 rule scope: {raw}")
+      else
+        match SpecificScope.parseKnownRule t with
+        | .ok sc => .ok sc
+        | .error _ => canonicalizeV1LegacyScope hashHex t
+    else
+      let segs := t.splitOn "/"
+      let lastSeg := segs.reverse.head?.getD ""
+      let direct :=
+        if lastSeg.toList.contains '.' && !lastSeg.startsWith "." then
+          SpecificScope.parseRepoFile t true
+        else
+          SpecificScope.parsePackageDir t true
+      match direct with
+      | .ok sc => .ok sc
+      | .error _ => canonicalizeV1LegacyScope hashHex t
+
+def parseV1DefectSource (hashHex : String → String) (rawRepo rawClass rawScope : String) :
+    Except DecodeError DefectSource := do
   let repo ← RepoId.parse rawRepo
   let tc := trimStr rawClass
   let cls? ←
     if tc.isEmpty then .ok none
     else .ok (some (← DefectClass.parse (normV1Token tc)))
-  let ts := trimStr rawScope
-  let low := asciiLower ts
-  let sc? ←
-    if ts.isEmpty || low == "repo-wide" || low == "repo_wide" then .ok none
-    else .ok (some (← parseV1SpecificScope ts))
-  DefectSource.construct repo cls? sc?
+  if hasV1UnsafeScopeChar rawScope then
+    .error (.controlCharacters "defect_scope")
+  else
+    let ts := trimStr rawScope
+    let low := asciiLower ts
+    let sc? ←
+      if ts.isEmpty || low == "repo-wide" || low == "repo_wide" then .ok none
+      else .ok (some (← parseV1SpecificScope hashHex rawScope))
+    DefectSource.construct repo cls? sc?
 
 def decodeV1ActorListJson (rawJson : String) : Except DecodeError (NonEmptyList ActorId) := do
   let v ← match parseJson rawJson with
@@ -2876,7 +2946,7 @@ def decodeV1SystemicClosureJson
   let repoRaw ← reqStr "v1.systemic_closure" es "repo"
   let clsRaw := (← optStr "v1.systemic_closure" es "defect_class").getD ""
   let scRaw := (← optStr "v1.systemic_closure" es "defect_scope").getD ""
-  let src ← parseV1DefectSource repoRaw clsRaw scRaw
+  let src ← parseV1DefectSource hashHex repoRaw clsRaw scRaw
   if src != expectedSource then
     .error (errMsg "v1.systemic_closure" s!"source mismatch: expected {expectedSource.render}, got {src.render}")
   else
@@ -3321,7 +3391,7 @@ def buildV1SM1Record
     (row : V1StandingClosureRow)
     (tableWatermark? : Option V1ChurnWatermarkRow)
     (defectsForSource : List ChangeDefect) : Except DecodeError SM1Record := do
-  let source ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+  let source ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
   if hThresh : row.churnThreshold >= 2 then
     let occsRaw ← decodeV1OccurrenceSetsJson row.seenOccurrencesJson
     let occs := occsRaw.eraseDups
@@ -3383,7 +3453,16 @@ def buildV1SM1Record
         match decodedClosure? with
         | some { closure := .deferredWithinBounds _ bounds cert, deferralState? := st?, .. } =>
           if st? == none || st? == some "active" then
-            .ok (.deferredActive bounds cert seenNel.head)
+            if repCount > 0 && seenNel.length == 1 then
+              let totalOccs := seenNel.length + repCount
+              let wmCnt := (wm?.map (·.acknowledgedCount)).getD 0
+              let unack := totalOccs - wmCnt
+              let trig :=
+                if unack >= row.churnThreshold then DeferralExpiryTrigger.chronicChurnBreach unack row.churnThreshold
+                else DeferralExpiryTrigger.repairIntroducedDefect lastOcc
+              .ok (.deferredExpired bounds trig)
+            else
+              .ok (.deferredActive bounds cert seenNel.head)
           else
             .error (errMsg "v1.standing_closure" s!"deferred-active conflicts with expired deferral_state for {source.render}")
         | _ => .error (errMsg "v1.standing_closure" s!"deferred-active missing valid deferred-within-bounds closure_json for {source.render}")
@@ -3466,7 +3545,7 @@ def decodeV1RepoDefects
       return ← .error (errMsg "v1.domain_two_part_closures" s!"orphan two-part closure for unknown defect '{tpc.defectId}'")
   for row in defectRows do
     let did ← parseStrictCanonicalId "v1.domain_change_defects.id" DefectId.parse (·.value) row.id
-    let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+    let src ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
     if src.repo != repo then
       return ← .error (.crossRepoAuthority repo.value src.repo.value)
     let occ ← decodeV1ChangeIdsJson row.attributedChangesJson
@@ -3494,7 +3573,7 @@ def decodeV1RepoDefects
       match tpcRows.find? (fun t => t.defectId == row.id) with
       | none => .ok (icFromDef?, scFromDef?)
       | some tpc =>
-        let tpcSrc ← parseV1DefectSource tpc.repoId tpc.defectClass tpc.defectScope
+        let tpcSrc ← parseV1DefectSource hashHex tpc.repoId tpc.defectClass tpc.defectScope
         if tpcSrc != src then
           .error (errMsg "v1.domain_two_part_closures" s!"two-part closure source mismatch for defect '{row.id}'")
         else
@@ -3525,6 +3604,7 @@ def decodeV1RepoDefects
   .ok out
 
 def decodeV1RepoGateEscapes
+    (hashHex : String → String)
     (repo : RepoId)
     (escapeRows : List V1GateEscapeRow)
     (escChangeRows : List V1GateEscapeChangeRow)
@@ -3549,7 +3629,7 @@ def decodeV1RepoGateEscapes
     let csId ← parseStrictCanonicalId "v1.domain_gate_escapes.changeset_id" ChangeSetId.parse (·.value) row.changeSetId
     if !knownCsIds.contains csId.value then
       return ← .error (errMsg "v1.domain_gate_escapes" s!"gate escape '{row.id}' references unknown changeset '{row.changeSetId}'")
-    let src ← parseV1DefectSource row.repoId row.defectClass row.defectScope
+    let src ← parseV1DefectSource hashHex row.repoId row.defectClass row.defectScope
     if src.repo != repo then
       return ← .error (.crossRepoAuthority repo.value src.repo.value)
     let rowChgs := escChangeRows.filter (fun ec => ec.escapeId == row.id)
@@ -3718,7 +3798,7 @@ def buildV1RepoSM1List
     let wmMatch? := wmRows.find? fun w => w.defectClass == sr.defectClass && w.defectScope == sr.defectScope
     if wmMatch?.isSome then
       matchedWmKeys := matchedWmKeys ++ [(sr.defectClass, sr.defectScope)]
-    let src ← match parseV1DefectSource sr.repoId sr.defectClass sr.defectScope with
+    let src ← match parseV1DefectSource hashHex sr.repoId sr.defectClass sr.defectScope with
       | .ok s => .ok s | .error e => .error (fmtDec e)
     let defsForSrc := allDefects.filter (fun d => d.source == src)
     let sm1 ← match buildV1SM1Record hashHex sr wmMatch? defsForSrc with
@@ -3846,7 +3926,7 @@ def buildV1RepoMigrationPlan
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let allDefects := decodedDefects.map (fun t => t.2.1)
   let sm1s ← buildV1RepoSM1List hashHex repo standingRows wmRows allDefects
-  let escapes ← match decodeV1RepoGateEscapes repo escRows escChgRows csIds knownChangeIds with
+  let escapes ← match decodeV1RepoGateEscapes hashHex repo escRows escChgRows csIds knownChangeIds with
     | .ok xs => .ok xs | .error e => .error (fmtDec e)
   let (branchRuns, ejectedDefects) ←
     match buildV1BranchRunStates hashHex repo csRows changePairs sweptRows allDefects sm1s repoRuns with
