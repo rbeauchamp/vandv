@@ -1295,6 +1295,14 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
   requireTrue s!"suite8 45m maxDriverSteps == 512 (got {customDrvCfg.maxDriverSteps})"
     (customDrvCfg.maxDriverSteps == 512)
 
+  let zeroGcfg : GlobalConfig :=
+    { defaultGlobalConfig with heavyWork := { memoryReserveMiB := none, defaultTimeoutSec := some 0 } }
+  match ← VandVCLI.Context.buildDriverConfig homeTm ctxTm zeroGcfg with
+  | .ok _ => failTest "suite8 expected buildDriverConfig to reject zero default_timeout"
+  | .error msg =>
+    requireTrue s!"suite8 zero timeout error mentions heavy_work.default_timeout (got {msg})"
+      (hasSubstring msg "heavy_work.default_timeout" && hasSubstring msg "must be positive")
+
   let overflowGcfg : GlobalConfig :=
     { defaultGlobalConfig with heavyWork := { memoryReserveMiB := none, defaultTimeoutSec := some 100000000 } }
   match ← VandVCLI.Context.buildDriverConfig homeTm ctxTm overflowGcfg with
@@ -1521,6 +1529,27 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
     homeJrn (some ce.cleanDir) envJrn
   requireTrue s!"suite8 early-journal parked run exits 10 (got {parkJrn.exitCode}, stdout={parkJrn.stdout}, stderr={parkJrn.stderr})"
     (parkJrn.exitCode == 10)
+  let ctxJrn ← expectCliOk "suite8 resolveRepoContextFast journal-own"
+    (← VandVCLI.Context.resolveRepoContextFast srcJrn "origin")
+  let (jrnSnap?, jrnEntries) ← expectCliOk "suite8 inspect early-journal store"
+    (← VandVShell.Store.withReadOnlyStore homeJrn VandVShell.Store.defaultDbFileName fun ro =>
+      VandVShell.Store.withReadTx ro.db do
+        match ← VandVShell.Store.loadLatestSnapshotFromDb ro.db ctxJrn.repoId with
+        | .error e => return .error e
+        | .ok snap? =>
+          match ← VandVShell.Store.loadJournalEntriesFromDb ro.db ctxJrn.repoId 0 with
+          | .error e => return .error e
+          | .ok entries => return .ok (snap?, entries))
+  requireTrue "suite8 early-journal store has no snapshot yet" jrnSnap?.isNone
+  requireTrue "suite8 early-journal store has non-empty journal entries" (!jrnEntries.isEmpty)
+  let expectedJrnOwners ← expectCliOk "suite8 expected journal owners"
+    (decodeActorList "owners" ["repo-owner", "owner-alice"])
+  let expectedJrnOwn : RepoOwnership :=
+    { repo := ctxJrn.repoId, owners := expectedJrnOwners, humanOnlyGovernance := false }
+  let loadedJrnOwn? ← expectCliOk "suite8 loadPersistedOwnershipReadOnly early-journal"
+    (← VandVCLI.Context.loadPersistedOwnershipReadOnly homeJrn ctxJrn.repoId)
+  requireTrue "suite8 loadPersistedOwnershipReadOnly early-journal matches parked multi-owner set"
+    (loadedJrnOwn? == some expectedJrnOwn)
   let unauthJrn ← runVandvPty ce
     #["abort", "--repo", srcJrn, "--branch", "feat/journal-parked",
       "--actor", "unauthorized-bob",

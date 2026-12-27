@@ -209,14 +209,19 @@ check: build lint build-tests audit smoke test-supervisor test-install
 	static_log="$$(mktemp "$${tmp_dir}/vandv-check-static.XXXXXX")"; \
 	static_pid=""; \
 	cleanup_check() { \
-		if [ -n "$$static_pid" ]; then \
-			kill "$$static_pid" 2>/dev/null || true; \
-			wait "$$static_pid" 2>/dev/null || true; \
+		cleanup_pid="$$static_pid"; \
+		static_pid=""; \
+		if [ -n "$$cleanup_pid" ]; then \
+			kill "$$cleanup_pid" 2>/dev/null || true; \
+			wait "$$cleanup_pid" 2>/dev/null || true; \
 		fi; \
 		rm -f -- "$$static_log"; \
 	}; \
-	trap cleanup_check EXIT HUP INT TERM; \
-	( $(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-spec check-hygiene ) >"$$static_log" 2>&1 & \
+	trap cleanup_check EXIT; \
+	trap 'exit 129' HUP; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	$(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-spec check-hygiene >"$$static_log" 2>&1 & \
 	static_pid=$$!; \
 	tests_rc=0; \
 	$(MAKE) --no-print-directory test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate || tests_rc=$$?; \
