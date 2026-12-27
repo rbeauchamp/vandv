@@ -35,7 +35,7 @@ Building and verifying from source requires the pinned Lean 4 toolchain (`leanpr
 make check
 ```
 
-See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI/E2E/migration/install integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`, `test-e2e`, `test-migrate`, `test-install`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), skill/example drift guard (`check-skill-drift`), TLA+/TLC spec, and hygiene targets.
+See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI/E2E/migration/supervisor/install integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`, `test-e2e`, `test-migrate`, `test-supervisor`, `test-install`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), skill/example drift guard (`check-skill-drift`), TLA+/TLC spec, and hygiene targets.
 
 ## Documentation & Governance
 
@@ -44,6 +44,7 @@ See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verificat
 - Hostile-repo thin imperative shell contract and TLA+/TLC specifications: [spec/shell-contract.md](spec/shell-contract.md)
 - Isolated `lean-intent` formal specification and `O1`–`O16` proof links: [specification/README.md](specification/README.md)
 - Coding-agent repository instructions and portable agent skill: [AGENTS.md](AGENTS.md) · [skills/vandv/SKILL.md](skills/vandv/SKILL.md)
+- External supervisor integration guide (JSON schemas, exit codes, cold-RO & `< 50 ms` probes): [docs/guides/supervisor-integration.md](docs/guides/supervisor-integration.md)
 - Contributing, AI-assisted contribution disclosure, and SSOT documentation map: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Security policy and Trusted Computing Base: [SECURITY.md](SECURITY.md)
 - Governance, peer review, and escalation boundaries: [GOVERNANCE.md](GOVERNANCE.md)

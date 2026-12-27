@@ -259,13 +259,12 @@ def fingerprintSourceBytes (dbBytes : ByteArray) (walBytes? : Option ByteArray) 
 def isCoordinatedLockFileName (nm : String) : Bool :=
   isSafeRelFileName nm &&
   nm.endsWith ".lock" &&
-  (nm == Locks.gcLockFileName || nm == "migrate.lock" ||
-   nm.startsWith "repo-" || nm.startsWith "branch-" || nm.startsWith "run-")
+  (nm.startsWith "repo-" || nm.startsWith "branch-" || nm.startsWith "run-")
 
 def collectMigrationLockNames
     (lockRoot : Locks.LockRoot)
     (plans : List V1RepoMigrationPlan) : IO (Except MigrateError (List String)) := do
-  let mut names : List String := [Locks.gcLockFileName, "migrate.lock"]
+  let mut names : List String := []
   for plan in plans do
     match Locks.repoLockFileName plan.repo with
     | .ok nm => names := names ++ [nm]
@@ -289,10 +288,18 @@ def releaseMigrationLocks (fds : List Fd) : IO Unit := do
 def acquireMigrationLocks
     (lockRoot : Locks.LockRoot)
     (plans : List V1RepoMigrationPlan) : IO (Except MigrateError (List Fd)) := do
+  let mut held : List Fd := []
+  for baseName in [Locks.gcLockFileName, "migrate.lock"] do
+    match ← Locks.acquireExclusiveFd lockRoot baseName true with
+    | .ok (fd, _) => held := held ++ [fd]
+    | .error e =>
+      releaseMigrationLocks held
+      return .error (.lock e)
   let lockNames ← match ← collectMigrationLockNames lockRoot plans with
     | .ok ns => pure ns
-    | .error e => return .error e
-  let mut held : List Fd := []
+    | .error e =>
+      releaseMigrationLocks held
+      return .error e
   for nm in lockNames do
     match ← Locks.acquireExclusiveFd lockRoot nm true with
     | .ok (fd, _) => held := held ++ [fd]

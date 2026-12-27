@@ -779,7 +779,69 @@ def loadPackages (cwd parentDir : System.FilePath) : IO (Lake.Package × Lake.Pa
     | throw <| IO.userError s!"Lake could not load {cwd / "lakefile.toml"}"
   return (parentPkg, specPkg)
 
+def runExecutableChild (sysroot : System.FilePath) (searchPath : System.SearchPath)
+    (payload : String) : IO String := do
+  let app ← IO.appPath
+  let child ← IO.Process.spawn {
+    cmd := app.toString
+    args := #["--internal-worker-executable"]
+    env := #[
+      ("LEAN_SYSROOT", some sysroot.toString),
+      ("LEAN_PATH", some (System.SearchPath.toString searchPath))
+    ]
+    stdin := .piped
+    stdout := .piped
+    stderr := .piped
+  }
+  let (stdin, child) ← child.takeStdin
+  stdin.putStr payload
+  stdin.flush
+  let stdoutTask ← IO.asTask child.stdout.readToEnd Task.Priority.dedicated
+  let stderr ← child.stderr.readToEnd
+  let code ← child.wait
+  let stdout ← IO.ofExcept stdoutTask.get
+  unless code == 0 do
+    let errDetail := stderr.trimAscii.toString
+    let outDetail := stdout.trimAscii.toString
+    let detail :=
+      if !errDetail.isEmpty then errDetail
+      else if !outDetail.isEmpty then outDetail
+      else s!"executable worker exited with status {code}"
+    throw <| IO.userError detail
+  return stdout
+
+def runWorkerSelfTests (transport : String → IO String) : MetaM Unit := do
+  let cStep : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.step⟩
+  let cReplay : Implementation.Constant := ⟨`VandVCore.Step.Kernel, ``VandVCore.replaySnapshot⟩
+  let smokeReq : Execution.Request :=
+    ⟨`«vandv-core-smoke», `VandVCoreSmoke.Main, [cStep, cReplay]⟩
+  let smokeExe ← Execution.Read.inspectVia transport smokeReq
+  let _ ← expectExceptOk "worker-validate-smoke" (Execution.validateResponse smokeReq smokeExe)
+  unless smokeExe.entry && smokeExe.reaches.contains cStep && smokeExe.reaches.contains cReplay do
+    throwError "self-test failed (worker-smoke): expected entry=true reaching step and replaySnapshot, got {repr smokeExe}"
+  let bogusConst : Implementation.Constant := ⟨`VandVCore.Step.Kernel, `VandVCore.NoSuchImpl⟩
+  let unreachedReq : Execution.Request :=
+    ⟨`«vandv-core-smoke», `VandVCoreSmoke.Main, [bogusConst]⟩
+  let unreachedExe ← Execution.Read.inspectVia transport unreachedReq
+  let _ ← expectExceptOk "worker-validate-unreached"
+    (Execution.validateResponse unreachedReq unreachedExe)
+  unless unreachedExe.entry && unreachedExe.reaches.isEmpty do
+    throwError "self-test failed (worker-unreached): expected empty reaches for unreached target, got {repr unreachedExe}"
+  expectExceptErr "worker-validate-wrong-name" "expected"
+    (Execution.validateResponse smokeReq { smokeExe with name := `wrongExe })
+  expectExceptErr "worker-validate-no-entry" "without an entry point"
+    (Execution.validateResponse smokeReq { smokeExe with entry := false })
+  expectMetaErr "worker-malformed-payload" "malformed execution request payload"
+    (liftM (m := IO) (transport "not-a-valid-request\n"))
+  let missingReq : Execution.Request := ⟨`missingExe, `VandVCore.NoSuchExecutableRoot, []⟩
+  expectMetaErr "worker-missing-root" "NoSuchExecutableRoot"
+    (liftM (m := IO) (Execution.Read.inspectVia transport missingReq))
+
 public unsafe def main (args : List String) : IO Unit := do
+  if args == ["--internal-worker-executable"] then
+    initSearchPath (← findSysroot)
+    Execution.Read.runExecutableWorker
+    return
   let selfTest ←
     match args with
     | [] => pure false
@@ -788,7 +850,10 @@ public unsafe def main (args : List String) : IO Unit := do
   let cwd ← IO.currentDir
   let parentDir := cwd / ".."
   let (parentPkg, specPkg) ← loadPackages cwd parentDir
-  initSearchPath (← findSysroot) [specPkg.leanLibDir, parentPkg.leanLibDir]
+  let sysroot ← findSysroot
+  initSearchPath sysroot [specPkg.leanLibDir, parentPkg.leanLibDir]
+  let workerSearchPath ← searchPathRef.get
+  let transport := runExecutableChild sysroot workerSearchPath
   enableInitializersExecution
   unless selfTest do
     ioOfExcept (checkPackageLibraryGlobs specPkg `VandVSpecification)
@@ -807,10 +872,11 @@ public unsafe def main (args : List String) : IO Unit := do
     let _ ← (Meta.MetaM.run' (do
       runScopeSelfTests parentPkg specPkg built coreMods prodMods
       runGuardSelfTests specPkg built
+      runWorkerSelfTests transport
       let impl ← implDecls (← getEnv)
       runSyntheticEnvSelfTests impl
     : Meta.MetaM Unit)).toIO ctx { env := env }
-    IO.println "spec-check --self-test ok: all scope-boundary, glob, cone, CodeAudit, OwnersLog, Required, and axiom/opaque negative-mutation probes passed"
+    IO.println "spec-check --self-test ok: all scope-boundary, glob, cone, CodeAudit, OwnersLog, Required, worker-isolation, and axiom/opaque negative-mutation probes passed"
     return
   ioOfExcept (checkSpecModules built)
   ioOfExcept (checkProdModuleCoverage prodMods VandVSpecification.Cone.prodAuditModules
@@ -849,7 +915,8 @@ public unsafe def main (args : List String) : IO Unit := do
       throwError "expected {VandVSpecification.Cone.specRecordNames.length} concrete-cases blind comparisons, got {required.casesComparisons.length}"
     let builtDelivs ← Confirmation.Read.declaredIn built ``LeanIntent.Deliverable
     checkRequiredMembershipWith expectedRequired builtDelivs required.theorems
-    let executed ← Execution.Read.checkStrict built exes VandVSpecification.Cone.exemptExecutables
+    let executed ← Execution.Read.checkStrictWith built exes (Execution.Read.inspectVia transport)
+      VandVSpecification.Cone.exemptExecutables
     unless executed.findings.isEmpty do
       throwError "execution findings: {repr executed.findings}"
     unless executed.notRun.isEmpty do

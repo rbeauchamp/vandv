@@ -38,6 +38,7 @@ make test-driver            # end-to-end zero-logic Driver tests (clean pass, Tw
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite
 make test-migrate           # deterministic one-shot v1 SQLite 10-table custody, backup, parity, and .no-mistakes.yaml -> .vandv.yaml migration tests
+make test-supervisor        # black-box external supervisor JSON schema, cold-RO 0-file, < 50 ms warm latency, and live watchdog contract tests
 make install                # build and atomically install vandv to ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv with cold-RO verify & rollback
 make uninstall              # safely remove regular ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv (refusing symlinks, dirs, traversal)
 make test-install           # end-to-end install, DESTDIR/PREFIX/$HOME, zero-drain upgrade, rollback, symlink/traversal refusal, and uninstall tests

@@ -55,6 +55,7 @@ make test-driver            # end-to-end zero-logic Driver tests (clean pass, Tw
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite
 make test-migrate           # deterministic one-shot v1 SQLite 10-table custody, backup, parity, and .no-mistakes.yaml -> .vandv.yaml migration tests
+make test-supervisor        # black-box external supervisor JSON schema, cold-RO 0-file, < 50 ms warm latency, and live watchdog contract tests
 make install                # build and atomically install vandv to ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv with cold-RO verify & rollback
 make uninstall              # safely remove regular ${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv (refusing symlinks, dirs, traversal)
 make test-install           # end-to-end install, DESTDIR/PREFIX/$HOME, zero-drain upgrade, rollback, symlink/traversal refusal, and uninstall tests
@@ -100,3 +101,4 @@ To prevent prose duplication and drift, each document owns one authoritative sco
 | [spec/shell-contract.md](spec/shell-contract.md) & `spec/` | Hostile-repo thin imperative shell contract and TLA+/TLC shell-protocol models (`bash spec/check.sh`) |
 | [specification/README.md](specification/README.md) & `specification/` | Isolated `lean-intent` formal specification package, blind-case verdicts, and `spec-check` audit |
 | [skills/vandv/SKILL.md](skills/vandv/SKILL.md) | Portable multi-harness coding-agent skill workflow (drift-checked against the live binary via `make check-skill-drift`) |
+| [docs/guides/supervisor-integration.md](docs/guides/supervisor-integration.md) | Machine-readable JSON schemas, exit codes, cold-RO and `< 50 ms` probe guarantees, `VANDV_HOME`/`VANDV_BIN` env vars, and v1-to-`vandv` migration guide for external supervisors |

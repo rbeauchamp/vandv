@@ -592,16 +592,161 @@ static void build_corrupt_unpassed_escape_db(const char *dir) {
   sqlite3_close(db);
 }
 
-static void build_corrupt_synthetic_scope_db(const char *dir) {
-  sqlite3 *db = open_fresh_db(dir, "v1_corrupt_synthetic_scope.sqlite3", 0);
-  seed_single_passed_repo(db);
+static void build_legacy_scopes_db(const char *dir) {
+  sqlite3 *db = open_fresh_db(dir, "v1_legacy_scopes.sqlite3", 1);
+  init_full_schema(db);
+  exec_sql(db,
+    "INSERT INTO repos (id, working_path, upstream_url, default_branch, created_at) VALUES "
+    "('acme/legacy-scopes', '/tmp/fixture-legacy-scopes', 'https://github.com/acme/legacy-scopes.git', 'main', 1769800000);"
+    "INSERT INTO domain_changesets (id, repo_id, branch, default_branch, mode, pull_request, created_at, updated_at) VALUES "
+    "('cs-leg-1', 'acme/legacy-scopes', 'feat/legacy-scopes', 'main', 'single-implicit', 'https://github.com/acme/legacy-scopes/pull/1', 1769827200, 1769827900);"
+    "INSERT INTO domain_changes (id, repo_id, intent, authors_and_fixers_json, active_changeset_id, bundle_order, created_at, updated_at) VALUES "
+    "('chg-leg-1', 'acme/legacy-scopes', 'Import legacy multi-path, prose, glob, brace, and historical v1 scopes', '[\"alice\"]', 'cs-leg-1', 0, 1769827200, 1769827900);"
+    "INSERT INTO runs (id, repo_id, branch, head_sha, base_sha, submitted_head_sha, status, pr_url, pr_state, ci_ready_at, parked_ms, local_only, changeset_id, created_at, updated_at) VALUES "
+    "('run-leg-1', 'acme/legacy-scopes', 'feat/legacy-scopes', 'a111111111111111111111111111111111111111', '0000000000000000000000000000000000000001', 'a111111111111111111111111111111111111111', 'completed', 'https://github.com/acme/legacy-scopes/pull/1', 'merged', 1769827800, 0, 0, 'cs-leg-1', 1769827200, 1769827900);"
+    "INSERT INTO domain_run_swept_changes (run_id, changeset_id, repo_id, change_id) VALUES "
+    "('run-leg-1', 'cs-leg-1', 'acme/legacy-scopes', 'chg-leg-1');");
+
   exec_sql(db,
     "INSERT INTO domain_change_defects "
     "(id, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at) VALUES "
-    "('def-syn-1', 'acme/corrupt-demo', '', 'verify/test-verdict', '[\"chg-c-1\"]', '[\"run-c-1\"]', "
-    "'[{\"stage\":\"check\",\"summary\":\"Synthetic scope must be rejected\"}]', 'ck-syn-1', 0, NULL, NULL, 0, 1769000050, 1769000100);"
-    "INSERT INTO domain_change_defect_attributions (defect_id, change_id) VALUES ('def-syn-1', 'chg-c-1');");
+    "('def-leg-1', 'acme/legacy-scopes', '', 'README.md,SUPPORT.md,skills/vandv', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"spec\",\"summary\":\"Multi-file comma-separated legacy doc scope\"}]', 'ck-leg-1', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"README.md,SUPPORT.md,skills/vandv\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769827300, 1769827700),"
+    "('def-leg-2', 'acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml / section', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"design\",\"summary\":\"Compound review scope with slash separator\"}]', 'ck-leg-2', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml / section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769827310, 1769827710),"
+    "('def-leg-3', 'acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml,section', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"design\",\"summary\":\"Distinct legacy scope sharing slug with slash variant\"}]', 'ck-leg-3', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml,section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769827320, 1769827720);");
+
+  exec_sql(db,
+    "INSERT INTO domain_change_defects "
+    "(id, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at) VALUES "
+    "('def-leg-4', 'acme/legacy-scopes', 'missing-exhaustiveness', 'src/api/*.ts', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"code\",\"summary\":\"Glob wildcard legacy scope\"}]', 'ck-leg-4', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"src/api/*.ts\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', "
+    "1, 1769827330, 1769827730),"
+    "('def-leg-5', 'acme/legacy-scopes', 'proof-hole-or-vacuous-spec', 'spec/{A,B}.lean', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"spec\",\"summary\":\"Brace expansion legacy scope\"}]', 'ck-leg-5', 1, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"proof-hole-or-vacuous-spec\",\"defect_scope\":\"spec/{A,B}.lean\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"guard-bloat\"],\"deferral_state\":\"active\"}', "
+    "1, 1769827340, 1769827740),"
+    "('def-leg-6', 'acme/legacy-scopes', '', 'verify/test-verdict', '[\"chg-leg-1\"]', '[\"run-leg-1\"]', "
+    "'[{\"stage\":\"check\",\"summary\":\"Pre-v2 historical synthetic verify scope quarantined under legacy prefix\"}]', 'ck-leg-6', 0, "
+    "'{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"verify/test-verdict\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', "
+    "1, 1769827350, 1769827750);");
+
+  exec_sql(db,
+    "INSERT INTO domain_change_defect_attributions (defect_id, change_id) VALUES "
+    "('def-leg-1', 'chg-leg-1'),('def-leg-2', 'chg-leg-1'),('def-leg-3', 'chg-leg-1'),"
+    "('def-leg-4', 'chg-leg-1'),('def-leg-5', 'chg-leg-1'),('def-leg-6', 'chg-leg-1');");
+
+  exec_sql(db,
+    "INSERT INTO domain_two_part_closures "
+    "(defect_id, repo_id, defect_class, defect_scope, instance_closure_json, systemic_closure_json, created_at, updated_at) VALUES "
+    "('def-leg-1', 'acme/legacy-scopes', '', 'README.md,SUPPORT.md,skills/vandv', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"README.md,SUPPORT.md,skills/vandv\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', 1769827700, 1769827700),"
+    "('def-leg-2', 'acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml / section', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml / section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', 1769827710, 1769827710),"
+    "('def-leg-3', 'acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml,section', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml,section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', 1769827720, 1769827720);");
+
+  exec_sql(db,
+    "INSERT INTO domain_two_part_closures "
+    "(defect_id, repo_id, defect_class, defect_scope, instance_closure_json, systemic_closure_json, created_at, updated_at) VALUES "
+    "('def-leg-4', 'acme/legacy-scopes', 'missing-exhaustiveness', 'src/api/*.ts', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"src/api/*.ts\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', 1769827730, 1769827730),"
+    "('def-leg-5', 'acme/legacy-scopes', 'proof-hole-or-vacuous-spec', 'spec/{A,B}.lean', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"proof-hole-or-vacuous-spec\",\"defect_scope\":\"spec/{A,B}.lean\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"guard-bloat\"],\"deferral_state\":\"active\"}', 1769827740, 1769827740),"
+    "('def-leg-6', 'acme/legacy-scopes', '', 'verify/test-verdict', '{\"kind\":\"fixed-before-landing\"}', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"verify/test-verdict\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', 1769827750, 1769827750);");
+
+  exec_sql(db,
+    "INSERT INTO domain_standing_closures "
+    "(repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at) VALUES "
+    "('acme/legacy-scopes', '', 'README.md,SUPPORT.md,skills/vandv', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"README.md,SUPPORT.md,skills/vandv\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', "
+    "'[[\"chg-leg-1\"]]', '{\"acknowledged_count\":1,\"acknowledged_by\":\"owner-1\",\"rationale\":\"Owner verified multi-file doc drift guard\"}', 3, 1, NULL, 1769827700),"
+    "('acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml / section', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml / section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', "
+    "'[[\"chg-leg-1\"]]', NULL, 3, 1, NULL, 1769827710),"
+    "('acme/legacy-scopes', 'unvalidated-boundary-input', 'config.toml,section', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"unvalidated-boundary-input\",\"defect_scope\":\"config.toml,section\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"fail-closed-edge\"],\"elimination_state\":\"valid\"}', "
+    "'[[\"chg-leg-1\"]]', NULL, 3, 1, NULL, 1769827720);");
+
+  exec_sql(db,
+    "INSERT INTO domain_standing_closures "
+    "(repo_id, defect_class, defect_scope, state, closure_json, seen_occurrences_json, watermark_json, churn_threshold, clean_verifications, last_reopen_rationale, updated_at) VALUES "
+    "('acme/legacy-scopes', 'missing-exhaustiveness', 'src/api/*.ts', 'deferred-active', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"missing-exhaustiveness\",\"defect_scope\":\"src/api/*.ts\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"proportionality\"],\"deferral_state\":\"active\"}', "
+    "'[[\"chg-leg-1\"]]', NULL, 3, 0, NULL, 1769827730),"
+    "('acme/legacy-scopes', 'proof-hole-or-vacuous-spec', 'spec/{A,B}.lean', 'deferred-active', "
+    "'{\"kind\":\"deferred-within-bounds\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"proof-hole-or-vacuous-spec\",\"defect_scope\":\"spec/{A,B}.lean\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"deferral_bounds\":[\"guard-bloat\"],\"deferral_state\":\"active\"}', "
+    "'[[\"chg-leg-1\"]]', NULL, 3, 0, NULL, 1769827740),"
+    "('acme/legacy-scopes', '', 'verify/test-verdict', 'eliminated-upstream', "
+    "'{\"kind\":\"eliminated-upstream\",\"repo\":\"acme/legacy-scopes\",\"defect_class\":\"\",\"defect_scope\":\"verify/test-verdict\",\"certifier_actor\":\"checker-1\",\"certifier_kind\":\"independent-checker\",\"certifier_origin\":\"interactive\",\"elimination_forms\":[\"deterministic-check\"],\"elimination_state\":\"valid\"}', "
+    "'[[\"chg-leg-1\"]]', NULL, 3, 1, NULL, 1769827750);");
+
+  exec_sql(db,
+    "INSERT INTO domain_churn_watermarks "
+    "(repo_id, defect_class, defect_scope, acknowledged_count, acknowledged_by, rationale, updated_at) VALUES "
+    "('acme/legacy-scopes', '', 'README.md,SUPPORT.md,skills/vandv', 1, 'owner-1', 'Owner verified multi-file doc drift guard', 1769827700);");
+
+  exec_sql(db,
+    "INSERT INTO domain_gate_escapes "
+    "(id, repo_id, changeset_id, defect_class, defect_scope, description, recorded_at) VALUES "
+    "('esc-leg-1', 'acme/legacy-scopes', 'cs-leg-1', '', 'README.md,SUPPORT.md,skills/vandv', "
+    "'Post-merge multi-file doc drift escaped gate review', 1769828000);"
+    "INSERT INTO domain_gate_escape_changes (escape_id, change_id) VALUES "
+    "('esc-leg-1', 'chg-leg-1');");
+
+  exec_sql(db, "PRAGMA wal_checkpoint(TRUNCATE);");
   sqlite3_close(db);
+}
+
+static void build_corrupt_scope_fixture(const char *dir, const char *fname, const char *bad_scope) {
+  sqlite3 *db = open_fresh_db(dir, fname, 0);
+  seed_single_passed_repo(db);
+  const char *sql =
+      "INSERT INTO domain_change_defects "
+      "(id, repo_id, defect_class, defect_scope, attributed_changes_json, origin_run_ids_json, root_causes_json, content_key, repair_introduced, instance_closure_json, systemic_closure_json, settled, created_at, updated_at) "
+      "VALUES ('def-bad-sc-1', 'acme/corrupt-demo', '', ?1, '[\"chg-c-1\"]', '[\"run-c-1\"]', "
+      "'[{\"stage\":\"check\",\"summary\":\"Unsafe legacy scope must fail closed\"}]', 'ck-bad-sc-1', 0, NULL, NULL, 0, 1769000050, 1769000100);";
+  sqlite3_stmt *stmt = NULL;
+  int rc = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL);
+  if (rc != SQLITE_OK) {
+    die_sql(db, "prepare bad scope", rc);
+  }
+  sqlite3_bind_text(stmt, 1, bad_scope, -1, SQLITE_STATIC);
+  rc = sqlite3_step(stmt);
+  sqlite3_finalize(stmt);
+  if (rc != SQLITE_DONE) {
+    die_sql(db, "step bad scope", rc);
+  }
+  exec_sql(db, "INSERT INTO domain_change_defect_attributions (defect_id, change_id) VALUES ('def-bad-sc-1', 'chg-c-1');");
+  sqlite3_close(db);
+}
+
+static void build_corrupt_unsafe_scope_dbs(const char *dir) {
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_ctrl.sqlite3", "src/app.rs\x07/bad");
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_newline.sqlite3", "src/app.rs\nline2");
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_dotdot.sqlite3", "src/../secret.rs");
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_dotdot_comma.sqlite3", "src/a.rs, ../secret.rs");
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_leading_slash.sqlite3", "/etc/passwd");
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_backslash.sqlite3", "src\\secret.rs");
+  char long_scope[261];
+  memset(long_scope, 'a', 260);
+  long_scope[260] = '\0';
+  build_corrupt_scope_fixture(dir, "v1_corrupt_scope_too_long.sqlite3", long_scope);
 }
 
 static void build_corrupt_unscoped_unclassified_db(const char *dir) {
@@ -826,7 +971,8 @@ int main(int argc, char **argv) {
   build_corrupt_deferred_2occ_db(out_dir);
   build_corrupt_attr_mismatch_db(out_dir);
   build_corrupt_unpassed_escape_db(out_dir);
-  build_corrupt_synthetic_scope_db(out_dir);
+  build_legacy_scopes_db(out_dir);
+  build_corrupt_unsafe_scope_dbs(out_dir);
   build_corrupt_unscoped_unclassified_db(out_dir);
   build_corrupt_older_cs_mode_db(out_dir);
   build_corrupt_sm1_substate_db(out_dir);

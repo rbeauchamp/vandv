@@ -1,4 +1,4 @@
-.PHONY: build lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
+.PHONY: build lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -64,6 +64,9 @@ test-e2e:
 
 test-migrate:
 	./tests/migrate/run-migrate-tests.sh
+
+test-supervisor:
+	./tests/supervisor/run-supervisor-tests.sh
 
 install:
 	@./scripts/install.sh preflight --prefix "$${PREFIX:-}" --destdir "$${DESTDIR:-}"
@@ -196,4 +199,4 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene
+check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene
