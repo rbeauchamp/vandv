@@ -102,6 +102,8 @@ vandv run \
   --json
 ```
 
+Omitting `--owner` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository owners and `humanOnlyGovernance` read-only from `VANDV_HOME` without creating files when cold (so migrated or multi-owner repositories do not require repeating `--owner`, while explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`; see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
+
 If exit code is `11`, inspect the incumbent non-terminal run via `vandv status --json` rather than launching overlapping same-branch runs. If exit code is `10`, the run parked fail-closed for explicit authorized Owner resolution via `vandv respond`.
 
 ## 3. Two-Part Closure & Reserved Owner Pauses (`vandv respond`)

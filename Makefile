@@ -1,7 +1,10 @@
-.PHONY: build lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
+.PHONY: build build-tests lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene check
 
 build:
 	lake build --wfail
+
+build-tests:
+	lake build --wfail vandv-audit vandv-core-smoke vandv-posix-test vandv-admit-test vandv-agent-test vandv-git-test vandv-forge-test vandv-store-test vandv-locks-test vandv-driver-test vandv-cli-test vandv-e2e-test vandv-migrate-test
 
 lint:
 	env -u REGULA_FULL lake lint
@@ -84,7 +87,7 @@ check-sqlite-pin:
 
 check-specification:
 	@set -eu; \
-	( cd specification && lake build --wfail && env -u REGULA_FULL lake lint && lake build --wfail spec-check && lake exe spec-check --self-test && lake exe spec-check )
+	( cd specification && lake build --wfail VandVSpecification spec-check && env -u REGULA_FULL lake lint && lake exe spec-check --self-test && lake exe spec-check )
 
 check-shell-boundaries:
 	./scripts/check-shell-boundaries.sh --self-test
@@ -199,4 +202,35 @@ check-hygiene:
 	./scripts/ci-hostile-tmpdir --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint audit smoke test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-spec check-hygiene
+check: build lint build-tests audit smoke test-supervisor test-install
+	@set -eu; \
+	tmp_dir="$${TMPDIR:-/tmp}"; \
+	tmp_dir="$${tmp_dir%/}"; \
+	static_log="$$(mktemp "$${tmp_dir}/vandv-check-static.XXXXXX")"; \
+	static_pid=""; \
+	cleanup_check() { \
+		cleanup_pid="$$static_pid"; \
+		static_pid=""; \
+		if [ -n "$$cleanup_pid" ]; then \
+			kill "$$cleanup_pid" 2>/dev/null || true; \
+			wait "$$cleanup_pid" 2>/dev/null || true; \
+		fi; \
+		rm -f -- "$$static_log"; \
+	}; \
+	trap cleanup_check EXIT; \
+	trap 'exit 129' HUP; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	$(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-spec check-hygiene >"$$static_log" 2>&1 & \
+	static_pid=$$!; \
+	tests_rc=0; \
+	$(MAKE) --no-print-directory test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate || tests_rc=$$?; \
+	static_rc=0; \
+	wait "$$static_pid" || static_rc=$$?; \
+	static_pid=""; \
+	cat "$$static_log"; \
+	rm -f -- "$$static_log"; \
+	trap - EXIT HUP INT TERM; \
+	if [ "$$tests_rc" -ne 0 ]; then exit "$$tests_rc"; fi; \
+	if [ "$$static_rc" -ne 0 ]; then exit "$$static_rc"; fi
+	@$(MAKE) --no-print-directory check-specification check-comments

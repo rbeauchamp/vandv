@@ -1,7 +1,7 @@
 module
 
 import VandVCore
-import VandVShell.Posix
+import VandVCLI.Context
 
 open VandVCore
 open VandVShell.Posix
@@ -1179,6 +1179,397 @@ def testSuite7DeadRunLivenessAndCoordSeparation (ce : CliEnv) : IO Unit := do
     (hasSubstring (coordConflict.stdout ++ coordConflict.stderr) "authorFixerConflict")
   IO.println "CliTest Suite 7 (dead-run awaiting_agent=false & Fork 4 coordinator-author conflict): OK"
 
+def expectCliOk {α ε : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
+  match r with
+  | .ok v => pure v
+  | .error e => failTest s!"{label}: unexpected error {reprStr e}"
+
+def seedMultiOwnerSnapshot
+    (vandvHome : String)
+    (repo : RepoId)
+    (ownerNames : List String)
+    (humanOnly : Bool) : IO RepoOwnership := do
+  let ownersNel ← expectCliOk "seed owners" (decodeActorList "owners" ownerNames)
+  let ownership : RepoOwnership :=
+    { repo := repo, owners := ownersNel, humanOnlyGovernance := humanOnly }
+  let store ← expectCliOk "seed store openReadWrite"
+    (← VandVShell.Store.openReadWrite vandvHome VandVShell.Store.defaultDbFileName {})
+  try
+    let initState := VandVCore.init ownership
+    let _ ← expectCliOk "seed writeSnapshotCheckpoint"
+      (← VandVShell.Store.writeSnapshotCheckpoint store initState 1000)
+    return ownership
+  finally
+    let _ ← store.close
+
+def setupArgLoggingFakeHarness
+    (ce : CliEnv)
+    (vandvHome fakeAgyDir ghStateDir remoteDir binDir scenario extraConfigYaml : String) : IO String := do
+  IO.FS.createDirAll (System.FilePath.mk fakeAgyDir)
+  IO.FS.createDirAll (System.FilePath.mk ghStateDir)
+  IO.FS.createDirAll (System.FilePath.mk binDir)
+  writeText (fakeAgyDir ++ "/scenario") scenario
+  writeText (ghStateDir ++ "/graphql.json") mkPassingGraphQLJson
+  let agyWrapper := binDir ++ "/fake-agy-wrapped"
+  writeExecutable agyWrapper
+    ("#!/bin/sh\nset -eu\n" ++
+     "printf '%s\\n' \"$@\" >> '" ++ fakeAgyDir ++ "/agy_args.log'\n" ++
+     "export VANDV_DRIVER_FAKE_DIR='" ++ fakeAgyDir ++ "'\n" ++
+     "export VANDV_FAKE_AGY_MODEL='gemini-4-neon-xhigh'\n" ++
+     "exec '" ++ ce.fakeCliAgy ++ "' \"$@\"\n")
+  let ghShim := binDir ++ "/gh"
+  writeExecutable ghShim
+    ("#!/bin/sh\nset -eu\n" ++
+     "export FAKE_GH_STATE_DIR='" ++ ghStateDir ++ "'\n" ++
+     "export FAKE_DRIVER_REMOTE_REPO='" ++ remoteDir ++ "'\n" ++
+     "export FAKE_DRIVER_BASE_GH='" ++ ce.fakeBaseGh ++ "'\n" ++
+     "exec '" ++ ce.fakeDriverGh ++ "' \"$@\"\n")
+  let cfgYaml :=
+    "agent_config:\n" ++
+    "  antigravity:\n" ++
+    "    model: gemini-4-neon-xhigh\n" ++
+    "    effort: xhigh\n" ++
+    "agent_path_override:\n" ++
+    "  antigravity: \"" ++ agyWrapper ++ "\"\n" ++
+    extraConfigYaml
+  writeFile0600 (vandvHome ++ "/config.yaml") cfgYaml
+  let curPath := (← IO.getEnv "PATH").getD "/usr/bin:/bin"
+  return binDir ++ ":" ++ curPath
+
+def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
+  let (remoteTm, srcTm, _) ← initTestRepoPair ce.workDir "suite8-timeout-repo" defaultRepoYaml
+  let ctxTm ← expectCliOk "suite8 resolveRepoContextFast timeout"
+    (← VandVCLI.Context.resolveRepoContextFast srcTm "origin")
+  let homeTm := ce.workDir ++ "/suite8-timeout-home"
+  let agyTm := ce.workDir ++ "/suite8-timeout-agy"
+  let ghTm := ce.workDir ++ "/suite8-timeout-gh"
+  let binTm := ce.workDir ++ "/suite8-timeout-bin"
+
+  let coldAbsentHome := ce.workDir ++ "/suite8-cold-absent-home"
+  requireTrue "suite8 coldAbsentHome absent initially" (!(← pathExists coldAbsentHome))
+  let coldPersisted ← expectCliOk "suite8 loadPersistedOwnershipReadOnly absent"
+    (← VandVCLI.Context.loadPersistedOwnershipReadOnly coldAbsentHome ctxTm.repoId)
+  requireTrue "suite8 loadPersistedOwnershipReadOnly absent returns none" coldPersisted.isNone
+  requireTrue "suite8 loadPersistedOwnershipReadOnly absent creates 0 files" (!(← pathExists coldAbsentHome))
+  let _ ← expectCliOk "suite8 resolveOwnership absent"
+    (← VandVCLI.Context.resolveOwnership coldAbsentHome ctxTm.repoId [] false)
+  requireTrue "suite8 resolveOwnership absent creates 0 files" (!(← pathExists coldAbsentHome))
+  let _ ← expectCliOk "suite8 resolveActorAndOwnership absent"
+    (← VandVCLI.Context.resolveActorAndOwnership coldAbsentHome ctxTm.repoId none [] false)
+  requireTrue "suite8 resolveActorAndOwnership absent creates 0 files" (!(← pathExists coldAbsentHome))
+  let coldEmptyHome := ce.workDir ++ "/suite8-cold-empty-home"
+  let _ ← expectCliOk "suite8 mkdir coldEmptyHome" (← mkdir0700 coldEmptyHome true)
+  let emptyPersisted ← expectCliOk "suite8 loadPersistedOwnershipReadOnly no-db"
+    (← VandVCLI.Context.loadPersistedOwnershipReadOnly coldEmptyHome ctxTm.repoId)
+  requireTrue "suite8 loadPersistedOwnershipReadOnly no-db returns none" emptyPersisted.isNone
+  requireTrue "suite8 loadPersistedOwnershipReadOnly no-db creates 0 db files"
+    (!(← pathExists (coldEmptyHome ++ "/state.sqlite3")))
+
+  let defDrvCfg ← expectCliOk "suite8 buildDriverConfig default"
+    (← VandVCLI.Context.buildDriverConfig homeTm ctxTm defaultGlobalConfig)
+  requireTrue s!"suite8 default admitConfig.defaultTimeoutMs == 1800000 (got {defDrvCfg.admitConfig.defaultTimeoutMs})"
+    (defDrvCfg.admitConfig.defaultTimeoutMs == 1800000)
+  requireTrue s!"suite8 default repoCommandTimeoutMs == 1800000 (got {defDrvCfg.repoCommandTimeoutMs})"
+    (defDrvCfg.repoCommandTimeoutMs == 1800000)
+  requireTrue s!"suite8 default agentTimeoutMs == 1800000 (got {defDrvCfg.agentTimeoutMs})"
+    (defDrvCfg.agentTimeoutMs == 1800000)
+  requireTrue s!"suite8 default ciPollIntervalMs == 15000 (got {defDrvCfg.ciPollIntervalMs})"
+    (defDrvCfg.ciPollIntervalMs == 15000)
+  requireTrue s!"suite8 default maxDriverSteps == 512 (got {defDrvCfg.maxDriverSteps})"
+    (defDrvCfg.maxDriverSteps == 512)
+
+  let customCfgPath := ce.workDir ++ "/suite8-custom-config.yaml"
+  writeFile0600 customCfgPath "heavy_work:\n  default_timeout: 45m\n"
+  let customGcfg ← expectCliOk "suite8 loadGlobalConfig 45m"
+    (← VandVShell.Agent.loadGlobalConfig customCfgPath)
+  let customDrvCfg ← expectCliOk "suite8 buildDriverConfig 45m"
+    (← VandVCLI.Context.buildDriverConfig homeTm ctxTm customGcfg)
+  requireTrue s!"suite8 45m admitConfig.defaultTimeoutMs == 2700000 (got {customDrvCfg.admitConfig.defaultTimeoutMs})"
+    (customDrvCfg.admitConfig.defaultTimeoutMs == 2700000)
+  requireTrue s!"suite8 45m repoCommandTimeoutMs == 2700000 (got {customDrvCfg.repoCommandTimeoutMs})"
+    (customDrvCfg.repoCommandTimeoutMs == 2700000)
+  requireTrue s!"suite8 45m agentTimeoutMs == 2700000 (got {customDrvCfg.agentTimeoutMs})"
+    (customDrvCfg.agentTimeoutMs == 2700000)
+  requireTrue s!"suite8 45m ciPollIntervalMs == 15000 (got {customDrvCfg.ciPollIntervalMs})"
+    (customDrvCfg.ciPollIntervalMs == 15000)
+  requireTrue s!"suite8 45m maxDriverSteps == 512 (got {customDrvCfg.maxDriverSteps})"
+    (customDrvCfg.maxDriverSteps == 512)
+
+  let zeroGcfg : GlobalConfig :=
+    { defaultGlobalConfig with heavyWork := { memoryReserveMiB := none, defaultTimeoutSec := some 0 } }
+  match ← VandVCLI.Context.buildDriverConfig homeTm ctxTm zeroGcfg with
+  | .ok _ => failTest "suite8 expected buildDriverConfig to reject zero default_timeout"
+  | .error msg =>
+    requireTrue s!"suite8 zero timeout error mentions heavy_work.default_timeout (got {msg})"
+      (hasSubstring msg "heavy_work.default_timeout" && hasSubstring msg "must be positive")
+
+  let overflowGcfg : GlobalConfig :=
+    { defaultGlobalConfig with heavyWork := { memoryReserveMiB := none, defaultTimeoutSec := some 100000000 } }
+  match ← VandVCLI.Context.buildDriverConfig homeTm ctxTm overflowGcfg with
+  | .ok _ => failTest "suite8 expected buildDriverConfig to reject out-of-range default_timeout"
+  | .error msg =>
+    requireTrue s!"suite8 overflow timeout error mentions heavy_work.default_timeout (got {msg})"
+      (hasSubstring msg "heavy_work.default_timeout")
+
+  let initTm ← runVandv ce #["init", "--repo", srcTm, "--json"] homeTm (some ce.cleanDir)
+  requireTrue s!"suite8 timeout init exit 0 (stderr={initTm.stderr})" (initTm.exitCode == 0)
+  let pathTmDef ← setupArgLoggingFakeHarness ce homeTm agyTm ghTm remoteTm binTm "clean-pass" ""
+  let _ ← checkoutFeatureBranch srcTm "feat/timeout-default" "src/app.txt" "timeout_default=1\n" "feat: default timeout check"
+  let runDefTm ← runVandv ce
+    #["run", "--repo", srcTm, "--branch", "feat/timeout-default",
+      "--intent", "Verify compiled vandv passes default 1800s timeout to agent", "--json"]
+    homeTm (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathTmDef)]
+  requireTrue s!"suite8 default-timeout run exits 0 (got {runDefTm.exitCode}, stdout={runDefTm.stdout}, stderr={runDefTm.stderr})"
+    (runDefTm.exitCode == 0)
+  let argsDefLog ← IO.FS.readFile (System.FilePath.mk (agyTm ++ "/agy_args.log"))
+  requireTrue s!"suite8 default-timeout agy received --print-timeout 1800s (got {argsDefLog})"
+    (hasSubstring argsDefLog "--print-timeout\n1800s\n")
+
+  try IO.FS.removeFile (System.FilePath.mk (agyTm ++ "/agy_args.log")) catch _ => pure ()
+  let pathTmCustom ← setupArgLoggingFakeHarness ce homeTm agyTm ghTm remoteTm binTm "clean-pass"
+    "heavy_work:\n  default_timeout: 45m\n"
+  let _ ← checkoutFeatureBranch srcTm "feat/timeout-custom" "src/app.txt" "timeout_custom=1\n" "feat: custom 45m timeout check"
+  let runCustTm ← runVandv ce
+    #["run", "--repo", srcTm, "--branch", "feat/timeout-custom",
+      "--intent", "Verify compiled vandv propagates heavy_work.default_timeout 45m as 2700s", "--json"]
+    homeTm (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathTmCustom)]
+  requireTrue s!"suite8 custom-timeout run exits 0 (got {runCustTm.exitCode}, stdout={runCustTm.stdout}, stderr={runCustTm.stderr})"
+    (runCustTm.exitCode == 0)
+  let argsCustLog ← IO.FS.readFile (System.FilePath.mk (agyTm ++ "/agy_args.log"))
+  requireTrue s!"suite8 custom-timeout agy received --print-timeout 2700s (got {argsCustLog})"
+    (hasSubstring argsCustLog "--print-timeout\n2700s\n")
+
+  let (remoteOwn, srcOwn, _) ← initTestRepoPair ce.workDir "suite8-owners-repo" defaultRepoYaml
+  let homeOwn := ce.workDir ++ "/suite8-owners-home"
+  let agyOwn := ce.workDir ++ "/suite8-owners-agy"
+  let ghOwn := ce.workDir ++ "/suite8-owners-gh"
+  let binOwn := ce.workDir ++ "/suite8-owners-bin"
+  let initOwn ← runVandv ce #["init", "--repo", srcOwn, "--json"] homeOwn (some ce.cleanDir)
+  requireTrue s!"suite8 owners init exit 0 (stderr={initOwn.stderr})" (initOwn.exitCode == 0)
+  let pathOwn ← setupFakeHarnessForHome ce homeOwn agyOwn ghOwn remoteOwn binOwn "clean-pass"
+  let ctxOwn ← expectCliOk "suite8 resolveRepoContextFast owners"
+    (← VandVCLI.Context.resolveRepoContextFast srcOwn "origin")
+  let seededOwn ← seedMultiOwnerSnapshot homeOwn ctxOwn.repoId ["repo-owner", "owner-alice"] false
+  let loadedOwn? ← expectCliOk "suite8 loadPersistedOwnershipReadOnly seeded"
+    (← VandVCLI.Context.loadPersistedOwnershipReadOnly homeOwn ctxOwn.repoId)
+  requireTrue "suite8 loaded persisted ownership matches seeded multi-owner snapshot"
+    (loadedOwn? == some seededOwn)
+
+  let envOtherUser : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir)
+     , ("PATH", some pathOwn)
+     , ("USER", some "other-dev")
+     , ("LOGNAME", some "other-dev") ]
+
+  let _ ← checkoutFeatureBranch srcOwn "feat/adopted-clean" "src/app.txt" "adopted=1\n" "feat: adopted multi-owner clean run"
+  let runAdopted ← runVandv ce
+    #["run", "--repo", srcOwn, "--branch", "feat/adopted-clean",
+      "--intent", "Run gate with omitted --owner against pre-seeded multi-owner snapshot", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue s!"suite8 run with omitted --owner exits 0 (got {runAdopted.exitCode}, stdout={runAdopted.stdout}, stderr={runAdopted.stderr})"
+    (runAdopted.exitCode == 0)
+  let runAdoptedEs ← expectObj "suite8 runAdopted" (← expectJson "suite8 runAdopted" runAdopted.stdout)
+  requireTrue "suite8 runAdopted outcome=checks-passed"
+    ((← expectStrField "suite8 runAdopted" runAdoptedEs "outcome") == "checks-passed")
+  let rehydAfterRun ← expectCliOk "suite8 rehydrate after adopted run"
+    (← VandVShell.Store.withReadOnlyStore homeOwn VandVShell.Store.defaultDbFileName fun ro =>
+      VandVShell.Store.rehydrateRepoStateReadOnly ro seededOwn)
+  let adoptedBr ← match findBranchRunByBranch? rehydAfterRun "feat/adopted-clean" with
+    | some br => pure br
+    | none => failTest "suite8 adopted run not recorded on feat/adopted-clean"
+  let adoptedAuthors := (adoptedBr.changes.flatMap fun c => c.authorsAndFixers.toList.map (·.value))
+  requireTrue s!"suite8 omitted --author kept default actor other-dev (got {reprStr adoptedAuthors})"
+    (adoptedAuthors == ["other-dev"])
+
+  let syncAdopted ← runVandv ce
+    #["sync", "--adopt-published", "--repo", srcOwn, "--branch", "feat/adopted-clean", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue s!"suite8 sync --adopt-published with omitted --owner exits 0 (got {syncAdopted.exitCode}, stdout={syncAdopted.stdout}, stderr={syncAdopted.stderr})"
+    (syncAdopted.exitCode == 0)
+  let syncAdoptedEs ← expectObj "suite8 syncAdopted" (← expectJson "suite8 syncAdopted" syncAdopted.stdout)
+  requireTrue "suite8 syncAdopted mode=adopt-published"
+    ((← expectStrField "suite8 syncAdopted" syncAdoptedEs "mode") == "adopt-published")
+
+  let syncWrongOwn ← runVandv ce
+    #["sync", "--adopt-published", "--repo", srcOwn, "--branch", "feat/adopted-clean",
+      "--owner", "wrong-owner", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 sync with explicit wrong --owner fails closed" (syncWrongOwn.exitCode != 0)
+  requireTrue s!"suite8 syncWrongOwn reports snapshot ownership mismatch (got {syncWrongOwn.stdout} {syncWrongOwn.stderr})"
+    (hasSubstring (syncWrongOwn.stdout ++ syncWrongOwn.stderr) "snapshot ownership does not match expected repository ownership")
+
+  let _ ← checkoutFeatureBranch srcOwn "feat/adopted-wrong" "src/app.txt" "wrong_own=1\n" "feat: wrong owner refusal check"
+  let syncRecAdopted ← runVandv ce
+    #["sync", "--recover", "--repo", srcOwn, "--branch", "feat/adopted-wrong", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue s!"suite8 sync --recover with omitted --owner exits 0 (got {syncRecAdopted.exitCode}, stdout={syncRecAdopted.stdout}, stderr={syncRecAdopted.stderr})"
+    (syncRecAdopted.exitCode == 0)
+  let syncRecEs ← expectObj "suite8 syncRecAdopted" (← expectJson "suite8 syncRecAdopted" syncRecAdopted.stdout)
+  requireTrue "suite8 syncRecAdopted mode=recover"
+    ((← expectStrField "suite8 syncRecAdopted" syncRecEs "mode") == "recover")
+  let runWrongOwn ← runVandv ce
+    #["run", "--repo", srcOwn, "--branch", "feat/adopted-wrong",
+      "--intent", "Run with explicit mismatched --owner must fail closed",
+      "--owner", "wrong-owner", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 run with explicit wrong --owner fails closed" (runWrongOwn.exitCode != 0)
+  requireTrue s!"suite8 runWrongOwn reports snapshot ownership mismatch (got {runWrongOwn.stdout} {runWrongOwn.stderr})"
+    (hasSubstring (runWrongOwn.stdout ++ runWrongOwn.stderr) "snapshot ownership does not match expected repository ownership")
+
+  let runWrongHo ← runVandv ce
+    #["run", "--repo", srcOwn, "--branch", "feat/adopted-wrong",
+      "--intent", "Run with explicit mismatched --human-only must fail closed",
+      "--human-only", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 run with explicit mismatched --human-only fails closed" (runWrongHo.exitCode != 0)
+  requireTrue s!"suite8 runWrongHo reports snapshot ownership mismatch (got {runWrongHo.stdout} {runWrongHo.stderr})"
+    (hasSubstring (runWrongHo.stdout ++ runWrongHo.stderr) "snapshot ownership does not match expected repository ownership")
+
+  writeText (agyOwn ++ "/scenario") "review-defect-then-clean"
+  try IO.FS.removeFile (System.FilePath.mk (agyOwn ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcOwn "feat/adopted-parked" "src/app.txt" "parked_own=1\n" "feat: parked multi-owner run"
+  let parkAdopted ← runVandv ce
+    #["run", "--repo", srcOwn, "--branch", "feat/adopted-parked",
+      "--intent", "Park run under adopted multi-owner snapshot",
+      "--author", "author-carol", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue s!"suite8 parked run with omitted --owner exits 10 (got {parkAdopted.exitCode}, stdout={parkAdopted.stdout}, stderr={parkAdopted.stderr})"
+    (parkAdopted.exitCode == 10)
+
+  let unauthRespond ← runVandvPty ce
+    #["respond", "--repo", srcOwn, "--branch", "feat/adopted-parked",
+      "--action", "fix", "--actor", "unauthorized-bob",
+      "--reason", "Unauthorized respond with omitted --owner must fail Fork 4", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 unauthorized respond with omitted --owner fails closed" (unauthRespond.exitCode != 0)
+  requireTrue s!"suite8 unauthorized respond fails on Fork 4 unauthorizedPrincipal (got {unauthRespond.stdout} {unauthRespond.stderr})"
+    (hasSubstring (unauthRespond.stdout ++ unauthRespond.stderr) "authError" &&
+     hasSubstring (unauthRespond.stdout ++ unauthRespond.stderr) "unauthorizedPrincipal" &&
+     hasSubstring (unauthRespond.stdout ++ unauthRespond.stderr) "unauthorized-bob")
+
+  let unauthAbort ← runVandvPty ce
+    #["abort", "--repo", srcOwn, "--branch", "feat/adopted-parked",
+      "--actor", "unauthorized-bob",
+      "--reason", "Unauthorized abort with omitted --owner must fail Fork 4", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 unauthorized abort with omitted --owner fails closed" (unauthAbort.exitCode != 0)
+  requireTrue s!"suite8 unauthorized abort fails on Fork 4 unauthorizedPrincipal (got {unauthAbort.stdout} {unauthAbort.stderr})"
+    (hasSubstring (unauthAbort.stdout ++ unauthAbort.stderr) "authError" &&
+     hasSubstring (unauthAbort.stdout ++ unauthAbort.stderr) "unauthorizedPrincipal" &&
+     hasSubstring (unauthAbort.stdout ++ unauthAbort.stderr) "unauthorized-bob")
+
+  let authAbort ← runVandvPty ce
+    #["abort", "--repo", srcOwn, "--branch", "feat/adopted-parked",
+      "--actor", "owner-alice",
+      "--reason", "Authorized owner aborting with omitted --owner", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue s!"suite8 authorized abort with omitted --owner exits 0 (got {authAbort.exitCode}, stdout={authAbort.stdout}, stderr={authAbort.stderr})"
+    (authAbort.exitCode == 0)
+  let authAbortEs ← expectObj "suite8 authAbort" (← expectJson "suite8 authAbort" authAbort.stdout)
+  requireTrue "suite8 authAbort ok=true" (← expectBoolField "suite8 authAbort" authAbortEs "ok")
+
+  let (remoteHo, srcHo, _) ← initTestRepoPair ce.workDir "suite8-humanonly-repo" defaultRepoYaml
+  let homeHo := ce.workDir ++ "/suite8-humanonly-home"
+  let agyHo := ce.workDir ++ "/suite8-humanonly-agy"
+  let ghHo := ce.workDir ++ "/suite8-humanonly-gh"
+  let binHo := ce.workDir ++ "/suite8-humanonly-bin"
+  let initHo ← runVandv ce #["init", "--repo", srcHo, "--json"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite8 humanOnly init exit 0 (stderr={initHo.stderr})" (initHo.exitCode == 0)
+  let pathHo ← setupFakeHarnessForHome ce homeHo agyHo ghHo remoteHo binHo "review-defect-then-clean"
+  let ctxHo ← expectCliOk "suite8 resolveRepoContextFast humanOnly"
+    (← VandVCLI.Context.resolveRepoContextFast srcHo "origin")
+  let _ ← seedMultiOwnerSnapshot homeHo ctxHo.repoId ["repo-owner", "owner-alice"] true
+  let envHo : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir)
+     , ("PATH", some pathHo)
+     , ("USER", some "other-dev")
+     , ("LOGNAME", some "other-dev") ]
+  let _ ← checkoutFeatureBranch srcHo "feat/ho-parked" "src/app.txt" "ho_parked=1\n" "feat: human-only governance check"
+  let parkHo ← runVandv ce
+    #["run", "--repo", srcHo, "--branch", "feat/ho-parked",
+      "--intent", "Park run under persisted humanOnlyGovernance snapshot",
+      "--author", "author-carol", "--json"]
+    homeHo (some ce.cleanDir) envHo
+  requireTrue s!"suite8 humanOnly run with omitted flags exits 10 (got {parkHo.exitCode}, stdout={parkHo.stdout}, stderr={parkHo.stderr})"
+    (parkHo.exitCode == 10)
+  let coordHo ← runVandvPty ce
+    #["abort", "--repo", srcHo, "--branch", "feat/ho-parked",
+      "--actor", "owner-alice", "--principal", "authorized-owner-coordinator",
+      "--reason", "Coordinator must fail under persisted humanOnlyGovernance", "--json"]
+    homeHo (some ce.cleanDir) envHo
+  requireTrue "suite8 coordinator fails closed under persisted humanOnlyGovernance" (coordHo.exitCode != 0)
+  requireTrue s!"suite8 coordinator failure mentions humanOnlyGovernanceRequired (got {coordHo.stdout} {coordHo.stderr})"
+    (hasSubstring (coordHo.stdout ++ coordHo.stderr) "humanOnlyGovernanceRequired")
+  let humanHo ← runVandvPty ce
+    #["abort", "--repo", srcHo, "--branch", "feat/ho-parked",
+      "--actor", "owner-alice",
+      "--reason", "Human owner aborting under persisted humanOnlyGovernance", "--json"]
+    homeHo (some ce.cleanDir) envHo
+  requireTrue s!"suite8 human owner abort under persisted humanOnlyGovernance exits 0 (got {humanHo.exitCode}, stdout={humanHo.stdout}, stderr={humanHo.stderr})"
+    (humanHo.exitCode == 0)
+
+  let (remoteJrn, srcJrn, _) ← initTestRepoPair ce.workDir "suite8-journal-own-repo" defaultRepoYaml
+  let homeJrn := ce.workDir ++ "/suite8-journal-own-home"
+  let agyJrn := ce.workDir ++ "/suite8-journal-own-agy"
+  let ghJrn := ce.workDir ++ "/suite8-journal-own-gh"
+  let binJrn := ce.workDir ++ "/suite8-journal-own-bin"
+  let initJrn ← runVandv ce #["init", "--repo", srcJrn, "--json"] homeJrn (some ce.cleanDir)
+  requireTrue s!"suite8 journal-own init exit 0 (stderr={initJrn.stderr})" (initJrn.exitCode == 0)
+  let pathJrn ← setupFakeHarnessForHome ce homeJrn agyJrn ghJrn remoteJrn binJrn "review-defect-then-clean"
+  let envJrn : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir)
+     , ("PATH", some pathJrn)
+     , ("USER", some "other-dev")
+     , ("LOGNAME", some "other-dev") ]
+  let _ ← checkoutFeatureBranch srcJrn "feat/journal-parked" "src/app.txt" "jrn_parked=1\n" "feat: early journal multi-owner check"
+  let parkJrn ← runVandv ce
+    #["run", "--repo", srcJrn, "--branch", "feat/journal-parked",
+      "--intent", "Park run with explicit multi-owner prior to first snapshot",
+      "--author", "author-carol", "--owner", "repo-owner", "--owner", "owner-alice", "--json"]
+    homeJrn (some ce.cleanDir) envJrn
+  requireTrue s!"suite8 early-journal parked run exits 10 (got {parkJrn.exitCode}, stdout={parkJrn.stdout}, stderr={parkJrn.stderr})"
+    (parkJrn.exitCode == 10)
+  let ctxJrn ← expectCliOk "suite8 resolveRepoContextFast journal-own"
+    (← VandVCLI.Context.resolveRepoContextFast srcJrn "origin")
+  let (jrnSnap?, jrnEntries) ← expectCliOk "suite8 inspect early-journal store"
+    (← VandVShell.Store.withReadOnlyStore homeJrn VandVShell.Store.defaultDbFileName fun ro =>
+      VandVShell.Store.withReadTx ro.db do
+        match ← VandVShell.Store.loadLatestSnapshotFromDb ro.db ctxJrn.repoId with
+        | .error e => return .error e
+        | .ok snap? =>
+          match ← VandVShell.Store.loadJournalEntriesFromDb ro.db ctxJrn.repoId 0 with
+          | .error e => return .error e
+          | .ok entries => return .ok (snap?, entries))
+  requireTrue "suite8 early-journal store has no snapshot yet" jrnSnap?.isNone
+  requireTrue "suite8 early-journal store has non-empty journal entries" (!jrnEntries.isEmpty)
+  let expectedJrnOwners ← expectCliOk "suite8 expected journal owners"
+    (decodeActorList "owners" ["repo-owner", "owner-alice"])
+  let expectedJrnOwn : RepoOwnership :=
+    { repo := ctxJrn.repoId, owners := expectedJrnOwners, humanOnlyGovernance := false }
+  let loadedJrnOwn? ← expectCliOk "suite8 loadPersistedOwnershipReadOnly early-journal"
+    (← VandVCLI.Context.loadPersistedOwnershipReadOnly homeJrn ctxJrn.repoId)
+  requireTrue "suite8 loadPersistedOwnershipReadOnly early-journal matches parked multi-owner set"
+    (loadedJrnOwn? == some expectedJrnOwn)
+  let unauthJrn ← runVandvPty ce
+    #["abort", "--repo", srcJrn, "--branch", "feat/journal-parked",
+      "--actor", "unauthorized-bob",
+      "--reason", "Unauthorized abort against early journal must fail Fork 4", "--json"]
+    homeJrn (some ce.cleanDir) envJrn
+  requireTrue "suite8 early-journal unauthorized abort fails closed" (unauthJrn.exitCode != 0)
+  requireTrue s!"suite8 early-journal unauthorized abort mentions unauthorizedPrincipal (got {unauthJrn.stdout} {unauthJrn.stderr})"
+    (hasSubstring (unauthJrn.stdout ++ unauthJrn.stderr) "authError" &&
+     hasSubstring (unauthJrn.stdout ++ unauthJrn.stderr) "unauthorizedPrincipal" &&
+     hasSubstring (unauthJrn.stdout ++ unauthJrn.stderr) "unauthorized-bob")
+  let authJrn ← runVandvPty ce
+    #["abort", "--repo", srcJrn, "--branch", "feat/journal-parked",
+      "--actor", "owner-alice",
+      "--reason", "Authorized abort against early journal with omitted --owner", "--json"]
+    homeJrn (some ce.cleanDir) envJrn
+  requireTrue s!"suite8 early-journal authorized abort exits 0 (got {authJrn.exitCode}, stdout={authJrn.stdout}, stderr={authJrn.stderr})"
+    (authJrn.exitCode == 0)
+
+  IO.println "CliTest Suite 8 (runtime timeouts, buildDriverConfig wiring, persisted ownership & Fork 4): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -1191,7 +1582,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite5ParkedRespondAbortEject ce
     testSuite6SyncAndAdmit ce
     testSuite7DeadRunLivenessAndCoordSeparation ce
-    IO.println "vandv-cli-test: all 7 black-box CLI suites passed"
+    testSuite8RuntimeTimeoutsAndPersistedOwnership ce
+    IO.println "vandv-cli-test: all 8 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"
