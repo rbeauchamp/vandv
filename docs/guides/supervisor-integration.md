@@ -30,11 +30,11 @@ Unified inspection and control commands emit deterministic TOON by default and t
 | `10` | `parked` | Gate run parked fail-closed awaiting explicit authorized Owner resolution via `vandv respond` (inspect `parking_reasons`). |
 | `11` | `contention` | `FailFast` same-branch lock contention, an existing non-terminal (`working`, `parked`, or `dead`) run on the branch, or live `vandv migrate db` lock contention; inspect `vandv status --json` instead of retrying blindly. |
 | `124` | `admit` timed out | `vandv admit -- <cmd...>` wait or command execution exceeded `--timeout` / `--timeout-ms`. |
-| `125` | `admit` refused | `vandv admit -- <cmd...>` rejected invalid runtime settings, a claim exceeding machine memory budget, or an admission/signal error (CLI flag or memory-syntax errors exit `2`). |
+| `125` | `admit` refused | `vandv admit -- <cmd...>` rejected invalid runtime settings, a claim exceeding machine memory budget, a runtime admission/POSIX refusal, or an unrecognized `-1` wait status (all `admit` CLI parse/syntax errors, including `--memory`, `--limit`, and `--timeout`/`--timeout-ms`, exit `2`). |
 | `126` | `admit` cannot run | Wrapped command under `vandv admit -- <cmd...>` exists but is not executable. |
 | `127` | `admit` not found | Wrapped command under `vandv admit -- <cmd...>` was not found on `PATH`. |
 
-When `vandv admit -- <cmd...>` executes the wrapped command without timing out, it returns the wrapped command's exact exit code.
+When `vandv admit -- <cmd...>` executes the wrapped command without timing out, it returns the wrapped command's exact exit code on normal exit or `128 + signal` on signal termination (for example `143` on `SIGTERM`, `137` on `SIGKILL`).
 
 ## Machine-Readable JSON Schemas
 
