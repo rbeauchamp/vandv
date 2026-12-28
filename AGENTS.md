@@ -48,7 +48,7 @@ make check-comments         # SHA-256-verified no-comments check + 0-comment inv
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
-make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
+make check-hygiene          # script --self-test probes, SHA-256-pinned shellcheck (shellcheck.pin), YAML/JSON, zero *.py, path/trailer checks, & SHA-256-pinned gitleaks (gitleaks.pin) secret scanning
 make check                  # runs all targets above except install/uninstall (prebuilds test binaries via build-tests, overlaps read-only static checks with test suites, and runs check-specification strictly before check-comments)
 ```
 
