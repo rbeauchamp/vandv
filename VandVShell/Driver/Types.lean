@@ -74,6 +74,12 @@ structure CommandExecRecord where
   stderrSummary : String
   deriving @[expose] DecidableEq, @[expose] Repr
 
+structure VerifyEvidenceSnapshot where
+  headSha : CommitSha
+  report : VerifyStepReport
+  cmdRecords : List CommandExecRecord
+  deriving DecidableEq
+
 structure PolicyRuntimeMeta where
   digest : PolicyDigest
   trustedCommitSha : CommitSha
@@ -180,15 +186,17 @@ structure DriverRuntime where
   paths : DriverPaths
   policyMetaRef : IO.Ref (Option PolicyRuntimeMeta)
   effectiveBaseShaRef : IO.Ref (Option CommitSha)
+  lastVerifyEvidenceRef : IO.Ref (Option VerifyEvidenceSnapshot)
   commandsExecutedRef : IO.Ref Nat
   ciPollCountRef : IO.Ref Nat
 
 def mkDriverRuntime (paths : DriverPaths) : IO DriverRuntime := do
   let policyMetaRef ← IO.mkRef none
   let effectiveBaseShaRef ← IO.mkRef none
+  let lastVerifyEvidenceRef ← IO.mkRef none
   let commandsExecutedRef ← IO.mkRef 0
   let ciPollCountRef ← IO.mkRef 0
-  return { paths, policyMetaRef, effectiveBaseShaRef, commandsExecutedRef, ciPollCountRef }
+  return { paths, policyMetaRef, effectiveBaseShaRef, lastVerifyEvidenceRef, commandsExecutedRef, ciPollCountRef }
 
 structure DriverResult where
   runId : RunId

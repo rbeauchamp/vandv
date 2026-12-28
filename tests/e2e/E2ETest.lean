@@ -533,7 +533,7 @@ def journey2DefectRepairPublish (ee : E2EEnv) : IO Unit := do
   requireTrue "J2 repair commit advanced HEAD" (valHead != sha0)
 
   let turns ← readTextOrEmpty (rh.agyDir ++ "/turns.log")
-  let expectedTurns := "review:1\nrca:1\nfixer:1\nreview:2\ndocument:1\nverify:1\n"
+  let expectedTurns := "review:1\nrca:1\nfixer:1\nreview:2\ndocument:1\nverify:1\npr_narrative:1\n"
   requireTrue s!"J2 exact turn order (got {reprStr turns})" (turns == expectedTurns)
   requireTrue "J2 zero pr_create, >= 2 PATCHes (pre-push attestation + PR update)"
     ((← readCounterFile rh.ghDir "pr_create") == 0 && (← readCounterFile rh.ghDir "api_patch") == 2)

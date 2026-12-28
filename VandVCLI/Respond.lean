@@ -434,36 +434,6 @@ def parseOwnerClosureProposal
     (v : JsonValue) : Except String ClosureProposal :=
   (parseOwnerClosureProposalSchema defaultFixer v).map (·.withOwnerProof ownerProof)
 
-def driveCommandsToQuiescence
-    (cfg : Driver.DriverConfig)
-    (rt : Driver.DriverRuntime)
-    (store : Store.StoreHandle)
-    (runLease : Locks.RunLease)
-    (ownership : RepoOwnership)
-    (runId : RunId)
-    (state : KernelState)
-    (cmds : List EffectCommand) : Nat → IO (Except Driver.DriverError Driver.DriverResult)
-  | 0 => pure (.error (.stepLimitExceeded cfg.maxDriverSteps))
-  | fuel + 1 => do
-    if cmds.isEmpty then
-      let cmdsExec ← rt.commandsExecutedRef.get
-      let wtDir? := (findBranchRunByRunId? state runId).bind fun br =>
-        (activeWorktreeId? br).map (Driver.worktreeDirForId rt.paths)
-      return .ok
-        { runId := runId
-          finalSeqNo := state.seqNo
-          status := projectRunStatus state runId
-          receipt := projectAuditReceipt state runId
-          worktreeDir := wtDir?
-          commandsExecuted := cmdsExec }
-    match ← Driver.executeCommandBatchLoop cfg rt state runId [] false cmds with
-    | .error e => return .error e
-    | .ok nextEv =>
-      match ← Driver.applyEventAtomic cfg store runLease ownership nextEv with
-      | .error e => return .error e
-      | .ok (s', nextCmds) =>
-        driveCommandsToQuiescence cfg rt store runLease ownership runId s' nextCmds fuel
-
 def resolveRunAndBranchTarget
     (vandvHome : String)
     (ctx : Context.RepoContext)
@@ -627,7 +597,7 @@ def submitOwnerProposalsAndDrive
         resRef.set (.error e.describe)
         return .ok ()
       | .ok (s', cmds) =>
-        match ← driveCommandsToQuiescence cfg rt store runLease ownership runId s' cmds cfg.maxDriverSteps with
+        match ← Driver.driveToQuiescence cfg rt store runLease ownership runId s' cmds cfg.maxDriverSteps with
         | .ok drvRes => resRef.set (.ok drvRes)
         | .error e => resRef.set (.error e.describe)
         return .ok ()
@@ -936,7 +906,7 @@ def runEjectChange (opts : EjectChangeOptions) (nofileLimit? : Option UInt64) : 
           resRef.set (.error e.describe)
           return .ok ()
         | .ok (s', cmds) =>
-          match ← driveCommandsToQuiescence drvCfg rt store runLease ownership runId s' cmds drvCfg.maxDriverSteps with
+          match ← Driver.driveToQuiescence drvCfg rt store runLease ownership runId s' cmds drvCfg.maxDriverSteps with
           | .ok drvRes => resRef.set (.ok drvRes)
           | .error e => resRef.set (.error e.describe)
           return .ok ()

@@ -106,6 +106,35 @@ def deriveChangedPathsFromGit
     | .error e => return .error (.decodeError e)
     | .ok mbSha => diffNamesBetween gitCfg worktreeDir mbSha headSha
 
+def loadPRDiffSummary
+    (gitCfg : Git.GitExecConfig)
+    (worktreeDir : String)
+    (baseSha headSha : CommitSha) : IO (Except DriverError (CommitSha × List String × String)) := do
+  match ← Git.runGitOnRepoChecked gitCfg worktreeDir #["merge-base", baseSha.value, headSha.value] with
+  | .error e => return .error (.gitError e)
+  | .ok mbRaw =>
+    match CommitSha.parse mbRaw with
+    | .error e => return .error (.decodeError e)
+    | .ok mbSha =>
+      match ← diffNamesBetween gitCfg worktreeDir mbSha headSha with
+      | .error e => return .error e
+      | .ok changed =>
+        let statText ←
+          if mbSha == headSha then
+            pure "(no diff)"
+          else
+            match ← Git.runGitOnRepo gitCfg worktreeDir
+                #["diff", "--stat", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none",
+                  mbSha.value, headSha.value] with
+            | .ok out =>
+              if out.exitCode == 0 then
+                let summary := truncateTextSummary (decodeLossyUtf8 out.stdoutBytes) 4000
+                pure (if summary.isEmpty then "(no diff)" else summary)
+              else
+                pure "(diff stat unavailable)"
+            | .error _ => pure "(diff stat unavailable)"
+        return .ok (mbSha, changed, statText)
+
 def resolveEffectiveRemote (cfg : DriverConfig) : IO (Except DriverError String) := do
   let trimmed := trimStr cfg.remote
   if trimmed.isEmpty then

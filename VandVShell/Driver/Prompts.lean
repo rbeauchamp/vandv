@@ -433,4 +433,135 @@ def decodeRcaProposalsJson
     | none => .error (.emptyCollection "rca_output.proposals")
   | _ => .error (.schemaViolation "rca_output.proposals" "expected JSON array for 'proposals'")
 
+structure PRNarrativeDraft where
+  headSha : CommitSha
+  summary : String
+  authorNarrative : String
+  verificationSummary : String
+  riskSummary : String
+  deriving DecidableEq
+
+def formatVerifyClaimLine : VerifyClaimStatus → String
+  | .pass ev => s!"- [pass, live=true] {ev}"
+  | .fail ev => s!"- [fail, live=true] {ev}"
+  | .machineChecked ev => s!"- [machine-checked, live=false] {ev}"
+  | .argued ev => s!"- [argued, live=false] {ev}"
+  | .assumed r => s!"- [assumed, live=false] {r}"
+  | .openClaim r none => s!"- [open, live=false] {r}"
+  | .openClaim r (some path) => s!"- [open, live=false, tracked_by={path.value}] {r}"
+
+def formatVerifyVerdictLabel : VerifyVerdict → String
+  | .go _ _ => "go"
+  | .noGo _ => "no-go"
+  | .inconclusive r => s!"inconclusive ({r})"
+  | .noSurface _ => "no-surface"
+
+def formatVerifyEvidenceBlock (verEv? : Option VerifyEvidenceSnapshot) : String :=
+  match verEv? with
+  | none => "(no verify step claims recorded for this head)"
+  | some ev =>
+    let verdictLine := s!"verdict: {formatVerifyVerdictLabel ev.report.verdict}"
+    let claims := ev.report.verdict.claims
+    let claimsLines :=
+      if claims.isEmpty then "(none)"
+      else String.intercalate "\n" (claims.map formatVerifyClaimLine)
+    let cmdLines :=
+      if ev.cmdRecords.isEmpty then "(no commands recorded in memory)"
+      else
+        String.intercalate "\n" (ev.cmdRecords.map fun r =>
+          s!"- command=`{r.command}` exit_code={r.exitCode} timed_out={r.timedOut} admitted={r.admitted}")
+    verdictLine ++ "\nRecorded claims:\n" ++ claimsLines ++ "\nRecorded verify commands:\n" ++ cmdLines
+
+def formatSettledDefectsBlock (defects : List ChangeDefect) : String :=
+  if defects.isEmpty then
+    "(none; pass-1 clean)"
+  else
+    String.intercalate "\n" (defects.map fun d =>
+      let inst := (d.instanceClosure.map Store.Codec.formatInstanceClosureSummary).getD "open"
+      let sys := (d.systemicClosure.map Store.Codec.formatSystemicClosureSummary).getD "open"
+      let causes := String.intercalate "; " (d.rootCauses.toList.map fun rc =>
+        s!"{rc.stage.wireName}: {rc.summary}")
+      s!"- source={d.source.render} description={d.description} | root_causes=[{causes}] | instance={inst} | systemic={sys}")
+
+def buildPRNarrativePrompt
+    (headSha : CommitSha)
+    (baseSha : CommitSha)
+    (branchName : String)
+    (baseBranchName : String)
+    (changedPaths : List String)
+    (diffStat : String)
+    (changeIntents : List (ChangeId × NonVacuousIntent))
+    (verifyEvidence? : Option VerifyEvidenceSnapshot)
+    (settledDefects : List ChangeDefect)
+    (closingRefs : List String)
+    (trustedTemplate? : Option String)
+    (requiredHeadings : List String) : String :=
+  let closingBlock :=
+    if closingRefs.isEmpty then "(none)"
+    else String.intercalate ", " closingRefs
+  let headingsBlock :=
+    if requiredHeadings.isEmpty then "(none)"
+    else String.intercalate "\n" (requiredHeadings.map fun h => s!"- {h}")
+  let templateBlock :=
+    match trustedTemplate? with
+    | some tpl => tpl
+    | none => "(none; write a concise, grounded single-line GFM PR narrative without fabricating template sections)"
+  "Draft a read-only pull request narrative strictly grounded in validated gate artifacts.\n" ++
+  s!"head_sha: {headSha.value}\n" ++
+  s!"base_sha: {baseSha.value}\n" ++
+  s!"branch: {branchName}\n" ++
+  s!"base_branch: {baseBranchName}\n" ++
+  "Owner intents:\n" ++ formatIntentsBlock changeIntents ++ "\n" ++
+  "Changed paths:\n" ++ formatPathListBlock changedPaths ++ "\n" ++
+  "Diff stat:\n" ++ diffStat ++ "\n" ++
+  "Recorded verification evidence:\n" ++ formatVerifyEvidenceBlock verifyEvidence? ++ "\n" ++
+  "Settled Two-Part Closures for this run:\n" ++ formatSettledDefectsBlock settledDefects ++ "\n" ++
+  "Required closing references: " ++ closingBlock ++ "\n" ++
+  "Required template H1 headings (exact text and order):\n" ++ headingsBlock ++ "\n" ++
+  "Trusted PR template:\n" ++ templateBlock ++ "\n" ++
+  "Strict grounding and public-hygiene rules:\n" ++
+  "- Ground every claim strictly in the validated head_sha diff, Owner intents, recorded verification claims/commands, and settled closures above.\n" ++
+  "- NEVER fabricate checks, test runs, proofs, benchmarks, or file paths.\n" ++
+  "- NEVER include manual sign-off claims or checked self-review boxes (such as '- [x]' or '* [x]').\n" ++
+  "- Write pure GitHub Flavored Markdown with every paragraph and every list item on a single line (no hard-wrapped prose lines, no raw HTML tags, and no HTML comments outside fenced code blocks).\n" ++
+  "- Include a brief, factual AI-assistance disclosure noting the scope of AI assistance and the primary verification performed, with ZERO AI co-author trailers.\n" ++
+  "- NEVER include machine-local home paths, ULIDs, internal run IDs, local custody ledger terms, credentials, or reserved vandv-appendix/vandv-attestation markers.\n" ++
+  "- When required template H1 headings are listed above, include every heading verbatim in exact order, populate substantive sections from the primary evidence (never leave all sections as blank 'None.' stubs), and for genuinely inapplicable sections write one factual line stating so and why.\n" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"summary\": \"<non-empty single-line summary>\", \"author_narrative\": \"<non-empty GFM markdown>\", \"verification_summary\": \"<non-empty grounded verification summary>\", \"risk_summary\": \"<non-empty grounded risk summary>\"}.\n"
+
+private def requireNonEmptyNarrativeField
+    (entries : List (String × JsonValue))
+    (key field : String)
+    (allowNewlines : Bool) : Except DecodeError String := do
+  let raw ← jsonReqString entries key field
+  let trimmed := trimStr raw
+  if trimmed.isEmpty then
+    throw (.emptyValue field)
+  if hasForbiddenControl trimmed allowNewlines then
+    throw (.controlCharacters field)
+  if !allowNewlines && (trimmed.toList.contains '\n' || trimmed.toList.contains '\r') then
+    throw (.schemaViolation field s!"'{field}' must be single-line")
+  .ok trimmed
+
+def decodePRNarrativeDraftJson
+    (expectedHead : CommitSha)
+    (payload : BoundaryPayload) : Except DecodeError PRNarrativeDraft := do
+  let val ← parseBoundaryJson "pr_narrative_output" payload
+  let es ← jsonObjectStrict "pr_narrative_output" val
+    ["head_sha", "summary", "author_narrative", "verification_summary", "risk_summary"]
+  let sha ← CommitSha.parse (← jsonReqString es "head_sha" "pr_narrative_output.head_sha")
+  if sha != expectedHead then
+    throw (.schemaViolation "pr_narrative_output.head_sha"
+      s!"head_sha mismatch: expected {expectedHead.value}, got {sha.value}")
+  let summary ← requireNonEmptyNarrativeField es "summary" "pr_narrative_output.summary" false
+  let authorNarrative ← requireNonEmptyNarrativeField es "author_narrative" "pr_narrative_output.author_narrative" true
+  let verificationSummary ← requireNonEmptyNarrativeField es "verification_summary" "pr_narrative_output.verification_summary" true
+  let riskSummary ← requireNonEmptyNarrativeField es "risk_summary" "pr_narrative_output.risk_summary" true
+  .ok
+    { headSha := sha
+      summary := summary
+      authorNarrative := authorNarrative
+      verificationSummary := verificationSummary
+      riskSummary := riskSummary }
+
 end VandVShell.Driver

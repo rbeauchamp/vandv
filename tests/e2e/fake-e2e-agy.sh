@@ -61,6 +61,7 @@ case "$first_line" in
   *"read-only lint classification"*) turn="lint" ;;
   *"first-principles root-cause analysis"*) turn="rca" ;;
   *"Apply an independent repair commit"*) turn="fixer" ;;
+  *"Draft a read-only pull request narrative"*) turn="pr_narrative" ;;
   *)
     echo "fake-e2e-agy: unrecognized prompt header: ${first_line}" >&2
     exit 93
@@ -662,5 +663,54 @@ case "$turn" in
     jq -cn --arg m "$pinned_model" '{event:"init",conversation_id:"conv-fix-1",init:{model:$m,cwd:"."}}'
     jq -cn --arg m "$pinned_model" \
       '{event:"result",conversation_id:"conv-fix-1",result:{status:"SUCCESS",model:$m,num_turns:1,response:"applied independent repair"}}'
+    ;;
+  pr_narrative)
+    has_template_headings=0
+    if awk '
+      /^Required template H1 headings /{flag=1;next}
+      /^Trusted PR template:/{flag=0}
+      flag && /^- # /{found=1}
+      END{exit found?0:1}
+    ' "$prompt_file"; then
+      has_template_headings=1
+    fi
+    changed_summary="$(awk '
+      /^Changed paths:/{flag=1;next}
+      /^Diff stat:/{flag=0}
+      flag && /^- /{sub(/^- /,""); printf "%s%s", sep, $0; sep=", "}
+    ' "$prompt_file")"
+    if [ -z "$changed_summary" ]; then
+      changed_summary="repository files"
+    fi
+    if [ "$has_template_headings" -eq 1 ]; then
+      tpl_body="$(printf '%s\n\n%s\n\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
+        "Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step." \
+        '# Mission accounting' \
+        "- Mission properties: Validated updates across ${changed_summary}." \
+        "- Formal claims: Recorded verify step succeeded on ${head_sha}." \
+        '# Decisions' \
+        'Populated template sections from validated gate artifacts.' \
+        '# Accepted risk' \
+        'None known.' \
+        '# Root cause' \
+        'None; this change repairs no defect.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$tpl_body" --arg cp "$changed_summary" '{
+        head_sha: $sha,
+        summary: ("Validated updates across " + $cp + "."),
+        author_narrative: $body,
+        verification_summary: ("Recorded verify step passed on " + $sha + "."),
+        risk_summary: ("Low risk; scoped to " + $cp + ".")
+      }')"
+    else
+      plain_body="Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step."
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" --arg cp "$changed_summary" '{
+        head_sha: $sha,
+        summary: ("Validated updates across " + $cp + "."),
+        author_narrative: $body,
+        verification_summary: ("Recorded verify step passed on " + $sha + "."),
+        risk_summary: ("Low risk; scoped to " + $cp + ".")
+      }')"
+    fi
+    emit_stream_obj "$payload"
     ;;
 esac

@@ -98,42 +98,171 @@ private def probeWorktreeHeadAndCleanliness
     | .error e => return .error (.gitError e)
   return .ok (headSha, cl)
 
-private def sanitizeSingleLineTitle (raw : String) (fallback : String) : String :=
-  let cleaned := trimStr (String.intercalate " " (splitWhitespaceFields raw))
-  if cleaned.isEmpty then fallback
-  else
-    let cs := cleaned.toList
-    if cs.length <= 72 then cleaned else String.ofList (cs.take 72)
+private def isConventionalPrefixToken (tok : String) : Bool :=
+  match tok.toList.reverse with
+  | ':' :: beforeColonRev =>
+    let body :=
+      match beforeColonRev with
+      | '!' :: restRev => restRev.reverse
+      | _ => beforeColonRev.reverse
+    let typeChars := body.takeWhile isAsciiLetter
+    if typeChars.isEmpty then false
+    else
+      match body.drop typeChars.length with
+      | [] => true
+      | '(' :: afterOpen =>
+        match afterOpen.reverse with
+        | ')' :: scopeRev =>
+          !scopeRev.isEmpty && scopeRev.all (fun c =>
+            isAsciiLetter c || isAsciiDigit c || c == '-' || c == '_' || c == '/' || c == '.' || c == ',')
+        | _ => false
+      | _ => false
+  | _ => false
 
-private def buildPRRenderInput
+private def isTrailingTitleSeparator (c : Char) : Bool :=
+  c == ',' || c == ';' || c == ':' || c == '-' || c == '/' ||
+  c == '+' || c == '&' || c == '|' || c == '(' || c == '[' || c == '{' ||
+  isUnicodeWhitespace c
+
+private def trimTrailingTitleSeparators (s : String) : String :=
+  let rev := s.toList.reverse.dropWhile isTrailingTitleSeparator
+  String.ofList rev.reverse
+
+private def firstNonEmptyLine (raw : String) : String :=
+  let norm := Host.normalizeNewlines raw
+  match (norm.splitOn "\n").find? (fun l => !(trimStr l).isEmpty) with
+  | some l => l
+  | none => ""
+
+private def takeWordsWithinLimit (maxLen : Nat) (words : List String) : List String :=
+  let rec go (accRev : List String) (curLen : Nat) : List String → List String
+    | [] => accRev.reverse
+    | w :: rest =>
+      let wLen := w.length
+      let added := if accRev.isEmpty then wLen else curLen + 1 + wLen
+      if added <= maxLen then
+        go (w :: accRev) added rest
+      else
+        accRev.reverse
+  go [] 0 words
+
+private def truncateTitleLine (cleaned : String) (maxLen : Nat) : String :=
+  if cleaned.length <= maxLen then
+    cleaned
+  else
+    let words := splitWhitespaceFields cleaned
+    let kept := takeWordsWithinLimit maxLen words
+    let hardCut := String.ofList (cleaned.toList.take maxLen)
+    match kept with
+    | [] => hardCut
+    | [onlyWord] =>
+      if isConventionalPrefixToken onlyWord then hardCut
+      else
+        let trimmed := trimTrailingTitleSeparators onlyWord
+        if trimmed.isEmpty then onlyWord else trimmed
+    | w0 :: rest =>
+      if isConventionalPrefixToken w0 then
+        let trimmedSubj := trimTrailingTitleSeparators (String.intercalate " " rest)
+        if trimmedSubj.isEmpty then hardCut
+        else w0 ++ " " ++ trimmedSubj
+      else
+        let joined := String.intercalate " " kept
+        let trimmed := trimTrailingTitleSeparators joined
+        if trimmed.isEmpty then joined else trimmed
+
+def sanitizeSingleLineTitle (raw : String) (fallback : String) (maxLen : Nat := 72) : String :=
+  let firstLine := firstNonEmptyLine raw
+  let cleaned := trimStr (String.intercalate " " (splitWhitespaceFields firstLine))
+  if !cleaned.isEmpty then
+    truncateTitleLine cleaned maxLen
+  else
+    let fbLine := firstNonEmptyLine fallback
+    let fbClean := trimStr (String.intercalate " " (splitWhitespaceFields fbLine))
+    if fbClean.isEmpty then
+      truncateTitleLine "feat: update branch" maxLen
+    else
+      truncateTitleLine fbClean maxLen
+
+private def buildPRRenderInputWithDraft
     (cfg : DriverConfig)
     (policy : TrustedPolicySnapshot)
     (metaVal : PolicyRuntimeMeta)
     (br : BranchRunState)
     (headSha : CommitSha)
-    (closingRefs : List String) : String × GitHub.PRRenderInput :=
-  let firstIntent := (br.changes.head?.map fun c => c.intent.text).getD ""
-  let defaultTitle := sanitizeSingleLineTitle firstIntent s!"feat: update {br.branch.branch}"
-  let title := cfg.prTitleOverride.getD defaultTitle
-  let summary := cfg.prSummaryOverride.getD
-    s!"Validated changes for branch {br.branch.branch}."
+    (closingRefs : List String)
+    (draft : PRNarrativeDraft) : GitHub.PRRenderInput :=
+  let summary := cfg.prSummaryOverride.getD draft.summary
   let intentCombined :=
     if br.changes.isEmpty then none
     else some (String.intercalate "\n\n" (br.changes.map fun c => c.intent.text))
-  let input : GitHub.PRRenderInput :=
-    { policy := policy
-      runId := br.runId
-      headSha := headSha
-      repoSlug := cfg.repoSlug
-      summary := summary
-      intentText := intentCombined
-      callerPublishIntent := cfg.callerPublishIntent
-      trustedTemplate := metaVal.prTemplateContent
-      authorNarrative := none
-      closingRefs := closingRefs
-      verificationSummary := "Independent review, documentation, verification, and lint checks passed."
-      riskSummary := "Changes passed all configured verification and validation checks." }
-  (title, input)
+  { policy := policy
+    runId := br.runId
+    headSha := headSha
+    repoSlug := cfg.repoSlug
+    summary := summary
+    intentText := intentCombined
+    callerPublishIntent := cfg.callerPublishIntent
+    trustedTemplate := metaVal.prTemplateContent
+    authorNarrative := some draft.authorNarrative
+    closingRefs := closingRefs
+    verificationSummary := draft.verificationSummary
+    riskSummary := draft.riskSummary }
+
+private def resolvePRTitle (cfg : DriverConfig) (br : BranchRunState) : String :=
+  let firstIntent := (br.changes.head?.map fun c => c.intent.text).getD ""
+  let defaultTitle := sanitizeSingleLineTitle firstIntent s!"feat: update {br.branch.branch}"
+  cfg.prTitleOverride.getD defaultTitle
+
+private def synthesizePRContent
+    (cfg : DriverConfig)
+    (rt : DriverRuntime)
+    (pol : TrustedPolicySnapshot)
+    (metaVal : PolicyRuntimeMeta)
+    (br : BranchRunState)
+    (effectiveBaseBranch : String)
+    (headSha : CommitSha)
+    (closingRefs : List String) : IO (Except DriverError Host.PRContent) := do
+  let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
+    | .ok v => pure v
+    | .error e => return .error e
+  let baseSha ← match ← resolveEffectiveDiffBaseSha cfg rt wtDir pol with
+    | .ok s => pure s
+    | .error e => return .error e
+  let (mergeBaseSha, changedPaths, diffStat) ← match ← loadPRDiffSummary cfg.gitConfig wtDir baseSha headSha with
+    | .ok v => pure v
+    | .error e => return .error e
+  let verEv? :=
+    match ← rt.lastVerifyEvidenceRef.get with
+    | some ev => if ev.headSha == headSha then some ev else none
+    | none => none
+  let title := resolvePRTitle cfg br
+  let requiredHeadings :=
+    match metaVal.prTemplateContent with
+    | some tpl => GitHub.extractTemplateH1Headings tpl
+    | none => []
+  let prompt := buildPRNarrativePrompt
+    headSha mergeBaseSha br.branch.branch effectiveBaseBranch
+    changedPaths diffStat (changeIntentsOf br) verEv? br.defects
+    closingRefs metaVal.prTemplateContent requiredHeadings
+  let req : Agent.ReadOnlyTurnRequest :=
+    { turnKind := .readOnlyDocument
+      disableProjectSettings := pol.disableProjectSettings
+      targetWorktreePath := wtDir
+      prompt := prompt
+      timeoutMs := cfg.agentTimeoutMs
+      tempRootOverride := cfg.tempRootOverride }
+  match Agent.validatePolicyReadOnlyRequest .readOnlyDocument pol req with
+  | .error e => return .error (.agentError e)
+  | .ok () =>
+    let decodeAndRender (payload : BoundaryPayload) : Except DecodeError Host.PRContent := do
+      let draft ← decodePRNarrativeDraftJson headSha payload
+      let renderIn := buildPRRenderInputWithDraft cfg pol metaVal br headSha closingRefs draft
+      match GitHub.renderPullRequest title renderIn with
+      | .ok content => .ok content
+      | .error hostErr => .error (.schemaViolation "pr_narrative" hostErr.describe)
+    match ← Agent.invokeReadOnlyDecoded cfg.harness req decodeAndRender with
+    | .error e => return .error (.agentError e)
+    | .ok decoded => return .ok decoded.report
 
 def execLoadTrustedPolicy
     (cfg : DriverConfig)
@@ -371,8 +500,7 @@ def execPublishPullRequest
   let metaVal ← match ← ensurePolicyMeta cfg rt pol with
     | .ok m => pure m
     | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
-  let (title, renderIn) := buildPRRenderInput cfg pol metaVal br headSha closingRefs
-  let prContent ← match GitHub.renderPullRequest title renderIn with
+  let prContent ← match ← synthesizePRContent cfg rt pol metaVal br effectiveBaseBranch headSha closingRefs with
     | .ok c => pure c
     | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
   let targetPrRef ← match ← cfg.host.findPullRequestByBranch branch with
@@ -531,7 +659,12 @@ def execReadOnlyVerify
       tempRootOverride := cfg.tempRootOverride }
   match ← Agent.invokeVerify cfg.harness req pol unexpectedTestsDetected treeIdx.pathExists treeIdx.hasRegularBlob with
   | .error e => return .error (.agentError e)
-  | .ok decoded => return .ok (.verifyStepReported spec.runId decoded.report)
+  | .ok decoded =>
+    rt.lastVerifyEvidenceRef.set (some
+      { headSha := spec.headSha
+        report := decoded.report
+        cmdRecords := cmdRecords })
+    return .ok (.verifyStepReported spec.runId decoded.report)
 
 def execReadOnlyLintAgent
     (cfg : DriverConfig)

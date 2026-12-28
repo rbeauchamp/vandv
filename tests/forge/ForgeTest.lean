@@ -940,6 +940,23 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     (prPublishIntent := false)
     (prMinimalAppendix := true)
     (prTemplatePath := some ".github/pull_request_template.md")
+  let strippedTpl := stripTemplateHtmlComments trustedTpl
+  requireTrue "s6a stripTemplateHtmlComments removes HTML prompt comments"
+    (!containsSubstr strippedTpl "<!-- prompt comment -->" && !containsSubstr strippedTpl "<!-- details -->")
+  let populatedTplNarrative :=
+    "Implement forge-neutral Host port and GitHub adapter. AI-assisted drafting verified by make test-forge.\n\n" ++
+    "# Mission accounting\n\n" ++
+    "- Mission properties: Forge-neutral Host port isolates GitHub transport with fail-closed hygiene.\n" ++
+    "- Formal claims: Verified by tests/forge/ForgeTest.lean and make test-forge.\n" ++
+    "- Trusted base: Host gh CLI binary and local filesystem.\n" ++
+    "- Where proof would shrink it: Shell transport rests on integration tests outside VandVCore.\n" ++
+    "- Specifications: None.\n\n" ++
+    "# Decisions\n\n" ++
+    "Kept Host port pure and isolated from CLI parsing.\n\n" ++
+    "# Accepted risk\n\n" ++
+    "None known.\n\n" ++
+    "# Root cause\n\n" ++
+    "None; this change repairs no defect."
   let renderedMin ← expectOk "s6a render minimal + template + no intent"
     (renderPullRequestBody
       { policy := policyNoIntentMin
@@ -950,6 +967,7 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         intentText := some "SECRET PRIVATE OWNER INTENT MUST NOT PUBLISH"
         callerPublishIntent := true
         trustedTemplate := some trustedTpl
+        authorNarrative := some populatedTplNarrative
         closingRefs := ["17", "example-org/example-repo#17", "#23", "other-org/other-repo#9"]
         verificationSummary := "Verbose verification details omitted in minimal appendix."
         riskSummary := "Low risk; isolated shell adapter." })
@@ -958,6 +976,8 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
       ["# Mission accounting", "# Decisions", "# Accepted risk", "# Root cause"])
   requireTrue "s6a strips template HTML prompt comments"
     (!containsSubstr renderedMin "<!-- prompt comment -->")
+  requireTrue "s6a preserves populated mission accounting bullets"
+    (containsSubstr renderedMin "- Mission properties: Forge-neutral Host port")
   requireTrue "s6a honors pr.publish_intent: false even when caller opts in"
     (!containsSubstr renderedMin "SECRET PRIVATE OWNER INTENT")
   requireTrue "s6a pr.appendix: minimal omits verbose Verification heading"
@@ -1031,6 +1051,94 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         repoSlug := "example-org/example-repo"
         summary := "Summary without loaded template."
         trustedTemplate := none })
+
+  let allNoneStub :=
+    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let allNoneWithDisclaimerStub :=
+    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone; this change repairs no defect."
+  let allBulletedNoneStub :=
+    "# Mission accounting\n\n- Mission properties: None.\n- Formal claims: N/A.\n\n# Decisions\n\nNone: no design choice.\n\n# Accepted risk\n\nNone known; confined.\n\n# Root cause\n\nNone; this change repairs no defect."
+  let emptyMissionStub :=
+    "# Mission accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedBoxNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n- [x] Self-reviewed manually\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedOrderedDotNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n1. [x] Ordered self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedOrderedParenNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n2)  [X] Ordered paren multi-space claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedTabSepNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n-\t[x] Tab-separated self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedBlockquotedNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n> - [x] Blockquoted self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedNestedBlockquoteOrderedNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n> > 1.  [X] Nested blockquoted ordered claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let inlineHtmlCommentNarrative :=
+    "# Mission accounting\n\nPopulated text <!-- inline comment --> here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let strayHtmlCommentCloseNarrative :=
+    "# Mission accounting\n\nPopulated text --> stray close here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let rawHtmlNarrative :=
+    "<details>\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let hardWrappedNarrative :=
+    "# Mission accounting\n\nLine one of paragraph\nwrapped onto line two.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let hardWrappedListNarrative :=
+    "# Mission accounting\n\n- Bullet line one\n  wrapped continuation line.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let ghoLeakNarrative :=
+    "# Mission accounting\n\nLeaked token " ++ ("gh" ++ "o_1234567890abcdef") ++ ".\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let encKeyLeakNarrative :=
+    "# Mission accounting\n\n-----" ++ ("BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY") ++ "-----\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+
+  for (label, badAuth?, expectedReason) in
+      [ ("omitted-authorNarrative-all-none-fallback", none, "placeholder/None stubs"),
+        ("empty-authorNarrative-all-none-fallback", some "   ", "placeholder/None stubs"),
+        ("missing-all-headings-no-skeleton-fallback", some "Plain prose without required headings.", "missing or reordered required trusted pr.template headings"),
+        ("all-none-template-stub", some allNoneStub, "placeholder/None stubs"),
+        ("all-none-with-root-cause-disclaimer-stub", some allNoneWithDisclaimerStub, "placeholder/None stubs"),
+        ("all-bulleted-none-stub", some allBulletedNoneStub, "placeholder/None stubs"),
+        ("empty-required-section", some emptyMissionStub, "trusted pr.template section '# Mission accounting' must not be empty"),
+        ("checked-self-review-box", some checkedBoxNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-ordered-dot", some checkedOrderedDotNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-ordered-paren", some checkedOrderedParenNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-tab-sep", some checkedTabSepNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-blockquoted", some checkedBlockquotedNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-nested-blockquote-ordered", some checkedNestedBlockquoteOrderedNarrative, "checked self-review task boxes"),
+        ("inline-html-comment", some inlineHtmlCommentNarrative, "raw HTML comments outside fenced code blocks"),
+        ("stray-html-comment-close", some strayHtmlCommentCloseNarrative, "raw HTML comments outside fenced code blocks"),
+        ("raw-html-tag-opener", some rawHtmlNarrative, "raw HTML tags outside fenced code blocks"),
+        ("hard-wrapped-paragraph", some hardWrappedNarrative, "hard-wrapped prose or list item lines"),
+        ("hard-wrapped-list-item", some hardWrappedListNarrative, "hard-wrapped prose or list item lines"),
+        ("gho-token-leak", some ghoLeakNarrative, "credential token pattern"),
+        ("encrypted-private-key-leak", some encKeyLeakNarrative, "private key header") ] do
+    let tplErr ← expectErr s!"s6d2 rejects {label}"
+      (renderPullRequestBody
+        { policy := policyNoIntentMin
+          runId := runId
+          headSha := sha
+          repoSlug := "example-org/example-repo"
+          summary := "Summary."
+          trustedTemplate := some trustedTpl
+          authorNarrative := badAuth?
+          verificationSummary := "Verified cleanly."
+          riskSummary := "Low risk." })
+    match tplErr with
+    | .hygieneViolation reasons =>
+      requireTrue s!"s6d2 {label} carries expected reason '{expectedReason}' (got {reprStr reasons})"
+        (reasons.any fun r => containsSubstr r expectedReason)
+    | other => failTest s!"s6d2 {label} expected hygieneViolation, got {reprStr other}"
+
+  let autolinkNarrative :=
+    "Grounded narrative referencing <https://example.invalid/spec> without raw HTML.\n\n" ++
+    "```sh\n# Inside code fence\nline1\nline2\n```"
+  let renderedAutolink ← expectOk "s6d3 allows GFM autolink and fenced code without pr.template"
+    (renderPullRequestBody
+      { policy := policyAllowIntent
+        runId := runId
+        headSha := sha
+        repoSlug := "example-org/example-repo"
+        summary := "Fallback summary."
+        authorNarrative := some autolinkNarrative
+        verificationSummary := "make test-forge passed."
+        riskSummary := "Low risk." })
+  requireTrue "s6d3 preserved autolink narrative" (containsSubstr renderedAutolink "<https://example.invalid/spec>")
 
   let _ ← expectErr "s6e rejects comma-joined closing ref input"
     (renderPullRequestBody

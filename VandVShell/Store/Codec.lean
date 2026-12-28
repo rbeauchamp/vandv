@@ -688,6 +688,14 @@ def decDeferralBound (v : JsonValue) : Except DecodeError DeferralBound := do
     .ok (.pendingCrossRepoLanding (← TrackingRef.parse (← reqStr "deferral_bound" es "tracking_ref")))
   | other => .error (errMsg "deferral_bound" s!"unknown deferral bound kind: {other}")
 
+def instanceClosureKindWire : InstanceClosure → String
+  | .fixedBeforeLanding => "fixed-before-landing"
+  | .scopedShippedException _ _ _ _ => "scoped-shipped-exception"
+
+def formatInstanceClosureSummary : InstanceClosure → String
+  | .fixedBeforeLanding => "fixed-before-landing"
+  | .scopedShippedException _ _ rat _ => s!"scoped-shipped-exception ({rat.text})"
+
 def encInstanceClosure : InstanceClosure → JsonValue
   | .fixedBeforeLanding => .obj [("kind", .str "fixed-before-landing")]
   | .scopedShippedException repo byRec rat changes =>
@@ -710,6 +718,27 @@ def decInstanceClosure (v : JsonValue) : Except DecodeError InstanceClosure := d
     let changes ← decOccurrenceKey (← reqField "instance_closure" es "attributed_changes")
     .ok (.scopedShippedException repo byRec rat changes)
   | other => .error (errMsg "instance_closure" s!"unknown instance closure kind: {other}")
+
+def formatDeferralBoundSummary : DeferralBound → String
+  | .guardBloat => "guard-bloat"
+  | .externalRealityLimit => "external-reality-limit"
+  | .proportionality => "proportionality"
+  | .pendingCrossRepoLanding r => s!"pending-cross-repo-landing:{r.value}"
+
+def systemicClosureKindWire : SystemicClosure → String
+  | .eliminatedUpstream _ _ _ _ => "eliminated-upstream"
+  | .deferredWithinBounds _ _ _ => "deferred-within-bounds"
+  | .ownerAcceptedRisk _ _ _ => "owner-accepted-risk"
+
+def formatSystemicClosureSummary : SystemicClosure → String
+  | .eliminatedUpstream _ forms _ sha =>
+    let fs := String.intercalate "," (forms.toList.map EliminationForm.wireName)
+    s!"eliminated-upstream (forms={fs}, landed_commit={sha.value})"
+  | .deferredWithinBounds _ bounds _ =>
+    let bs := String.intercalate "," (bounds.toList.map formatDeferralBoundSummary)
+    s!"deferred-within-bounds (bounds={bs})"
+  | .ownerAcceptedRisk _ _ rat =>
+    s!"owner-accepted-risk ({rat.text})"
 
 def encSystemicClosure : SystemicClosure → JsonValue
   | .eliminatedUpstream src forms cert sha =>

@@ -42,6 +42,7 @@ case "$first_line" in
   *"read-only lint classification"*) turn="lint" ;;
   *"first-principles root-cause analysis"*) turn="rca" ;;
   *"Apply an independent repair commit"*) turn="fixer" ;;
+  *"Draft a read-only pull request narrative"*) turn="pr_narrative" ;;
   *)
     echo "fake-driver-agy: unrecognized prompt header: ${first_line}" >&2
     exit 93
@@ -684,5 +685,101 @@ case "$turn" in
     jq -cn --arg m "$pinned_model" '{event:"init",conversation_id:"conv-fix-1",init:{model:$m,cwd:"."}}'
     jq -cn --arg m "$pinned_model" \
       '{event:"result",conversation_id:"conv-fix-1",result:{status:"SUCCESS",model:$m,num_turns:1,response:"applied independent repair"}}'
+    ;;
+  pr_narrative)
+    has_template_headings=0
+    if awk '
+      /^Required template H1 headings /{flag=1;next}
+      /^Trusted PR template:/{flag=0}
+      flag && /^- # /{found=1}
+      END{exit found?0:1}
+    ' "$prompt_file"; then
+      has_template_headings=1
+    fi
+    changed_summary="$(awk '
+      /^Changed paths:/{flag=1;next}
+      /^Diff stat:/{flag=0}
+      flag && /^- /{sub(/^- /,""); printf "%s%s", sep, $0; sep=", "}
+    ' "$prompt_file")"
+    if [ -z "$changed_summary" ]; then
+      changed_summary="repository files"
+    fi
+    if [ "$scenario" = "pr-narrative-always-stub" ] || { [ "$scenario" = "pr-narrative-stub-then-fix" ] && [ "$turn_n" -eq 1 ]; }; then
+      stub_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
+        '# Mission accounting' 'None.' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$stub_body" '{
+        head_sha: $sha,
+        summary: "Stub template draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk scoped to validated head diff."
+      }')"
+    elif [ "$scenario" = "pr-narrative-always-leak" ]; then
+      p_u="Users"
+      leak_path="/${p_u}/alice/private/repo"
+      leak_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
+        '# Mission accounting' "Verified locally under ${leak_path}." '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$leak_body" '{
+        head_sha: $sha,
+        summary: "Leaky draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk."
+      }')"
+    elif [ "$scenario" = "pr-narrative-always-reordered" ]; then
+      bad_order="$(printf '%s\n\n%s\n\n%s\n\n%s' \
+        '# Decisions' 'Swapped ordering.' '# Mission accounting' 'Mission content out of order.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$bad_order" '{
+        head_sha: $sha,
+        summary: "Reordered headings draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk."
+      }')"
+    elif [ "$scenario" = "pr-narrative-always-checkbox" ]; then
+      chk_body="$(printf '%s\n\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
+        '# Mission accounting' '- Mission properties: Updated validated paths.' '- [x] Manually self-reviewed and approved' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$chk_body" '{
+        head_sha: $sha,
+        summary: "Checked self-review box draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk."
+      }')"
+    elif [ "$has_template_headings" -eq 1 ]; then
+      tpl_body="$(printf '%s\n\n%s\n\n%s\n%s\n%s\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
+        "Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting grounded strictly in validated gate artifacts and verified by the recorded verify step." \
+        '# Mission accounting' \
+        "- Mission properties: Validated updates across ${changed_summary} preserve fail-closed gate boundaries." \
+        "- Formal claims: Recorded verify step returned go with primary evidence on ${head_sha}." \
+        '- Trusted base: Host git/gh binaries and configured local verify command.' \
+        '- Where proof would shrink it: Shell integration behavior rests on live tests outside VandVCore.' \
+        '- Specifications: None.' \
+        '# Decisions' \
+        'Populated template sections strictly from validated diff, intents, and verify evidence.' \
+        '# Accepted risk' \
+        'None known; changes stay confined to validated paths.' \
+        '# Root cause' \
+        'None; this change repairs no defect.')"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$tpl_body" --arg cp "$changed_summary" '{
+        head_sha: $sha,
+        summary: ("Validated updates across " + $cp + "."),
+        author_narrative: $body,
+        verification_summary: ("Recorded verify step passed on " + $sha + " covering " + $cp + "."),
+        risk_summary: ("Low risk; scoped to " + $cp + " with fail-closed validation.")
+      }')"
+    else
+      plain_body="$(printf '%s\n\n%s' \
+        "Updates ${changed_summary} at validated commit ${head_sha} in alignment with the stated owner intent." \
+        "AI-assisted narrative synthesis grounded strictly in validated gate artifacts and verified by the recorded verify step.")"
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" --arg cp "$changed_summary" '{
+        head_sha: $sha,
+        summary: ("Validated updates across " + $cp + "."),
+        author_narrative: $body,
+        verification_summary: ("Recorded verify step passed on " + $sha + " covering " + $cp + "."),
+        risk_summary: ("Low risk; scoped to " + $cp + " with fail-closed validation.")
+      }')"
+    fi
+    emit_stream_obj "$payload"
     ;;
 esac

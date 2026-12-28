@@ -13,6 +13,11 @@ def requireTrue (label : String) (cond : Bool) : IO Unit := do
   if !cond then
     failTest label
 
+def expectCliOk {α ε : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
+  match r with
+  | .ok v => pure v
+  | .error e => failTest s!"{label}: unexpected error {reprStr e}"
+
 def expectJson (label raw : String) : IO JsonValue :=
   match parseJson raw with
   | .ok v => pure v
@@ -408,7 +413,14 @@ def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
   let gcOut ← runVandv ce #["gc", "--json"] coldHome (some coldRepoDir)
   let gcEs ← expectObj "cold gc" (← expectJson "cold gc" gcOut.stdout)
   requireTrue "cold gc reports cold_missing_home=true" (← expectBoolField "cold gc" gcEs "cold_missing_home")
-  requireTrue "coldHome still absent after cold gc" (!(← pathExists coldHome))
+  let coldLogsOut ← runVandv ce #["logs", "--json"] coldHome (some coldRepoDir)
+  let coldLogsEs ← expectObj "cold logs" (← expectJson "cold logs" coldLogsOut.stdout)
+  requireTrue "cold logs reports cold_missing_home=true" (← expectBoolField "cold logs" coldLogsEs "cold_missing_home")
+  requireTrue "cold logs status is null" ((← expectField "cold logs" coldLogsEs "status") == .null)
+  requireTrue "cold logs parked is false" (!(← expectBoolField "cold logs" coldLogsEs "parked"))
+  requireTrue "cold logs parking_reasons empty" ((← expectArrField "cold logs" coldLogsEs "parking_reasons").isEmpty)
+  requireTrue "cold logs defects empty" ((← expectArrField "cold logs" coldLogsEs "defects").isEmpty)
+  requireTrue "coldHome still absent after cold gc and cold logs" (!(← pathExists coldHome))
 
   let (vMin, vMed, vMax) ← measureWarmLatencyMs ce #["--version"] coldHome coldRepoDir 5
   let (sMin, sMed, sMax) ← measureWarmLatencyMs ce #["status", "--json"] coldHome coldRepoDir 5
@@ -855,6 +867,105 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   requireTrue "parked status liveness=parked" ((← expectStrField "parked-status" parkedRunEs "liveness") == "parked")
   requireTrue "parked status parked=true" (← expectBoolField "parked-status" parkedRunEs "parked")
 
+  let parkedRunId ← expectStrField "parked" parkEs "run_id"
+  let parkedLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue s!"parked logs --json exit 0 (stderr={parkedLogsOut.stderr})" (parkedLogsOut.exitCode == 0)
+  let parkedLogsEs ← expectObj "parked logs" (← expectJson "parked logs" parkedLogsOut.stdout)
+  requireTrue "parked logs status=parked" ((← expectStrField "parked logs" parkedLogsEs "status") == "parked")
+  requireTrue "parked logs parked=true" (← expectBoolField "parked logs" parkedLogsEs "parked")
+  let parkedLogReasons ← expectArrField "parked logs" parkedLogsEs "parking_reasons"
+  requireTrue "parked logs exposes non-empty parking_reasons" (!parkedLogReasons.isEmpty)
+  let parkedDefects ← expectArrField "parked logs" parkedLogsEs "defects"
+  requireTrue s!"parked logs exposes 1 defect (got {parkedDefects.length})" (parkedDefects.length == 1)
+  let def0Es ← expectObj "parked logs.defects[0]" (parkedDefects.head?.getD .null)
+  requireTrue "parked logs defect_id=def-f-rev-1" ((← expectStrField "def0" def0Es "defect_id") == "def-f-rev-1")
+  requireTrue "parked logs defect run_id matches" ((← expectStrField "def0" def0Es "run_id") == parkedRunId)
+  requireTrue "parked logs defect source contains unvalidated-boundary-input@file:src/app.txt"
+    (hasSubstring (← expectStrField "def0" def0Es "source") "unvalidated-boundary-input@file:src/app.txt")
+  requireTrue "parked logs defect description matches"
+    ((← expectStrField "def0" def0Es "description") == "unvalidated boundary input in src/app.txt")
+  requireTrue "parked logs defect status=open" ((← expectStrField "def0" def0Es "status") == "open")
+  requireTrue "parked logs defect instance_closure=null" ((← expectField "def0" def0Es "instance_closure") == .null)
+  requireTrue "parked logs defect systemic_closure=null" ((← expectField "def0" def0Es "systemic_closure") == .null)
+  let def0Causes ← expectArrField "def0" def0Es "root_causes"
+  requireTrue "parked logs defect has root_causes" (!def0Causes.isEmpty)
+  let parkedEntries ← expectArrField "parked logs" parkedLogsEs "entries"
+  let hasReviewDefectDetail := parkedEntries.any fun e =>
+    match e.asObject? with
+    | some ees =>
+      jsonFindEntry ees "kind" == some (.str "review-step-reported") &&
+      match jsonFindEntry ees "detail" with
+      | some (.str det) => hasSubstring det "f-rev-1" && hasSubstring det "unvalidated boundary input in src/app.txt"
+      | _ => false
+    | none => false
+  requireTrue "parked logs entries carry actionable review defect detail" hasReviewDefectDetail
+
+  let ctxSuite5 ← expectCliOk "suite5 resolveRepoContextFast"
+    (← VandVCLI.Context.resolveRepoContextFast srcDir "origin")
+  let parsedParkedRid ← expectCliOk "suite5 parse parkedRunId" (RunId.parse parkedRunId)
+  let runKeySuite5 ← expectCliOk "suite5 runLockKey" (VandVShell.Locks.runLockKey ctxSuite5.repoId parsedParkedRid)
+  let secretTok := "gh" ++ "p_1234567890abcdef1234567890"
+  let ghoTok := "gh" ++ "o_1234567890abcdef1234567890"
+  let ghuTok := "gh" ++ "u_1234567890abcdef1234567890"
+  let ghsTok := "gh" ++ "s_1234567890abcdef1234567890"
+  let ghrTok := "gh" ++ "r_1234567890abcdef1234567890"
+  let akiaTok := "AK" ++ "IA0123456789ABCDEF"
+  let privKeyBlock :=
+    "-----" ++ "BEGIN " ++ "RSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ "-----\n" ++
+    "SECRET_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
+    "-----END RSA " ++ "PRIVATE" ++ " " ++ "KEY-----"
+  let encPrivKeyBlock :=
+    "-----" ++ "BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY" ++ "-----\n" ++
+    "SECRET_ENC_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
+    "-----END ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY-----"
+  let pgpPrivKeyBlock :=
+    "-----" ++ "BEGIN " ++ "PGP " ++ "PRIVATE" ++ " " ++ "KEY BLOCK" ++ "-----\n" ++
+    "SECRET_PGP_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
+    "-----END PGP " ++ "PRIVATE" ++ " " ++ "KEY BLOCK-----"
+  let bareKeyLine := "bare header " ++ "BEGIN " ++ "DSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ " mention"
+  let secretArtPath := vandvHome ++ "/artifacts/run-" ++ runKeySuite5 ++ ".verify.log"
+  writeFile0600 secretArtPath
+    s!"token={secretTok} prefixed=pfx_{secretTok} o={ghoTok} u={ghuTok} s={ghsTok} r={ghrTok} aws={akiaTok} aws2=aws-{akiaTok}\n{privKeyBlock}\n{encPrivKeyBlock}\n{pgpPrivKeyBlock}\n{bareKeyLine}\nafter-secret-line\n"
+  let redactLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "redacted logs --json exit 0" (redactLogsOut.exitCode == 0)
+  requireTrue "logs --json never leaks github pat token" (!hasSubstring redactLogsOut.stdout secretTok)
+  requireTrue "logs --json never leaks github oauth token" (!hasSubstring redactLogsOut.stdout ghoTok)
+  requireTrue "logs --json never leaks github user token" (!hasSubstring redactLogsOut.stdout ghuTok)
+  requireTrue "logs --json never leaks github server token" (!hasSubstring redactLogsOut.stdout ghsTok)
+  requireTrue "logs --json never leaks github refresh token" (!hasSubstring redactLogsOut.stdout ghrTok)
+  requireTrue "logs --json never leaks aws key token" (!hasSubstring redactLogsOut.stdout akiaTok)
+  requireTrue "logs --json never leaks rsa private key body" (!hasSubstring redactLogsOut.stdout "SECRET_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json never leaks encrypted private key body" (!hasSubstring redactLogsOut.stdout "SECRET_ENC_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json never leaks pgp private key body" (!hasSubstring redactLogsOut.stdout "SECRET_PGP_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json emits redaction markers and preserves safe lines after bare header"
+    (hasSubstring redactLogsOut.stdout "[REDACTED]" &&
+     hasSubstring redactLogsOut.stdout "[REDACTED_PRIVATE_KEY]" &&
+     hasSubstring redactLogsOut.stdout "after-secret-line")
+  try IO.FS.removeFile (System.FilePath.mk secretArtPath) catch _ => pure ()
+
+  let runLockPath := vandvHome ++ "/locks/run-" ++ runKeySuite5 ++ ".lock"
+  let runLockBackup := vandvHome ++ "/locks/run-" ++ runKeySuite5 ++ ".lock.bak"
+  let outsideTarget := ce.workDir ++ "/suite5-outside-symlink-target.txt"
+  writeText outsideTarget "outside\n"
+  let hadRunLock ← pathExists runLockPath
+  if hadRunLock then
+    let mvOut ← runProc "mv" #[runLockPath, runLockBackup]
+    requireTrue s!"suite5 backup run lock succeeded (exit={mvOut.exitCode})" (mvOut.exitCode == 0)
+  let lnOut ← runProc "ln" #["-s", outsideTarget, runLockPath]
+  requireTrue s!"suite5 symlink run lock created (exit={lnOut.exitCode})" (lnOut.exitCode == 0)
+  let symLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  try IO.FS.removeFile (System.FilePath.mk runLockPath) catch _ => pure ()
+  if hadRunLock then
+    let restoreOut ← runProc "mv" #[runLockBackup, runLockPath]
+    requireTrue s!"suite5 restore run lock succeeded (exit={restoreOut.exitCode})" (restoreOut.exitCode == 0)
+  requireTrue s!"logs --json fails closed on symlinked run lock (exit={symLogsOut.exitCode})"
+    (symLogsOut.exitCode != 0)
+  requireTrue s!"logs --json symlink error reports probe failure (out={symLogsOut.stdout ++ symLogsOut.stderr})"
+    (hasSubstring (symLogsOut.stdout ++ symLogsOut.stderr) "logs liveness probe failed")
+
   let contendParked ← runVandv ce
     #["run", "--repo", srcDir, "--branch", "feat/parked-flow",
       "--intent", "Overlapping run on parked branch",
@@ -923,6 +1034,45 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
     (ptyClose.exitCode == 0)
   let respEs ← expectObj "pty close" (← expectJson "pty close" ptyClose.stdout)
   requireTrue "PTY respond outcome=checks-passed" ((← expectStrField "pty close" respEs "outcome") == "checks-passed")
+  let prNarrativePrompt ← IO.FS.readFile (System.FilePath.mk (fakeAgyDir ++ "/prompt_pr_narrative_1.txt"))
+  requireTrue "cross-process respond --two-part-proposal seeds persisted verify claims into PR narrative prompt"
+    (hasSubstring prNarrativePrompt "verdict: go" &&
+     hasSubstring prNarrativePrompt "commands.verify passed with exit 0" &&
+     !hasSubstring prNarrativePrompt "(no verify step claims recorded for this head)")
+
+  let closedLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  requireTrue "closed logs --json exit 0" (closedLogsOut.exitCode == 0)
+  let closedLogsEs ← expectObj "closed logs" (← expectJson "closed logs" closedLogsOut.stdout)
+  requireTrue "closed logs status=terminal" ((← expectStrField "closed logs" closedLogsEs "status") == "terminal")
+  requireTrue "closed logs parked=false" (!(← expectBoolField "closed logs" closedLogsEs "parked"))
+  requireTrue "closed logs parking_reasons empty" ((← expectArrField "closed logs" closedLogsEs "parking_reasons").isEmpty)
+  let closedDefects ← expectArrField "closed logs" closedLogsEs "defects"
+  requireTrue "closed logs exposes closed defect" (closedDefects.length == 1)
+  let closedDefEs ← expectObj "closed logs.defects[0]" (closedDefects.head?.getD .null)
+  requireTrue "closed logs defect status=closed" ((← expectStrField "closed def0" closedDefEs "status") == "closed")
+  requireTrue "closed logs defect instance_closure=fixed-before-landing"
+    ((← expectStrField "closed def0" closedDefEs "instance_closure") == "fixed-before-landing")
+  requireTrue "closed logs defect systemic_closure=deferred-within-bounds"
+    ((← expectStrField "closed def0" closedDefEs "systemic_closure") == "deferred-within-bounds")
+
+  let corruptHome := ce.workDir ++ "/suite5-corrupt-logs-home"
+  let cpOut ← runProc "cp" #["-pR", vandvHome, corruptHome]
+  requireTrue s!"suite5 copy home for corrupt-snapshot logs test succeeded (exit={cpOut.exitCode})"
+    (cpOut.exitCode == 0)
+  let corruptStore ← expectCliOk "suite5 open corruptHome store"
+    (← VandVShell.Store.openReadWrite corruptHome VandVShell.Store.defaultDbFileName {})
+  let _ ← expectCliOk "suite5 inject corrupt snapshot row"
+    (← VandVShell.Store.execSql corruptStore.db
+      "INSERT OR REPLACE INTO snapshots (repo, seq_no, schema_version, policy_digest, snapshot_json, created_at_ms) VALUES (?1, 9999, 2, NULL, '{corrupt', 1)"
+      #[.text ctxSuite5.repoId.value])
+  let _ ← corruptStore.close
+  let corruptLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    corruptHome (some ce.cleanDir)
+  requireTrue s!"logs --json fails closed on corrupt snapshot JSON (exit={corruptLogsOut.exitCode})"
+    (corruptLogsOut.exitCode != 0)
+  requireTrue s!"logs --json corrupt snapshot reports logs read failed (out={corruptLogsOut.stdout ++ corruptLogsOut.stderr})"
+    (hasSubstring (corruptLogsOut.stdout ++ corruptLogsOut.stderr) "logs read failed")
 
   try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
   let _ ← checkoutFeatureBranch srcDir "feat/abort-flow" "src/app.txt" "abort_case=1\n" "feat: abort flow"
@@ -1178,11 +1328,6 @@ def testSuite7DeadRunLivenessAndCoordSeparation (ce : CliEnv) : IO Unit := do
   requireTrue "dead-run retry mentions authorFixerConflict"
     (hasSubstring (coordConflict.stdout ++ coordConflict.stderr) "authorFixerConflict")
   IO.println "CliTest Suite 7 (dead-run awaiting_agent=false & Fork 4 coordinator-author conflict): OK"
-
-def expectCliOk {α ε : Type} [Repr ε] (label : String) (r : Except ε α) : IO α :=
-  match r with
-  | .ok v => pure v
-  | .error e => failTest s!"{label}: unexpected error {reprStr e}"
 
 def seedMultiOwnerSnapshot
     (vandvHome : String)
