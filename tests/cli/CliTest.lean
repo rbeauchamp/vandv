@@ -906,24 +906,65 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   let parsedParkedRid ← expectCliOk "suite5 parse parkedRunId" (RunId.parse parkedRunId)
   let runKeySuite5 ← expectCliOk "suite5 runLockKey" (VandVShell.Locks.runLockKey ctxSuite5.repoId parsedParkedRid)
   let secretTok := "gh" ++ "p_1234567890abcdef1234567890"
+  let ghoTok := "gh" ++ "o_1234567890abcdef1234567890"
+  let ghuTok := "gh" ++ "u_1234567890abcdef1234567890"
+  let ghsTok := "gh" ++ "s_1234567890abcdef1234567890"
+  let ghrTok := "gh" ++ "r_1234567890abcdef1234567890"
   let akiaTok := "AK" ++ "IA0123456789ABCDEF"
   let privKeyBlock :=
     "-----" ++ "BEGIN " ++ "RSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ "-----\n" ++
     "SECRET_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
     "-----END RSA " ++ "PRIVATE" ++ " " ++ "KEY-----"
+  let encPrivKeyBlock :=
+    "-----" ++ "BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY" ++ "-----\n" ++
+    "SECRET_ENC_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
+    "-----END ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY-----"
+  let pgpPrivKeyBlock :=
+    "-----" ++ "BEGIN " ++ "PGP " ++ "PRIVATE" ++ " " ++ "KEY BLOCK" ++ "-----\n" ++
+    "SECRET_PGP_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
+    "-----END PGP " ++ "PRIVATE" ++ " " ++ "KEY BLOCK-----"
+  let bareKeyLine := "bare header " ++ "BEGIN " ++ "DSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ " mention"
   let secretArtPath := vandvHome ++ "/artifacts/run-" ++ runKeySuite5 ++ ".verify.log"
-  writeFile0600 secretArtPath s!"token={secretTok} prefixed=pfx_{secretTok} aws={akiaTok} aws2=aws-{akiaTok}\n{privKeyBlock}\nafter-secret-line\n"
+  writeFile0600 secretArtPath
+    s!"token={secretTok} prefixed=pfx_{secretTok} o={ghoTok} u={ghuTok} s={ghsTok} r={ghrTok} aws={akiaTok} aws2=aws-{akiaTok}\n{privKeyBlock}\n{encPrivKeyBlock}\n{pgpPrivKeyBlock}\n{bareKeyLine}\nafter-secret-line\n"
   let redactLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
     vandvHome (some ce.cleanDir)
   requireTrue "redacted logs --json exit 0" (redactLogsOut.exitCode == 0)
-  requireTrue "logs --json never leaks github token" (!hasSubstring redactLogsOut.stdout secretTok)
+  requireTrue "logs --json never leaks github pat token" (!hasSubstring redactLogsOut.stdout secretTok)
+  requireTrue "logs --json never leaks github oauth token" (!hasSubstring redactLogsOut.stdout ghoTok)
+  requireTrue "logs --json never leaks github user token" (!hasSubstring redactLogsOut.stdout ghuTok)
+  requireTrue "logs --json never leaks github server token" (!hasSubstring redactLogsOut.stdout ghsTok)
+  requireTrue "logs --json never leaks github refresh token" (!hasSubstring redactLogsOut.stdout ghrTok)
   requireTrue "logs --json never leaks aws key token" (!hasSubstring redactLogsOut.stdout akiaTok)
-  requireTrue "logs --json never leaks private key body" (!hasSubstring redactLogsOut.stdout "SECRET_KEY_BODY_SHOULD_BE_STRIPPED")
-  requireTrue "logs --json emits redaction markers and preserves safe lines"
+  requireTrue "logs --json never leaks rsa private key body" (!hasSubstring redactLogsOut.stdout "SECRET_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json never leaks encrypted private key body" (!hasSubstring redactLogsOut.stdout "SECRET_ENC_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json never leaks pgp private key body" (!hasSubstring redactLogsOut.stdout "SECRET_PGP_KEY_BODY_SHOULD_BE_STRIPPED")
+  requireTrue "logs --json emits redaction markers and preserves safe lines after bare header"
     (hasSubstring redactLogsOut.stdout "[REDACTED]" &&
      hasSubstring redactLogsOut.stdout "[REDACTED_PRIVATE_KEY]" &&
      hasSubstring redactLogsOut.stdout "after-secret-line")
   try IO.FS.removeFile (System.FilePath.mk secretArtPath) catch _ => pure ()
+
+  let runLockPath := vandvHome ++ "/locks/run-" ++ runKeySuite5 ++ ".lock"
+  let runLockBackup := vandvHome ++ "/locks/run-" ++ runKeySuite5 ++ ".lock.bak"
+  let outsideTarget := ce.workDir ++ "/suite5-outside-symlink-target.txt"
+  writeText outsideTarget "outside\n"
+  let hadRunLock ← pathExists runLockPath
+  if hadRunLock then
+    let mvOut ← runProc "mv" #[runLockPath, runLockBackup]
+    requireTrue s!"suite5 backup run lock succeeded (exit={mvOut.exitCode})" (mvOut.exitCode == 0)
+  let lnOut ← runProc "ln" #["-s", outsideTarget, runLockPath]
+  requireTrue s!"suite5 symlink run lock created (exit={lnOut.exitCode})" (lnOut.exitCode == 0)
+  let symLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    vandvHome (some ce.cleanDir)
+  try IO.FS.removeFile (System.FilePath.mk runLockPath) catch _ => pure ()
+  if hadRunLock then
+    let restoreOut ← runProc "mv" #[runLockBackup, runLockPath]
+    requireTrue s!"suite5 restore run lock succeeded (exit={restoreOut.exitCode})" (restoreOut.exitCode == 0)
+  requireTrue s!"logs --json fails closed on symlinked run lock (exit={symLogsOut.exitCode})"
+    (symLogsOut.exitCode != 0)
+  requireTrue s!"logs --json symlink error reports probe failure (out={symLogsOut.stdout ++ symLogsOut.stderr})"
+    (hasSubstring (symLogsOut.stdout ++ symLogsOut.stderr) "logs liveness probe failed")
 
   let contendParked ← runVandv ce
     #["run", "--repo", srcDir, "--branch", "feat/parked-flow",

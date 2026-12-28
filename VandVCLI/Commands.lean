@@ -327,15 +327,8 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
               let isParked := (probe.status.map (·.parked)).getD false
               let reasons := (probe.status.map fun v => v.parkingReasons.map reprStr).getD []
               pure (some probe.observed.wireName, isParked, reasons)
-            | .error _ =>
-              match state?.bind (fun st => findBranchRunByRunId? st rid) with
-              | some _ =>
-                match state? with
-                | some st =>
-                  let v := projectRunStatus st rid
-                  pure (some v.liveness.wireName, v.parked, v.parkingReasons.map reprStr)
-                | none => pure (none, false, [])
-              | none => pure (none, false, [])
+            | .error e =>
+              return ← Format.emitError opts.json nofileLimit? exitFailed s!"logs liveness probe failed: {reprStr e}"
         let defects := collectDefectsForLogs target state? filtered
         let stepLogs ← readArtifactLogsReadOnly resolvedHome repoId runIdOpt?
         Format.emitView opts.json

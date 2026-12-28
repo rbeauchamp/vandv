@@ -1058,26 +1058,50 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     "# Mission accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedBoxNarrative :=
     "# Mission accounting\n\n- Mission properties: Guarded.\n- [x] Self-reviewed manually\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
-  let htmlCommentNarrative :=
-    "<!-- leftover comment -->\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedOrderedDotNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n1. [x] Ordered self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedOrderedParenNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n2)  [X] Ordered paren multi-space claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedTabSepNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n-\t[x] Tab-separated self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedBlockquotedNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n> - [x] Blockquoted self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedNestedBlockquoteOrderedNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n> > 1.  [X] Nested blockquoted ordered claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let inlineHtmlCommentNarrative :=
+    "# Mission accounting\n\nPopulated text <!-- inline comment --> here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let strayHtmlCommentCloseNarrative :=
+    "# Mission accounting\n\nPopulated text --> stray close here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let rawHtmlNarrative :=
     "<details>\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let hardWrappedNarrative :=
     "# Mission accounting\n\nLine one of paragraph\nwrapped onto line two.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let hardWrappedListNarrative :=
     "# Mission accounting\n\n- Bullet line one\n  wrapped continuation line.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let ghoLeakNarrative :=
+    "# Mission accounting\n\nLeaked token " ++ ("gh" ++ "o_1234567890abcdef") ++ ".\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let encKeyLeakNarrative :=
+    "# Mission accounting\n\n-----" ++ ("BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY") ++ "-----\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
 
-  for (label, badAuth?) in
-      [ ("omitted-authorNarrative-all-none-fallback", none),
-        ("empty-authorNarrative-all-none-fallback", some "   "),
-        ("missing-all-headings-no-skeleton-fallback", some "Plain prose without required headings."),
-        ("all-none-template-stub", some allNoneStub),
-        ("empty-required-section", some emptyMissionStub),
-        ("checked-self-review-box", some checkedBoxNarrative),
-        ("leftover-html-comment", some htmlCommentNarrative),
-        ("raw-html-tag-opener", some rawHtmlNarrative),
-        ("hard-wrapped-paragraph", some hardWrappedNarrative),
-        ("hard-wrapped-list-item", some hardWrappedListNarrative) ] do
+  for (label, badAuth?, expectedReason) in
+      [ ("omitted-authorNarrative-all-none-fallback", none, "placeholder/None stubs"),
+        ("empty-authorNarrative-all-none-fallback", some "   ", "placeholder/None stubs"),
+        ("missing-all-headings-no-skeleton-fallback", some "Plain prose without required headings.", "missing or reordered required trusted pr.template headings"),
+        ("all-none-template-stub", some allNoneStub, "placeholder/None stubs"),
+        ("empty-required-section", some emptyMissionStub, "trusted pr.template section '# Mission accounting' must not be empty"),
+        ("checked-self-review-box", some checkedBoxNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-ordered-dot", some checkedOrderedDotNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-ordered-paren", some checkedOrderedParenNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-tab-sep", some checkedTabSepNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-blockquoted", some checkedBlockquotedNarrative, "checked self-review task boxes"),
+        ("checked-self-review-box-nested-blockquote-ordered", some checkedNestedBlockquoteOrderedNarrative, "checked self-review task boxes"),
+        ("inline-html-comment", some inlineHtmlCommentNarrative, "raw HTML comments outside fenced code blocks"),
+        ("stray-html-comment-close", some strayHtmlCommentCloseNarrative, "raw HTML comments outside fenced code blocks"),
+        ("raw-html-tag-opener", some rawHtmlNarrative, "raw HTML tags outside fenced code blocks"),
+        ("hard-wrapped-paragraph", some hardWrappedNarrative, "hard-wrapped prose or list item lines"),
+        ("hard-wrapped-list-item", some hardWrappedListNarrative, "hard-wrapped prose or list item lines"),
+        ("gho-token-leak", some ghoLeakNarrative, "credential token pattern"),
+        ("encrypted-private-key-leak", some encKeyLeakNarrative, "private key header") ] do
     let tplErr ← expectErr s!"s6d2 rejects {label}"
       (renderPullRequestBody
         { policy := policyNoIntentMin
@@ -1091,7 +1115,8 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
           riskSummary := "Low risk." })
     match tplErr with
     | .hygieneViolation reasons =>
-      requireTrue s!"s6d2 {label} has non-empty reasons" (!reasons.isEmpty)
+      requireTrue s!"s6d2 {label} carries expected reason '{expectedReason}' (got {reprStr reasons})"
+        (reasons.any fun r => containsSubstr r expectedReason)
     | other => failTest s!"s6d2 {label} expected hygieneViolation, got {reprStr other}"
 
   let autolinkNarrative :=

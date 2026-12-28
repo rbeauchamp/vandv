@@ -151,6 +151,25 @@ def aiTrailerKeywords : List String :=
     "aider", "devin", "tabnine", "codeium", "supermaven", "kiro",
     "cline", "junie", "sweep", "mentat", "ai", "llm", "bot", "agent" ]
 
+def hasPrivateKeyHeaderSegment (markerWord line : String) : Bool :=
+  let privKey := "PRIVATE" ++ " " ++ "KEY"
+  let isHeaderLabelChar (c : Char) : Bool :=
+    ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || c == ' ' || c == '-'
+  match line.splitOn (markerWord ++ " ") with
+  | [] | [_] => false
+  | _ :: afters =>
+    afters.any fun seg =>
+      match seg.splitOn privKey with
+      | [] | [_] => false
+      | between :: _ =>
+        between.length <= 40 && between.toList.all isHeaderLabelChar
+
+def hasPrivateKeyStartMarker (line : String) : Bool :=
+  hasPrivateKeyHeaderSegment "BEGIN" line
+
+def hasPrivateKeyEndMarker (line : String) : Bool :=
+  hasPrivateKeyHeaderSegment "END" line
+
 def privateKeyHeaderMarkers : List String :=
   [ "BEGIN " ++ "PRIVATE" ++ " " ++ "KEY",
     "BEGIN " ++ "RSA " ++ "PRIVATE" ++ " " ++ "KEY",
@@ -159,6 +178,10 @@ def privateKeyHeaderMarkers : List String :=
 
 def credentialTokenPrefixes : List String :=
   [ "gh" ++ "p_",
+    "gh" ++ "o_",
+    "gh" ++ "u_",
+    "gh" ++ "s_",
+    "gh" ++ "r_",
     "github_" ++ "pat_",
     "xo" ++ "xb-",
     "xo" ++ "xp-",
@@ -284,7 +307,8 @@ def collectLeakViolationsForText (label text : String) (forbiddenRunId : Option 
       [s!"{label} contains a forbidden AI co-author trailer"]
     else []
   let privKeyErrs :=
-    if privateKeyHeaderMarkers.any (fun pat => containsSubstr text pat) then
+    if privateKeyHeaderMarkers.any (fun pat => containsSubstr text pat) ||
+       (splitLines text).any hasPrivateKeyStartMarker then
       [s!"{label} contains a private key header"]
     else []
   let tokenErrs :=
@@ -502,12 +526,37 @@ def isRawHtmlOpenerLine (trimmed : String) : Bool :=
       | _ => false
   | _ => false
 
+def isHorizWs (c : Char) : Bool :=
+  c == ' ' || c == '\t'
+
+def stripBlockquoteAndIndent : List Char → List Char
+  | [] => []
+  | c :: rest =>
+    if isHorizWs c || c == '>' then stripBlockquoteAndIndent rest
+    else c :: rest
+
+def stripListMarkerAfterWs? (cs : List Char) : Option (List Char) :=
+  match cs with
+  | m :: ws :: rest =>
+    if (m == '-' || m == '*' || m == '+') && isHorizWs ws then
+      some (rest.dropWhile isHorizWs)
+    else
+      let digits := cs.takeWhile VandVCore.isAsciiDigit
+      if digits.isEmpty then none
+      else
+        match cs.drop digits.length with
+        | punct :: ws2 :: rest2 =>
+          if (punct == '.' || punct == ')') && isHorizWs ws2 then
+            some (rest2.dropWhile isHorizWs)
+          else none
+        | _ => none
+  | _ => none
+
 def isCheckedTaskBoxLine (trimmed : String) : Bool :=
-  match trimmed.toList with
-  | m :: ' ' :: '[' :: x :: ']' :: rest =>
-    (m == '-' || m == '*' || m == '+') &&
+  match stripListMarkerAfterWs? (stripBlockquoteAndIndent trimmed.toList) with
+  | some ('[' :: x :: ']' :: rest) =>
     (x == 'x' || x == 'X') &&
-    (match rest with | [] => true | ' ' :: _ => true | '\t' :: _ => true | _ => false)
+    (match rest with | [] => true | c :: _ => isHorizWs c)
   | _ => false
 
 def isMarkdownAtxHeadingLine (rawLine : String) : Bool :=
@@ -535,18 +584,7 @@ def isMarkdownThematicBreakLine (trimmed : String) : Bool :=
   | [] => false
 
 def isMarkdownListStartLine (trimmed : String) : Bool :=
-  match trimmed.toList with
-  | '-' :: ' ' :: _ | '-' :: '\t' :: _
-  | '*' :: ' ' :: _ | '*' :: '\t' :: _
-  | '+' :: ' ' :: _ | '+' :: '\t' :: _ => true
-  | cs =>
-    let digits := cs.takeWhile VandVCore.isAsciiDigit
-    if digits.isEmpty then false
-    else
-      match cs.drop digits.length with
-      | '.' :: ' ' :: _ | '.' :: '\t' :: _
-      | ')' :: ' ' :: _ | ')' :: '\t' :: _ => true
-      | _ => false
+  (stripListMarkerAfterWs? trimmed.toList).isSome
 
 def validateNarrativeMarkdownHygiene (label text : String) : Except HostError Unit :=
   let step

@@ -2838,25 +2838,28 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
   requireTrue "scen-j stub-then-fix created 1 PR after correction"
     ((← readCounterFile ghRetry "pr_create") == 1)
 
-  for (tag, badScenario) in
-      [ ("always-stub", "pr-narrative-always-stub"),
-        ("always-leak", "pr-narrative-always-leak"),
-        ("always-reordered", "pr-narrative-always-reordered"),
-        ("always-checkbox", "pr-narrative-always-checkbox") ] do
+  for (tag, badScenario, expectedReason) in
+      [ ("always-stub", "pr-narrative-always-stub", "placeholder/None stubs"),
+        ("always-leak", "pr-narrative-always-leak", "machine-local home directory path"),
+        ("always-reordered", "pr-narrative-always-reordered", "missing or reordered required trusted pr.template headings"),
+        ("always-checkbox", "pr-narrative-always-checkbox", "checked self-review task boxes") ] do
     let shaBad ← checkoutNewBranchAndCommit srcTpl ("feat/j-" ++ tag)
       [("src/app.txt", tag ++ "=true\n")] ("feat: fail-closed " ++ tag)
     let homeBad ← mkSubDir env.workDir ("scen-j-" ++ tag ++ "-home")
     let ghBad ← mkSubDir env.workDir ("scen-j-" ++ tag ++ "-gh")
     resetFakeAgyDir env.fakeAgyDir badScenario
     let cfgBad ← mkTestDriverConfig env homeBad srcTpl remTpl ghBad
-    let resBad ← expectOk s!"scen-j {tag} parks fail-closed"
+    let resBad ← expectOk s!"scen-k {tag} parks fail-closed"
       (← runGate cfgBad (mkSimpleReq ("j-" ++ tag) ("feat/j-" ++ tag) shaBad
         s!"Verify fail-closed refusal for {tag}"))
-    requireTrue s!"scen-j {tag} parked without passing"
+    requireTrue s!"scen-k {tag} parked without passing"
       (resBad.status.liveness == .parked && resBad.status.parked && !resBad.receipt.passed)
-    requireTrue s!"scen-j {tag} exhausted bounded 2-attempt narrative correction"
+    let reasonsText := String.intercalate " | " (resBad.status.parkingReasons.map reprStr)
+    requireTrue s!"scen-k {tag} parkingReasons carry specific violation '{expectedReason}' (got {reasonsText})"
+      (Host.containsSubstr reasonsText expectedReason)
+    requireTrue s!"scen-k {tag} exhausted bounded 2-attempt narrative correction"
       ((← readCounterFile env.fakeAgyDir "pr_narrative") == 2)
-    requireTrue s!"scen-j {tag} created 0 PRs on GitHub"
+    requireTrue s!"scen-k {tag} created 0 PRs on GitHub"
       ((← readCounterFile ghBad "pr_create") == 0)
 
   let yamlNoTpl :=

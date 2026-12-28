@@ -313,20 +313,22 @@ def redactSecretTokensInLine (line : String) : String :=
   String.ofList (go line.toList [] [])
 
 def isPrivateKeyStartLine (line : String) : Bool :=
-  VandVShell.GitHub.privateKeyHeaderMarkers.any (fun pat => VandVShell.Host.containsSubstr line pat)
+  VandVShell.GitHub.hasPrivateKeyStartMarker line
 
 def isPrivateKeyEndLine (line : String) : Bool :=
-  VandVShell.Host.containsSubstr line "END " &&
-  VandVShell.Host.containsSubstr line "PRIVATE KEY"
+  VandVShell.GitHub.hasPrivateKeyEndMarker line
+
+def isPemFenceLine (line : String) : Bool :=
+  VandVShell.Host.containsSubstr line "----"
 
 def redactSecretsForLog (text : String) : String :=
   let step (acc : Bool × List String) (line : String) : Bool × List String :=
     let (inKey, outRev) := acc
     if inKey then
-      if isPrivateKeyEndLine line then (false, outRev)
+      if isPemFenceLine line && isPrivateKeyEndLine line then (false, outRev)
       else (true, outRev)
     else if isPrivateKeyStartLine line then
-      let stillIn := !isPrivateKeyEndLine line
+      let stillIn := isPemFenceLine line && !isPrivateKeyEndLine line
       (stillIn, "[REDACTED_PRIVATE_KEY]" :: outRev)
     else
       (false, redactSecretTokensInLine line :: outRev)
