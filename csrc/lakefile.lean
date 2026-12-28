@@ -20,7 +20,26 @@ target vandv_posix.o pkg : System.FilePath := do
     | some v => if v.isEmpty then "cc" else v
     | none => "cc"
   let weakArgs := #["-isystem", lean.includeDir.toString, "-I", pkg.dir.toString]
-  let traceArgs := #["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fstack-protector-strong"]
+  let traceArgs := #[
+    "-std=c11",
+    "-O2",
+    "-fPIC",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wpedantic",
+    "-Wformat=2",
+    "-Wconversion",
+    "-Wsign-conversion",
+    "-Wshadow",
+    "-Wundef",
+    "-Wstrict-prototypes",
+    "-fstack-protector-strong"
+  ]
   buildO oFile srcJob weakArgs traceArgs cc hdrTrace
 
 extern_lib libvandv_posix pkg := do
@@ -37,8 +56,13 @@ target sqlite3.o pkg : System.FilePath := do
     | none => "cc"
   let weakArgs := #["-I", (pkg.dir / "sqlite3").toString]
   let traceArgs := #[
-    "-O2",
+    "-Oz",
     "-fPIC",
+    "-fvisibility=hidden",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
     "-DSQLITE_DISABLE_LFS",
     "-DSQLITE_DQS=0",
     "-DSQLITE_DEFAULT_MEMSTATUS=0",
@@ -63,7 +87,26 @@ target vandv_sqlite.o pkg : System.FilePath := do
     | some v => if v.isEmpty then "cc" else v
     | none => "cc"
   let weakArgs := #["-isystem", lean.includeDir.toString, "-isystem", (pkg.dir / "sqlite3").toString, "-I", pkg.dir.toString]
-  let traceArgs := #["-std=c11", "-O2", "-fPIC", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fstack-protector-strong"]
+  let traceArgs := #[
+    "-std=c11",
+    "-O2",
+    "-fPIC",
+    "-ffunction-sections",
+    "-fdata-sections",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wpedantic",
+    "-Wformat=2",
+    "-Wconversion",
+    "-Wsign-conversion",
+    "-Wshadow",
+    "-Wundef",
+    "-Wstrict-prototypes",
+    "-fstack-protector-strong"
+  ]
   buildO oFile srcJob weakArgs traceArgs cc hdrTrace
 
 extern_lib libvandv_sqlite pkg := do

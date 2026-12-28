@@ -50,6 +50,12 @@ mkdir -p "$c_test_dir" "$lean_test_dir"
   -Wextra \
   -Werror \
   -Wpedantic \
+  -Wformat=2 \
+  -Wconversion \
+  -Wsign-conversion \
+  -Wshadow \
+  -Wundef \
+  -Wstrict-prototypes \
   -fstack-protector-strong \
   -fsanitize=address,undefined \
   -DVANDV_NO_LEAN_FFI \

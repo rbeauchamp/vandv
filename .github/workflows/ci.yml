@@ -189,19 +189,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Ensure shellcheck is available
+      - name: Ensure SHA-256-pinned shellcheck is available
+        id: pinned-shellcheck
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends shellcheck
-          fi
-          shellcheck --version
+          sc_bin="$(./scripts/check-hygiene.sh --ensure-shellcheck)"
+          "$sc_bin" --version
+          printf 'bin=%s\n' "$sc_bin" >> "$GITHUB_OUTPUT"
 
-      - name: Run actionlint with shellcheck
+      - name: Run actionlint with pinned shellcheck
         shell: bash
         env:
+          SHELLCHECK_BIN: ${{ steps.pinned-shellcheck.outputs.bin }}
           ACTIONLINT_VERSION: "1.7.12"
           ACTIONLINT_SHA256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
         run: |
@@ -215,7 +215,7 @@ jobs:
             "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${archive}"
           printf '%s  %s\n' "${ACTIONLINT_SHA256}" "${tmpdir}/${archive}" | sha256sum --check --strict
           tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" actionlint
-          "${tmpdir}/actionlint" -shellcheck "$(command -v shellcheck)"
+          "${tmpdir}/actionlint" -shellcheck "$SHELLCHECK_BIN"
 
       - name: Run zizmor workflow security audit
         shell: bash
@@ -255,17 +255,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Ensure shellcheck is available
+      - name: Ensure SHA-256-pinned shellcheck and gitleaks
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends shellcheck
-          fi
-          shellcheck --version
+          sc_bin="$(./scripts/check-hygiene.sh --ensure-shellcheck)"
+          gl_bin="$(./scripts/check-hygiene.sh --ensure-gitleaks)"
+          "$sc_bin" --version
+          "$gl_bin" version
 
-      - name: Run repository hygiene self-tests and checks
+      - name: Run repository hygiene, shellcheck, and gitleaks checks
         shell: bash
         run: |
           set -euo pipefail
@@ -274,22 +273,3 @@ jobs:
           ./scripts/check-shell-boundaries.sh --self-test
           ./scripts/check-hygiene.sh
           ./scripts/check-shell-boundaries.sh
-
-      - name: Run SHA-256-verified gitleaks secret scan
-        shell: bash
-        env:
-          GITLEAKS_VERSION: "8.30.1"
-          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-        run: |
-          set -euo pipefail
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          curl --disable --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 120 \
-            --location --fail --silent --show-error --retry 3 --retry-delay 2 \
-            --output "${tmpdir}/${archive}" \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
-          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${tmpdir}/${archive}" | sha256sum --check --strict
-          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" gitleaks
-          "${tmpdir}/gitleaks" version
-          "${tmpdir}/gitleaks" git --no-banner --redact --verbose .

@@ -25,7 +25,9 @@ smoke:
 	[ -n "$$caps_json" ] && printf '%s\n' "$$caps_json" | jq empty; \
 	size_bytes="$$(wc -c < "$$bin" | tr -d '[:space:]')"; \
 	max_bytes=10485760; \
-	echo "vandv binary size: $${size_bytes} bytes (limit: $${max_bytes} bytes)"; \
+	headroom_bytes=$$((max_bytes - size_bytes)); \
+	headroom_pct="$$(awk -v h="$$headroom_bytes" -v m="$$max_bytes" 'BEGIN { printf "%.2f", (h * 100.0) / m }')"; \
+	echo "vandv binary size: $${size_bytes} bytes (limit: $${max_bytes} bytes, headroom: $${headroom_bytes} bytes / $${headroom_pct}%)"; \
 	if [ "$$size_bytes" -gt "$$max_bytes" ]; then \
 		echo "vandv binary exceeds 10 MiB limit: $${size_bytes} > $${max_bytes}" >&2; \
 		exit 1; \

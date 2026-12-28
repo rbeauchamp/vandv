@@ -65,7 +65,7 @@ make check-comments         # SHA-256-verified no-comments check and 0-comment i
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
-make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON validation, zero *.py, portable-path and secret/trailer checks
+make check-hygiene          # script --self-test probes, SHA-256-pinned shellcheck (shellcheck.pin), YAML/JSON validation, zero *.py, portable-path/trailer checks, and SHA-256-pinned gitleaks (gitleaks.pin) secret scanning
 ```
 
 `make check` runs `make check-specification` strictly before `make check-comments` (ensuring the isolated `specification/` workspace is built before dual-workspace comment scanning) and runs `make check-spec` (`bash spec/check.sh`, requiring `java` JDK 17+) automatically.
