@@ -80,6 +80,37 @@ require_regular_dir() {
   return 0
 }
 
+resolve_regular_binary() {
+  rrb_raw="$1"
+  RESOLVED_BINARY_PATH=""
+  if [ -z "$rrb_raw" ] || has_line_break "$rrb_raw"; then
+    echo "check-release-contract: invalid vandv binary path: ${rrb_raw}" >&2
+    return 1
+  fi
+  require_regular_file "vandv binary" "$rrb_raw"
+  if [ ! -x "$rrb_raw" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${rrb_raw}" >&2
+    return 1
+  fi
+  rrb_dir="$(CDPATH='' cd -- "$(dirname -- "$rrb_raw")" && pwd)" || {
+    echo "check-release-contract: failed to resolve directory for vandv binary: ${rrb_raw}" >&2
+    return 1
+  }
+  rrb_base="$(basename -- "$rrb_raw")"
+  if [ "$rrb_dir" = "/" ]; then
+    rrb_abs="/${rrb_base}"
+  else
+    rrb_abs="${rrb_dir}/${rrb_base}"
+  fi
+  require_regular_file "vandv binary" "$rrb_abs"
+  if [ ! -x "$rrb_abs" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${rrb_abs}" >&2
+    return 1
+  fi
+  RESOLVED_BINARY_PATH="$rrb_abs"
+  return 0
+}
+
 sha256_of_file() {
   sof_path="$1"
   require_regular_file "checksum input" "$sof_path"
@@ -417,13 +448,9 @@ check_readme_badge_parity() {
 }
 
 verify_binary_version_and_caps() {
-  vbvc_bin="$1"
+  resolve_regular_binary "$1"
+  vbvc_bin="$RESOLVED_BINARY_PATH"
   vbvc_expected_ver="$2"
-  require_regular_file "vandv binary" "$vbvc_bin"
-  if [ ! -x "$vbvc_bin" ]; then
-    echo "check-release-contract: vandv binary is not executable: ${vbvc_bin}" >&2
-    return 1
-  fi
 
   vbvc_ver_out="$("$vbvc_bin" --version)"
   vbvc_expected_line="vandv ${vbvc_expected_ver}"
@@ -476,7 +503,8 @@ verify_version_parity() {
 }
 
 verify_binary_links() {
-  vbl_bin="$1"
+  resolve_regular_binary "$1"
+  vbl_bin="$RESOLVED_BINARY_PATH"
   vbl_target="$2"
 
   vbl_os="$(uname -s)"
@@ -579,7 +607,8 @@ EOF
 }
 
 verify_binary_symbols() {
-  vbs_bin="$1"
+  resolve_regular_binary "$1"
+  vbs_bin="$RESOLVED_BINARY_PATH"
   vbs_raw="$(nm -g "$vbs_bin")" || {
     echo "check-release-contract: nm -g failed for ${vbs_bin}" >&2
     return 1
@@ -624,16 +653,13 @@ verify_binary_symbols() {
 }
 
 verify_binary_contract() {
-  vbc_bin="$1"
+  vbc_raw_bin="$1"
   vbc_target="$2"
   vbc_expected_ver="$3"
 
   validate_target "$vbc_target"
-  require_regular_file "vandv binary" "$vbc_bin"
-  if [ ! -x "$vbc_bin" ]; then
-    echo "check-release-contract: vandv binary is not executable: ${vbc_bin}" >&2
-    return 1
-  fi
+  resolve_regular_binary "$vbc_raw_bin"
+  vbc_bin="$RESOLVED_BINARY_PATH"
 
   vbc_size="$(wc -c < "$vbc_bin" | tr -d '[:space:]')"
   if [ "$vbc_size" -le 0 ] || [ "$vbc_size" -gt "$MAX_BINARY_BYTES" ]; then
@@ -798,7 +824,7 @@ verify_archive_contents() {
 }
 
 package_release_archive() {
-  pra_bin="$1"
+  pra_raw_bin="$1"
   pra_target="$2"
   pra_tag="$3"
   pra_out_dir="$4"
@@ -807,11 +833,8 @@ package_release_archive() {
 
   validate_target "$pra_target"
   validate_semver_tag "$pra_tag"
-  require_regular_file "vandv binary" "$pra_bin"
-  if [ ! -x "$pra_bin" ]; then
-    echo "check-release-contract: vandv binary is not executable: ${pra_bin}" >&2
-    return 1
-  fi
+  resolve_regular_binary "$pra_raw_bin"
+  pra_bin="$RESOLVED_BINARY_PATH"
   pra_size="$(wc -c < "$pra_bin" | tr -d '[:space:]')"
   if [ "$pra_size" -le 0 ] || [ "$pra_size" -gt "$MAX_BINARY_BYTES" ]; then
     echo "check-release-contract: binary size ${pra_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
@@ -895,7 +918,7 @@ package_release_archive() {
   fi
   printf '%s  %s\n' "$pra_sha" "$pra_archive_name" > "${pra_archive_path}.sha256"
   (
-    cd "$pra_out_dir"
+    cd -- "$pra_out_dir"
     verify_sha256_manifest "${pra_archive_name}.sha256" >/dev/null
   )
 
@@ -936,7 +959,7 @@ verify_release_checksums() {
         return 1
       fi
       (
-        cd "$vrc_dist_dir"
+        cd -- "$vrc_dist_dir"
         verify_sha256_manifest "${vrc_arch}.sha256" >/dev/null
       )
       rm -f -- "$vrc_sidecar"
@@ -988,7 +1011,7 @@ verify_release_checksums() {
   fi
 
   (
-    cd "$vrc_dist_dir"
+    cd -- "$vrc_dist_dir"
     verify_sha256_manifest SHA256SUMS.txt
   )
   return 0
@@ -1253,14 +1276,12 @@ run_live_repo_check() {
   rlrc_binary="${1:-}"
   rlrc_bin_abs=""
   if [ -n "$rlrc_binary" ]; then
-    require_regular_file "vandv binary" "$rlrc_binary"
-    rlrc_bin_dir="$(CDPATH='' cd -- "$(dirname -- "$rlrc_binary")" && pwd)"
-    rlrc_bin_abs="${rlrc_bin_dir}/$(basename -- "$rlrc_binary")"
-    require_regular_file "vandv binary" "$rlrc_bin_abs"
+    resolve_regular_binary "$rlrc_binary"
+    rlrc_bin_abs="$RESOLVED_BINARY_PATH"
   fi
 
   repo_root="$(git rev-parse --show-toplevel)"
-  cd "$repo_root"
+  cd -- "$repo_root"
 
   for req_tool in ruby jq awk grep sed tar gzip nm; do
     if ! command -v "$req_tool" >/dev/null 2>&1; then
@@ -1703,12 +1724,20 @@ EOF
 
   cat <<'EOF' > "${st_shim_ok}/otool"
 #!/bin/sh
+case "${2:-}" in
+  /*) ;;
+  *) echo "shim otool: expected absolute binary path, got '${2:-}'" >&2; exit 1 ;;
+esac
 printf '%s:\n' "$2"
 printf '\t/usr/lib/libc++.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
 printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1356.0.0)\n'
 EOF
   cat <<'EOF' > "${st_shim_ok}/ldd"
 #!/bin/sh
+case "${1:-}" in
+  /*) ;;
+  *) echo "shim ldd: expected absolute binary path, got '${1:-}'" >&2; exit 1 ;;
+esac
 printf '\tlinux-vdso.so.1 (0x00007ffc00000000)\n'
 printf '\tlibm.so.6 => /lib/x86_64-linux-gnu/libm.so.6 (0x00007f0000000000)\n'
 printf '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f0000100000)\n'
@@ -1716,6 +1745,10 @@ printf '\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000200000)\n'
 EOF
   cat <<'EOF' > "${st_shim_ok}/nm"
 #!/bin/sh
+case "${2:-}" in
+  /*) ;;
+  *) echo "shim nm: expected absolute binary path, got '${2:-}'" >&2; exit 1 ;;
+esac
 printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
 printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
@@ -1734,6 +1767,70 @@ EOF
 
   expect_fail_in_repo "live-binary-missing" "$st_rel" "missing or non-regular vandv binary" \
     env PATH="${st_shim_ok}:${PATH}" "$self_script" --binary "${st_root}/no-such-vandv"
+
+  # Bare-filename PATH shadowing & leading-dash relative filenames (positive + negative).
+  st_path_shadow="${st_root}/path-shadow"
+  st_bare_cwd="${st_root}/bare-cwd"
+  mkdir -p "$st_path_shadow" "$st_bare_cwd"
+
+  cp -- "$st_fake_vandv" "${st_path_shadow}/mybin"
+  cp -- "$st_fake_vandv" "${st_path_shadow}/failbin"
+  cp -- "$st_fake_vandv" "${st_path_shadow}/onlyonpath"
+  cat <<'EOF' > "${st_path_shadow}/goodbin"
+#!/bin/sh
+exit 99
+EOF
+  chmod 0755 "${st_path_shadow}/goodbin"
+
+  cat <<'EOF' > "${st_bare_cwd}/mybin"
+#!/bin/sh
+set -eu
+case "${1:-}" in
+  --version) echo "vandv 9.9.9" ;;
+  capabilities) echo '{"tool":"vandv","version":"9.9.9","commands":["run"]}' ;;
+  *) exit 2 ;;
+esac
+EOF
+  cat <<'EOF' > "${st_bare_cwd}/failbin"
+#!/bin/sh
+echo "local-failbin-ran" >&2
+exit 99
+EOF
+  cp -- "$st_fake_vandv" "${st_bare_cwd}/goodbin"
+  cp -- "$st_fake_vandv" "${st_bare_cwd}/-vandv-0.1.0"
+  cp -- "${st_bare_cwd}/mybin" "${st_bare_cwd}/-vandv-bad"
+  chmod 0755 "${st_bare_cwd}/mybin" "${st_bare_cwd}/failbin" "${st_bare_cwd}/goodbin" \
+    "${st_bare_cwd}/-vandv-0.1.0" "${st_bare_cwd}/-vandv-bad"
+
+  # Local mismatched/failing bare filename must NOT be masked by a valid binary earlier on PATH.
+  expect_fail_in_repo "bare-path-shadow-verify-binary" "$st_bare_cwd" "does not match expected 'vandv 0.1.0'" \
+    env PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-binary mybin "$st_host_target" v0.1.0
+  expect_fail_in_repo "bare-path-shadow-verify-version" "$st_bare_cwd" "does not match expected 'vandv 0.1.0'" \
+    env PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary mybin
+  expect_fail_in_repo "bare-path-shadow-exit99" "$st_bare_cwd" "local-failbin-ran" \
+    env PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-binary failbin "$st_host_target" v0.1.0
+  expect_fail_in_repo "bare-missing-cwd-on-path" "$st_bare_cwd" "missing or non-regular vandv binary" \
+    env PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-binary onlyonpath "$st_host_target" v0.1.0
+
+  # Valid local bare filename must succeed even when a broken binary of the same name is earlier on PATH.
+  ( cd "$st_bare_cwd" && PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-binary goodbin "$st_host_target" v0.1.0 )
+  ( cd "$st_bare_cwd" && PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary goodbin )
+  st_rel_bare="${st_root}/repo-rel-bare"
+  make_fixture_repo "$st_rel_bare" "0.1.0"
+  cp -- "$st_fake_vandv" "${st_rel_bare}/goodbin"
+  chmod 0755 "${st_rel_bare}/goodbin"
+  ( cd "$st_rel_bare" && PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --binary goodbin ) >/dev/null
+  cp -- "${st_bare_cwd}/mybin" "${st_rel_bare}/mybin"
+  chmod 0755 "${st_rel_bare}/mybin"
+  expect_fail_in_repo "bare-path-shadow-live-binary" "$st_rel_bare" "does not match expected 'vandv 0.1.0'" \
+    env PATH="${st_path_shadow}:${st_shim_ok}:${PATH}" "$self_script" --binary mybin
+
+  # Leading-dash relative filenames resolve to absolute paths (never misparsed as flags by otool/ldd/nm).
+  ( cd "$st_bare_cwd" && PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary -vandv-0.1.0 "$st_host_target" v0.1.0 )
+  ( cd "$st_bare_cwd" && PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary -vandv-0.1.0 )
+  ( cd "$st_bare_cwd" && "$self_script" --package -vandv-0.1.0 darwin-arm64 v0.1.0 "${st_root}/dist-dash" --repo-dir "$st_rel" --source-date-epoch 1766707200 )
+  expect_fail_in_repo "leading-dash-wrong-version" "$st_bare_cwd" "does not match expected 'vandv 0.1.0'" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary -vandv-bad "$st_host_target" v0.1.0
 
   # Host/target mismatch fails closed.
   expect_fail "binary-host-mismatch" "does not match target" \
