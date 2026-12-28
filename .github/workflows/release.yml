@@ -343,21 +343,21 @@ jobs:
               /^$/ { sep = 1; exit 0 }
               { print }
               END { if (!sep) exit 1 }
-            ' "$RAW_TAG_FILE" > "$RAW_HEADER_FILE"
-            H1="$(sed -n '1p' "$RAW_HEADER_FILE")"
-            H2="$(sed -n '2p' "$RAW_HEADER_FILE")"
-            H3="$(sed -n '3p' "$RAW_HEADER_FILE")"
+            ' < "$RAW_TAG_FILE" > "$RAW_HEADER_FILE"
+            H1="$(sed -n '1p' < "$RAW_HEADER_FILE")"
+            H2="$(sed -n '2p' < "$RAW_HEADER_FILE")"
+            H3="$(sed -n '3p' < "$RAW_HEADER_FILE")"
             if [ "$H1" != "object ${GITHUB_SHA}" ] || [ "$H2" != "type commit" ] || [ "$H3" != "tag ${TAG}" ]; then
               echo "Fetched tag object ${TAG_OID} core headers do not bind to ${TAG} -> ${GITHUB_SHA}" >&2
               exit 1
             fi
-            if awk 'NR >= 4 && /^(object|type|tag) / { found = 1 } END { exit !found }' "$RAW_HEADER_FILE"; then
+            if awk 'NR >= 4 && /^(object|type|tag) / { found = 1 } END { exit !found }' < "$RAW_HEADER_FILE"; then
               echo "Fetched tag object ${TAG_OID} contains duplicate core header" >&2
               exit 1
             fi
 
             TAG_API_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OID}")"
-            EXPECTED_PAYLOAD_PREFIX="$(cat "$RAW_HEADER_FILE")"$'\n\n'
+            EXPECTED_PAYLOAD_PREFIX="$(cat -- "$RAW_HEADER_FILE")"$'\n\n'
             printf '%s' "$TAG_API_JSON" | jq -e \
               --arg tag_oid "$TAG_OID" \
               --arg tag "$TAG" \
@@ -373,7 +373,7 @@ jobs:
           )
 
           ./src/scripts/check-release-contract.sh --verify-checksums release-assets "$TAG" --write
-          cat release-assets/SHA256SUMS.txt
+          cat -- release-assets/SHA256SUMS.txt
 
           NOTES_FILE="${RUNNER_TEMP}/release-notes-${TAG}.md"
           rm -f -- "$NOTES_FILE"
