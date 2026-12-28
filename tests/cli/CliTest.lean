@@ -1034,6 +1034,11 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
     (ptyClose.exitCode == 0)
   let respEs ← expectObj "pty close" (← expectJson "pty close" ptyClose.stdout)
   requireTrue "PTY respond outcome=checks-passed" ((← expectStrField "pty close" respEs "outcome") == "checks-passed")
+  let prNarrativePrompt ← IO.FS.readFile (System.FilePath.mk (fakeAgyDir ++ "/prompt_pr_narrative_1.txt"))
+  requireTrue "cross-process respond --two-part-proposal seeds persisted verify claims into PR narrative prompt"
+    (hasSubstring prNarrativePrompt "verdict: go" &&
+     hasSubstring prNarrativePrompt "commands.verify passed with exit 0" &&
+     !hasSubstring prNarrativePrompt "(no verify step claims recorded for this head)")
 
   let closedLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
     vandvHome (some ce.cleanDir)
@@ -1050,6 +1055,24 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
     ((← expectStrField "closed def0" closedDefEs "instance_closure") == "fixed-before-landing")
   requireTrue "closed logs defect systemic_closure=deferred-within-bounds"
     ((← expectStrField "closed def0" closedDefEs "systemic_closure") == "deferred-within-bounds")
+
+  let corruptHome := ce.workDir ++ "/suite5-corrupt-logs-home"
+  let cpOut ← runProc "cp" #["-pR", vandvHome, corruptHome]
+  requireTrue s!"suite5 copy home for corrupt-snapshot logs test succeeded (exit={cpOut.exitCode})"
+    (cpOut.exitCode == 0)
+  let corruptStore ← expectCliOk "suite5 open corruptHome store"
+    (← VandVShell.Store.openReadWrite corruptHome VandVShell.Store.defaultDbFileName {})
+  let _ ← expectCliOk "suite5 inject corrupt snapshot row"
+    (← VandVShell.Store.execSql corruptStore.db
+      "INSERT OR REPLACE INTO snapshots (repo, seq_no, schema_version, policy_digest, snapshot_json, created_at_ms) VALUES (?1, 9999, 2, NULL, '{corrupt', 1)"
+      #[.text ctxSuite5.repoId.value])
+  let _ ← corruptStore.close
+  let corruptLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
+    corruptHome (some ce.cleanDir)
+  requireTrue s!"logs --json fails closed on corrupt snapshot JSON (exit={corruptLogsOut.exitCode})"
+    (corruptLogsOut.exitCode != 0)
+  requireTrue s!"logs --json corrupt snapshot reports logs read failed (out={corruptLogsOut.stdout ++ corruptLogsOut.stderr})"
+    (hasSubstring (corruptLogsOut.stdout ++ corruptLogsOut.stderr) "logs read failed")
 
   try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
   let _ ← checkoutFeatureBranch srcDir "feat/abort-flow" "src/app.txt" "abort_case=1\n" "feat: abort flow"

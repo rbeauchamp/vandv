@@ -73,6 +73,32 @@ def resolveDefaultOwnerActor : IO ActorId := do
     owners := persisted.owners
     humanOnlyGovernance := humanOnly || persisted.humanOnlyGovernance }
 
+def inferPersistedOwnershipFromReadOnlyStore (ro : Store.ReadOnlyStore) (repo : RepoId) :
+    IO (Except Store.StoreError (Option RepoOwnership)) := do
+  match ← Store.loadLatestSnapshotFromDb ro.db repo with
+  | .error e => return .error e
+  | .ok (some snap) =>
+    if snap.schemaVersion != currentSchemaVersion then
+      return .error (.schemaMismatch s!"unsupported snapshot schema version {snap.schemaVersion}, expected {currentSchemaVersion}")
+    else if snap.repo != repo || snap.state.ledger.repo != repo || snap.state.ledger.ownership.repo != repo then
+      return .error (.schemaMismatch s!"persisted snapshot repo mismatch for '{repo.value}'")
+    else
+      return .ok (some snap.state.ledger.ownership)
+  | .ok none =>
+    match ← Store.loadJournalEntriesFromDb ro.db repo 0 with
+    | .error e => return .error e
+    | .ok entries =>
+      match entries.findSome? fun e =>
+        match e.event with
+        | .enterChangeSet req => some (e.repo, req)
+        | _ => none with
+      | none => return .ok none
+      | some (entryRepo, req) =>
+        if entryRepo != repo || req.repo != repo || req.ownership.repo != repo then
+          return .error (.schemaMismatch s!"persisted journal entry repo mismatch for '{repo.value}'")
+        else
+          return .ok (some req.ownership)
+
 def loadPersistedOwnershipReadOnly (vandvHome : String) (repo : RepoId) :
     IO (Except String (Option RepoOwnership)) := do
   match ← Locks.inspectReadOnlyHome vandvHome with
@@ -80,30 +106,7 @@ def loadPersistedOwnershipReadOnly (vandvHome : String) (repo : RepoId) :
   | .ok none => return .ok none
   | .ok (some resolvedHome) =>
     let readRes ← Store.withReadOnlyStore resolvedHome Store.defaultDbFileName fun ro =>
-      Store.withReadTx ro.db do
-        match ← Store.loadLatestSnapshotFromDb ro.db repo with
-        | .error e => return .error e
-        | .ok (some snap) =>
-          if snap.schemaVersion != currentSchemaVersion then
-            return .error (.schemaMismatch s!"unsupported snapshot schema version {snap.schemaVersion}, expected {currentSchemaVersion}")
-          else if snap.repo != repo || snap.state.ledger.repo != repo || snap.state.ledger.ownership.repo != repo then
-            return .error (.schemaMismatch s!"persisted snapshot repo mismatch for '{repo.value}'")
-          else
-            return .ok (some snap.state.ledger.ownership)
-        | .ok none =>
-          match ← Store.loadJournalEntriesFromDb ro.db repo 0 with
-          | .error e => return .error e
-          | .ok entries =>
-            match entries.findSome? fun e =>
-              match e.event with
-              | .enterChangeSet req => some (e.repo, req)
-              | _ => none with
-            | none => return .ok none
-            | some (entryRepo, req) =>
-              if entryRepo != repo || req.repo != repo || req.ownership.repo != repo then
-                return .error (.schemaMismatch s!"persisted journal entry repo mismatch for '{repo.value}'")
-              else
-                return .ok (some req.ownership)
+      Store.withReadTx ro.db (inferPersistedOwnershipFromReadOnlyStore ro repo)
     match readRes with
     | .error .notFound => return .ok none
     | .error e => return .error s!"failed reading persisted ownership: {reprStr e}"

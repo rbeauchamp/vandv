@@ -1054,6 +1054,10 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
 
   let allNoneStub :=
     "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let allNoneWithDisclaimerStub :=
+    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone; this change repairs no defect."
+  let allBulletedNoneStub :=
+    "# Mission accounting\n\n- Mission properties: None.\n- Formal claims: N/A.\n\n# Decisions\n\nNone: no design choice.\n\n# Accepted risk\n\nNone known; confined.\n\n# Root cause\n\nNone; this change repairs no defect."
   let emptyMissionStub :=
     "# Mission accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedBoxNarrative :=
@@ -1088,6 +1092,8 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         ("empty-authorNarrative-all-none-fallback", some "   ", "placeholder/None stubs"),
         ("missing-all-headings-no-skeleton-fallback", some "Plain prose without required headings.", "missing or reordered required trusted pr.template headings"),
         ("all-none-template-stub", some allNoneStub, "placeholder/None stubs"),
+        ("all-none-with-root-cause-disclaimer-stub", some allNoneWithDisclaimerStub, "placeholder/None stubs"),
+        ("all-bulleted-none-stub", some allBulletedNoneStub, "placeholder/None stubs"),
         ("empty-required-section", some emptyMissionStub, "trusted pr.template section '# Mission accounting' must not be empty"),
         ("checked-self-review-box", some checkedBoxNarrative, "checked self-review task boxes"),
         ("checked-self-review-box-ordered-dot", some checkedOrderedDotNarrative, "checked self-review task boxes"),

@@ -706,7 +706,7 @@ case "$turn" in
     fi
     if [ "$scenario" = "pr-narrative-always-stub" ] || { [ "$scenario" = "pr-narrative-stub-then-fix" ] && [ "$turn_n" -eq 1 ]; }; then
       stub_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
-        '# Mission accounting' 'None.' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None.')"
+        '# Mission accounting' 'None.' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
       payload="$(jq -cn --arg sha "$head_sha" --arg body "$stub_body" '{
         head_sha: $sha,
         summary: "Stub template draft.",

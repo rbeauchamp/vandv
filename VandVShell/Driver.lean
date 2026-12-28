@@ -91,6 +91,47 @@ private def driveLoop
       | .ok (s', nextCmds) =>
         driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds fuel
 
+def seedVerifyEvidenceFromStore
+    (store : Store.StoreHandle)
+    (rt : DriverRuntime)
+    (repo : RepoId)
+    (runId : RunId) : IO (Except DriverError Unit) := do
+  if (← rt.lastVerifyEvidenceRef.get).isSome then
+    return .ok ()
+  match ← Store.loadAllJournalEntries store repo with
+  | .error e => return .error (.storeError e)
+  | .ok entries =>
+    let latest? :=
+      entries.foldl
+        (fun acc e =>
+          match e.event with
+          | .verifyStepReported rid rep =>
+            if rid == runId then
+              some { headSha := rep.headSha, report := rep, cmdRecords := [] }
+            else
+              acc
+          | _ => acc)
+        none
+    rt.lastVerifyEvidenceRef.set latest?
+    return .ok ()
+
+def driveToQuiescence
+    (cfg : DriverConfig)
+    (rt : DriverRuntime)
+    (store : Store.StoreHandle)
+    (runLease : Locks.RunLease)
+    (expectedOwnership : RepoOwnership)
+    (runId : RunId)
+    (state : KernelState)
+    (cmds : List EffectCommand)
+    (fuel : Nat := cfg.maxDriverSteps) : IO (Except DriverError DriverResult) := do
+  if cmds.isEmpty then
+    return .ok (← buildDriverResult rt state runId)
+  match ← seedVerifyEvidenceFromStore store rt expectedOwnership.repo runId with
+  | .error e => return .error e
+  | .ok () =>
+    driveLoop cfg rt store runLease expectedOwnership runId state cmds fuel
+
 def runGate
     (cfg : DriverConfig)
     (rawReq : RawGateEntryRequest) : IO (Except DriverError DriverResult) := do
@@ -109,7 +150,7 @@ def runGate
       match ← applyEventAtomic cfg store runLease req.ownership (.enterChangeSet req) with
       | .error e => return .error e
       | .ok (s1, cmds1) =>
-        driveLoop cfg rt store runLease req.ownership req.runId s1 cmds1 cfg.maxDriverSteps
+        driveToQuiescence cfg rt store runLease req.ownership req.runId s1 cmds1 cfg.maxDriverSteps
     finally
       let _ ← store.close
 
@@ -124,27 +165,6 @@ private def verifyBranchLeaseBinding
       .error (.domainRejection (.branchMismatch br.branch.branch branch.branch))
     else
       .ok (some br)
-
-private def seedVerifyEvidenceFromStore
-    (store : Store.StoreHandle)
-    (rt : DriverRuntime)
-    (repo : RepoId)
-    (runId : RunId) : IO Unit := do
-  match ← Store.loadAllJournalEntries store repo with
-  | .error _ => pure ()
-  | .ok entries =>
-    let latest? :=
-      entries.foldl
-        (fun acc e =>
-          match e.event with
-          | .verifyStepReported rid rep =>
-            if rid == runId then
-              some { headSha := rep.headSha, report := rep, cmdRecords := [] }
-            else
-              acc
-          | _ => acc)
-        none
-    rt.lastVerifyEvidenceRef.set latest?
 
 def recoverAndDrive
     (cfg : DriverConfig)
@@ -170,7 +190,6 @@ def recoverAndDrive
         | .error e => return .error e
         | .ok none => return .error (.missingRunState runId)
         | .ok (some b) => pure b
-      seedVerifyEvidenceFromStore store rt expectedOwnership.repo runId
       match projectPendingRecovery state runId with
       | .noneRequired =>
         return .ok (← buildDriverResult rt state runId)
@@ -181,7 +200,7 @@ def recoverAndDrive
           match ← applyEventAtomic cfg store runLease expectedOwnership (.reconcilePendingEffect pending.idempotencyKey observed) with
           | .error e => return .error e
           | .ok (s', nextCmds) =>
-            driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
+            driveToQuiescence cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
       | .probeWorktreeAndResume =>
         let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
           | .ok v => pure v
@@ -195,7 +214,7 @@ def recoverAndDrive
         match ← applyEventAtomic cfg store runLease expectedOwnership (.resumeInterruptedStep runId obsHead cl) with
         | .error e => return .error e
         | .ok (s', nextCmds) =>
-          driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
+          driveToQuiescence cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
     finally
       let _ ← store.close
 
@@ -281,7 +300,6 @@ def respondOwner
       let boundBr? ← match verifyBranchLeaseBinding state branch runId with
         | .error e => return .error e
         | .ok b? => pure b?
-      seedVerifyEvidenceFromStore store rt expectedOwnership.repo runId
       let authEv ←
         match cfg.authProbe with
         | some probe => probe
@@ -295,7 +313,7 @@ def respondOwner
         match ← applyEventAtomic cfg store runLease expectedOwnership (.ownerDecided none (.reopenAcceptedRisk ownerProof src rat)) with
         | .error e => return .error e
         | .ok (s', nextCmds) =>
-          driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
+          driveToQuiescence cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
       | _ =>
         let br ← match boundBr? with
           | some b => pure b
@@ -310,7 +328,7 @@ def respondOwner
         match ← applyEventAtomic cfg store runLease expectedOwnership (.ownerDecided (some runId) decision) with
         | .error e => return .error e
         | .ok (s', nextCmds) =>
-          driveLoop cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
+          driveToQuiescence cfg rt store runLease expectedOwnership runId s' nextCmds cfg.maxDriverSteps
     finally
       let _ ← store.close
 

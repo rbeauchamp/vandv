@@ -462,14 +462,78 @@ def stripTrailingPeriods (s : String) : String :=
   let rev := s.toList.reverse.dropWhile (· == '.')
   String.ofList rev.reverse
 
+def isHorizWs (c : Char) : Bool :=
+  c == ' ' || c == '\t'
+
+def stripBlockquoteAndIndent : List Char → List Char
+  | [] => []
+  | c :: rest =>
+    if isHorizWs c || c == '>' then stripBlockquoteAndIndent rest
+    else c :: rest
+
+def stripListMarkerAfterWs? (cs : List Char) : Option (List Char) :=
+  match cs with
+  | m :: ws :: rest =>
+    if (m == '-' || m == '*' || m == '+') && isHorizWs ws then
+      some (rest.dropWhile isHorizWs)
+    else
+      let digits := cs.takeWhile VandVCore.isAsciiDigit
+      if digits.isEmpty then none
+      else
+        match cs.drop digits.length with
+        | punct :: ws2 :: rest2 =>
+          if (punct == '.' || punct == ')') && isHorizWs ws2 then
+            some (rest2.dropWhile isHorizWs)
+          else none
+        | _ => none
+  | _ => none
+
 def isEmptySectionBody (rawBody : String) : Bool :=
   (VandVCore.trimStr (stripTemplateHtmlComments rawBody)).isEmpty
 
+def isStubPhrase (norm : String) : Bool :=
+  let exactStubs : List String :=
+    [ "none", "none known", "n/a", "na", "not applicable", "tbd", "todo", "nil", "-" ]
+  if norm.isEmpty || exactStubs.contains norm then
+    true
+  else
+    let disclaimerPrefixes : List String :=
+      [ "none known", "none", "not applicable", "n/a", "na" ]
+    disclaimerPrefixes.any fun pref =>
+      match stripPrefixOpt norm pref with
+      | none => false
+      | some rest =>
+        let trimmedRest := VandVCore.trimStr rest
+        match trimmedRest.toList with
+        | [] => true
+        | c :: _ =>
+          c == ';' || c == ':' || c == ',' || c == '-' || c == '(' ||
+          c == Char.ofNat 0x2014 || c == Char.ofNat 0x2013
+
+def isStubSectionLine (rawLine : String) : Bool :=
+  let collapsed := collapseInlineSpaces rawLine
+  let unquoted := stripBlockquoteAndIndent collapsed.toList
+  let strippedChars :=
+    match stripListMarkerAfterWs? unquoted with
+    | some rest => rest
+    | none => unquoted
+  let norm := stripTrailingPeriods (VandVCore.asciiLower (VandVCore.trimStr (String.ofList strippedChars)))
+  if isStubPhrase norm then
+    true
+  else
+    match norm.splitOn ":" with
+    | keyPart :: restParts =>
+      if restParts.isEmpty || containsSubstr keyPart ";" then
+        false
+      else
+        let valNorm := stripTrailingPeriods (VandVCore.trimStr (String.intercalate ":" restParts))
+        isStubPhrase valNorm
+    | [] => true
+
 def isStubSectionBody (rawBody : String) : Bool :=
   let cleaned := VandVCore.trimStr (stripTemplateHtmlComments rawBody)
-  let norm := stripTrailingPeriods (VandVCore.asciiLower (collapseInlineSpaces cleaned))
-  norm.isEmpty ||
-  ["none", "none known", "n/a", "na", "tbd", "todo", "nil", "-"].contains norm
+  let nonEmptyLines := (splitLines cleaned).filter (fun l => !(VandVCore.trimStr l).isEmpty)
+  nonEmptyLines.isEmpty || nonEmptyLines.all isStubSectionLine
 
 def matchRequiredSectionsInOrder :
     List String → List (String × String) → Option (List (String × String))
@@ -525,32 +589,6 @@ def isRawHtmlOpenerLine (trimmed : String) : Bool :=
       | '\t' :: _ => true
       | _ => false
   | _ => false
-
-def isHorizWs (c : Char) : Bool :=
-  c == ' ' || c == '\t'
-
-def stripBlockquoteAndIndent : List Char → List Char
-  | [] => []
-  | c :: rest =>
-    if isHorizWs c || c == '>' then stripBlockquoteAndIndent rest
-    else c :: rest
-
-def stripListMarkerAfterWs? (cs : List Char) : Option (List Char) :=
-  match cs with
-  | m :: ws :: rest =>
-    if (m == '-' || m == '*' || m == '+') && isHorizWs ws then
-      some (rest.dropWhile isHorizWs)
-    else
-      let digits := cs.takeWhile VandVCore.isAsciiDigit
-      if digits.isEmpty then none
-      else
-        match cs.drop digits.length with
-        | punct :: ws2 :: rest2 =>
-          if (punct == '.' || punct == ')') && isHorizWs ws2 then
-            some (rest2.dropWhile isHorizWs)
-          else none
-        | _ => none
-  | _ => none
 
 def isCheckedTaskBoxLine (trimmed : String) : Bool :=
   match stripListMarkerAfterWs? (stripBlockquoteAndIndent trimmed.toList) with

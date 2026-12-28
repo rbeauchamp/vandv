@@ -197,30 +197,6 @@ inductive LogsTarget where
   | empty
   deriving @[expose] DecidableEq
 
-private def inferPersistedOwnershipForLogs
-    (ro : Store.ReadOnlyStore)
-    (repoId : RepoId)
-    (allEntries : List JournalEntry) : IO (Option RepoOwnership) := do
-  match ← Store.loadLatestSnapshotFromDb ro.db repoId with
-  | .ok (some snap) =>
-    if snap.schemaVersion == currentSchemaVersion &&
-       snap.repo == repoId &&
-       snap.state.ledger.repo == repoId &&
-       snap.state.ledger.ownership.repo == repoId then
-      return some snap.state.ledger.ownership
-    else
-      return none
-  | _ =>
-    match allEntries.findSome? fun e =>
-      match e.event with
-      | .enterChangeSet req =>
-        if e.repo == repoId && req.repo == repoId && req.ownership.repo == repoId then
-          some req.ownership
-        else none
-      | _ => none with
-    | some own => return some own
-    | none => return none
-
 private def collectDefectsForLogs
     (target : LogsTarget)
     (state? : Option KernelState)
@@ -299,14 +275,13 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
             match ← Store.loadJournalEntriesFromDb ro.db repoId 0 with
             | .error e => return .error e
             | .ok allEntries =>
-              let state? ←
-                match ← inferPersistedOwnershipForLogs ro repoId allEntries with
-                | none => pure none
-                | some own =>
-                  match ← Store.rehydrateFromDb ro.db own with
-                  | .ok st => pure (some st)
-                  | .error _ => pure none
-              return .ok (target, allEntries, state?)
+              match ← Context.inferPersistedOwnershipFromReadOnlyStore ro repoId with
+              | .error e => return .error e
+              | .ok none => return .ok (target, allEntries, none)
+              | .ok (some own) =>
+                match ← Store.rehydrateFromDb ro.db own with
+                | .error e => return .error e
+                | .ok st => return .ok (target, allEntries, some st)
       match dbRead with
       | .error .notFound =>
         Format.emitView opts.json (Format.logsViewToJson repoId.value explicitRunId? false none false [] [] [] [])
