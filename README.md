@@ -29,7 +29,7 @@ Because `vandv` runs strictly in the foreground with zero resident background pr
 
 ## Local Development & Verification
 
-Building and verifying from source requires the pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`), a C11 compiler (`cc` with ASan/UBSan support), `git`, `make`, `java` (JDK 17+), `ruby`, and `jq` on `PATH`, plus `curl` and `tar` on cache miss (`scripts/check-hygiene.sh` auto-fetches SHA-256-pinned `shellcheck` `v0.12.0` from `shellcheck.pin` and `gitleaks` `8.30.1` from `gitleaks.pin` into `.lake/bin/`):
+Building and verifying from source requires the pinned Lean 4 toolchain (`leanprover/lean4:v4.37.1`), a C11 compiler (`cc` with ASan/UBSan support), `git`, `make`, `java` (JDK 17+), `ruby`, `jq`, and `tar` on `PATH`, plus `curl` on cache miss (`scripts/check-hygiene.sh` auto-fetches SHA-256-pinned `shellcheck` `v0.12.0` from `shellcheck.pin` and `gitleaks` `8.30.1` from `gitleaks.pin` into `.lake/bin/`):
 
 ```sh
 make check
