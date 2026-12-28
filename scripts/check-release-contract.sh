@@ -152,8 +152,42 @@ verify_sha256_manifest() {
   if [ "$(uname -s)" = "Linux" ]; then
     sha256sum --check --strict -- "$vsm_file" || return 1
   else
-    shasum -a 256 -c -- "$vsm_file" || return 1
+    shasum -a 256 -c --strict -- "$vsm_file" || return 1
   fi
+}
+
+verify_checksum_manifest_format() {
+  vcmf_file="$1"
+  shift
+  resolve_regular_file "checksum manifest" "$vcmf_file" || return 1
+  vcmf_abs="$RESOLVED_FILE_PATH"
+  ruby -e '
+    path = ARGV.fetch(0)
+    expected = ARGV.drop(1)
+    abort("check-release-contract: internal error: empty expected manifest list") if expected.empty?
+    raw = File.binread(path)
+    if raw.empty? || !raw.end_with?("\n")
+      abort("check-release-contract: checksum manifest #{path} must be non-empty and end with a single LF newline")
+    end
+    if raw.include?("\r") || raw.include?("\0")
+      abort("check-release-contract: checksum manifest #{path} contains forbidden CR or NUL byte")
+    end
+    lines = raw.split("\n", -1)
+    if lines.last != ""
+      abort("check-release-contract: checksum manifest #{path} has unterminated trailing line")
+    end
+    lines.pop
+    if lines.length != expected.length
+      abort("check-release-contract: expected exactly #{expected.length} line(s) in #{path}, got #{lines.length}")
+    end
+    expected.each_with_index do |fname, idx|
+      line = lines.fetch(idx)
+      unless line.match?(/\A[0-9a-f]{64}  #{Regexp.escape(fname)}\z/)
+        abort("check-release-contract: manifest entry #{idx + 1} in #{path} does not bind strictly to #{fname}: #{line.inspect}")
+      end
+    end
+  ' -- "$vcmf_abs" "$@" || return 1
+  return 0
 }
 
 list_tar_entries() {
@@ -738,30 +772,18 @@ verify_archive_contents() {
   resolve_regular_file "release archive" "$1" || return 1
   vac_archive="$RESOLVED_FILE_PATH"
 
-  vac_entries="$(list_tar_entries "$vac_archive")" || return 1
-  if printf '%s\n' "$vac_entries" | grep -Eq '(^|/)\._'; then
-    echo "check-release-contract: forbidden AppleDouble metadata entry in ${vac_archive}" >&2
-    return 1
-  fi
-
-  vac_expected="$(printf 'LICENSE\nREADME.md\nvandv')"
-  if [ "$vac_entries" != "$vac_expected" ]; then
-    echo "check-release-contract: unexpected archive entries in ${vac_archive}; expected LICENSE, README.md, vandv; got:" >&2
-    printf '%s\n' "$vac_entries" >&2
-    return 1
-  fi
-
   ruby -rzlib -e '
     archive = ARGV.fetch(0)
     max_bin = Integer(ARGV.fetch(1))
+    max_uncompressed = max_bin + 4_194_304
 
     raw_hdr = File.binread(archive, 10)
-    if raw_hdr.nil? || raw_hdr.bytesize < 10 || raw_hdr.getbyte(0) != 0x1f || raw_hdr.getbyte(1) != 0x8b
+    if raw_hdr.nil? || raw_hdr.bytesize < 10 || raw_hdr.getbyte(0) != 0x1f || raw_hdr.getbyte(1) != 0x8b || raw_hdr.getbyte(2) != 0x08
       abort("check-release-contract: invalid gzip header in #{archive}")
     end
     gz_flags = raw_hdr.getbyte(3)
     gz_mtime = raw_hdr.byteslice(4, 4).unpack1("V")
-    if (gz_flags & 0x08) != 0 || gz_mtime != 0
+    if gz_flags != 0 || gz_mtime != 0
       abort("check-release-contract: non-deterministic gzip header (flags=0x#{gz_flags.to_s(16)}, mtime=#{gz_mtime}) in #{archive}")
     end
 
@@ -772,9 +794,15 @@ verify_archive_contents() {
     ]
 
     entries = []
-    Zlib::GzipReader.open(archive) do |gz|
+    File.open(archive, "rb") do |io|
+      gz = Zlib::GzipReader.new(io)
       seen_eof = false
+      total_read = 0
       while (blk = gz.read(512))
+        total_read += blk.bytesize
+        if total_read > max_uncompressed
+          abort("check-release-contract: decompressed tar stream exceeds safe bound (#{max_uncompressed} bytes) in #{archive}")
+        end
         if blk.bytesize != 512
           abort("check-release-contract: truncated tar block (#{blk.bytesize} bytes) in #{archive}")
         end
@@ -848,10 +876,20 @@ verify_archive_contents() {
           if chunk.nil? || chunk.empty?
             abort("check-release-contract: truncated file payload for #{name.inspect} in #{archive}")
           end
+          total_read += chunk.bytesize
+          if total_read > max_uncompressed
+            abort("check-release-contract: decompressed tar stream exceeds safe bound (#{max_uncompressed} bytes) in #{archive}")
+          end
           rem -= chunk.bytesize
         end
       end
       abort("check-release-contract: missing tar EOF blocks in #{archive}") unless seen_eof
+      unused = gz.unused
+      gz.finish
+      trailing_io = io.read(1)
+      unless (unused.nil? || unused.empty?) && trailing_io.nil? && io.eof?
+        abort("check-release-contract: trailing bytes or concatenated gzip member after archive stream in #{archive}")
+      end
     end
 
     unless entries.length == expected.length
@@ -871,6 +909,19 @@ verify_archive_contents() {
       end
     end
   ' -- "$vac_archive" "$MAX_BINARY_BYTES" || return 1
+
+  vac_entries="$(list_tar_entries "$vac_archive")" || return 1
+  if printf '%s\n' "$vac_entries" | grep -Eq '(^|/)\._'; then
+    echo "check-release-contract: forbidden AppleDouble metadata entry in ${vac_archive}" >&2
+    return 1
+  fi
+
+  vac_expected="$(printf 'LICENSE\nREADME.md\nvandv')"
+  if [ "$vac_entries" != "$vac_expected" ]; then
+    echo "check-release-contract: unexpected archive entries in ${vac_archive}; expected LICENSE, README.md, vandv; got:" >&2
+    printf '%s\n' "$vac_entries" >&2
+    return 1
+  fi
   return 0
 }
 
@@ -942,6 +993,7 @@ package_release_archive() {
     return 1
   fi
 
+  pra_tmp_tar="${pra_stage}/${pra_archive_name}.tar"
   pra_tmp_archive="${pra_stage}/${pra_archive_name}"
   if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
     LC_ALL=C COPYFILE_DISABLE=1 tar \
@@ -952,9 +1004,8 @@ package_release_archive() {
       --group=0 \
       --mtime="@${pra_epoch}" \
       -C "$pra_stage" \
-      -cf - \
-      LICENSE README.md vandv \
-      | gzip -n -9 > "$pra_tmp_archive" || return 1
+      -cf "$pra_tmp_tar" \
+      LICENSE README.md vandv || return 1
   else
     LC_ALL=C COPYFILE_DISABLE=1 tar \
       --format ustar \
@@ -967,10 +1018,11 @@ package_release_archive() {
       --uname "" \
       --gname "" \
       -C "$pra_stage" \
-      -cf - \
-      LICENSE README.md vandv \
-      | gzip -n -9 > "$pra_tmp_archive" || return 1
+      -cf "$pra_tmp_tar" \
+      LICENSE README.md vandv || return 1
   fi
+  gzip -n -9 < "$pra_tmp_tar" > "$pra_tmp_archive" || return 1
+  rm -f -- "$pra_tmp_tar" || return 1
 
   verify_archive_contents "$pra_tmp_archive" || return 1
   mv -f -- "$pra_tmp_archive" "$pra_archive_path" || return 1
@@ -981,6 +1033,7 @@ package_release_archive() {
     return 1
   fi
   printf '%s  %s\n' "$pra_sha" "$pra_archive_name" > "${pra_archive_path}.sha256" || return 1
+  verify_checksum_manifest_format "${pra_archive_path}.sha256" "$pra_archive_name" || return 1
   (
     cd -- "$pra_out_dir" &&
     verify_sha256_manifest "${pra_archive_name}.sha256" >/dev/null
@@ -1012,17 +1065,7 @@ verify_release_checksums() {
     for vrc_arch in "$vrc_darwin" "$vrc_linux"; do
       vrc_sidecar="${vrc_dist_dir}/${vrc_arch}.sha256"
       require_regular_file "per-target sha256" "$vrc_sidecar" || return 1
-      vrc_sc_lines="$(wc -l < "$vrc_sidecar" | tr -d '[:space:]')" || return 1
-      if [ "$vrc_sc_lines" -ne 1 ]; then
-        echo "check-release-contract: expected exactly 1 line in ${vrc_arch}.sha256, got ${vrc_sc_lines}" >&2
-        return 1
-      fi
-      vrc_sc_line="$(sed -n '1p' < "$vrc_sidecar")" || return 1
-      vrc_arch_esc="$(printf '%s' "$vrc_arch" | sed 's/\./\\./g')" || return 1
-      if ! printf '%s\n' "$vrc_sc_line" | grep -Eq "^[0-9a-f]{64}  ${vrc_arch_esc}$"; then
-        echo "check-release-contract: per-target sidecar ${vrc_arch}.sha256 does not bind strictly to ${vrc_arch}: ${vrc_sc_line}" >&2
-        return 1
-      fi
+      verify_checksum_manifest_format "$vrc_sidecar" "$vrc_arch" || return 1
       (
         cd -- "$vrc_dist_dir" &&
         verify_sha256_manifest "${vrc_arch}.sha256" >/dev/null
@@ -1058,22 +1101,7 @@ verify_release_checksums() {
     return 1
   fi
 
-  vrc_line_count="$(wc -l < "${vrc_dist_dir}/SHA256SUMS.txt" | tr -d '[:space:]')" || return 1
-  if [ "$vrc_line_count" -ne 2 ]; then
-    echo "check-release-contract: expected exactly 2 entries in SHA256SUMS.txt, got ${vrc_line_count}" >&2
-    return 1
-  fi
-
-  vrc_line1="$(sed -n '1p' < "${vrc_dist_dir}/SHA256SUMS.txt")" || return 1
-  vrc_line2="$(sed -n '2p' < "${vrc_dist_dir}/SHA256SUMS.txt")" || return 1
-  if ! printf '%s\n' "$vrc_line1" | grep -Eq "^[0-9a-f]{64}  vandv-${vrc_tag}-darwin-arm64\\.tar\\.gz$"; then
-    echo "check-release-contract: invalid SHA256SUMS.txt line 1: ${vrc_line1}" >&2
-    return 1
-  fi
-  if ! printf '%s\n' "$vrc_line2" | grep -Eq "^[0-9a-f]{64}  vandv-${vrc_tag}-linux-x86_64\\.tar\\.gz$"; then
-    echo "check-release-contract: invalid SHA256SUMS.txt line 2: ${vrc_line2}" >&2
-    return 1
-  fi
+  verify_checksum_manifest_format "${vrc_dist_dir}/SHA256SUMS.txt" "$vrc_darwin" "$vrc_linux" || return 1
 
   (
     cd -- "$vrc_dist_dir" &&
@@ -2162,7 +2190,13 @@ EOF
   printf '# vandv\n' > "${st_bad_stage}/README.md"
   printf '#!/bin/sh\n' > "${st_bad_stage}/vandv"
   printf 'junk\n' > "${st_bad_stage}/._vandv"
-  tar -C "$st_bad_stage" -czf "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz" LICENSE README.md vandv ._vandv
+  chmod -- 0644 "${st_bad_stage}/LICENSE" "${st_bad_stage}/README.md" "${st_bad_stage}/._vandv"
+  chmod -- 0755 "${st_bad_stage}/vandv"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_bad_stage" -cf - LICENSE README.md vandv ._vandv | gzip -n > "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_bad_stage" -cf - LICENSE README.md vandv ._vandv | gzip -n > "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  fi
   expect_fail "appledouble-archive-entry" "AppleDouble metadata entry" \
     "$self_script" --verify-checksums "$st_extra" v0.1.0 --write
 
@@ -2241,6 +2275,86 @@ EOF
   expect_fail "empty-package-repo-dir-flag" "requires a non-empty value" \
     "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "${st_root}/dist-empty-rd" \
     --repo-dir ""
+
+  # 8e. Unterminated trailing lines in .sha256 sidecars / SHA256SUMS.txt and unescaped dot tag mismatch fail closed.
+  st_dist_raw="${st_root}/dist-raw-sidecars"
+  "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "$st_dist_raw" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+  "$self_script" --package "$st_fake_vandv" linux-x86_64 v0.1.0 "$st_dist_raw" \
+    --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+
+  st_sc_garb="${st_root}/dist-sidecar-unterm-garbage"
+  cp -R -- "$st_dist_raw" "$st_sc_garb"
+  printf 'INJECTED GARBAGE NO NEWLINE' >> "${st_sc_garb}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "sidecar-unterminated-garbage" "must be non-empty and end with a single LF newline" \
+    "$self_script" --verify-checksums "$st_sc_garb" v0.1.0 --write
+
+  st_sc_valid2="${st_root}/dist-sidecar-unterm-valid"
+  cp -R -- "$st_dist_raw" "$st_sc_valid2"
+  st_dar_sha="$(sha256_of_file "${st_sc_valid2}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s' "$st_dar_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" >> "${st_sc_valid2}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "sidecar-unterminated-valid-line" "must be non-empty and end with a single LF newline" \
+    "$self_script" --verify-checksums "$st_sc_valid2" v0.1.0 --write
+
+  st_sum_garb="${st_root}/dist-sums-unterm-garbage"
+  cp -R -- "$st_dist1" "$st_sum_garb"
+  printf 'INJECTED GARBAGE NO NEWLINE' >> "${st_sum_garb}/SHA256SUMS.txt"
+  expect_fail "sha256sums-unterminated-garbage" "must be non-empty and end with a single LF newline" \
+    "$self_script" --verify-checksums "$st_sum_garb" v0.1.0
+
+  st_sum_valid3="${st_root}/dist-sums-unterm-valid3"
+  cp -R -- "$st_dist1" "$st_sum_valid3"
+  printf '%s  %s' "$st_dar_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" >> "${st_sum_valid3}/SHA256SUMS.txt"
+  expect_fail "sha256sums-unterminated-third-valid" "must be non-empty and end with a single LF newline" \
+    "$self_script" --verify-checksums "$st_sum_valid3" v0.1.0
+
+  st_sum_dot="${st_root}/dist-sums-unescaped-dot"
+  cp -R -- "$st_dist1" "$st_sum_dot"
+  sed '1s/v0\.1\.0/v0X1X0/' "${st_sum_dot}/SHA256SUMS.txt" > "${st_sum_dot}/s.tmp"
+  mv -- "${st_sum_dot}/s.tmp" "${st_sum_dot}/SHA256SUMS.txt"
+  expect_fail "sha256sums-unescaped-dot-tag" "does not bind strictly to vandv-v0.1.0-darwin-arm64.tar.gz" \
+    "$self_script" --verify-checksums "$st_sum_dot" v0.1.0
+
+  # 8f. Trailing raw bytes or concatenated second gzip members after a valid archive stream fail closed.
+  st_tr_garb="${st_root}/dist-trailing-garbage"
+  cp -R -- "$st_dist_raw" "$st_tr_garb"
+  printf 'TRAILING_GARBAGE' >> "${st_tr_garb}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  st_tr_sha="$(sha256_of_file "${st_tr_garb}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_tr_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_tr_garb}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "archive-trailing-garbage" "trailing bytes or concatenated gzip member" \
+    "$self_script" --verify-checksums "$st_tr_garb" v0.1.0 --write
+
+  st_tr_nul="${st_root}/dist-trailing-nul"
+  cp -R -- "$st_dist_raw" "$st_tr_nul"
+  printf '\0' >> "${st_tr_nul}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  st_nul_sha="$(sha256_of_file "${st_tr_nul}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_nul_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_tr_nul}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "archive-trailing-single-nul" "trailing bytes or concatenated gzip member" \
+    "$self_script" --verify-checksums "$st_tr_nul" v0.1.0 --write
+
+  st_tr_big="${st_root}/dist-trailing-large"
+  cp -R -- "$st_dist_raw" "$st_tr_big"
+  dd if=/dev/zero bs=1024 count=8 >> "${st_tr_big}/vandv-v0.1.0-darwin-arm64.tar.gz" 2>/dev/null
+  st_big_sha="$(sha256_of_file "${st_tr_big}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_big_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_tr_big}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "archive-trailing-large" "trailing bytes or concatenated gzip member" \
+    "$self_script" --verify-checksums "$st_tr_big" v0.1.0 --write
+
+  st_tr_concat="${st_root}/dist-concat-gzip"
+  cp -R -- "$st_dist_raw" "$st_tr_concat"
+  st_m2_stage="${st_root}/member2-stage"
+  mkdir -p "$st_m2_stage"
+  printf 'smuggled\n' > "${st_m2_stage}/payload.txt"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_m2_stage" -cf "${st_m2_stage}/m2.tar" payload.txt
+  else
+    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_m2_stage" -cf "${st_m2_stage}/m2.tar" payload.txt
+  fi
+  gzip -n -9 < "${st_m2_stage}/m2.tar" >> "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  st_cc_sha="$(sha256_of_file "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz")"
+  printf '%s  %s\n' "$st_cc_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
+  expect_fail "archive-concatenated-gzip-member" "trailing bytes or concatenated gzip member" \
+    "$self_script" --verify-checksums "$st_tr_concat" v0.1.0 --write
 
   echo "check-release-contract --self-test: OK"
 }
