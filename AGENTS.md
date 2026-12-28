@@ -49,7 +49,7 @@ make check-shell-boundaries # static anti-logic boundary guard (--self-test + Va
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
 make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check                  # runs all targets above except install/uninstall in order (check-specification strictly before check-comments)
+make check                  # runs all targets above except install/uninstall (prebuilds test binaries via build-tests, overlaps read-only static checks with test suites, and runs check-specification strictly before check-comments)
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene
