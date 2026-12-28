@@ -49,12 +49,12 @@ make check-shell-boundaries # static anti-logic boundary guard (--self-test + Va
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-spec             # run spec/check.sh TLA+/TLC shell-protocol suite (requires java JDK 17+)
 make check-hygiene          # script --self-test probes, shellcheck, YAML/JSON, zero *.py, path & secret/trailer hygiene
-make check                  # runs all targets above except install/uninstall in order (check-specification strictly before check-comments)
+make check                  # runs all targets above except install/uninstall (prebuilds test binaries via build-tests, overlaps read-only static checks with test suites, and runs check-specification strictly before check-comments)
 ```
 
 ## Peer Review, Gating & Public-OSS Hygiene
 
-- **Bootstrap gating:** During M1–M4 prior to M5 self-hosting (`vandv` gating `vandv`), collaborators gate feature branches via `.no-mistakes.yaml` (`no-mistakes axi run`). Never push directly to `main` or bypass branch protections.
+- **Self-hosted gating:** Collaborators gate feature branches via trusted [`.vandv.yaml`](.vandv.yaml) (`vandv run`, initialized with `vandv init` per [skills/vandv/SKILL.md](skills/vandv/SKILL.md)). Never push directly to `main` or bypass branch protections.
 - **Peer convergence:** Request `@rbeauchamp` <-> `@richardzip` peer review and arm `gh pr merge --auto --squash` under the `1`-approval `main` ruleset; escalate to human owners strictly on the boundaries in [GOVERNANCE.md](GOVERNANCE.md#human-owner-escalation-boundaries).
 - **Public hygiene from commit 1:** Even while `PRIVATE` prior to Owner-approved public launch, every commit, file, issue, PR, and review must stay public-clean: GPG/SSH-signed Conventional Commits, zero AI co-author trailers, zero hardcoded local home directory paths, zero private/org identifiers or internal run IDs, single-line GitHub prose paragraphs and list items, and all four headings of [`.github/pull_request_template.md`](.github/pull_request_template.md).
 - **Documentation SSOT ownership:** Follow the authoritative scope table in [CONTRIBUTING.md](CONTRIBUTING.md#documentation-ssot-ownership-map) — link to owning docs rather than duplicating prose.
