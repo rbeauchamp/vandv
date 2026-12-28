@@ -9,7 +9,7 @@ MAX_BINARY_BYTES=10485760
 usage() {
   cat >&2 <<EOF
 usage:
-  $0
+  $0 [--binary <path>]
   $0 --self-test
   $0 --verify-version <tag> [--repo-dir <dir>] [--binary <path>]
   $0 --extract-notes <tag> [--changelog <path>] [--out <path>]
@@ -589,8 +589,20 @@ verify_binary_symbols() {
     echo "check-release-contract: nm -g produced empty symbol output for ${vbs_bin}" >&2
     return 1
   fi
-  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_vandv_VandVCLI_Main$'; then
-    echo "check-release-contract: missing VandVCLI.Main module initializer symbol in ${vbs_bin}" >&2
+  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_Init(_|$)'; then
+    echo "check-release-contract: missing Init module initializer symbol in ${vbs_bin}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_vandv_VandVCore(_|$)'; then
+    echo "check-release-contract: missing VandVCore module initializer symbol in ${vbs_bin}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_vandv_VandVShell(_|$)'; then
+    echo "check-release-contract: missing VandVShell module initializer symbol in ${vbs_bin}" >&2
+    return 1
+  fi
+  if ! printf '%s\n' "$vbs_syms" | grep -Eq '^_?(runtime_|meta_)?initialize_vandv_VandVCLI(_|$)'; then
+    echo "check-release-contract: missing VandVCLI module initializer symbol in ${vbs_bin}" >&2
     return 1
   fi
   vbs_bad_inits="$(printf '%s\n' "$vbs_syms" \
@@ -611,28 +623,37 @@ verify_binary_symbols() {
   return 0
 }
 
+verify_binary_contract() {
+  vbc_bin="$1"
+  vbc_target="$2"
+  vbc_expected_ver="$3"
+
+  validate_target "$vbc_target"
+  require_regular_file "vandv binary" "$vbc_bin"
+  if [ ! -x "$vbc_bin" ]; then
+    echo "check-release-contract: vandv binary is not executable: ${vbc_bin}" >&2
+    return 1
+  fi
+
+  vbc_size="$(wc -c < "$vbc_bin" | tr -d '[:space:]')"
+  if [ "$vbc_size" -le 0 ] || [ "$vbc_size" -gt "$MAX_BINARY_BYTES" ]; then
+    echo "check-release-contract: binary size ${vbc_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
+    return 1
+  fi
+
+  verify_binary_version_and_caps "$vbc_bin" "$vbc_expected_ver"
+  verify_binary_links "$vbc_bin" "$vbc_target"
+  verify_binary_symbols "$vbc_bin"
+  return 0
+}
+
 verify_release_binary() {
   vrb_bin="$1"
   vrb_target="$2"
   vrb_tag="$3"
 
-  validate_target "$vrb_target"
   validate_semver_tag "$vrb_tag"
-  require_regular_file "vandv binary" "$vrb_bin"
-  if [ ! -x "$vrb_bin" ]; then
-    echo "check-release-contract: vandv binary is not executable: ${vrb_bin}" >&2
-    return 1
-  fi
-
-  vrb_size="$(wc -c < "$vrb_bin" | tr -d '[:space:]')"
-  if [ "$vrb_size" -le 0 ] || [ "$vrb_size" -gt "$MAX_BINARY_BYTES" ]; then
-    echo "check-release-contract: binary size ${vrb_size} bytes outside allowed range (1..${MAX_BINARY_BYTES})" >&2
-    return 1
-  fi
-
-  verify_binary_version_and_caps "$vrb_bin" "${vrb_tag#v}"
-  verify_binary_links "$vrb_bin" "$vrb_target"
-  verify_binary_symbols "$vrb_bin"
+  verify_binary_contract "$vrb_bin" "$vrb_target" "${vrb_tag#v}"
   return 0
 }
 
@@ -1215,7 +1236,29 @@ check_changelog_baseline() {
   return 0
 }
 
+detect_host_target() {
+  dht_os="$(uname -s)"
+  dht_arch="$(uname -m)"
+  if [ "$dht_os" = "Darwin" ] && [ "$dht_arch" = "arm64" ]; then
+    printf '%s\n' "darwin-arm64"
+  elif [ "$dht_os" = "Linux" ] && [ "$dht_arch" = "x86_64" ]; then
+    printf '%s\n' "linux-x86_64"
+  else
+    echo "check-release-contract: unsupported host platform ${dht_os}/${dht_arch}" >&2
+    return 1
+  fi
+}
+
 run_live_repo_check() {
+  rlrc_binary="${1:-}"
+  rlrc_bin_abs=""
+  if [ -n "$rlrc_binary" ]; then
+    require_regular_file "vandv binary" "$rlrc_binary"
+    rlrc_bin_dir="$(CDPATH='' cd -- "$(dirname -- "$rlrc_binary")" && pwd)"
+    rlrc_bin_abs="${rlrc_bin_dir}/$(basename -- "$rlrc_binary")"
+    require_regular_file "vandv binary" "$rlrc_bin_abs"
+  fi
+
   repo_root="$(git rev-parse --show-toplevel)"
   cd "$repo_root"
 
@@ -1233,17 +1276,48 @@ run_live_repo_check() {
 
   src_ver="$(extract_source_version "VandVCore/Version.lean")"
   if [ "$src_ver" = "0.0.0-dev" ]; then
-    echo "check-release-contract: OK (pre-release toolVersion=${src_ver}, workflow and baseline contract verified)"
+    rlrc_mode="pre-release"
+    rlrc_dry_tag="v0.0.0"
+  else
+    if ! printf '%s\n' "$src_ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+      echo "check-release-contract: VandVCore/Version.lean toolVersion '${src_ver}' must be 0.0.0-dev or canonical SemVer" >&2
+      return 1
+    fi
+    verify_version_parity "v${src_ver}" "$repo_root" ""
+    rlrc_mode="release"
+    rlrc_dry_tag="v${src_ver}"
+  fi
+
+  if [ -n "$rlrc_bin_abs" ]; then
+    rlrc_target="$(detect_host_target)"
+    verify_binary_contract "$rlrc_bin_abs" "$rlrc_target" "$src_ver"
+    rlrc_epoch="$(git log -1 --format=%ct HEAD)"
+    rlrc_tmp="$(mktemp -d)"
+    rlrc_cleanup() {
+      rm -rf -- "$rlrc_tmp"
+    }
+    trap rlrc_cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    ( package_release_archive "$rlrc_bin_abs" "$rlrc_target" "$rlrc_dry_tag" "${rlrc_tmp}/d1" "$repo_root" "$rlrc_epoch" )
+    ( package_release_archive "$rlrc_bin_abs" "$rlrc_target" "$rlrc_dry_tag" "${rlrc_tmp}/d2" "$repo_root" "$rlrc_epoch" )
+    rlrc_sha1="$(sha256_of_file "${rlrc_tmp}/d1/vandv-${rlrc_dry_tag}-${rlrc_target}.tar.gz")"
+    rlrc_sha2="$(sha256_of_file "${rlrc_tmp}/d2/vandv-${rlrc_dry_tag}-${rlrc_target}.tar.gz")"
+    if [ "$rlrc_sha1" != "$rlrc_sha2" ]; then
+      echo "check-release-contract: live binary archive packaging not deterministic (${rlrc_sha1} != ${rlrc_sha2})" >&2
+      return 1
+    fi
+    rm -rf -- "$rlrc_tmp"
+    trap - EXIT INT TERM
+    echo "check-release-contract: OK (${rlrc_mode} toolVersion=${src_ver}, workflow, binary[${rlrc_target}], and deterministic archive contract verified)"
     return 0
   fi
 
-  if ! printf '%s\n' "$src_ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-    echo "check-release-contract: VandVCore/Version.lean toolVersion '${src_ver}' must be 0.0.0-dev or canonical SemVer" >&2
-    return 1
+  if [ "$rlrc_mode" = "pre-release" ]; then
+    echo "check-release-contract: OK (pre-release toolVersion=${src_ver}, workflow and baseline contract verified)"
+  else
+    echo "check-release-contract: OK (release toolVersion=${src_ver}, CHANGELOG/README/workflow contract verified)"
   fi
-
-  verify_version_parity "v${src_ver}" "$repo_root" ""
-  echo "check-release-contract: OK (release toolVersion=${src_ver}, CHANGELOG/README/workflow contract verified)"
 }
 
 run_self_tests() {
@@ -1642,8 +1716,9 @@ printf '\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000200000)\n'
 EOF
   cat <<'EOF' > "${st_shim_ok}/nm"
 #!/bin/sh
-printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
-printf '0000000100000e40 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
+printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
 printf '000000010010a590 T _runtime_initialize_vandv__ffi_VandVFFI_Posix\n'
 printf '000000010034e444 T _runtime_initialize_Init\n'
 printf '0000000100350000 T _runtime_initialize_Std\n'
@@ -1652,6 +1727,13 @@ EOF
 
   PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
   "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary "$st_fake_vandv"
+  ( cd "$st_rel" && PATH="${st_shim_ok}:${PATH}" "$self_script" --binary "$st_fake_vandv" ) >/dev/null
+
+  expect_fail_in_repo "live-binary-wrong-version" "$st_dev" "does not match expected 'vandv 0.0.0-dev'" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --binary "$st_fake_vandv"
+
+  expect_fail_in_repo "live-binary-missing" "$st_rel" "missing or non-regular vandv binary" \
+    env PATH="${st_shim_ok}:${PATH}" "$self_script" --binary "${st_root}/no-such-vandv"
 
   # Host/target mismatch fails closed.
   expect_fail "binary-host-mismatch" "does not match target" \
@@ -1691,7 +1773,10 @@ EOF
   cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lean/"
   cat <<'EOF' > "${st_shim_lean}/nm"
 #!/bin/sh
-printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010034e444 T _runtime_initialize_Init\n'
+printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
+printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 printf '000000010031e450 T _initialize_Lean\n'
 EOF
   chmod 0755 "${st_shim_lean}/nm"
@@ -1704,7 +1789,10 @@ EOF
   cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lake/"
   cat <<'EOF' > "${st_shim_lake}/nm"
 #!/bin/sh
-printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010034e444 T _runtime_initialize_Init\n'
+printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
+printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 printf '000000010031e450 T _initialize_Lake\n'
 EOF
   chmod 0755 "${st_shim_lake}/nm"
@@ -1717,14 +1805,17 @@ EOF
   cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_audit/"
   cat <<'EOF' > "${st_shim_audit}/nm"
 #!/bin/sh
-printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '000000010034e444 T _runtime_initialize_Init\n'
+printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
+printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 printf '000000010031e450 T _runtime_initialize_vandv_VandVAudit_Main\n'
 EOF
   chmod 0755 "${st_shim_audit}/nm"
   expect_fail "binary-audit-symbol" "forbidden non-Init/Std module initializer" \
     env PATH="${st_shim_audit}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Missing VandVCLI_Main symbol (anti-vacuous stripped check) fails closed.
+  # Stripped/missing module initializer anchors (anti-vacuous check) fail closed.
   st_shim_empty="${st_root}/shim-empty"
   mkdir -p "$st_shim_empty"
   cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_empty/"
@@ -1733,8 +1824,21 @@ EOF
 printf '0000000100000000 T _main\n'
 EOF
   chmod 0755 "${st_shim_empty}/nm"
-  expect_fail "binary-missing-main-init" "missing VandVCLI.Main module initializer" \
+  expect_fail "binary-missing-init" "missing Init module initializer" \
     env PATH="${st_shim_empty}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
+
+  st_shim_nocli="${st_root}/shim-nocli"
+  mkdir -p "$st_shim_nocli"
+  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_nocli/"
+  cat <<'EOF' > "${st_shim_nocli}/nm"
+#!/bin/sh
+printf '000000010034e444 T _runtime_initialize_Init\n'
+printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
+printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
+EOF
+  chmod 0755 "${st_shim_nocli}/nm"
+  expect_fail "binary-missing-cli-init" "missing VandVCLI module initializer" \
+    env PATH="${st_shim_nocli}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
   # Non-zero nm failure fails closed even if nm emitted partial stdout.
   st_shim_nmfail="${st_root}/shim-nmfail"
@@ -1742,7 +1846,7 @@ EOF
   cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_nmfail/"
   cat <<'EOF' > "${st_shim_nmfail}/nm"
 #!/bin/sh
-printf '00000001000008c0 T _runtime_initialize_vandv_VandVCLI_Main\n'
+printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 exit 1
 EOF
   chmod 0755 "${st_shim_nmfail}/nm"
@@ -1904,11 +2008,18 @@ EOF
 }
 
 if [ "$#" -eq 0 ]; then
-  run_live_repo_check
+  run_live_repo_check ""
   exit 0
 fi
 
 case "$1" in
+  --binary)
+    if [ "$#" -ne 2 ]; then
+      usage
+      exit 2
+    fi
+    run_live_repo_check "$2"
+    ;;
   --self-test)
     if [ "$#" -ne 1 ]; then
       usage

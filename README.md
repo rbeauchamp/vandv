@@ -35,7 +35,7 @@ Building and verifying from source requires the pinned Lean 4 toolchain (`leanpr
 make check
 ```
 
-See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI/E2E/migration/supervisor/install integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`, `test-e2e`, `test-migrate`, `test-supervisor`, `test-install`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), skill/example drift guard (`check-skill-drift`), TLA+/TLC spec, and hygiene targets.
+See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verification-commands) for individual build, `regula` lint, `vandv-audit`, FFI, shell, and compiled-binary CLI/E2E/migration/supervisor/install integration test (`test-admit`, `test-agent`, `test-git`, `test-forge`, `test-store`, `test-locks`, `test-driver`, `test-cli`, `test-e2e`, `test-migrate`, `test-supervisor`, `test-install`), vendored SQLite pin (`check-sqlite-pin`), isolated `lean-intent` specification (`check-specification`), zero-comment, static anti-logic boundary guard (`check-shell-boundaries`), skill/example drift guard (`check-skill-drift`), release contract verifier (`check-release-contract`), TLA+/TLC spec, and hygiene targets.
 
 ## Documentation & Governance
 

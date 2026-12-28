@@ -101,7 +101,7 @@ check-skill-drift:
 
 check-release-contract:
 	./scripts/check-release-contract.sh --self-test
-	./scripts/check-release-contract.sh
+	./scripts/check-release-contract.sh --binary ./.lake/build/bin/vandv
 
 check-comments:
 	@set -eu; \

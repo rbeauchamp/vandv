@@ -148,6 +148,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           make build
           make audit
+          make smoke
           ./scripts/check-release-contract.sh --verify-binary ./.lake/build/bin/vandv "$RELEASE_TARGET" "$TAG"
           ./scripts/check-release-contract.sh --verify-version "$TAG" --binary ./.lake/build/bin/vandv
 
