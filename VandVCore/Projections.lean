@@ -523,6 +523,85 @@ def projectAuditReceipt (s : KernelState) (runId : RunId) : AuditReceiptView :=
       passedWithOverride := withOverride
       prRef := prRef? }
 
+inductive SM1StandingKind where
+  | absent
+  | detected
+  | eliminated
+  | falsified
+  | activeDeferral
+  | expiredDeferral
+  | acceptedRisk
+  | reopenedRisk
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+namespace SM1StandingKind
+
+def wireName : SM1StandingKind → String
+  | .absent => "none"
+  | .detected => "defect-detected"
+  | .eliminated => "eliminated-upstream"
+  | .falsified => "elimination-falsified"
+  | .activeDeferral => "deferred-active"
+  | .expiredDeferral => "deferred-expired"
+  | .acceptedRisk => "owner-accepted-risk"
+  | .reopenedRisk => "reopened-by-owner"
+
+end SM1StandingKind
+
+structure SM1StandingView where
+  source : DefectSource
+  kind : SM1StandingKind
+  forms : List EliminationForm
+  bounds : List DeferralBound
+  landedCommit : Option CommitSha
+  expiryTrigger : Option DeferralExpiryTrigger
+  totalDistinctOccurrences : Nat
+  unacknowledgedChurn : Nat
+  churnThreshold : Option Nat
+  chronicChurnActive : Bool
+  hasRecurred : Bool
+  requiresOwnerResolution : Bool
+  deriving DecidableEq
+
+def projectSM1Standing (sm1s : List SM1Record) (source : DefectSource) : SM1StandingView :=
+  match findSM1? sm1s source with
+  | none =>
+    { source := source
+      kind := .absent
+      forms := []
+      bounds := []
+      landedCommit := none
+      expiryTrigger := none
+      totalDistinctOccurrences := 0
+      unacknowledgedChurn := 0
+      churnThreshold := none
+      chronicChurnActive := false
+      hasRecurred := false
+      requiresOwnerResolution := false }
+  | some r =>
+    let (kind, forms, bounds, landedCommit, expiryTrigger) :
+        SM1StandingKind × List EliminationForm × List DeferralBound × Option CommitSha × Option DeferralExpiryTrigger :=
+      match r.state with
+      | .defectDetected => (.detected, [], [], none, none)
+      | .eliminatedUpstream fs _ sha => (.eliminated, fs.toList, [], some sha, none)
+      | .eliminationFalsified priorFs _ => (.falsified, priorFs.toList, [], none, none)
+      | .deferredActive bs _ _ => (.activeDeferral, [], bs.toList, none, none)
+      | .deferredExpired priorBs trig => (.expiredDeferral, [], priorBs.toList, none, some trig)
+      | .ownerAcceptedRisk _ _ => (.acceptedRisk, [], [], none, none)
+      | .reopenedByOwner _ _ _ => (.reopenedRisk, [], [], none, none)
+    { source := source
+      kind := kind
+      forms := forms
+      bounds := bounds
+      landedCommit := landedCommit
+      expiryTrigger := expiryTrigger
+      totalDistinctOccurrences := r.totalDistinctOccurrences
+      unacknowledgedChurn := r.unacknowledgedChurn
+      churnThreshold := some r.churnThreshold
+      chronicChurnActive := r.isChronicChurnActive
+      hasRecurred := r.hasRecurred
+      requiresOwnerResolution := r.requiresOwnerResolution }
+
 end
 
 end VandVCore

@@ -1832,9 +1832,11 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
       "\"inconclusive_reason\" to be null or non-empty",
       "both \"go\" and \"no-surface\" are refused when tests_as_evidence is \"forbid\" and unexpected_tests_detected is true" ]
   let docRules : List String :=
-    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
-      "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
-      "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
+    [ "\"auto_edit_kind\": null, \"modified_paths\": []",
+      "This is a read-only check and does NOT edit repository files",
+      "always set \"auto_edit_kind\": null and \"modified_paths\": []",
+      "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding",
+      "emitting 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes to RCA and independent in-gate repair" ]
   let lintRules : List String :=
     [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
       "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
@@ -1842,6 +1844,10 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
 
   requirePromptContainsAll "scen-i review prompt" revPrompt findingKeys
   requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules)
+  requireTrue "scen-i read-only document prompt does not ask for non-empty modified_paths"
+    (!Host.containsSubstr docPrompt "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty")
+  requireTrue "scen-i read-only document prompt does not advertise document-factual-defect union"
+    (!Host.containsSubstr docPrompt "\"auto_edit_kind\": null|\"document-factual-defect\"")
   requirePromptContainsAll "scen-i verify prompt" verPrompt (claimKeys ++ findingKeys)
   requirePromptContainsAll "scen-i lint prompt" lintPrompt (findingKeys ++ lintRules)
 
@@ -2175,6 +2181,541 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   | .verifyVerdictClaimMismatch _ => pure ()
   | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for untested, got {reprStr other}"
 
+  let fixerActor ← expectOk "scen-i fixerActor" (ActorId.parse "fixer-indep")
+  let checkerActor ← expectOk "scen-i checkerActor" (ActorId.parse "checker-indep")
+  let ownerActor ← expectOk "scen-i ownerActor" (ActorId.parse "owner-alice")
+  let authorActor ← expectOk "scen-i authorActor" (ActorId.parse "author-i")
+  let branchRef ← expectOk "scen-i branchRef" (BranchRef.parse "feat/rca-schema" "main")
+  let chgId2 ← expectOk "scen-i chgId2" (ChangeId.parse "chg-prompt-schema-2")
+  let occ1 := OccurrenceKey.singleton chgId
+  let occ2 := OccurrenceKey.singleton chgId2
+  let rc1 ← expectOk "scen-i root cause" (RootCause.construct .code "omitted boundary check")
+  let mkSrc (cls? : Option DefectClass) (path : String) : IO DefectSource := do
+    let sc ← expectOk s!"scen-i scope {path}" (SpecificScope.parseRepoFile path true)
+    expectOk s!"scen-i source {path}" (DefectSource.construct repoId cls? (some sc))
+  let srcNone ← mkSrc (some .overloadedBooleanState) "src/app.txt"
+  let srcDetected ← mkSrc (some .unvalidatedBoundaryInput) "src/app.txt"
+  let srcElim ← mkSrc (some .missingExhaustiveness) "src/app.txt"
+  let srcDefAct ← mkSrc (some .vacuousAssertion) "src/app.txt"
+  let srcDefExp ← mkSrc (some .adhocMultipassScanner) "src/app.txt"
+  let srcFalsified ← mkSrc (some .concurrencyRace) "src/app.txt"
+  let srcAccRisk ← mkSrc (some .mirrorOracleTest) "src/app.txt"
+  let srcReopened ← mkSrc none "docs/guide.md"
+  let mkDef (idStr : String) (src : DefectSource) (desc : String) : IO ChangeDefect := do
+    let did ← expectOk s!"scen-i defectId {idStr}" (DefectId.parse idStr)
+    return
+      { defectId := did
+        source := src
+        attributedChanges := occ1
+        rootCauses := NonEmptyList.singleton rc1
+        contentKey := idStr
+        description := desc
+        repairIntroduced := false
+        detectedAtHead := headSha
+        instanceClosure := none
+        systemicClosure := none }
+  let defNone ← mkDef "def-none" srcNone "defect without sm1 record"
+  let allRcaDefs : List ChangeDefect :=
+    [ defNone
+    , ← mkDef "def-det" srcDetected "first-time defect"
+    , ← mkDef "def-elim" srcElim "eliminated upstream source"
+    , ← mkDef "def-defact" srcDefAct "active deferral source"
+    , ← mkDef "def-defexp" srcDefExp "expired deferral source"
+    , ← mkDef "def-fals" srcFalsified "falsified elimination source"
+    , ← mkDef "def-risk" srcAccRisk "owner accepted risk source"
+    , ← mkDef "def-reopen" srcReopened "reopened risk source" ]
+  let chkAuth : PersistedAuthorityRecord :=
+    { repo := repoId, actor := checkerActor, principal := .independentChecker, origin := .unattendedAutomation, wasOwnerAuthority := false }
+  let ownAuth : PersistedAuthorityRecord :=
+    { repo := repoId, actor := ownerActor, principal := .humanOwner, origin := .explicitInteractive, wasOwnerAuthority := true }
+  let riskRat ← expectOk "scen-i riskRat" (NonVacuousRationale.parse "Owner explicitly accepted risk for this scoped source")
+  let reopenRat ← expectOk "scen-i reopenRat" (NonVacuousRationale.parse "Owner reopened risk after impact worsened")
+  let trackRef ← expectOk "scen-i trackRef" (TrackingRef.parse "example-org/upstream#52")
+  let sm1Fixtures : List SM1Record :=
+    [ { source := srcDetected
+        state := .defectDetected
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 2
+        thresholdValid := by decide }
+    , { source := srcElim
+        state := .eliminatedUpstream ⟨.formalProof, [.deterministicCheck]⟩ chkAuth headSha
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    , { source := srcDefAct
+        state := .deferredActive ⟨.proportionality, [.pendingCrossRepoLanding trackRef]⟩ chkAuth occ1
+        seenOccurrences := NonEmptyList.singleton occ1
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 3
+        thresholdValid := by decide }
+    , { source := srcDefExp
+        state := .deferredExpired ⟨.guardBloat, [.proportionality]⟩ (.recurrenceOnDistinctChange occ2)
+        seenOccurrences := ⟨occ1, [occ2]⟩
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 2
+        thresholdValid := by decide }
+    , { source := srcFalsified
+        state := .eliminationFalsified (NonEmptyList.singleton .deterministicCheck) occ2
+        seenOccurrences := ⟨occ1, [occ2]⟩
+        repairIntroducedCount := 0
+        watermark := none
+        churnThreshold := 2
+        thresholdValid := by decide }
+    , { source := srcAccRisk
+        state := .ownerAcceptedRisk ownAuth riskRat
+        seenOccurrences := ⟨occ1, [occ2]⟩
+        repairIntroducedCount := 0
+        watermark := some { source := srcAccRisk, acknowledgedCount := 2, acknowledgedBy := ownAuth, rationale := riskRat }
+        churnThreshold := 2
+        thresholdValid := by decide }
+    , { source := srcReopened
+        state := .reopenedByOwner ownAuth ownAuth reopenRat
+        seenOccurrences := ⟨occ1, [occ2]⟩
+        repairIntroducedCount := 0
+        watermark := some { source := srcReopened, acknowledgedCount := 2, acknowledgedBy := ownAuth, rationale := riskRat }
+        churnThreshold := 2
+        thresholdValid := by decide } ]
+  let rcaPrompt := buildRcaPrompt (← mkSpec .readOnlyRca) allRcaDefs sm1Fixtures (some fixerActor)
+  let rcaExpectedTokens : List String :=
+    [ "configured_fixer_actor: fixer-indep"
+    , "sm1_state=none forms=[] bounds=[] occurrences=0 churn=0/none chronic_churn=false requires_owner_resolution=false"
+    , "sm1_state=defect-detected forms=[] bounds=[] occurrences=1 churn=1/2 chronic_churn=false requires_owner_resolution=false"
+    , s!"sm1_state=eliminated-upstream forms=[formal-proof, deterministic-check] landed_commit={headSha.value} bounds=[] occurrences=1 churn=1/3 chronic_churn=false requires_owner_resolution=false"
+    , "sm1_state=deferred-active forms=[] bounds=[proportionality, pending-cross-repo-landing(example-org/upstream#52)] occurrences=1 churn=1/3 chronic_churn=false requires_owner_resolution=false"
+    , "sm1_state=deferred-expired forms=[] bounds=[guard-bloat, proportionality] expiry_trigger=recurrence(chg-prompt-schema-2) occurrences=2 churn=2/2 chronic_churn=true requires_owner_resolution=true"
+    , "sm1_state=elimination-falsified forms=[deterministic-check] bounds=[] occurrences=2 churn=2/2 chronic_churn=true requires_owner_resolution=true"
+    , "sm1_state=owner-accepted-risk forms=[] bounds=[] occurrences=2 churn=0/2 chronic_churn=false requires_owner_resolution=false"
+    , "sm1_state=reopened-by-owner forms=[] bounds=[] occurrences=2 churn=0/2 chronic_churn=false requires_owner_resolution=true"
+    , "\"deleted-surface\"", "\"unrepresentable-type\"", "\"intent-spec-contract\""
+    , "\"formal-proof\"", "\"deterministic-check\"", "\"owned-versioned-contract\"", "\"fail-closed-edge\""
+    , "\"guard-bloat\"", "\"external-reality-limit\"", "\"proportionality\"", "\"pending-cross-repo-landing\""
+    , "\"tracking_ref\"", "\"landed_commit\"", "\"fixer_actor\"", "NO extra keys such as \"churn_ack\""
+    , "NEVER bare strings"
+    , "MUST NEVER emit \"keep-standing\" when sm1_state is \"none\" or \"defect-detected\""
+    , "Reserved Owner states (\"deferred-expired\", \"elimination-falsified\", \"reopened-by-owner\")" ]
+  requirePromptContainsAll "scen-i rca prompt" rcaPrompt rcaExpectedTokens
+
+  let ownership : RepoOwnership := { repo := repoId, owners := NonEmptyList.singleton ownerActor, humanOnlyGovernance := false }
+  let csId ← expectOk "scen-i csId" (ChangeSetId.parse "cs-prompt-schema")
+  let initSt := VandVCore.init ownership
+  let chgRec : ChangeRecord := { changeId := chgId, repo := repoId, intent := intent, authorsAndFixers := NonEmptyList.singleton authorActor }
+  let brFixture : BranchRunState :=
+    { branch := branchRef
+      runId := runId
+      changeSetId := csId
+      submittedHead := headSha
+      changes := [chgRec]
+      ejectedChanges := []
+      sweptChanges := [chgId]
+      closingRefs := []
+      policy := some policy
+      custody := some (.userOwned headSha)
+      phase := .firstPrinciplesRCA (NonEmptyList.singleton defNone.defectId) CheckStep.allCore headSha
+      defects := allRcaDefs
+      stagedClosures := []
+      verifiedUpstreamCommits := []
+      settledEffects := []
+      sweepsCompleted := 0
+      reviewRepairRounds := 0
+      verifyRepairRounds := 0
+      autoFixUsed := zeroAutoFixBudgets
+      ciPollAttempts := 0
+      reconcileAttempts := 0
+      stepResumeAttempts := 0
+      passedWithOverride := false
+      ciOverrideRationale := none
+      stepStartedAtMs := 0
+      roundStartedAtMs := 0
+      lastActivityAtMs := 0
+      lastObservedChangedPaths := changed }
+  let stFixture : KernelState :=
+    { initSt with
+      ledger := { initSt.ledger with sm1 := sm1Fixtures }
+      branchRuns := [brFixture] }
+
+  for form in allEliminationForms do
+    let elimPayload := renderJson (.obj
+      [ ("proposals", .arr
+          [ .obj
+              [ ("defect_id", .str "def-det")
+              , ("instance_action", .str "fixed-before-landing")
+              , ("instance_rationale", .null)
+              , ("systemic_action", .str "eliminated-upstream")
+              , ("forms", .arr [.str form.wireName])
+              , ("landed_commit", .str headSha.value)
+              , ("bounds", .arr [])
+              , ("systemic_rationale", .null)
+              , ("fixer_actor", .null) ] ]) ])
+    let elimDecoded ← expectOk s!"scen-i rca elimination form {form.wireName} decodes"
+      (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content elimPayload))
+    requireTrue s!"scen-i rca elimination form {form.wireName} defaulted fixer_actor"
+      (elimDecoded.head.fixerActor == some fixerActor)
+
+  for bKind in allDeferralBoundKinds do
+    let trVal : JsonValue :=
+      match bKind with
+      | .pendingCrossRepoLanding => .str "example-org/upstream#52"
+      | _ => .null
+    let defPayload := renderJson (.obj
+      [ ("proposals", .arr
+          [ .obj
+              [ ("defect_id", .str "def-det")
+              , ("instance_action", .str "fixed-before-landing")
+              , ("instance_rationale", .null)
+              , ("systemic_action", .str "deferred-within-bounds")
+              , ("forms", .arr [])
+              , ("landed_commit", .null)
+              , ("bounds", .arr [.obj [("kind", .str bKind.wireName), ("tracking_ref", trVal)]])
+              , ("systemic_rationale", .null)
+              , ("fixer_actor", .null) ] ]) ])
+    let defDecoded ← expectOk s!"scen-i rca deferral bound {bKind.wireName} decodes"
+      (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content defPayload))
+    requireTrue s!"scen-i rca deferral bound {bKind.wireName} defaulted fixer_actor"
+      (defDecoded.head.fixerActor == some fixerActor)
+
+  let keepPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-risk")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "keep-standing")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .str fixerActor.value) ] ]) ])
+  let _ ← expectOk "scen-i rca keep-standing decodes"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content keepPayload))
+
+  let riskAndExcPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-reopen")
+            , ("instance_action", .str "scoped-shipped-exception")
+            , ("instance_rationale", .str "Requesting explicit Owner scoped shipped exception for bounded rollout")
+            , ("systemic_action", .str "owner-accepted-risk")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [])
+            , ("systemic_rationale", .str "Requesting explicit Owner risk acceptance for recurring doc drift")
+            , ("fixer_actor", .null) ] ]) ])
+  let riskAndExcDecoded ← expectOk "scen-i rca scoped-shipped-exception + owner-accepted-risk decodes"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content riskAndExcPayload))
+  requireTrue "scen-i rca scoped-shipped-exception fixerActor is none"
+    riskAndExcDecoded.head.fixerActor.isNone
+
+  let bareBoundPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "deferred-within-bounds")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [.str "proportionality"])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let bareBoundErr ← expectErr "scen-i rca bare string bound rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content bareBoundPayload))
+  match bareBoundErr with
+  | .schemaViolation "rca.bound" _ => pure ()
+  | other => failTest s!"scen-i expected rca.bound schemaViolation, got {reprStr other}"
+
+  let missingTrackingPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "deferred-within-bounds")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [.obj [("kind", .str "pending-cross-repo-landing"), ("tracking_ref", .null)]])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let missingTrackingErr ← expectErr "scen-i rca pending-cross-repo-landing missing tracking_ref rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content missingTrackingPayload))
+  match missingTrackingErr with
+  | .emptyValue "rca.bound.tracking_ref" => pure ()
+  | other => failTest s!"scen-i expected emptyValue rca.bound.tracking_ref, got {reprStr other}"
+
+  let placeholderTrackingPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "deferred-within-bounds")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [.obj [("kind", .str "pending-cross-repo-landing"), ("tracking_ref", .str "todo")]])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let placeholderTrackingErr ← expectErr "scen-i rca placeholder tracking_ref rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content placeholderTrackingPayload))
+  match placeholderTrackingErr with
+  | .invalidTrackingRef _ => pure ()
+  | other => failTest s!"scen-i expected invalidTrackingRef, got {reprStr other}"
+
+  let unexpectedTrackingPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "deferred-within-bounds")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [.obj [("kind", .str "proportionality"), ("tracking_ref", .str "example-org/upstream#52")]])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let unexpectedTrackingErr ← expectErr "scen-i rca non-cross-repo bound with tracking_ref rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content unexpectedTrackingPayload))
+  match unexpectedTrackingErr with
+  | .schemaViolation "rca.bound.tracking_ref" _ => pure ()
+  | other => failTest s!"scen-i expected rca.bound.tracking_ref schemaViolation, got {reprStr other}"
+
+  let badFormPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "eliminated-upstream")
+            , ("forms", .arr [.str "prose-reminder"])
+            , ("landed_commit", .str headSha.value)
+            , ("bounds", .arr [])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let badFormErr ← expectErr "scen-i rca prose-reminder form rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content badFormPayload))
+  match badFormErr with
+  | .schemaViolation "elimination_form" _ => pure ()
+  | other => failTest s!"scen-i expected elimination_form schemaViolation, got {reprStr other}"
+
+  let missingCommitPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "eliminated-upstream")
+            , ("forms", .arr [.str "formal-proof"])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null) ] ]) ])
+  let missingCommitErr ← expectErr "scen-i rca eliminated-upstream missing landed_commit rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content missingCommitPayload))
+  match missingCommitErr with
+  | .emptyValue "rca.proposal.landed_commit" => pure ()
+  | other => failTest s!"scen-i expected emptyValue rca.proposal.landed_commit, got {reprStr other}"
+
+  let extraKeyPayload := renderJson (.obj
+    [ ("proposals", .arr
+        [ .obj
+            [ ("defect_id", .str "def-det")
+            , ("instance_action", .str "fixed-before-landing")
+            , ("instance_rationale", .null)
+            , ("systemic_action", .str "deferred-within-bounds")
+            , ("forms", .arr [])
+            , ("landed_commit", .null)
+            , ("bounds", .arr [.obj [("kind", .str "proportionality"), ("tracking_ref", .null)]])
+            , ("systemic_rationale", .null)
+            , ("fixer_actor", .null)
+            , ("churn_ack", .str "unauthorized churn ack") ] ]) ])
+  let extraKeyErr ← expectErr "scen-i rca extra churn_ack key rejected"
+    (decodeRcaProposalsJson stFixture brFixture checkerActor fixerActor (.content extraKeyPayload))
+  match extraKeyErr with
+  | .schemaViolation "rca.proposal" _ => pure ()
+  | other => failTest s!"scen-i expected rca.proposal schemaViolation, got {reprStr other}"
+
+def scenarioJ_RcaSm1GroundingAndAutoRepair (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 2\n" ++
+    "  document: 2\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo VERIFY_J_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDir, srcDir, mainSha) ← initBareAndWorkRepo env.workDir "scen-j" yaml
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let ownerAlice ← expectOk "scen-j owner-alice" (ActorId.parse "owner-alice")
+  let homeJ ← mkSubDir env.workDir "scen-j-home"
+
+  let shaJ1 ← checkoutNewBranchAndCommit srcDir "feat/j1-review-autorepair"
+    [("src/app.txt", "needs_bounds_j1=true\n")] "feat: review defect auto-repair via grounded RCA"
+  let ghJ1 ← mkSubDir env.workDir "scen-j1-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-grounded-review-auto-repair"
+  let cfgJ1 ← mkTestDriverConfig env homeJ srcDir remoteDir ghJ1
+  let resJ1 ← expectOk "scen-j1 non-reserved review defect auto-repairs to checks-passed"
+    (← runGate cfgJ1 (mkSimpleReq "j1-rev" "feat/j1-review-autorepair" shaJ1
+      "Verify grounded RCA prompt routes non-reserved review defect through in-gate repair and full re-check"))
+  requireTrue s!"scen-j1 terminal checks-passed without override (liveness={resJ1.status.liveness.wireName}, parked={resJ1.status.parked}, reasons={reprStr resJ1.status.parkingReasons})"
+    (resJ1.status.liveness == .terminal && !resJ1.status.parked && resJ1.receipt.passed && !resJ1.receipt.passedWithOverride)
+  requireTrue s!"scen-j1 repairRounds == 1 and fixBudget == 3 (got {resJ1.status.repairRounds}/{resJ1.status.fixBudget})"
+    (resJ1.status.repairRounds == 1 && resJ1.status.fixBudget == 3)
+  requireTrue "scen-j1 worktree cleaned and head advanced"
+    (resJ1.worktreeDir.isNone && resJ1.receipt.validatedHead != some shaJ1)
+  requireTrue "scen-j1 review==2, rca==1, fixer==1, document==1, verify==1"
+    ((← readCounterFile env.fakeAgyDir "review") == 2 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1 &&
+     (← readCounterFile env.fakeAgyDir "fixer") == 1 &&
+     (← readCounterFile env.fakeAgyDir "document") == 1 &&
+     (← readCounterFile env.fakeAgyDir "verify") == 1)
+  let rcaPromptJ1 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_rca_1.txt")
+  requirePromptContainsAll "scen-j1 rca prompt" rcaPromptJ1
+    [ "configured_fixer_actor: fixer-indep"
+    , "sm1_state=defect-detected forms=[] bounds=[] occurrences=1 churn=1/3 chronic_churn=false requires_owner_resolution=false"
+    , "MUST NEVER emit \"keep-standing\""
+    , "\"pending-cross-repo-landing\"" ]
+  let (stJ1, entriesJ1) ← loadRehydratedState homeJ ownership
+  requireTrue "scen-j1 ledger recorded 1 defect and 1 rework round"
+    (stJ1.ledger.totalConfirmedDefectsObserved == 1 && stJ1.ledger.totalFixReworkRounds == 1)
+  assertConsecutiveJournal "scen-j1" entriesJ1 resJ1.finalSeqNo
+
+  let shaJ2 ← checkoutNewBranchAndCommit srcDir "feat/j2-readonly-doc-autorepair"
+    [("docs/guide.md", "# Guide\nread-only factual drift\n")] "docs: factual drift caught by read-only document turn"
+  let ghJ2 ← mkSubDir env.workDir "scen-j2-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-grounded-readonly-doc-auto-repair"
+  let cfgJ2 ← mkTestDriverConfig env homeJ srcDir remoteDir ghJ2
+  let resJ2 ← expectOk "scen-j2 read-only document defect auto-repairs to checks-passed"
+    (← runGate cfgJ2 (mkSimpleReq "j2-doc" "feat/j2-readonly-doc-autorepair" shaJ2
+      "Verify read-only document turn with null auto_edit_kind and empty modified_paths flows through grounded RCA and repair"))
+  requireTrue s!"scen-j2 terminal checks-passed without override (liveness={resJ2.status.liveness.wireName}, parked={resJ2.status.parked}, reasons={reprStr resJ2.status.parkingReasons})"
+    (resJ2.status.liveness == .terminal && !resJ2.status.parked && resJ2.receipt.passed && !resJ2.receipt.passedWithOverride)
+  requireTrue s!"scen-j2 repairRounds == 1 and fixBudget == 3 (got {resJ2.status.repairRounds}/{resJ2.status.fixBudget})"
+    (resJ2.status.repairRounds == 1 && resJ2.status.fixBudget == 3)
+  requireTrue "scen-j2 review==2, document==2, rca==1, fixer==1, verify==1"
+    ((← readCounterFile env.fakeAgyDir "review") == 2 &&
+     (← readCounterFile env.fakeAgyDir "document") == 2 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1 &&
+     (← readCounterFile env.fakeAgyDir "fixer") == 1 &&
+     (← readCounterFile env.fakeAgyDir "verify") == 1)
+  let docPromptJ2 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_document_1.txt")
+  requireTrue "scen-j2 document prompt aligned for read-only null auto_edit_kind"
+    (Host.containsSubstr docPromptJ2 "\"auto_edit_kind\": null, \"modified_paths\": []" &&
+     !Host.containsSubstr docPromptJ2 "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty")
+  let rcaPromptJ2 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_rca_1.txt")
+  requirePromptContainsAll "scen-j2 rca prompt" rcaPromptJ2
+    [ "unclassified@file:docs/guide.md"
+    , "sm1_state=defect-detected forms=[] bounds=[] occurrences=1 churn=1/3 chronic_churn=false requires_owner_resolution=false" ]
+
+  let homeJ3 ← mkSubDir env.workDir "scen-j3-home"
+  let shaJ3 ← checkoutNewBranchAndCommit srcDir "feat/j3-blind-keep-standing"
+    [("src/app.txt", "blind_keep_standing=true\n")] "feat: deliberate-break blind keep-standing on defect-detected"
+  let ghJ3 ← mkSubDir env.workDir "scen-j3-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-blind-keep-standing-on-detected"
+  let cfgJ3 ← mkTestDriverConfig env homeJ3 srcDir remoteDir ghJ3
+  let resJ3 ← expectOk "scen-j3 blind keep-standing on defect-detected parks fail-closed"
+    (← runGate cfgJ3 (mkSimpleReq "j3-blind" "feat/j3-blind-keep-standing" shaJ3
+      "Verify VandVCore still parks fail-closed on blind keep-standing for defect-detected"))
+  let hasMissingClosureJ3 := resJ3.status.parkingReasons.any fun
+    | .missingTwoPartClosure _ => true
+    | _ => false
+  requireTrue "scen-j3 parked at repairRounds 0 without invoking fixer"
+    (resJ3.status.liveness == .parked && resJ3.status.parked && !resJ3.receipt.passed &&
+     resJ3.status.repairRounds == 0 && (← readCounterFile env.fakeAgyDir "fixer") == 0 && hasMissingClosureJ3)
+
+  let shaJ4 ← checkoutNewBranchAndCommit srcDir "feat/j4-deferred-expired-park"
+    [("src/app.txt", "second_change_triggers_expiry=true\n")] "feat: second change expiring deferred source"
+  let ghJ4 ← mkSubDir env.workDir "scen-j4-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-expired-deferral-attempt"
+  let cfgJ4 ← mkTestDriverConfig env homeJ srcDir remoteDir ghJ4
+  let resJ4 ← expectOk "scen-j4 deferred-expired parks fail-closed even with deferral proposal"
+    (← runGate cfgJ4 (mkSimpleReq "j4-exp" "feat/j4-deferred-expired-park" shaJ4
+      "Verify deferred-expired surfaces exact SM1 standing state and parks fail-closed without bypassing Fork 4"))
+  let hasExpiredJ4 := resJ4.status.parkingReasons.any fun
+    | .deferredExpired _ => true
+    | _ => false
+  requireTrue s!"scen-j4 parked fail-closed with deferredExpired at repairRounds 0 (reasons={reprStr resJ4.status.parkingReasons})"
+    (resJ4.status.liveness == .parked && resJ4.status.parked && !resJ4.receipt.passed &&
+     resJ4.status.repairRounds == 0 && (← readCounterFile env.fakeAgyDir "fixer") == 0 && hasExpiredJ4)
+  let rcaPromptJ4 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_rca_1.txt")
+  requirePromptContainsAll "scen-j4 rca prompt" rcaPromptJ4
+    [ "sm1_state=deferred-expired"
+    , "bounds=[proportionality]"
+    , "expiry_trigger=recurrence(chg-j4-exp)"
+    , "occurrences=2 churn=2/3 chronic_churn=false requires_owner_resolution=true" ]
+  let branchJ4 ← expectOk "scen-j4 branch" (BranchRef.parse "feat/j4-deferred-expired-park" "main")
+  let runIdJ4 ← expectOk "scen-j4 runId" (RunId.parse "run-j4-exp")
+  let defClassJ4 ← expectOk "scen-j4 class" (DefectClass.parse "unvalidated-boundary-input")
+  let defScopeJ4 ← expectOk "scen-j4 scope" (SpecificScope.parseRepoFile "src/app.txt" true)
+  let defSrcJ4 ← expectOk "scen-j4 src" (DefectSource.construct ownership.repo (some defClassJ4) (some defScopeJ4))
+  let riskRatJ4 ← expectOk "scen-j4 riskRat" (NonVacuousRationale.parse "Testing Fork 4 rejection under nested agent env")
+  let cfgJ4AgentEnv ← mkTestDriverConfig env homeJ srcDir remoteDir ghJ4
+    (authProbe := pure { mkCleanInteractiveEvidence with envMarkers := [("VANDV_AGENT_TURN", "1")] })
+  let errJ4Fork4 ← expectErr "scen-j4 Fork 4 refuses agent env on deferred-expired"
+    (← respondOwner cfgJ4AgentEnv ownership branchJ4 runIdJ4
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSrcJ4 riskRatJ4 })
+  match errJ4Fork4 with
+  | .authError (.nestedAgentEnvironment "VANDV_AGENT_TURN" "1") => pure ()
+  | other => failTest s!"scen-j4 expected nestedAgentEnvironment, got {other.describe}"
+  let (stJ4After, _) ← loadRehydratedState homeJ ownership
+  requireTrue "scen-j4 Fork 4 refusal did not advance journal seqNo"
+    (stJ4After.seqNo == resJ4.finalSeqNo)
+
+  let homeJ5 ← mkSubDir env.workDir "scen-j5-home"
+  let shaJ5a ← checkoutNewBranchAndCommit srcDir "feat/j5a-elim-pass"
+    [("src/app.txt", "elim_first=true\n")] "feat: first defect closed via eliminated-upstream"
+  let ghJ5a ← mkSubDir env.workDir "scen-j5a-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-grounded-elim-then-clean"
+  writeText (env.fakeAgyDir ++ "/landed_commit") mainSha.value
+  let cfgJ5a ← mkTestDriverConfig env homeJ5 srcDir remoteDir ghJ5a
+  let resJ5a ← expectOk "scen-j5a eliminated-upstream auto-repair passes"
+    (← runGate cfgJ5a (mkSimpleReq "j5a-elim" "feat/j5a-elim-pass" shaJ5a
+      "Verify grounded RCA eliminated-upstream proposal verifies commit, repairs, and passes"))
+  requireTrue s!"scen-j5a terminal pass at repairRounds 1/3 (liveness={resJ5a.status.liveness.wireName}, reasons={reprStr resJ5a.status.parkingReasons})"
+    (resJ5a.status.liveness == .terminal && !resJ5a.status.parked && resJ5a.receipt.passed &&
+     !resJ5a.receipt.passedWithOverride && resJ5a.status.repairRounds == 1 && resJ5a.status.fixBudget == 3)
+
+  let shaJ5b ← checkoutNewBranchAndCommit srcDir "feat/j5b-elim-falsified"
+    [("src/app.txt", "elim_recurred=true\n")] "feat: recurrence falsifying prior elimination"
+  let ghJ5b ← mkSubDir env.workDir "scen-j5b-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-falsified-elim-attempt"
+  writeText (env.fakeAgyDir ++ "/landed_commit") mainSha.value
+  let cfgJ5b ← mkTestDriverConfig env homeJ5 srcDir remoteDir ghJ5b
+  let resJ5b ← expectOk "scen-j5b elimination-falsified parks fail-closed"
+    (← runGate cfgJ5b (mkSimpleReq "j5b-fals" "feat/j5b-elim-falsified" shaJ5b
+      "Verify elimination-falsified surfaces exact SM1 standing state and parks fail-closed without bypassing Fork 4"))
+  let hasFalsifiedJ5b := resJ5b.status.parkingReasons.any fun
+    | .eliminationFalsified _ => true
+    | _ => false
+  requireTrue s!"scen-j5b parked fail-closed with eliminationFalsified at repairRounds 0 (reasons={reprStr resJ5b.status.parkingReasons})"
+    (resJ5b.status.liveness == .parked && resJ5b.status.parked && !resJ5b.receipt.passed &&
+     resJ5b.status.repairRounds == 0 && (← readCounterFile env.fakeAgyDir "fixer") == 0 && hasFalsifiedJ5b)
+  let rcaPromptJ5b ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_rca_1.txt")
+  requirePromptContainsAll "scen-j5b rca prompt" rcaPromptJ5b
+    [ "sm1_state=elimination-falsified"
+    , "forms=[deterministic-check]"
+    , "occurrences=2 churn=2/3 chronic_churn=false requires_owner_resolution=true" ]
+  let branchJ5b ← expectOk "scen-j5b branch" (BranchRef.parse "feat/j5b-elim-falsified" "main")
+  let runIdJ5b ← expectOk "scen-j5b runId" (RunId.parse "run-j5b-fals")
+  let defClassJ5b ← expectOk "scen-j5b class" (DefectClass.parse "missing-exhaustiveness")
+  let defSrcJ5b ← expectOk "scen-j5b src" (DefectSource.construct ownership.repo (some defClassJ5b) (some defScopeJ4))
+  let cfgJ5bNoTty ← mkTestDriverConfig env homeJ5 srcDir remoteDir ghJ5b
+    (authProbe := pure { mkCleanInteractiveEvidence with isStdinTty := false, hasControllingTty := false })
+  let errJ5bFork4 ← expectErr "scen-j5b Fork 4 refuses non-TTY on elimination-falsified"
+    (← respondOwner cfgJ5bNoTty ownership branchJ5b runIdJ5b
+      { actor := ownerAlice, principal := .humanOwner, payload := .acceptSystemicRisk defSrcJ5b riskRatJ4 })
+  match errJ5bFork4 with
+  | .authError (.nonInteractiveTtyRequired false false) => pure ()
+  | other => failTest s!"scen-j5b expected nonInteractiveTtyRequired, got {other.describe}"
+  let (stJ5bAfter, _) ← loadRehydratedState homeJ5 ownership
+  requireTrue "scen-j5b Fork 4 refusal did not advance journal seqNo"
+    (stJ5bAfter.seqNo == resJ5b.finalSeqNo)
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -2196,7 +2737,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioG_OperatorSigningAndIdentity env
     scenarioH_EmptyChecksGraceAndFailClosed env
     scenarioI_PromptSchemasAndDecoderContract
-    IO.println "DriverTest: ALL 9 SCENARIO GROUPS PASSED"
+    scenarioJ_RcaSm1GroundingAndAutoRepair env
+    IO.println "DriverTest: ALL 10 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

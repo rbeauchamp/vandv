@@ -62,13 +62,120 @@ theorem allSDLCStages_complete (s : SDLCStage) :
     allSDLCStages.contains s = true := by
   cases s <;> rfl
 
+def allEliminationForms : List EliminationForm :=
+  [ .deletedSurface, .unrepresentableType, .intentSpecContract,
+    .formalProof, .deterministicCheck, .ownedVersionedContract,
+    .failClosedEdge ]
+
+theorem allEliminationForms_complete (f : EliminationForm) :
+    allEliminationForms.contains f = true := by
+  cases f <;> rfl
+
+inductive DeferralBoundKind where
+  | guardBloat
+  | externalRealityLimit
+  | proportionality
+  | pendingCrossRepoLanding
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+namespace DeferralBoundKind
+
+def wireName : DeferralBoundKind → String
+  | .guardBloat => "guard-bloat"
+  | .externalRealityLimit => "external-reality-limit"
+  | .proportionality => "proportionality"
+  | .pendingCrossRepoLanding => "pending-cross-repo-landing"
+
+def parse (raw : String) : Except DecodeError DeferralBoundKind :=
+  match asciiLower (trimStr raw) with
+  | "guard-bloat" => .ok .guardBloat
+  | "external-reality-limit" => .ok .externalRealityLimit
+  | "proportionality" => .ok .proportionality
+  | "pending-cross-repo-landing" => .ok .pendingCrossRepoLanding
+  | other => .error (.schemaViolation "rca.bound.kind" s!"unknown deferral bound kind: {other}")
+
+theorem parse_wireName (k : DeferralBoundKind) : parse k.wireName = .ok k := by
+  cases k <;> rfl
+
+end DeferralBoundKind
+
+def deferralBoundKindOf : DeferralBound → DeferralBoundKind
+  | .guardBloat => .guardBloat
+  | .externalRealityLimit => .externalRealityLimit
+  | .proportionality => .proportionality
+  | .pendingCrossRepoLanding _ => .pendingCrossRepoLanding
+
+def allDeferralBoundKinds : List DeferralBoundKind :=
+  [ .guardBloat, .externalRealityLimit, .proportionality, .pendingCrossRepoLanding ]
+
+theorem allDeferralBoundKinds_complete (b : DeferralBound) :
+    allDeferralBoundKinds.contains (deferralBoundKindOf b) = true := by
+  cases b <;> rfl
+
+def allSM1StandingKinds : List SM1StandingKind :=
+  [ .absent, .detected, .eliminated, .falsified,
+    .activeDeferral, .expiredDeferral, .acceptedRisk, .reopenedRisk ]
+
+theorem allSM1StandingKinds_complete (k : SM1StandingKind) :
+    allSM1StandingKinds.contains k = true := by
+  cases k <;> rfl
+
+def renderDeferralBoundSummary : DeferralBound → String
+  | .guardBloat => "guard-bloat"
+  | .externalRealityLimit => "external-reality-limit"
+  | .proportionality => "proportionality"
+  | .pendingCrossRepoLanding tr => s!"pending-cross-repo-landing({tr.value})"
+
+def renderExpiryTriggerSummary : DeferralExpiryTrigger → String
+  | .recurrenceOnDistinctChange occ => s!"recurrence({occ.render})"
+  | .repairIntroducedDefect occ => s!"repair-introduced({occ.render})"
+  | .chronicChurnBreach n t => s!"chronic-churn({n}>={t})"
+
+def formatSM1StandingLine (sm : SM1StandingView) : String :=
+  let formsStr := String.intercalate ", " (sm.forms.map EliminationForm.wireName)
+  let boundsStr := String.intercalate ", " (sm.bounds.map renderDeferralBoundSummary)
+  let threshStr := match sm.churnThreshold with | some t => toString t | none => "none"
+  let commitPart := match sm.landedCommit with | some sha => s!" landed_commit={sha.value}" | none => ""
+  let trigPart := match sm.expiryTrigger with | some tr => s!" expiry_trigger={renderExpiryTriggerSummary tr}" | none => ""
+  s!"  sm1_state={sm.kind.wireName} forms=[{formsStr}]{commitPart} bounds=[{boundsStr}]{trigPart} occurrences={sm.totalDistinctOccurrences} churn={sm.unacknowledgedChurn}/{threshStr} chronic_churn={sm.chronicChurnActive} requires_owner_resolution={sm.requiresOwnerResolution}"
+
+def formatRcaDefectsBlock (sm1s : List SM1Record) (defects : List ChangeDefect) : String :=
+  let openDefs := defects.filter fun d => !d.isClosed
+  if openDefs.isEmpty then "(none)"
+  else
+    String.intercalate "\n" (openDefs.map fun d =>
+      let sm := projectSM1Standing sm1s d.source
+      s!"- defect_id={d.defectId.value} source={d.source.render} changes={d.attributedChanges.render} repair_introduced={d.repairIntroduced}: {d.description}\n" ++
+      formatSM1StandingLine sm)
+
 private def formatQuotedAlternatives (vals : List String) : String :=
   String.intercalate "|" (vals.map fun v => "\"" ++ v ++ "\"")
+
+def readOnlyDocumentRulesSpec : String :=
+  "Rules: This is a read-only check and does NOT edit repository files; always set \"auto_edit_kind\": null and \"modified_paths\": [] " ++
+  "(never claim non-empty \"modified_paths\" or \"auto_edit_kind\": \"document-factual-defect\" in a read-only turn). " ++
+  "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding; emitting 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes to RCA and independent in-gate repair.\n"
 
 def docOrLintRulesSpec (editKind : String) : String :=
   "Rules: \"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\"); " ++
   "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null; " ++
   "when \"auto_edit_kind\" is \"" ++ editKind ++ "\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding.\n"
+
+def rcaProposalSchemaSpec : String :=
+  let formVals := formatQuotedAlternatives (allEliminationForms.map EliminationForm.wireName)
+  let boundKindVals := formatQuotedAlternatives (allDeferralBoundKinds.map DeferralBoundKind.wireName)
+  let standingVals := formatQuotedAlternatives (allSM1StandingKinds.map SM1StandingKind.wireName)
+  "Element schema for each item in \"proposals\" (non-empty array, one proposal per open defect, no duplicate \"defect_id\", strict keys ONLY; NO extra keys such as \"churn_ack\"):\n" ++
+  "{\"defect_id\": \"<open-defect-id>\", \"instance_action\": \"fixed-before-landing\"|\"scoped-shipped-exception\", \"instance_rationale\": null|\"<non-vacuous-rationale>\", \"systemic_action\": \"keep-standing\"|\"eliminated-upstream\"|\"deferred-within-bounds\"|\"owner-accepted-risk\", \"forms\": [...], \"landed_commit\": null|\"<sha40>\", \"bounds\": [...], \"systemic_rationale\": null|\"<non-vacuous-rationale>\", \"fixer_actor\": null|\"<configured-fixer-actor>\"}\n" ++
+  "- \"instance_action\": use \"fixed-before-landing\" (\"instance_rationale\": null; \"fixer_actor\": null to use configured_fixer_actor, or exact configured_fixer_actor; any other actor string is rejected) to dispatch independent in-gate repair; \"scoped-shipped-exception\" requires non-vacuous \"instance_rationale\" and \"fixer_actor\": null (parks for explicit Owner approval).\n" ++
+  "- \"eliminated-upstream\": requires non-empty \"forms\" array of strings from " ++ formVals ++ " (never prose reminders) and required 40-hex \"landed_commit\" SHA of the landed structural elimination commit (set \"bounds\": [], \"systemic_rationale\": null).\n" ++
+  "- \"deferred-within-bounds\": requires non-empty \"bounds\" array of strict objects {\"kind\": " ++ boundKindVals ++ ", \"tracking_ref\": null|\"<non-empty-non-placeholder-token>\"} (NEVER bare strings; \"tracking_ref\" is REQUIRED and non-placeholder for \"pending-cross-repo-landing\", and null for all other kinds; set \"forms\": [], \"landed_commit\": null, \"systemic_rationale\": null).\n" ++
+  "- \"owner-accepted-risk\": requires non-vacuous \"systemic_rationale\" (set \"forms\": [], \"landed_commit\": null, \"bounds\": []; parks for explicit Owner approval).\n" ++
+  "- \"keep-standing\": set \"forms\": [], \"landed_commit\": null, \"bounds\": [], \"systemic_rationale\": null.\n" ++
+  "- SM1 legality rules (standing states: " ++ standingVals ++ "):\n" ++
+  "  - \"keep-standing\" is valid ONLY when the defect source already has an active, non-reserved standing closure (\"eliminated-upstream\", \"deferred-active\" covering this occurrence without recurrence/churn, or \"owner-accepted-risk\") with chronic_churn=false and requires_owner_resolution=false. MUST NEVER emit \"keep-standing\" when sm1_state is \"none\" or \"defect-detected\" (core rejects it fail-closed as missing-two-part-closure and parks the run at repair_rounds 0 instead of running repair).\n" ++
+  "  - For first-time non-reserved defects (sm1_state \"none\" or \"defect-detected\", requires_owner_resolution=false, chronic_churn=false): use \"instance_action\": \"fixed-before-landing\", \"fixer_actor\": null, and either \"eliminated-upstream\" (only if the structural fix commit is already landed) or \"deferred-within-bounds\" (with valid \"bounds\" objects) so the gate dispatches independent repair.\n" ++
+  "  - Reserved Owner states (\"deferred-expired\", \"elimination-falsified\", \"reopened-by-owner\") and sources with requires_owner_resolution=true or chronic_churn=true cannot be deferred or satisfied by \"keep-standing\" and ALWAYS park fail-closed for explicit Owner intervention.\n"
 
 def verifyClaimSchemaSpec : String :=
   "Element schema for each item in \"claims\" (strict keys ONLY; NO extra keys such as \"id\"):\n" ++
@@ -119,8 +226,8 @@ def buildDocumentPrompt
   "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
   "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Document instructions:\n" ++ instr ++ "\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"document-factual-defect\", \"modified_paths\": [...]}.\n" ++
-  docOrLintRulesSpec "document-factual-defect" ++
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null, \"modified_paths\": []}.\n" ++
+  readOnlyDocumentRulesSpec ++
   gateFindingSchemaSpec
 
 def buildVerifyPrompt
@@ -169,13 +276,21 @@ def buildLintPrompt
 
 def buildRcaPrompt
     (spec : AgentInvocationSpec)
-    (defects : List ChangeDefect) : String :=
+    (defects : List ChangeDefect)
+    (sm1s : List SM1Record := [])
+    (defaultFixer? : Option ActorId := none) : String :=
+  let fixerLine :=
+    match defaultFixer? with
+    | some fx => s!"configured_fixer_actor: {fx.value}\n"
+    | none => ""
   "Perform first-principles root-cause analysis and propose Two-Part Closure for every open defect.\n" ++
   s!"head_sha: {spec.headSha.value}\n" ++
   s!"run_id: {spec.runId.value}\n" ++
+  fixerLine ++
   "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
-  "Open confirmed defects:\n" ++ formatDefectsBlock defects ++ "\n" ++
-  "Respond with ONLY a strict JSON object: {\"proposals\": [{\"defect_id\": \"...\", \"instance_action\": \"fixed-before-landing\"|\"scoped-shipped-exception\", \"instance_rationale\": null|\"...\", \"systemic_action\": \"keep-standing\"|\"eliminated-upstream\"|\"deferred-within-bounds\"|\"owner-accepted-risk\", \"forms\": [...], \"landed_commit\": null|\"<sha40>\", \"bounds\": [...], \"systemic_rationale\": null|\"...\", \"fixer_actor\": null|\"...\"}]}.\n"
+  "Open confirmed defects:\n" ++ formatRcaDefectsBlock sm1s defects ++ "\n" ++
+  "Respond with ONLY a strict JSON object: {\"proposals\": [{\"defect_id\": \"...\", \"instance_action\": \"fixed-before-landing\"|\"scoped-shipped-exception\", \"instance_rationale\": null|\"...\", \"systemic_action\": \"keep-standing\"|\"eliminated-upstream\"|\"deferred-within-bounds\"|\"owner-accepted-risk\", \"forms\": [...], \"landed_commit\": null|\"<sha40>\", \"bounds\": [...], \"systemic_rationale\": null|\"...\", \"fixer_actor\": null|\"...\"}]}.\n" ++
+  rcaProposalSchemaSpec
 
 def buildFixerPrompt
     (step : CheckStep)
@@ -192,16 +307,22 @@ def buildFixerPrompt
 
 private def decodeDeferralBoundJson (v : JsonValue) : Except DecodeError DeferralBound := do
   let es ← jsonObjectStrict "rca.bound" v ["kind", "tracking_ref"]
-  let kind ← jsonReqString es "kind" "rca.bound.kind"
-  match asciiLower (trimStr kind) with
-  | "guard-bloat" => .ok .guardBloat
-  | "external-reality-limit" => .ok .externalRealityLimit
-  | "proportionality" => .ok .proportionality
-  | "pending-cross-repo-landing" =>
-    match ← jsonOptString es "tracking_ref" "rca.bound.tracking_ref" with
+  let kind ← DeferralBoundKind.parse (← jsonReqString es "kind" "rca.bound.kind")
+  let trOpt ← jsonOptString es "tracking_ref" "rca.bound.tracking_ref"
+  match kind with
+  | .guardBloat =>
+    if trOpt.isSome then .error (.schemaViolation "rca.bound.tracking_ref" "guard-bloat does not accept tracking_ref")
+    else .ok .guardBloat
+  | .externalRealityLimit =>
+    if trOpt.isSome then .error (.schemaViolation "rca.bound.tracking_ref" "external-reality-limit does not accept tracking_ref")
+    else .ok .externalRealityLimit
+  | .proportionality =>
+    if trOpt.isSome then .error (.schemaViolation "rca.bound.tracking_ref" "proportionality does not accept tracking_ref")
+    else .ok .proportionality
+  | .pendingCrossRepoLanding =>
+    match trOpt with
     | some rawRef => .ok (.pendingCrossRepoLanding (← TrackingRef.parse rawRef))
     | none => .error (.emptyValue "rca.bound.tracking_ref")
-  | other => .error (.schemaViolation "rca.bound.kind" s!"unknown deferral bound kind: {other}")
 
 private def decodeRcaSingleProposal
     (state : KernelState)
