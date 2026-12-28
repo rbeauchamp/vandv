@@ -537,6 +537,38 @@ noncomputable def repO16 : ReviewStepReport := wRevWith wShaA [.confirmedDefect 
 theorem o16Step_ok : (nextStateOf (step sO16 5 (.reviewStepReported wRun1 repO16))).isSome = true := by decide
 noncomputable def o16Pair := (nextStateOf (step sO16 5 (.reviewStepReported wRun1 repO16))).get o16Step_ok
 
+noncomputable def wPolicyWithCi : TrustedPolicySnapshot :=
+  { wPolicyDisable with noCi := false }
+
+noncomputable def trToAwaitingCI : List (Nat × InputEvent) :=
+  enterToReviewEvents wEntry1 wPolicyWithCi 0 1 ++
+  [ (5, .reviewStepReported wRun1 (wRevClean wShaA))
+  , (6, .cleanStepCompleted wRun1 .document wShaA)
+  , (7, .verifyStepReported wRun1 (wVerifyGo wShaA))
+  , (8, .cleanStepCompleted wRun1 .lint wShaA)
+  , (9, .effectCompleted (kDer wRun1 8 .preparePublishFacts) (.publishFactsReady wPlanA none))
+  , (10, .effectCompleted (kDer wRun1 9 .pushSafety) (.pushSucceeded wShaA))
+  , (11, .effectCompleted (kDer wRun1 10 .publishPr)
+      (.pullRequestPublished wPrRef "main" wShaA true true)) ]
+
+theorem sAwaitingCI_ok : (applyTrace (init wOwnership) trToAwaitingCI).isSome = true := by decide
+noncomputable def sAwaitingCI : KernelState := (applyTrace (init wOwnership) trToAwaitingCI).get sAwaitingCI_ok
+theorem brAwaitingCI_ok : (findBranchRunByRunId? sAwaitingCI wRun1).isSome = true := by decide
+noncomputable def brAwaitingCI : BranchRunState := (findBranchRunByRunId? sAwaitingCI wRun1).get brAwaitingCI_ok
+
+noncomputable def trToEmptyExhausted : List (Nat × InputEvent) :=
+  trToAwaitingCI ++
+  [ (12, .forgeCIReported wRun1 (.emptyChecksRefused wShaA))
+  , (13, .forgeCIReported wRun1 (.emptyChecksRefused wShaA))
+  , (14, .forgeCIReported wRun1 (.emptyChecksRefused wShaA)) ]
+
+theorem sEmptyExhausted_ok : (applyTrace (init wOwnership) trToEmptyExhausted).isSome = true := by decide
+noncomputable def sEmptyExhausted : KernelState :=
+  (applyTrace (init wOwnership) trToEmptyExhausted).get sEmptyExhausted_ok
+theorem brEmptyExhausted_ok : (findBranchRunByRunId? sEmptyExhausted wRun1).isSome = true := by decide
+noncomputable def brEmptyExhausted : BranchRunState :=
+  (findBranchRunByRunId? sEmptyExhausted wRun1).get brEmptyExhausted_ok
+
 public section
 
 theorem witness_o1 :
@@ -805,6 +837,30 @@ theorem witness_o16 :
     option_get_eq_some brO16_ok,
     by decide, rfl, rfl, rfl, rfl, rfl, rfl, by decide, by decide,
     step_eq_of_nextStateOf_isSome o16Step_ok⟩
+
+theorem witness_emptyChecksRefused_grace :
+    ∃ (ownership : RepoOwnership) (s : KernelState) (nowMs : Nat)
+      (runId : RunId) (br : BranchRunState) (headSha : CommitSha) (prRef : PullRequestRef),
+      Reachable ownership s ∧
+      s.lastTimestampMs ≤ nowMs ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase = .awaitingCI headSha prRef ∧
+      br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts :=
+  ⟨wOwnership, sAwaitingCI, 12, wRun1, brAwaitingCI, wShaA, wPrRef,
+    reachable_of_applyTrace trToAwaitingCI .init (option_get_eq_some sAwaitingCI_ok),
+    by decide, option_get_eq_some brAwaitingCI_ok, by decide, by decide⟩
+
+theorem witness_emptyChecksRefused_exhausted :
+    ∃ (ownership : RepoOwnership) (s : KernelState) (nowMs : Nat)
+      (runId : RunId) (br : BranchRunState) (headSha : CommitSha) (prRef : PullRequestRef),
+      Reachable ownership s ∧
+      s.lastTimestampMs ≤ nowMs ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase = .awaitingCI headSha prRef ∧
+      br.ciPollAttempts + 1 ≥ defaultMaxEmptyCIPollAttempts :=
+  ⟨wOwnership, sEmptyExhausted, 15, wRun1, brEmptyExhausted, wShaA, wPrRef,
+    reachable_of_applyTrace trToEmptyExhausted .init (option_get_eq_some sEmptyExhausted_ok),
+    by decide, option_get_eq_some brEmptyExhausted_ok, by decide, by decide⟩
 
 end
 

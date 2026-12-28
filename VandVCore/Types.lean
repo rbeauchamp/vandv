@@ -89,7 +89,8 @@ def maxRationaleBytes : Nat := 16384
 def defaultChronicChurnThreshold : Nat := 3
 def defaultMaxReconcileAttempts : Nat := 3
 def defaultMaxStepResumeAttempts : Nat := 3
-def defaultMaxCIPollAttempts : Nat := 60
+def defaultMaxEmptyCIPollAttempts : Nat := 4
+def defaultMaxCIPollAttempts : Nat := 240
 
 def isAsciiWhitespace (c : Char) : Bool :=
   c == ' ' || c == '\t' || c == '\n' || c == '\r' || c.val == 0x0b || c.val == 0x0c

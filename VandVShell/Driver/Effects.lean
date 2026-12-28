@@ -45,7 +45,7 @@ private def firstInfrastructureFlake? (findings : List GateFinding) : Option Str
     | .infrastructureFlake _ _ src _ => some src
     | _ => none
 
-private def decodeReadOnlyDocOrLintOutput
+def decodeReadOnlyDocOrLintOutput
     (boundary : String)
     (pol : TrustedPolicySnapshot)
     (expectedHead : CommitSha)

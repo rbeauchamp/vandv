@@ -1532,7 +1532,12 @@ theorem handleForgeCIReported_disp_spec
           split at h
           · exact ok_finalize_disp_spec h noPushCmd_nil
           · exact ok_finalize_disp_spec h (fun _ _ hm => by simp at hm)
-        | emptyChecksRefused _ | reviewBotParked _ _ | checksFailed _ _ =>
+        | emptyChecksRefused _ =>
+          dsimp only at h
+          split at h
+          · exact ok_finalize_disp_spec h (fun _ _ hm => by simp at hm)
+          · exact ok_finalize_disp_spec h noPushCmd_nil
+        | reviewBotParked _ _ | checksFailed _ _ =>
           dsimp only at h
           exact ok_finalize_disp_spec h noPushCmd_nil
     | _ => rw [hph] at h; dsimp only at h; cases h
@@ -2830,6 +2835,162 @@ theorem stepPersisted_publishFactsReady_some_O14
                           simp [pend, mkPendingEffectAtSeq, cmd, brSettled, hBrRid]
             | _ => cases hStep
         | _ => rw [hph] at hStep; dsimp only at hStep; cases hStep
+
+theorem defaultMaxEmptyCIPollAttempts_bounds :
+    0 < defaultMaxEmptyCIPollAttempts ∧
+      defaultMaxEmptyCIPollAttempts < defaultMaxCIPollAttempts := by
+  unfold defaultMaxEmptyCIPollAttempts defaultMaxCIPollAttempts
+  omega
+
+theorem step_emptyChecksRefused_grace_window
+    {ownership : RepoOwnership} {s : KernelState} {nowMs : Nat}
+    {runId : RunId} {br : BranchRunState} {headSha : CommitSha} {prRef : PullRequestRef}
+    (hInv : CoreInv ownership s)
+    (hTs : s.lastTimestampMs ≤ nowMs)
+    (hFind : findBranchRunByRunId? s runId = some br)
+    (hPh : br.phase = .awaitingCI headSha prRef)
+    (hGrace : br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts) :
+    ∃ s' br',
+      step s nowMs (.forgeCIReported runId (.emptyChecksRefused headSha)) =
+        .ok (.appended s' [.pollForgeCI runId prRef headSha]) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase = .awaitingCI headSha prRef ∧
+      br'.phase.isGatePassed = false ∧
+      br'.phase.isTerminal = false ∧
+      br'.ciPollAttempts = br.ciPollAttempts + 1 := by
+  have hReq : requireBranchRun s runId = .ok br := by
+    unfold requireBranchRun
+    rw [hFind]
+  have hBrRid : br.runId = runId := by
+    unfold findBranchRunByRunId? at hFind
+    exact beq_iff_eq.mp (by simpa using List.find?_some hFind)
+  have hNotLt : ¬ (nowMs < s.lastTimestampMs) := Nat.not_lt.mpr hTs
+  let brNext : BranchRunState := { br with ciPollAttempts := br.ciPollAttempts + 1 }
+  let brNew : BranchRunState := { brNext with lastActivityAtMs := nowMs }
+  let s' : KernelState :=
+    { ledger := s.ledger
+      seqNo := s.seqNo + 1
+      lastTimestampMs := nowMs
+      branchRuns := upsertBranchRun s.branchRuns brNew }
+  have hStep : step s nowMs (.forgeCIReported runId (.emptyChecksRefused headSha)) =
+      .ok (.appended s' [.pollForgeCI runId prRef headSha]) := by
+    unfold step eraseToPersistedEvent stepPersisted
+    simp only [hNotLt, ↓reduceIte]
+    unfold handleForgeCIReported
+    rw [hReq]
+    dsimp only
+    rw [hPh]
+    simp only [ForgeCIOutcome.headSha, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hGrace]
+    simp [finalizeTransition, s', brNew, brNext, hPh, hBrRid]
+  have hPost := step_preserves hInv hStep
+  have hMemNew : brNew ∈ s'.branchRuns := self_mem_upsertBranchRun s.branchRuns brNew
+  have hFindNew : findBranchRunByRunId? s' runId = some brNew := by
+    rw [← hBrRid]
+    exact findBranchRunByRunId?_of_mem_coreInv hPost.inv hMemNew
+  refine ⟨s', brNew, hStep, hFindNew, hPh, ?_, ?_, rfl⟩
+  · simp [brNew, brNext, hPh, SM2Phase.isGatePassed]
+  · simp [brNew, brNext, hPh, SM2Phase.isTerminal]
+
+theorem step_emptyChecksRefused_exhausted_parks_fail_closed
+    {ownership : RepoOwnership} {s : KernelState} {nowMs : Nat}
+    {runId : RunId} {br : BranchRunState} {headSha : CommitSha} {prRef : PullRequestRef}
+    (hInv : CoreInv ownership s)
+    (hTs : s.lastTimestampMs ≤ nowMs)
+    (hFind : findBranchRunByRunId? s runId = some br)
+    (hPh : br.phase = .awaitingCI headSha prRef)
+    (hExhaust : br.ciPollAttempts + 1 ≥ defaultMaxEmptyCIPollAttempts) :
+    ∃ s' br',
+      step s nowMs (.forgeCIReported runId (.emptyChecksRefused headSha)) =
+        .ok (.appended s' []) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase = .parkedForOwner
+        (NonEmptyList.singleton (.forgeCIBlocking "forge reported zero CI checks while no_ci is false"))
+        (.resumeCI headSha prRef) ∧
+      br'.phase.isGatePassed = false ∧
+      br'.phase.isTerminal = false ∧
+      br'.ciPollAttempts = 0 := by
+  have hReq : requireBranchRun s runId = .ok br := by
+    unfold requireBranchRun
+    rw [hFind]
+  have hBrRid : br.runId = runId := by
+    unfold findBranchRunByRunId? at hFind
+    exact beq_iff_eq.mp (by simpa using List.find?_some hFind)
+  have hNotLt : ¬ (nowMs < s.lastTimestampMs) := Nat.not_lt.mpr hTs
+  have hNotGrace : ¬ (br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts) := Nat.not_lt.mpr hExhaust
+  let prReason := ParkingReason.forgeCIBlocking "forge reported zero CI checks while no_ci is false"
+  let brNext : BranchRunState :=
+    { br with
+      ciPollAttempts := 0
+      phase := .parkedForOwner (NonEmptyList.singleton prReason) (.resumeCI headSha prRef)
+      stepStartedAtMs := nowMs }
+  let brNew : BranchRunState := { brNext with lastActivityAtMs := nowMs }
+  let s' : KernelState :=
+    { ledger := s.ledger
+      seqNo := s.seqNo + 1
+      lastTimestampMs := nowMs
+      branchRuns := upsertBranchRun s.branchRuns brNew }
+  have hStep : step s nowMs (.forgeCIReported runId (.emptyChecksRefused headSha)) =
+      .ok (.appended s' []) := by
+    unfold step eraseToPersistedEvent stepPersisted
+    simp only [hNotLt, ↓reduceIte]
+    unfold handleForgeCIReported
+    rw [hReq]
+    dsimp only
+    rw [hPh]
+    simp only [ForgeCIOutcome.headSha, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hNotGrace]
+    simp [finalizeTransition, s', brNew, brNext, prReason]
+  have hPost := step_preserves hInv hStep
+  have hMemNew : brNew ∈ s'.branchRuns := self_mem_upsertBranchRun s.branchRuns brNew
+  have hFindNew : findBranchRunByRunId? s' runId = some brNew := by
+    rw [← hBrRid]
+    exact findBranchRunByRunId?_of_mem_coreInv hPost.inv hMemNew
+  exact ⟨s', brNew, hStep, hFindNew, rfl, rfl, rfl, rfl⟩
+
+theorem step_emptyChecksRefused_never_terminal_pass
+    {ownership : RepoOwnership} {s s' : KernelState} {nowMs : Nat}
+    {runId : RunId} {sha : CommitSha} {cmds : List EffectCommand}
+    (hInv : CoreInv ownership s)
+    (hStep : step s nowMs (.forgeCIReported runId (.emptyChecksRefused sha)) = .ok (.appended s' cmds)) :
+    ∃ br',
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase.isGatePassed = false ∧
+      br'.phase.isTerminal = false := by
+  have hOrig := hStep
+  unfold step eraseToPersistedEvent stepPersisted at hStep
+  by_cases hts : nowMs < s.lastTimestampMs
+  · simp [hts] at hStep
+  · have hTs : s.lastTimestampMs ≤ nowMs := Nat.le_of_not_lt hts
+    simp only [hts, ↓reduceIte] at hStep
+    unfold handleForgeCIReported at hStep
+    cases hReq : requireBranchRun s runId with
+    | error _ => rw [hReq] at hStep; cases hStep
+    | ok br =>
+      have hFind := requireBranchRun_eq_find hReq
+      rw [hReq] at hStep; dsimp only at hStep
+      cases hPh : br.phase with
+      | awaitingCI headSha prRef =>
+        rw [hPh] at hStep; dsimp only at hStep
+        by_cases hNe : ((ForgeCIOutcome.emptyChecksRefused sha).headSha != headSha) = true
+        · simp [hNe] at hStep
+        · have hShaEq : sha = headSha := beq_iff_eq.mp (by simpa [ForgeCIOutcome.headSha, bne] using hNe)
+          subst hShaEq
+          by_cases hGrace : br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts
+          · obtain ⟨s1, br1, hStep1, hFind1, _, hPass1, hTerm1, _⟩ :=
+              step_emptyChecksRefused_grace_window hInv hTs hFind hPh hGrace
+            rw [hStep1] at hOrig
+            injection hOrig with hApp
+            injection hApp with hSEq _
+            subst hSEq
+            exact ⟨br1, hFind1, hPass1, hTerm1⟩
+          · have hExhaust : br.ciPollAttempts + 1 ≥ defaultMaxEmptyCIPollAttempts := Nat.le_of_not_lt hGrace
+            obtain ⟨s1, br1, hStep1, hFind1, _, hPass1, hTerm1, _⟩ :=
+              step_emptyChecksRefused_exhausted_parks_fail_closed hInv hTs hFind hPh hExhaust
+            rw [hStep1] at hOrig
+            injection hOrig with hApp
+            injection hApp with hSEq _
+            subst hSEq
+            exact ⟨br1, hFind1, hPass1, hTerm1⟩
+      | _ => rw [hPh] at hStep; cases hStep
 
 end
 

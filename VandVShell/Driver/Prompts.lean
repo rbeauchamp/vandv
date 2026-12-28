@@ -33,6 +33,65 @@ def formatCommandRecordsBlock (recs : List CommandExecRecord) : String :=
     String.intercalate "\n\n" (recs.map fun r =>
       s!"command: {r.command}\nexit_code: {r.exitCode}\ntimed_out: {r.timedOut}\nadmitted: {r.admitted}\nstdout:\n{r.stdoutSummary}\nstderr:\n{r.stderrSummary}")
 
+def allDefectClasses : List DefectClass :=
+  [ .overloadedBooleanState, .missingExhaustiveness, .vacuousAssertion,
+    .unvalidatedBoundaryInput, .adhocMultipassScanner, .mirrorOracleTest,
+    .missingWriteBoundaryClear, .uninhabitedFixture, .concurrencyRace,
+    .proofHoleOrVacuousSpec, .unsafeOrTypeEscape, .shellOrCommandInjection,
+    .unpinnedOrTrustBoundaryDrift ]
+
+theorem allDefectClasses_complete (c : DefectClass) :
+    allDefectClasses.contains c = true := by
+  cases c <;> rfl
+
+def allKnownRuleIds : List KnownRuleId :=
+  [ .goVet, .staticcheck, .exhaustive, .leanNoSorry, .leanAuditPurity,
+    .leanNoComments, .regulaStandardLogical, .shellcheck, .hygieneBoundary,
+    .trustedConfigBoundary, .protectedPathBoundary, .neutralizationBoundary,
+    .pushSafetyBoundary, .verifyClaimContract, .reviewCoverageContract,
+    .docFactualAccuracy ]
+
+theorem allKnownRuleIds_complete (r : KnownRuleId) :
+    allKnownRuleIds.contains r = true := by
+  cases r <;> rfl
+
+def allSDLCStages : List SDLCStage :=
+  [ .intent, .spec, .design, .code, .check, .instruction ]
+
+theorem allSDLCStages_complete (s : SDLCStage) :
+    allSDLCStages.contains s = true := by
+  cases s <;> rfl
+
+private def formatQuotedAlternatives (vals : List String) : String :=
+  String.intercalate "|" (vals.map fun v => "\"" ++ v ++ "\"")
+
+def docOrLintRulesSpec (editKind : String) : String :=
+  "Rules: \"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\"); " ++
+  "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null; " ++
+  "when \"auto_edit_kind\" is \"" ++ editKind ++ "\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding.\n"
+
+def verifyClaimSchemaSpec : String :=
+  "Element schema for each item in \"claims\" (strict keys ONLY; NO extra keys such as \"id\"):\n" ++
+  "{\"status\": \"pass\"|\"fail\"|\"machine-checked\"|\"argued\"|\"assumed\"|\"open\", \"live\": true|false, \"evidence_or_reason\": \"<non-empty>\", \"tracked_by\": null|\"<repo-relative-blob-path>\"}\n" ++
+  "- \"pass\" and \"fail\" require \"live\": true and \"tracked_by\": null.\n" ++
+  "- \"machine-checked\", \"argued\", and \"assumed\" require \"live\": false and \"tracked_by\": null.\n" ++
+  "- \"open\" requires \"live\": false and optional \"tracked_by\" regular blob path existing at head_sha (or null).\n" ++
+  "- Never use \"untested\" as a claim status.\n" ++
+  "- \"verdict\": \"go\" requires a non-empty \"claims\" array containing at least 1 primary-evidence claim (\"pass\", \"machine-checked\", or \"argued\"), zero \"fail\" claims, and zero \"confirmed-defect\" findings; \"verdict\": \"no-go\" requires at least 1 \"confirmed-defect\" finding; \"verdict\": \"inconclusive\" requires zero \"fail\" claims and \"inconclusive_reason\" to be null or non-empty; \"verdict\": \"no-surface\" cannot contain live \"pass\"/\"fail\" claims or \"confirmed-defect\" findings; both \"go\" and \"no-surface\" are refused when tests_as_evidence is \"forbid\" and unexpected_tests_detected is true.\n"
+
+def gateFindingSchemaSpec : String :=
+  let defectClassVals := formatQuotedAlternatives (allDefectClasses.map DefectClass.wireName)
+  let knownRuleVals := formatQuotedAlternatives (allKnownRuleIds.map KnownRuleId.wireName)
+  let stageVals := formatQuotedAlternatives (allSDLCStages.map SDLCStage.wireName)
+  "Element schema for each item in \"findings\" (strict keys ONLY; never set \"carries_risk_accept\": true or \"carries_closure\": true):\n" ++
+  "- Common required keys: \"finding_id\" (strict non-empty token), \"run_id\" (exact run_id), \"category\" (\"confirmed-defect\"|\"refuted-false-positive\"|\"non-blocking-observation\"|\"infrastructure-flake\"), \"description\" (non-empty).\n" ++
+  "- \"confirmed-defect\": also include \"defect_class\" (null or one of " ++ defectClassVals ++ "), " ++
+  "\"scope\" (null or strict {\"kind\": \"repo-file\"|\"package-dir\"|\"known-rule\", \"value\": \"<non-empty>\"}, where \"repo-file\"/\"package-dir\" \"value\" MUST be a canonical repo-relative path existing in the repo tree at head_sha and never a synthetic scope, and \"known-rule\" \"value\" MUST be one of " ++ knownRuleVals ++ "; at least one of \"defect_class\" or \"scope\" MUST be non-null), " ++
+  "\"attributed_changes\" (non-empty array of change IDs from Owner intents), \"root_causes\" (non-empty array of strict {\"stage\": " ++ stageVals ++ ", \"summary\": \"<non-empty>\"}), \"content_key\" (non-empty), and \"repair_introduced\" (true|false); omit \"rule_fix_target_repo\" and \"flake_source\".\n" ++
+  "- \"non-blocking-observation\": include ONLY \"finding_id\", \"run_id\", \"category\", and \"description\".\n" ++
+  "- \"refuted-false-positive\": include ONLY \"finding_id\", \"run_id\", \"category\", \"description\", and optional \"rule_fix_target_repo\" (null|\"<repo-id>\").\n" ++
+  "- \"infrastructure-flake\": include ONLY \"finding_id\", \"run_id\", \"category\", \"description\", and required \"flake_source\" (\"<non-empty>\").\n"
+
 def buildReviewPrompt
     (policy : TrustedPolicySnapshot)
     (spec : AgentInvocationSpec)
@@ -46,7 +105,8 @@ def buildReviewPrompt
   "All changed paths (unfiltered):\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Required reviewable paths (must all appear in reviewed_paths):\n" ++ formatPathListBlock reviewable ++ "\n" ++
   "Matched path instructions:\n" ++ formatPathInstructionsBlock matchedRules ++ "\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"reviewed_paths\": [...], \"findings\": [...]}.\n"
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"reviewed_paths\": [...], \"findings\": [...]}.\n" ++
+  gateFindingSchemaSpec
 
 def buildDocumentPrompt
     (spec : AgentInvocationSpec)
@@ -59,7 +119,9 @@ def buildDocumentPrompt
   "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
   "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Document instructions:\n" ++ instr ++ "\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"document-factual-defect\", \"modified_paths\": [...]}.\n"
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"document-factual-defect\", \"modified_paths\": [...]}.\n" ++
+  docOrLintRulesSpec "document-factual-defect" ++
+  gateFindingSchemaSpec
 
 def buildVerifyPrompt
     (policy : TrustedPolicySnapshot)
@@ -85,7 +147,9 @@ def buildVerifyPrompt
   "Verify instructions:\n" ++ instr ++ "\n" ++
   "Primary command outputs:\n" ++ formatCommandRecordsBlock cmdRecords ++ "\n" ++
   "Never emit synthetic verdict scopes (verify/test-verdict, verify/test-command, verify/general).\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"verdict\": \"go\"|\"no-go\"|\"inconclusive\"|\"no-surface\", \"inconclusive_reason\": null|\"...\", \"claims\": [...], \"findings\": [...]}.\n"
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"verdict\": \"go\"|\"no-go\"|\"inconclusive\"|\"no-surface\", \"inconclusive_reason\": null|\"...\", \"claims\": [...], \"findings\": [...]}.\n" ++
+  verifyClaimSchemaSpec ++
+  gateFindingSchemaSpec
 
 def buildLintPrompt
     (spec : AgentInvocationSpec)
@@ -99,7 +163,9 @@ def buildLintPrompt
   "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Auto-modified paths:\n" ++ formatPathListBlock modifiedPaths ++ "\n" ++
   "Lint command outputs:\n" ++ formatCommandRecordsBlock lintCmdRecords ++ "\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"lint-factual-defect\", \"modified_paths\": [...]}.\n"
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null|\"lint-factual-defect\", \"modified_paths\": [...]}.\n" ++
+  docOrLintRulesSpec "lint-factual-defect" ++
+  gateFindingSchemaSpec
 
 def buildRcaPrompt
     (spec : AgentInvocationSpec)

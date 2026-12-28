@@ -392,6 +392,10 @@ def scenarioA_CleanPassAndFeatures (env : TestHarnessEnv) : IO Unit := do
   let verPrompt ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_verify_1.txt")
   requireTrue "scen-a verify prompt received commands.verify output"
     (Host.containsSubstr verPrompt "VERIFY_PRIMARY_OK")
+  requireTrue "scen-a verify prompt includes strict claim element schema"
+    (Host.containsSubstr verPrompt "\"evidence_or_reason\"" &&
+     Host.containsSubstr verPrompt "\"tracked_by\"" &&
+     Host.containsSubstr verPrompt "NO extra keys such as \"id\"")
   requireTrue "scen-a heavy_steps.verify ran via admission control"
     (Host.containsSubstr verPrompt "admitted: true")
   requireTrue "scen-a fake-gh created exactly 1 PR"
@@ -1683,6 +1687,494 @@ def scenarioG_OperatorSigningAndIdentity (env : TestHarnessEnv) : IO Unit := do
   | .gitError (.symlinkOrTraversalRefused _ _) => pure ()
   | other => failTest s!"scen-g expected symlinkOrTraversalRefused, got {other.describe}"
 
+def scenarioH_EmptyChecksGraceAndFailClosed (env : TestHarnessEnv) : IO Unit := do
+  requireTrue s!"scen-h defaultMaxEmptyCIPollAttempts == 4 (got {defaultMaxEmptyCIPollAttempts})"
+    (defaultMaxEmptyCIPollAttempts == 4)
+  requireTrue s!"scen-h defaultMaxCIPollAttempts == 240 (got {defaultMaxCIPollAttempts})"
+    (defaultMaxCIPollAttempts == 240)
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: false\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo VERIFY_CI_RACE_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+
+  let (remGrace, srcGrace, _) ← initBareAndWorkRepo env.workDir "scen-h1-grace" yaml
+  let shaGrace ← checkoutNewBranchAndCommit srcGrace "feat/ci-empty-grace"
+    [("src/app.txt", "ci_grace=true\n")] "feat: test transient empty CI check registration grace"
+  let homeGrace ← mkSubDir env.workDir "scen-h1-grace-home"
+  let ghGrace ← mkSubDir env.workDir "scen-h1-grace-gh"
+  writeText (ghGrace ++ "/graphql_call_1.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_2.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_3.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_4.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "IN_PROGRESS" none])
+  writeText (ghGrace ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS")])
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgGrace ← mkTestDriverConfig env homeGrace srcGrace remGrace ghGrace
+  let resGrace ← expectOk "scen-h1 transient empty checks then pass"
+    (← runGate cfgGrace (mkSimpleReq "h1-grace" "feat/ci-empty-grace" shaGrace
+      "Tolerate transient empty CI check list during registration window until checks appear and pass"))
+  requireTrue s!"scen-h1 terminal pass without override (liveness={resGrace.status.liveness.wireName}, parked={resGrace.status.parked}, reasons={reprStr resGrace.status.parkingReasons})"
+    (resGrace.status.liveness == .terminal && !resGrace.status.parked &&
+     resGrace.receipt.passed && !resGrace.receipt.passedWithOverride)
+  requireTrue "scen-h1 prRef assigned and worktree cleaned"
+    (resGrace.receipt.prRef.isSome && resGrace.worktreeDir.isNone)
+  let gracePolls ← readCounterFile ghGrace "graphql"
+  requireTrue s!"scen-h1 GraphQL poll count == 5 (> 1 reachability witness; got {gracePolls})"
+    (gracePolls == 5 && gracePolls > 1)
+  let (_, entriesGrace) ← loadRehydratedState homeGrace ownership
+  assertConsecutiveJournal "scen-h1" entriesGrace resGrace.finalSeqNo
+
+  let (remPersist, srcPersist, _) ← initBareAndWorkRepo env.workDir "scen-h2-persist" yaml
+  let shaPersist ← checkoutNewBranchAndCommit srcPersist "feat/ci-empty-persist"
+    [("src/app.txt", "ci_persist_empty=true\n")] "feat: test persistent empty CI checks fail closed"
+  let homePersist ← mkSubDir env.workDir "scen-h2-persist-home"
+  let ghPersist ← mkSubDir env.workDir "scen-h2-persist-gh"
+  writeText (ghPersist ++ "/graphql.json") (mkGraphQLRollupJson [])
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgPersist ← mkTestDriverConfig env homePersist srcPersist remPersist ghPersist
+  let resPersist ← expectOk "scen-h2 persistent empty checks parks fail-closed"
+    (← runGate cfgPersist (mkSimpleReq "h2-persist" "feat/ci-empty-persist" shaPersist
+      "Park fail-closed when forge persistently reports zero CI checks with no_ci false"))
+  requireTrue s!"scen-h2 parked fail-closed without passing (liveness={resPersist.status.liveness.wireName}, parked={resPersist.status.parked}, passed={resPersist.receipt.passed})"
+    (resPersist.status.liveness == .parked && resPersist.status.parked && !resPersist.receipt.passed)
+  let expectedReason := ParkingReason.forgeCIBlocking "forge reported zero CI checks while no_ci is false"
+  requireTrue s!"scen-h2 exact forgeCIBlocking reason (got {reprStr resPersist.status.parkingReasons})"
+    (resPersist.status.parkingReasons == [expectedReason])
+  let persistPolls ← readCounterFile ghPersist "graphql"
+  requireTrue s!"scen-h2 GraphQL poll count == 4 (defaultMaxEmptyCIPollAttempts; got {persistPolls})"
+    (persistPolls == 4 && persistPolls == defaultMaxEmptyCIPollAttempts)
+  let (stPersist, entriesPersist) ← loadRehydratedState homePersist ownership
+  assertConsecutiveJournal "scen-h2" entriesPersist resPersist.finalSeqNo
+  let runIdPersist ← expectOk "scen-h2 runId" (RunId.parse "run-h2-persist")
+  match findBranchRunByRunId? stPersist runIdPersist with
+  | some brPersist =>
+    requireTrue s!"scen-h2 ciPollAttempts reset to 0 on park (got {brPersist.ciPollAttempts})"
+      (brPersist.ciPollAttempts == 0)
+    match brPersist.phase with
+    | .parkedForOwner rs (.resumeCI _ _) =>
+      requireTrue s!"scen-h2 persisted phase carries exact forgeCIBlocking reason"
+        (rs == NonEmptyList.singleton expectedReason)
+    | other => failTest s!"scen-h2 expected parkedForOwner(resumeCI), got {reprStr other}"
+  | none => failTest "scen-h2 missing persisted BranchRunState"
+
+def requirePromptContainsAll (label prompt : String) (tokens : List String) : IO Unit := do
+  for tok in tokens do
+    requireTrue s!"{label} missing token {reprStr tok}" (Host.containsSubstr prompt tok)
+
+def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
+  let repoId ← expectOk "scen-i repoId" (RepoId.parse "example-org/example-repo")
+  let runId ← expectOk "scen-i runId" (RunId.parse "run-prompt-schema")
+  let chgId ← expectOk "scen-i chgId" (ChangeId.parse "chg-prompt-schema")
+  let intent ← expectOk "scen-i intent"
+    (NonVacuousIntent.parse "Ensure Driver prompts publish exact core decoder schemas for claims and findings")
+  let headSha ← expectOk "scen-i headSha"
+    (CommitSha.parse "1234567890abcdef1234567890abcdef12345678")
+  let polDig ← expectOk "scen-i polDig" (PolicyDigest.parse "scen-i-digest")
+  let policy ← expectOk "scen-i policy"
+    (TrustedPolicySnapshot.construct true repoId "main" headSha polDig
+      false ⟨none, none, none, none⟩ .allow .park defaultNoSurfaceFastPath .allow false
+      1 1 [] [] false none none true false [] false true .rebase defaultAutoFixBudgets 2)
+  let mkSpec (tk : AgentTurnKind) : IO AgentInvocationSpec := do
+    let neut ← expectOk "scen-i neutralization"
+      (decideAgentNeutralization
+        { disableProjectSettings := true
+          turnKind := tk
+          hasIsolatedEmptyCwd := true
+          cwdInsideTargetRepo := false
+          ancestorHasWorkspaceMarker := false
+          usesCheckoutOverlay := false
+          isResumedSession := false
+          hasNonAllowlistedFlag := false
+          targetWorktreeRel := "wt"
+          allowlistedFlags := [] })
+    return
+      { runId := runId
+        turnKind := tk
+        neutralization := neut
+        headSha := headSha
+        changeIntents := [(chgId, intent)]
+        fastPathAllowed := false }
+  let changed := ["src/app.txt", "docs/guide.md"]
+  let revPrompt := buildReviewPrompt policy (← mkSpec .readOnlyReview) changed
+  let docPrompt := buildDocumentPrompt (← mkSpec .readOnlyDocument) changed none
+  let verPrompt := buildVerifyPrompt policy (← mkSpec .readOnlyVerify) changed none [] false
+  let lintPrompt := buildLintPrompt (← mkSpec .readOnlyLint) changed [] []
+
+  let knownRuleWireNames : List String :=
+    [ "rule:go-vet", "rule:staticcheck", "rule:exhaustive", "rule:lean-no-sorry",
+      "rule:lean-audit-purity", "rule:lean-no-comments", "rule:regula-standard-logical",
+      "rule:shellcheck", "rule:hygiene-boundary", "rule:trusted-config-boundary",
+      "rule:protected-path-boundary", "rule:neutralization-boundary",
+      "rule:push-safety-boundary", "rule:verify-claim-contract",
+      "rule:review-coverage-contract", "rule:doc-factual-accuracy" ]
+  let findingKeys : List String :=
+    [ "\"finding_id\"", "\"run_id\"", "\"category\"", "\"description\"",
+      "\"confirmed-defect\"", "\"refuted-false-positive\"",
+      "\"non-blocking-observation\"", "\"infrastructure-flake\"",
+      "\"defect_class\"", "\"scope\"", "\"repo-file\"", "\"package-dir\"", "\"known-rule\"",
+      "existing in the repo tree at head_sha", "never a synthetic scope",
+      "\"attributed_changes\"", "\"root_causes\"", "\"stage\"", "\"summary\"",
+      "\"intent\"", "\"spec\"", "\"design\"", "\"code\"", "\"check\"", "\"instruction\"",
+      "\"content_key\"", "\"repair_introduced\"", "\"rule_fix_target_repo\"",
+      "\"flake_source\"", "\"carries_risk_accept\"", "\"carries_closure\"" ] ++
+    knownRuleWireNames.map (fun r => "\"" ++ r ++ "\"")
+  let claimKeys : List String :=
+    [ "\"status\"", "\"live\"", "\"evidence_or_reason\"", "\"tracked_by\"",
+      "\"pass\"", "\"fail\"", "\"machine-checked\"", "\"argued\"", "\"assumed\"", "\"open\"",
+      "\"untested\"", "NO extra keys such as \"id\"",
+      "at least 1 primary-evidence claim (\"pass\", \"machine-checked\", or \"argued\")",
+      "\"verdict\": \"inconclusive\" requires zero \"fail\" claims",
+      "\"inconclusive_reason\" to be null or non-empty",
+      "both \"go\" and \"no-surface\" are refused when tests_as_evidence is \"forbid\" and unexpected_tests_detected is true" ]
+  let docRules : List String :=
+    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
+      "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
+      "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
+  let lintRules : List String :=
+    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
+      "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
+      "when \"auto_edit_kind\" is \"lint-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
+
+  requirePromptContainsAll "scen-i review prompt" revPrompt findingKeys
+  requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules)
+  requirePromptContainsAll "scen-i verify prompt" verPrompt (claimKeys ++ findingKeys)
+  requirePromptContainsAll "scen-i lint prompt" lintPrompt (findingKeys ++ lintRules)
+
+  let pathExists : String → Bool := fun p => p == "src/app.txt" || p == "docs/guide.md" || p == "src"
+  let mkConfirmed (fid ckey : String) (scopeObj : JsonValue) : JsonValue := .obj
+    [ ("finding_id", .str fid)
+    , ("run_id", .str runId.value)
+    , ("category", .str "confirmed-defect")
+    , ("description", .str "Prompt omitted strict element schema keys")
+    , ("defect_class", .str "unvalidated-boundary-input")
+    , ("scope", scopeObj)
+    , ("attributed_changes", .arr [.str chgId.value])
+    , ("root_causes", .arr [.obj [("stage", .str "instruction"), ("summary", .str "Prompt used ellipsis without key schema")]])
+    , ("content_key", .str ckey)
+    , ("repair_introduced", .bool false) ]
+  let canonicalConfirmed := mkConfirmed "f-conf-1" "prompt-schema-gap"
+    (.obj [("kind", .str "repo-file"), ("value", .str "src/app.txt")])
+  let secondConfirmed := mkConfirmed "f-conf-2" "prompt-schema-gap-2"
+    (.obj [("kind", .str "package-dir"), ("value", .str "src")])
+  let canonicalObservation : JsonValue := .obj
+    [ ("finding_id", .str "f-obs-1")
+    , ("run_id", .str runId.value)
+    , ("category", .str "non-blocking-observation")
+    , ("description", .str "Minor style note") ]
+  let canonicalRefuted : JsonValue := .obj
+    [ ("finding_id", .str "f-fp-1")
+    , ("run_id", .str runId.value)
+    , ("category", .str "refuted-false-positive")
+    , ("description", .str "False positive cleared after reading caller")
+    , ("rule_fix_target_repo", .str repoId.value) ]
+  let canonicalFlake : JsonValue := .obj
+    [ ("finding_id", .str "f-flk-1")
+    , ("run_id", .str runId.value)
+    , ("category", .str "infrastructure-flake")
+    , ("description", .str "Transient network reset")
+    , ("flake_source", .str "github-api") ]
+
+  let revPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed, canonicalObservation, canonicalRefuted, canonicalFlake]) ])
+  let revDecoded ← expectOk "scen-i canonical review payload decodes"
+    (decodeReviewOutputJson policy changed pathExists (.content revPayload))
+  requireTrue s!"scen-i review decoded 5 findings (got {revDecoded.findings.length})"
+    (revDecoded.findings.length == 5)
+
+  for ruleName in knownRuleWireNames do
+    let ruleFinding := mkConfirmed "f-rule-ok" "known-rule-roundtrip"
+      (.obj [("kind", .str "known-rule"), ("value", .str ruleName)])
+    let rulePayload := renderJson (.obj
+      [ ("head_sha", .str headSha.value)
+      , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+      , ("findings", .arr [ruleFinding]) ])
+    let _ ← expectOk s!"scen-i known-rule {ruleName} decodes"
+      (decodeReviewOutputJson policy changed pathExists (.content rulePayload))
+
+  let badRulePayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-rule-bad" "bad-rule" (.obj [("kind", .str "known-rule"), ("value", .str "shellcheck")])]) ])
+  let badRuleErr ← expectErr "scen-i unprefixed known-rule rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content badRulePayload))
+  match badRuleErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for unprefixed known-rule, got {reprStr other}"
+
+  let missingFilePayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-file-miss" "missing-file" (.obj [("kind", .str "repo-file"), ("value", .str "src/missing.txt")])]) ])
+  let missingFileErr ← expectErr "scen-i missing repo-file scope rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content missingFilePayload))
+  match missingFileErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for missing repo-file, got {reprStr other}"
+
+  let missingDirPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-dir-miss" "missing-dir" (.obj [("kind", .str "package-dir"), ("value", .str "missing-dir")])]) ])
+  let missingDirErr ← expectErr "scen-i missing package-dir scope rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content missingDirPayload))
+  match missingDirErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for missing package-dir, got {reprStr other}"
+
+  let docCleanPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalObservation])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let docCleanDecoded ← expectOk "scen-i canonical clean document payload decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docCleanPayload))
+  requireTrue "scen-i clean doc autoEditKind is none and modifiedPaths empty"
+    (docCleanDecoded.autoEditKind.isNone && docCleanDecoded.modifiedPaths.isEmpty)
+
+  let docNullOneConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let _ ← expectOk "scen-i null auto_edit_kind with 1 confirmed-defect decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
+  let _ ← expectOk "scen-i lint null auto_edit_kind with 1 confirmed-defect decodes"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
+
+  let docNullTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let docNullTwoErr ← expectErr "scen-i doc null auto_edit_kind with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
+  match docNullTwoErr with
+  | .schemaViolation "document_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected document_output.findings schemaViolation, got {reprStr other}"
+  let lintNullTwoErr ← expectErr "scen-i lint null auto_edit_kind with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
+  match lintNullTwoErr with
+  | .schemaViolation "lint_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected lint_output.findings schemaViolation, got {reprStr other}"
+
+  let docEditPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed])
+    , ("auto_edit_kind", .str "document-factual-defect")
+    , ("modified_paths", .arr [.str "docs/guide.md"]) ])
+  let docEditDecoded ← expectOk "scen-i canonical factual doc auto-edit payload decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docEditPayload))
+  requireTrue "scen-i doc auto-edit decoded kind and modified_paths"
+    (docEditDecoded.autoEditKind == some .documentFactualDefect && docEditDecoded.modifiedPaths == ["docs/guide.md"])
+
+  let docEditTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .str "document-factual-defect")
+    , ("modified_paths", .arr [.str "docs/guide.md"]) ])
+  let docEditTwoErr ← expectErr "scen-i doc factual auto-edit with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docEditTwoConfirmedPayload))
+  match docEditTwoErr with
+  | .schemaViolation "document_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected document_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
+
+  let docBadModPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr [.str "docs/guide.md"]) ])
+  let docBadErr ← expectErr "scen-i null auto_edit_kind with non-empty modified_paths rejected"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docBadModPayload))
+  match docBadErr with
+  | .schemaViolation "document_output" _ => pure ()
+  | other => failTest s!"scen-i expected document_output schemaViolation, got {reprStr other}"
+
+  let lintEditPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed])
+    , ("auto_edit_kind", .str "lint-factual-defect")
+    , ("modified_paths", .arr [.str "src/app.txt"]) ])
+  let lintEditDecoded ← expectOk "scen-i canonical lint auto-edit payload decodes"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content lintEditPayload))
+  requireTrue "scen-i lint auto-edit decoded kind and modified_paths"
+    (lintEditDecoded.autoEditKind == some .lintFactualDefect && lintEditDecoded.modifiedPaths == ["src/app.txt"])
+
+  let lintEditTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .str "lint-factual-defect")
+    , ("modified_paths", .arr [.str "src/app.txt"]) ])
+  let lintEditTwoErr ← expectErr "scen-i lint factual auto-edit with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content lintEditTwoConfirmedPayload))
+  match lintEditTwoErr with
+  | .schemaViolation "lint_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected lint_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
+
+  let verPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "pass"), ("live", .bool true), ("evidence_or_reason", .str "make test-driver passed"), ("tracked_by", .null)]
+        , .obj [("status", .str "machine-checked"), ("live", .bool false), ("evidence_or_reason", .str "lake build and vandv-audit verified"), ("tracked_by", .null)]
+        , .obj [("status", .str "argued"), ("live", .bool false), ("evidence_or_reason", .str "bounded by finite poll ceiling"), ("tracked_by", .null)]
+        , .obj [("status", .str "assumed"), ("live", .bool false), ("evidence_or_reason", .str "host clock monotonic"), ("tracked_by", .null)]
+        , .obj [("status", .str "open"), ("live", .bool false), ("evidence_or_reason", .str "deferred follow-up tracked in doc"), ("tracked_by", .str "docs/guide.md")] ])
+    , ("findings", .arr [canonicalObservation]) ])
+  let verDecoded ← expectOk "scen-i canonical verify go payload decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verPayload))
+  match verDecoded.verdict with
+  | .go claims _ =>
+    requireTrue s!"scen-i verify go decoded 5 claims (got {claims.length})" (claims.length == 5)
+  | other => failTest s!"scen-i expected go verdict, got {reprStr other}"
+
+  let verGoMachineCheckedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "machine-checked"), ("live", .bool false), ("evidence_or_reason", .str "kernel proof passed"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify go with machine-checked primary claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoMachineCheckedPayload))
+
+  let verGoArguedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "argued"), ("live", .bool false), ("evidence_or_reason", .str "derived from finite domain"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify go with argued primary claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoArguedPayload))
+
+  let verGoAssumedOnlyPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "assumed"), ("live", .bool false), ("evidence_or_reason", .str "assumed only"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verGoAssumedErr ← expectErr "scen-i verify go with assumed-only claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoAssumedOnlyPayload))
+  match verGoAssumedErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for assumed-only go, got {reprStr other}"
+
+  let verGoOpenOnlyPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "open"), ("live", .bool false), ("evidence_or_reason", .str "open only"), ("tracked_by", .str "docs/guide.md")] ])
+    , ("findings", .arr []) ])
+  let verGoOpenErr ← expectErr "scen-i verify go with open-only claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoOpenOnlyPayload))
+  match verGoOpenErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for open-only go, got {reprStr other}"
+
+  let verInconcOkPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "external verifier timed out")
+    , ("claims", .arr
+        [ .obj [("status", .str "open"), ("live", .bool false), ("evidence_or_reason", .str "could not complete live check"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify inconclusive without fail claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcOkPayload))
+
+  let verInconcFailPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "check failed")
+    , ("claims", .arr
+        [ .obj [("status", .str "fail"), ("live", .bool true), ("evidence_or_reason", .str "command exited 1"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verInconcFailErr ← expectErr "scen-i verify inconclusive with fail claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcFailPayload))
+  match verInconcFailErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for inconclusive with fail, got {reprStr other}"
+
+  let verInconcEmptyReasonPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "   ")
+    , ("claims", .arr [])
+    , ("findings", .arr []) ])
+  let verInconcEmptyErr ← expectErr "scen-i verify inconclusive with blank reason rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcEmptyReasonPayload))
+  match verInconcEmptyErr with
+  | .emptyValue "verify.inconclusive_reason" => pure ()
+  | other => failTest s!"scen-i expected emptyValue for blank inconclusive_reason, got {reprStr other}"
+
+  let policyForbid ← expectOk "scen-i policyForbid"
+    (TrustedPolicySnapshot.construct true repoId "main" headSha polDig
+      false ⟨none, none, none, none⟩ (.forbid none none) .park defaultNoSurfaceFastPath .allow false
+      1 1 [] [] false none none true false [] false true .rebase defaultAutoFixBudgets 2)
+  let verForbidGoErr ← expectErr "scen-i verify go rejected when forbid tests and unexpected_tests_detected"
+    (decodeVerifyOutputJson policyForbid true pathExists pathExists (.content verGoMachineCheckedPayload))
+  match verForbidGoErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for forbid go, got {reprStr other}"
+  let verNoSurfPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "no-surface")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr [])
+    , ("findings", .arr []) ])
+  let verForbidNoSurfErr ← expectErr "scen-i verify no-surface rejected when forbid tests and unexpected_tests_detected"
+    (decodeVerifyOutputJson policyForbid true pathExists pathExists (.content verNoSurfPayload))
+  match verForbidNoSurfErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for forbid no-surface, got {reprStr other}"
+
+  let verExtraIdPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("id", .str "c1"), ("status", .str "pass"), ("live", .bool true), ("evidence_or_reason", .str "passed"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verExtraIdErr ← expectErr "scen-i verify claim extra key id rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verExtraIdPayload))
+  match verExtraIdErr with
+  | .schemaViolation "verify_claim" _ => pure ()
+  | other => failTest s!"scen-i expected verify_claim schemaViolation, got {reprStr other}"
+
+  let verEmptyClaimsPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr [])
+    , ("findings", .arr []) ])
+  let verEmptyErr ← expectErr "scen-i verify go with empty claims rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verEmptyClaimsPayload))
+  match verEmptyErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch, got {reprStr other}"
+
+  let verUntestedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "untested"), ("live", .bool false), ("evidence_or_reason", .str "not run"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verUntestedErr ← expectErr "scen-i verify untested claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verUntestedPayload))
+  match verUntestedErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for untested, got {reprStr other}"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -1702,7 +2194,9 @@ public def main (args : List String) : IO UInt32 := do
     scenarioF1_ConfinementBranchLeaseAndRecoveryDiff env
     scenarioF2_DocLintRcaCommandsAndPublishCleanup env
     scenarioG_OperatorSigningAndIdentity env
-    IO.println "DriverTest: ALL 6 SCENARIO GROUPS PASSED"
+    scenarioH_EmptyChecksGraceAndFailClosed env
+    scenarioI_PromptSchemasAndDecoderContract
+    IO.println "DriverTest: ALL 9 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"
