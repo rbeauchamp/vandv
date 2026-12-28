@@ -45,14 +45,17 @@ Reports relying solely on these documented TCB assumptions are out of scope unle
 
 ## Release Verification
 
-Signed binary releases (`darwin-arm64` and `linux-x86_64`) are planned for M6 via `.github/workflows/release.yml` from GPG/SSH-signed annotated SemVer tags (`v*`) protected by the `release-tags` ruleset, shipping `SHA256SUMS.txt` and GitHub SLSA build provenance attestations. Once signed releases are published, verify any downloaded archive before execution:
+Signed binary releases (`vandv-vX.Y.Z-darwin-arm64.tar.gz` and `vandv-vX.Y.Z-linux-x86_64.tar.gz`, each containing strictly the verified `<= 10 MiB` `Init`/`Std`-only `vandv` binary, `LICENSE`, and `README.md`) are published by [`.github/workflows/release.yml`](.github/workflows/release.yml) strictly from GitHub-verified signed annotated SemVer tags (`vMAJOR.MINOR.PATCH`) on `origin/main` protected by the `release-tags` ruleset. Every release run re-verifies the full CI gate via `workflow_call`, checks version/`CHANGELOG.md` lockstep parity, verifies binary size, dynamic library allowlists, and zero `Lean`/`Lake` module initializers, and ships `SHA256SUMS.txt` alongside GitHub SLSA build provenance attestations (no public `v0.1.0` tag is cut before Owner sign-off). Verify any downloaded archive before execution:
 
 ```sh
 # Verify the signed annotated Git tag in a clone
 git tag -v vX.Y.Z
 
-# Verify the downloaded archive checksum (Linux: sha256sum -c; macOS: shasum -a 256 -c)
-sha256sum -c SHA256SUMS.txt
+# Verify the downloaded archive checksum (Linux)
+sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+
+# Verify the downloaded archive checksum (macOS)
+shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt
 
 # Verify the GitHub SLSA build provenance attestation via GitHub CLI
 gh attestation verify vandv-vX.Y.Z-<os>-<arch>.tar.gz \

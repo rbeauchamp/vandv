@@ -64,6 +64,7 @@ make check-specification    # build, regula-lint, and run isolated specification
 make check-comments         # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
+make check-release-contract # deterministic release workflow, SemVer/CHANGELOG parity, archive, and SHA256SUMS verifier (--self-test + live)
 make check-spec             # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
 make check-hygiene          # script --self-test probes, SHA-256-pinned shellcheck (shellcheck.pin), YAML/JSON validation, zero *.py, portable-path/trailer checks, and SHA-256-pinned gitleaks (gitleaks.pin) secret scanning
 ```
