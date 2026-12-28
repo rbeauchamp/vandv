@@ -306,8 +306,10 @@ extract_source_version() {
   }
 }
 
-# Single authoritative CommonMark §4.5 (column-0 fenced code blocks) + §6.1/§6.6
-# single-pass left-to-right per-line lexer for CHANGELOG baseline, extraction, and notes hygiene.
+# Single authoritative CommonMark §4.5 (column-0 fenced code blocks) + §4.2 (ATX H1/H2)
+# verifier for CHANGELOG baseline, version-section extraction, and release-notes hygiene.
+# Outside column-0 fences, raw HTML / angle-bracket / comment-closer tokens are rejected
+# unconditionally with zero inline backtick / link / GFM-table parser complexity.
 run_markdown_contract() {
   ruby -e '
     def validate_utf8_and_controls!(raw, label)
@@ -359,91 +361,22 @@ run_markdown_contract() {
       day <= maxd
     end
 
-    # Single-pass left-to-right per-line inline lexer (zero two-pass stripping, zero HTML tag regexes).
-    # Unmatched inline backticks fail closed so code spans can never cross line or HTML-block boundaries.
-    def lex_non_fenced_line!(line, lineno)
-      bt = "\x60"
-      i = 0
-      n = line.length
-      seen_lbracket = false
-      while i < n
-        ch = line[i]
-        if ch == "\\" && i + 1 < n && (line[i + 1] == bt || line[i + 1] == "\\")
-          i += 2
-        elsif ch == bt
-          j = i
-          j += 1 while j < n && line[j] == bt
-          k = j - i
-          pos = j
-          close_at = nil
-          while pos < n
-            if line[pos] == bt
-              r = pos
-              r += 1 while r < n && line[r] == bt
-              if (r - pos) == k
-                close_at = pos
-                break
-              end
-              pos = r
-            else
-              pos += 1
-            end
-          end
-          abort("check-release-contract: unmatched inline backtick delimiter in release notes at line #{lineno}") if close_at.nil?
-          i = close_at + k
-        elsif ch == "["
-          seen_lbracket = true
-          i += 1
-        elsif seen_lbracket && ch == "]" && i + 1 < n && line[i + 1] == "("
-          p_idx = i + 2
-          depth = 1
-          in_quote = nil
-          while p_idx < n && depth > 0
-            pc = line[p_idx]
-            if pc == "\\" && p_idx + 1 < n && "\\()\"\x27".include?(line[p_idx + 1])
-              p_idx += 2
-              next
-            end
-            if in_quote
-              in_quote = nil if pc == in_quote
-            elsif (pc == "\"" || pc == "\x27") && (line[p_idx - 1] == " " || line[p_idx - 1] == "\t")
-              in_quote = pc
-            elsif pc == "("
-              depth += 1
-            elsif pc == ")"
-              depth -= 1
-            end
-            if depth > 0
-              abort("check-release-contract: forbidden backtick inside Markdown link at line #{lineno}") if pc == bt
-              abort("check-release-contract: forbidden raw HTML or angle-bracket opener inside Markdown link at line #{lineno}") if pc == "<" && p_idx + 1 < n && line[p_idx + 1].match?(/\A[A-Za-z\/!?]\z/)
-              abort("check-release-contract: forbidden raw HTML comment closer inside Markdown link at line #{lineno}") if pc == "-" && (line[p_idx, 3] == "-->" || line[p_idx, 4] == "--!>")
-            end
-            p_idx += 1
-          end
-          i = (depth == 0) ? p_idx : (i + 1)
-        elsif ch == "<" && i + 1 < n && line[i + 1].match?(/\A[A-Za-z\/!?]\z/)
-          abort("check-release-contract: forbidden raw HTML or angle-bracket opener in release notes at line #{lineno}")
-        elsif ch == "-" && (line[i, 3] == "-->" || line[i, 4] == "--!>")
-          abort("check-release-contract: forbidden raw HTML comment closer in release notes at line #{lineno}")
-        else
-          i += 1
-        end
-      end
-    end
-
     def validate_notes_hygiene!(notes)
       abort("check-release-contract: release notes are empty") if notes.empty?
       utf8 = validate_utf8_and_controls!(notes, "release notes")
       home_re = Regexp.new("/(?:" + ["Users", "home", "root"].join("|") + ")/")
       abort("check-release-contract: forbidden machine-local home path in release notes") if utf8.match?(home_re)
       parse_fenced_lines(utf8).each do |lineno, line, is_fenced|
-        lex_non_fenced_line!(line, lineno) unless is_fenced
+        next if is_fenced
+        if line.match?(/<[A-Za-z\/!?]|--!?>/)
+          abort("check-release-contract: forbidden raw HTML or angle-bracket token in release notes at line #{lineno}")
+        end
       end
     end
 
     def parse_h2_bracket(line)
-      return nil unless line.match?(/\A {0,3}## \[/)
-      rest = line.sub(/\A {0,3}## /, "")
+      return nil unless line.match?(/\A {0,3}##[ \t]+\[/)
+      rest = line.sub(/\A {0,3}##[ \t]+/, "")
       close_idx = rest.index("]")
       return nil unless close_idx && close_idx > 1
       [rest[1...close_idx], rest[(close_idx + 1)..]]
@@ -470,6 +403,7 @@ run_markdown_contract() {
           norm = tok.sub(/\Av/, "")
           dups << norm if seen[norm] && !dups.include?(norm)
           seen[norm] = true
+          abort("check-release-contract: malformed CHANGELOG.md heading: #{line}") unless line.start_with?("## [")
         end
       end
       abort("check-release-contract: CHANGELOG.md must include \"## [Unreleased]\"") if unreleased_count == 0
@@ -483,7 +417,7 @@ run_markdown_contract() {
       capturing = false
       captured = []
       records.each do |_lineno, line, is_fenced|
-        if !is_fenced && line.match?(/\A {0,3}## /)
+        if !is_fenced && line.match?(/\A {0,3}\#{1,2}(?:[ \t]+|\z)/)
           capturing = false
           if (parsed = parse_h2_bracket(line)) && parsed[0].sub(/\Av/, "") == target_ver
             suffix = parsed[1]
@@ -496,7 +430,7 @@ run_markdown_contract() {
           end
         end
         next unless capturing
-        if !is_fenced && line.match?(/\A {0,3}\[[^\]]+\]:[ \t]+<?https?:\/\//)
+        if !is_fenced && line.match?(/\A {0,3}\[[^\]]+\]:(?:[ \t]*\z|[ \t]+<?https?:\/\/)/)
           capturing = false
           next
         end
@@ -1490,7 +1424,7 @@ EOF
 
 ### Added
 
-- Signed cross-platform `vandv <command>` binaries and `SHA256SUMS.txt`.
+- Signed cross-platform `vandv` binaries (`<= 10 MiB`, `< 20 ms` warm start) and `SHA256SUMS.txt`.
 
 [0.1.0]: https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0
 EOF
@@ -1731,7 +1665,7 @@ EOF
   # 5. --extract-notes positive & negative probes.
   st_notes="${st_root}/extracted-notes.md"
   "$self_script" --extract-notes v0.1.0 --changelog "${st_rel}/CHANGELOG.md" --out "$st_notes"
-  grep -Fq "Signed cross-platform \`vandv <command>\` binaries" "$st_notes"
+  grep -Fq "Signed cross-platform \`vandv\` binaries" "$st_notes"
   if grep -Fq '[0.1.0]: https://' "$st_notes"; then
     echo "check-release-contract --self-test FAILED: link reference leaked into extracted notes" >&2
     exit 1
@@ -2084,12 +2018,27 @@ EOF
   expect_fail "tampered-sha256sums" "" \
     "$self_script" --verify-checksums "$st_badsum" v0.1.0
 
-  # Missing sibling archive fails closed.
+  # Missing sibling archive fails closed for release gate; documented end-user single-archive
+  # --ignore-missing command verifies the downloaded platform archive and fails closed on tamper or 0 files.
   st_missing="${st_root}/dist-missing"
   cp -R -- "$st_dist1" "$st_missing"
   rm -f -- "${st_missing}/vandv-v0.1.0-linux-x86_64.tar.gz"
   expect_fail "missing-linux-archive" "missing or non-regular linux archive" \
     "$self_script" --verify-checksums "$st_missing" v0.1.0
+
+  if [ "$st_os" = "Linux" ]; then
+    ( cd -- "$st_missing" && sha256sum --check --strict --ignore-missing SHA256SUMS.txt >/dev/null )
+    printf 'tamper' >> "${st_missing}/vandv-v0.1.0-darwin-arm64.tar.gz"
+    expect_fail_in_repo "single-archive-tampered" "$st_missing" "" sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+    rm -f -- "${st_missing}/vandv-v0.1.0-darwin-arm64.tar.gz"
+    expect_fail_in_repo "single-archive-zero-present" "$st_missing" "" sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+  else
+    ( cd -- "$st_missing" && shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt >/dev/null )
+    printf 'tamper' >> "${st_missing}/vandv-v0.1.0-darwin-arm64.tar.gz"
+    expect_fail_in_repo "single-archive-tampered" "$st_missing" "" shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt
+    rm -f -- "${st_missing}/vandv-v0.1.0-darwin-arm64.tar.gz"
+    expect_fail_in_repo "single-archive-zero-present" "$st_missing" "" shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt
+  fi
 
   # Stray unattested file in dist directory fails closed.
   st_stray="${st_root}/dist-stray"
@@ -2344,83 +2293,71 @@ EOF
   expect_fail "cm-inline-triple-backtick-dup-extract" "duplicate CHANGELOG.md section for v0.1.0" \
     "$self_script" --extract-notes v0.1.0 --changelog "${st_cm_repo}/CHANGELOG.md"
 
-  # Exact CommonMark §6.1 backtick run-length matching & unmatched-backtick fail-closed checks.
-  write_notes_changelog "$st_cm_cl" <<'EOF'
+  # Unconditional non-fenced raw HTML / angle-bracket / comment-closer rejection (zero inline exemption):
+  # inline backticks, multiline links, GFM table pipes, HTML block interruptions, quoted attrs, CDATA, PIs, & autolinks all fail closed.
+  while IFS= read -r cm_case; do
+    [ -n "$cm_case" ] || continue
+    printf '%s\n' "$cm_case" | write_notes_changelog "$st_cm_cl"
+    expect_fail "cm-unconditional-reject" "forbidden raw HTML" \
+      "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+  done <<'EOF'
 ``a``` <div>exact-run-length-bypass</div> `
-EOF
-  expect_fail "cm-span-exact-run-len-2-3-1" "unmatched inline backtick delimiter" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
 ``` `` <div>exact-run-length-bypass</div> `
-EOF
-  expect_fail "cm-span-exact-run-len-3-2-1" "unmatched inline backtick delimiter" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  # Backslash-escaped opening backtick does not open a code span.
-  write_notes_changelog "$st_cm_cl" <<'EOF'
 \`<div>escaped-opening-backtick</div>`
+`<div>backtick-not-exempt</div>`
+- Hello <img alt="1<2" src="x">
+- Hello <![CDATA[1<2]]>
+- Hello <?xml version="1.0"?>
+- Hello <script data-x="`">alert(1)</script>` (1 < 2)
+- Note <!-- hidden comment -->
+- Stray closer --> and --!>
+- See <https://github.com/rbeauchamp/vandv>
+> <div
+| `a | <div>SMUGGLED</div> | b` |
+- [click](https://example.com/`foo) <div>SMUGGLED</div> `
+- [click](https://example.com "a ` title") <div>SMUGGLED</div> `
 EOF
-  expect_fail "cm-escaped-open-backtick" "forbidden raw HTML" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
-  # Cross-line unmatched backtick / CommonMark §4.6 HTML block interruption probes (all fail closed).
   write_notes_changelog "$st_cm_cl" <<'EOF'
 Hello `open
 <div>SMUGGLED RAW HTML</div> `
 EOF
-  expect_fail "cm-html-block-interrupt-div" "unmatched inline backtick delimiter" \
+  expect_fail "cm-html-block-interrupt-div" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
 Hello `open
 <!-- SMUGGLED HTML COMMENT --> `
 EOF
-  expect_fail "cm-html-block-interrupt-comment" "unmatched inline backtick delimiter" \
+  expect_fail "cm-html-block-interrupt-comment" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
 foo `bar
 baz ` <div>cross-line-parity-flip</div> ` qux
 EOF
-  expect_fail "cm-cross-line-parity-flip" "unmatched inline backtick delimiter" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  # Single-pass left-to-right CommonMark §6.6 quoted-attr '<'/backtick, CDATA, PI, comment, autolink, & link-backtick probes.
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-- Hello <img alt="1<2" src="x">
-EOF
-  expect_fail "cm-html-quoted-attr-lt" "forbidden raw HTML" \
+  expect_fail "cm-cross-line-parity-flip" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
-- Hello <![CDATA[1<2]]>
+[click
+  here](https://example.com/`foo) <div>SMUGGLED</div> `
 EOF
-  expect_fail "cm-cdata-lt" "forbidden raw HTML" \
+  expect_fail "cm-multiline-link-label" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
-- Hello <script data-x="`">alert(1)</script>` (1 < 2)
+[click](
+https://example.com/`foo) <div>SMUGGLED</div> `
 EOF
-  expect_fail "cm-script-attr-backtick" "forbidden raw HTML" \
+  expect_fail "cm-multiline-link-dest" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
-- Note <!-- hidden comment -->
+[click](https://example.com
+"a ` title") <div>SMUGGLED</div> `
 EOF
-  expect_fail "cm-html-comment" "forbidden raw HTML" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-- Stray closer --> and --!>
-EOF
-  expect_fail "cm-html-comment-closer" "forbidden raw HTML comment closer" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-- See <https://github.com/rbeauchamp/vandv>
-EOF
-  expect_fail "cm-angle-autolink" "forbidden raw HTML or angle-bracket opener" \
+  expect_fail "cm-multiline-link-title" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
@@ -2428,24 +2365,6 @@ Hello <img
 src="x">
 EOF
   expect_fail "cm-multiline-html-tag" "forbidden raw HTML" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-> <div
-EOF
-  expect_fail "cm-blockquote-html-opener" "forbidden raw HTML" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-- [click](https://example.com/`foo) <div>SMUGGLED</div> `
-EOF
-  expect_fail "cm-link-dest-backtick" "forbidden backtick inside Markdown link" \
-    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
-
-  write_notes_changelog "$st_cm_cl" <<'EOF'
-- [click](https://example.com "a ` title") <div>SMUGGLED</div> `
-EOF
-  expect_fail "cm-link-title-backtick" "forbidden backtick inside Markdown link" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   # Indented / list-contained / blockquote fences, indented closing fences, and unclosed fences fail closed.
@@ -2498,11 +2417,40 @@ EOF
   expect_fail "cm-unclosed-fence" "unclosed fenced code block" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
-  # Positive single-pass CommonMark checks: inline spans (`Option<T>`, `<= 10 MiB`, nested backticks),
-  # prose comparisons (a < b, <= 10 MiB), Markdown links, bare URLs, and column-0 fenced code blocks pass.
+  # CommonMark §4.2 ATX H1/H2 whitespace boundaries & non-canonical heading rejection.
+  st_h2ws="${st_root}/repo-h2-ws"
+  make_fixture_repo "$st_h2ws" "0.0.0-dev"
+  printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n- Current release.\n\n##\t[0.0.9] - 2026-12-20\n\n- Older release.\n' > "${st_h2ws}/CHANGELOG.md"
+  expect_fail_in_repo "cl-tab-h2-baseline" "$st_h2ws" "malformed CHANGELOG.md heading" "$self_script"
+  st_tab_notes="${st_root}/tab-notes.md"
+  "$self_script" --extract-notes v0.1.0 --changelog "${st_h2ws}/CHANGELOG.md" --out "$st_tab_notes"
+  if grep -Fq "Older release." "$st_tab_notes"; then
+    echo "check-release-contract --self-test FAILED: tab-separated H2 failed to terminate section capture" >&2
+    exit 1
+  fi
+  expect_fail "cl-tab-h2-target" "malformed CHANGELOG.md heading" \
+    "$self_script" --extract-notes v0.0.9 --changelog "${st_h2ws}/CHANGELOG.md"
+
+  printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n- Current release.\n\n# Appendix\n\n- After H1.\n' > "${st_h2ws}/h1.md"
+  st_h1_notes="${st_root}/h1-notes.md"
+  "$self_script" --extract-notes v0.1.0 --changelog "${st_h2ws}/h1.md" --out "$st_h1_notes"
+  if grep -Fq "After H1." "$st_h1_notes"; then
+    echo "check-release-contract --self-test FAILED: ATX H1 failed to terminate section capture" >&2
+    exit 1
+  fi
+
+  printf '# Changelog\n\n##  [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n- Item.\n' > "${st_h2ws}/CHANGELOG.md"
+  expect_fail_in_repo "cl-multispace-unreleased" "$st_h2ws" "malformed CHANGELOG.md heading" "$self_script"
+
+  printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n- First.\n\n##  [0.1.0] - 2026-12-27\n\n- Dup.\n' > "${st_h2ws}/CHANGELOG.md"
+  expect_fail_in_repo "cl-multispace-dup-baseline" "$st_h2ws" "malformed CHANGELOG.md heading" "$self_script"
+  expect_fail "cl-multispace-dup-extract" "malformed CHANGELOG.md heading" \
+    "$self_script" --extract-notes v0.1.0 --changelog "${st_h2ws}/CHANGELOG.md"
+
+  # Positive checks: `<= 10 MiB`, `< 20 ms`, prose comparisons, Markdown links, bare URLs,
+  # inline backticks without HTML, and column-0 3-backtick/4-backtick/tilde fences containing HTML pass cleanly.
   write_notes_changelog "$st_cm_cl" <<'EOF'
-- Supports `Option<T>`, `<= 10 MiB`, a < b, x <= 10, `` `<div>` ``, `` ```<span>``` ``, \\`<b>ok</b>`, `<!-- safe -->`, [vandv](https://github.com/rbeauchamp/vandv), [O'Brien](https://example.com/O'Brien) `<div>` [O'Connor](https://example.com/O'Connor), and https://github.com/rbeauchamp/vandv.
-``` `` <div>nested-triple-span</div> `` ```
+- Supports `vandv` binaries (`<= 10 MiB`, `< 20 ms` warm start), a < b, x <= 10, ```inline-triple```, [vandv](https://github.com/rbeauchamp/vandv), and https://github.com/rbeauchamp/vandv.
 
 ```html
 <!-- comment inside 3-backtick fence -->

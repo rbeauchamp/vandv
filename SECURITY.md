@@ -52,10 +52,10 @@ Signed binary releases (`vandv-vX.Y.Z-darwin-arm64.tar.gz` and `vandv-vX.Y.Z-lin
 git tag -v vX.Y.Z
 
 # Verify the downloaded archive checksum (Linux)
-sha256sum --check --strict SHA256SUMS.txt
+sha256sum --check --strict --ignore-missing SHA256SUMS.txt
 
 # Verify the downloaded archive checksum (macOS)
-shasum -a 256 -c --strict SHA256SUMS.txt
+shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt
 
 # Verify the GitHub SLSA build provenance attestation via GitHub CLI
 gh attestation verify vandv-vX.Y.Z-<os>-<arch>.tar.gz \
