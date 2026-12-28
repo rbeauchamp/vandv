@@ -1805,39 +1805,62 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   let verPrompt := buildVerifyPrompt policy (← mkSpec .readOnlyVerify) changed none [] false
   let lintPrompt := buildLintPrompt (← mkSpec .readOnlyLint) changed [] []
 
+  let knownRuleWireNames : List String :=
+    [ "rule:go-vet", "rule:staticcheck", "rule:exhaustive", "rule:lean-no-sorry",
+      "rule:lean-audit-purity", "rule:lean-no-comments", "rule:regula-standard-logical",
+      "rule:shellcheck", "rule:hygiene-boundary", "rule:trusted-config-boundary",
+      "rule:protected-path-boundary", "rule:neutralization-boundary",
+      "rule:push-safety-boundary", "rule:verify-claim-contract",
+      "rule:review-coverage-contract", "rule:doc-factual-accuracy" ]
   let findingKeys : List String :=
     [ "\"finding_id\"", "\"run_id\"", "\"category\"", "\"description\"",
       "\"confirmed-defect\"", "\"refuted-false-positive\"",
       "\"non-blocking-observation\"", "\"infrastructure-flake\"",
       "\"defect_class\"", "\"scope\"", "\"repo-file\"", "\"package-dir\"", "\"known-rule\"",
+      "existing in the repo tree at head_sha", "never a synthetic scope",
       "\"attributed_changes\"", "\"root_causes\"", "\"stage\"", "\"summary\"",
       "\"intent\"", "\"spec\"", "\"design\"", "\"code\"", "\"check\"", "\"instruction\"",
       "\"content_key\"", "\"repair_introduced\"", "\"rule_fix_target_repo\"",
-      "\"flake_source\"", "\"carries_risk_accept\"", "\"carries_closure\"" ]
+      "\"flake_source\"", "\"carries_risk_accept\"", "\"carries_closure\"" ] ++
+    knownRuleWireNames.map (fun r => "\"" ++ r ++ "\"")
   let claimKeys : List String :=
     [ "\"status\"", "\"live\"", "\"evidence_or_reason\"", "\"tracked_by\"",
       "\"pass\"", "\"fail\"", "\"machine-checked\"", "\"argued\"", "\"assumed\"", "\"open\"",
-      "\"untested\"", "NO extra keys such as \"id\"", "at least 1 claim" ]
-  let modPathsRule : List String :=
-    [ "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null" ]
+      "\"untested\"", "NO extra keys such as \"id\"",
+      "at least 1 primary-evidence claim (\"pass\", \"machine-checked\", or \"argued\")",
+      "\"verdict\": \"inconclusive\" requires zero \"fail\" claims",
+      "\"inconclusive_reason\" to be null or non-empty",
+      "both \"go\" and \"no-surface\" are refused when tests_as_evidence is \"forbid\" and unexpected_tests_detected is true" ]
+  let docRules : List String :=
+    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
+      "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
+      "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
+  let lintRules : List String :=
+    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
+      "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
+      "when \"auto_edit_kind\" is \"lint-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
 
   requirePromptContainsAll "scen-i review prompt" revPrompt findingKeys
-  requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ modPathsRule)
+  requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules)
   requirePromptContainsAll "scen-i verify prompt" verPrompt (claimKeys ++ findingKeys)
-  requirePromptContainsAll "scen-i lint prompt" lintPrompt (findingKeys ++ modPathsRule)
+  requirePromptContainsAll "scen-i lint prompt" lintPrompt (findingKeys ++ lintRules)
 
-  let pathExists : String → Bool := fun p => p == "src/app.txt" || p == "docs/guide.md"
-  let canonicalConfirmed : JsonValue := .obj
-    [ ("finding_id", .str "f-conf-1")
+  let pathExists : String → Bool := fun p => p == "src/app.txt" || p == "docs/guide.md" || p == "src"
+  let mkConfirmed (fid ckey : String) (scopeObj : JsonValue) : JsonValue := .obj
+    [ ("finding_id", .str fid)
     , ("run_id", .str runId.value)
     , ("category", .str "confirmed-defect")
     , ("description", .str "Prompt omitted strict element schema keys")
     , ("defect_class", .str "unvalidated-boundary-input")
-    , ("scope", .obj [("kind", .str "repo-file"), ("value", .str "src/app.txt")])
+    , ("scope", scopeObj)
     , ("attributed_changes", .arr [.str chgId.value])
     , ("root_causes", .arr [.obj [("stage", .str "instruction"), ("summary", .str "Prompt used ellipsis without key schema")]])
-    , ("content_key", .str "prompt-schema-gap")
+    , ("content_key", .str ckey)
     , ("repair_introduced", .bool false) ]
+  let canonicalConfirmed := mkConfirmed "f-conf-1" "prompt-schema-gap"
+    (.obj [("kind", .str "repo-file"), ("value", .str "src/app.txt")])
+  let secondConfirmed := mkConfirmed "f-conf-2" "prompt-schema-gap-2"
+    (.obj [("kind", .str "package-dir"), ("value", .str "src")])
   let canonicalObservation : JsonValue := .obj
     [ ("finding_id", .str "f-obs-1")
     , ("run_id", .str runId.value)
@@ -1859,11 +1882,51 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   let revPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
     , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
-    , ("findings", .arr [canonicalConfirmed, canonicalObservation, canonicalRefuted, canonicalFlake]) ])
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed, canonicalObservation, canonicalRefuted, canonicalFlake]) ])
   let revDecoded ← expectOk "scen-i canonical review payload decodes"
     (decodeReviewOutputJson policy changed pathExists (.content revPayload))
-  requireTrue s!"scen-i review decoded 4 findings (got {revDecoded.findings.length})"
-    (revDecoded.findings.length == 4)
+  requireTrue s!"scen-i review decoded 5 findings (got {revDecoded.findings.length})"
+    (revDecoded.findings.length == 5)
+
+  for ruleName in knownRuleWireNames do
+    let ruleFinding := mkConfirmed "f-rule-ok" "known-rule-roundtrip"
+      (.obj [("kind", .str "known-rule"), ("value", .str ruleName)])
+    let rulePayload := renderJson (.obj
+      [ ("head_sha", .str headSha.value)
+      , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+      , ("findings", .arr [ruleFinding]) ])
+    let _ ← expectOk s!"scen-i known-rule {ruleName} decodes"
+      (decodeReviewOutputJson policy changed pathExists (.content rulePayload))
+
+  let badRulePayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-rule-bad" "bad-rule" (.obj [("kind", .str "known-rule"), ("value", .str "shellcheck")])]) ])
+  let badRuleErr ← expectErr "scen-i unprefixed known-rule rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content badRulePayload))
+  match badRuleErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for unprefixed known-rule, got {reprStr other}"
+
+  let missingFilePayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-file-miss" "missing-file" (.obj [("kind", .str "repo-file"), ("value", .str "src/missing.txt")])]) ])
+  let missingFileErr ← expectErr "scen-i missing repo-file scope rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content missingFilePayload))
+  match missingFileErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for missing repo-file, got {reprStr other}"
+
+  let missingDirPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+    , ("findings", .arr [mkConfirmed "f-dir-miss" "missing-dir" (.obj [("kind", .str "package-dir"), ("value", .str "missing-dir")])]) ])
+  let missingDirErr ← expectErr "scen-i missing package-dir scope rejected"
+    (decodeReviewOutputJson policy changed pathExists (.content missingDirPayload))
+  match missingDirErr with
+  | .invalidScope _ => pure ()
+  | other => failTest s!"scen-i expected invalidScope for missing package-dir, got {reprStr other}"
 
   let docCleanPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -1871,9 +1934,35 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("auto_edit_kind", .null)
     , ("modified_paths", .arr []) ])
   let docCleanDecoded ← expectOk "scen-i canonical clean document payload decodes"
-    (decodeDocumentOutputJson policy pathExists (.content docCleanPayload))
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docCleanPayload))
   requireTrue "scen-i clean doc autoEditKind is none and modifiedPaths empty"
     (docCleanDecoded.autoEditKind.isNone && docCleanDecoded.modifiedPaths.isEmpty)
+
+  let docNullOneConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let _ ← expectOk "scen-i null auto_edit_kind with 1 confirmed-defect decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
+  let _ ← expectOk "scen-i lint null auto_edit_kind with 1 confirmed-defect decodes"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
+
+  let docNullTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let docNullTwoErr ← expectErr "scen-i doc null auto_edit_kind with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
+  match docNullTwoErr with
+  | .schemaViolation "document_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected document_output.findings schemaViolation, got {reprStr other}"
+  let lintNullTwoErr ← expectErr "scen-i lint null auto_edit_kind with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
+  match lintNullTwoErr with
+  | .schemaViolation "lint_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected lint_output.findings schemaViolation, got {reprStr other}"
 
   let docEditPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -1881,9 +1970,20 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("auto_edit_kind", .str "document-factual-defect")
     , ("modified_paths", .arr [.str "docs/guide.md"]) ])
   let docEditDecoded ← expectOk "scen-i canonical factual doc auto-edit payload decodes"
-    (decodeDocumentOutputJson policy pathExists (.content docEditPayload))
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docEditPayload))
   requireTrue "scen-i doc auto-edit decoded kind and modified_paths"
     (docEditDecoded.autoEditKind == some .documentFactualDefect && docEditDecoded.modifiedPaths == ["docs/guide.md"])
+
+  let docEditTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .str "document-factual-defect")
+    , ("modified_paths", .arr [.str "docs/guide.md"]) ])
+  let docEditTwoErr ← expectErr "scen-i doc factual auto-edit with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docEditTwoConfirmedPayload))
+  match docEditTwoErr with
+  | .schemaViolation "document_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected document_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
 
   let docBadModPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -1891,7 +1991,7 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("auto_edit_kind", .null)
     , ("modified_paths", .arr [.str "docs/guide.md"]) ])
   let docBadErr ← expectErr "scen-i null auto_edit_kind with non-empty modified_paths rejected"
-    (decodeDocumentOutputJson policy pathExists (.content docBadModPayload))
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docBadModPayload))
   match docBadErr with
   | .schemaViolation "document_output" _ => pure ()
   | other => failTest s!"scen-i expected document_output schemaViolation, got {reprStr other}"
@@ -1902,9 +2002,20 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("auto_edit_kind", .str "lint-factual-defect")
     , ("modified_paths", .arr [.str "src/app.txt"]) ])
   let lintEditDecoded ← expectOk "scen-i canonical lint auto-edit payload decodes"
-    (decodeDocumentOutputJson policy pathExists (.content lintEditPayload))
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content lintEditPayload))
   requireTrue "scen-i lint auto-edit decoded kind and modified_paths"
     (lintEditDecoded.autoEditKind == some .lintFactualDefect && lintEditDecoded.modifiedPaths == ["src/app.txt"])
+
+  let lintEditTwoConfirmedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("auto_edit_kind", .str "lint-factual-defect")
+    , ("modified_paths", .arr [.str "src/app.txt"]) ])
+  let lintEditTwoErr ← expectErr "scen-i lint factual auto-edit with 2 confirmed-defects rejected"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content lintEditTwoConfirmedPayload))
+  match lintEditTwoErr with
+  | .schemaViolation "lint_output.findings" _ => pure ()
+  | other => failTest s!"scen-i expected lint_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
 
   let verPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -1923,6 +2034,108 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   | .go claims _ =>
     requireTrue s!"scen-i verify go decoded 5 claims (got {claims.length})" (claims.length == 5)
   | other => failTest s!"scen-i expected go verdict, got {reprStr other}"
+
+  let verGoMachineCheckedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "machine-checked"), ("live", .bool false), ("evidence_or_reason", .str "kernel proof passed"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify go with machine-checked primary claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoMachineCheckedPayload))
+
+  let verGoArguedPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "argued"), ("live", .bool false), ("evidence_or_reason", .str "derived from finite domain"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify go with argued primary claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoArguedPayload))
+
+  let verGoAssumedOnlyPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "assumed"), ("live", .bool false), ("evidence_or_reason", .str "assumed only"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verGoAssumedErr ← expectErr "scen-i verify go with assumed-only claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoAssumedOnlyPayload))
+  match verGoAssumedErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for assumed-only go, got {reprStr other}"
+
+  let verGoOpenOnlyPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "go")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr
+        [ .obj [("status", .str "open"), ("live", .bool false), ("evidence_or_reason", .str "open only"), ("tracked_by", .str "docs/guide.md")] ])
+    , ("findings", .arr []) ])
+  let verGoOpenErr ← expectErr "scen-i verify go with open-only claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verGoOpenOnlyPayload))
+  match verGoOpenErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for open-only go, got {reprStr other}"
+
+  let verInconcOkPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "external verifier timed out")
+    , ("claims", .arr
+        [ .obj [("status", .str "open"), ("live", .bool false), ("evidence_or_reason", .str "could not complete live check"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let _ ← expectOk "scen-i verify inconclusive without fail claim decodes"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcOkPayload))
+
+  let verInconcFailPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "check failed")
+    , ("claims", .arr
+        [ .obj [("status", .str "fail"), ("live", .bool true), ("evidence_or_reason", .str "command exited 1"), ("tracked_by", .null)] ])
+    , ("findings", .arr []) ])
+  let verInconcFailErr ← expectErr "scen-i verify inconclusive with fail claim rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcFailPayload))
+  match verInconcFailErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for inconclusive with fail, got {reprStr other}"
+
+  let verInconcEmptyReasonPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "inconclusive")
+    , ("inconclusive_reason", .str "   ")
+    , ("claims", .arr [])
+    , ("findings", .arr []) ])
+  let verInconcEmptyErr ← expectErr "scen-i verify inconclusive with blank reason rejected"
+    (decodeVerifyOutputJson policy false pathExists pathExists (.content verInconcEmptyReasonPayload))
+  match verInconcEmptyErr with
+  | .emptyValue "verify.inconclusive_reason" => pure ()
+  | other => failTest s!"scen-i expected emptyValue for blank inconclusive_reason, got {reprStr other}"
+
+  let policyForbid ← expectOk "scen-i policyForbid"
+    (TrustedPolicySnapshot.construct true repoId "main" headSha polDig
+      false ⟨none, none, none, none⟩ (.forbid none none) .park defaultNoSurfaceFastPath .allow false
+      1 1 [] [] false none none true false [] false true .rebase defaultAutoFixBudgets 2)
+  let verForbidGoErr ← expectErr "scen-i verify go rejected when forbid tests and unexpected_tests_detected"
+    (decodeVerifyOutputJson policyForbid true pathExists pathExists (.content verGoMachineCheckedPayload))
+  match verForbidGoErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for forbid go, got {reprStr other}"
+  let verNoSurfPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("verdict", .str "no-surface")
+    , ("inconclusive_reason", .null)
+    , ("claims", .arr [])
+    , ("findings", .arr []) ])
+  let verForbidNoSurfErr ← expectErr "scen-i verify no-surface rejected when forbid tests and unexpected_tests_detected"
+    (decodeVerifyOutputJson policyForbid true pathExists pathExists (.content verNoSurfPayload))
+  match verForbidNoSurfErr with
+  | .verifyVerdictClaimMismatch _ => pure ()
+  | other => failTest s!"scen-i expected verifyVerdictClaimMismatch for forbid no-surface, got {reprStr other}"
 
   let verExtraIdPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
