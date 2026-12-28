@@ -82,7 +82,7 @@ jobs:
             git fetch --no-tags origin refs/heads/main
             cleanup_git_auth
             FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
-            if [ "$(wc -l < "$FETCH_HEAD_PATH" | tr -d '[:space:]')" -ne 1 ]; then
+            if ! awk 'END { exit (NR != 1) }' < "$FETCH_HEAD_PATH"; then
               echo "Expected single entry in FETCH_HEAD for refs/heads/main" >&2
               exit 1
             fi
@@ -105,8 +105,8 @@ jobs:
           set -euo pipefail
           HEAD_SHA="$(git rev-parse HEAD)"
           TAG="${GITHUB_REF_NAME:-}"
-          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ -z "$TAG" ] || [ -z "${GITHUB_SHA:-}" ] || [ "$HEAD_SHA" != "${GITHUB_SHA}" ]; then
-            echo "Expected tag checkout at ${GITHUB_SHA:-<unset>}, got ref_type=${GITHUB_REF_TYPE:-<unset>} HEAD=${HEAD_SHA}" >&2
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ -z "$TAG" ] || [ "${GITHUB_REF:-}" != "refs/tags/${TAG}" ] || [ -z "${GITHUB_SHA:-}" ] || [ "$HEAD_SHA" != "${GITHUB_SHA}" ]; then
+            echo "Expected tag checkout at ${GITHUB_SHA:-<unset>}, got ref_type=${GITHUB_REF_TYPE:-<unset>} ref=${GITHUB_REF:-<unset>} HEAD=${HEAD_SHA}" >&2
             exit 1
           fi
           if ! git merge-base --is-ancestor "${GITHUB_SHA}" refs/remotes/origin/main; then
@@ -229,7 +229,7 @@ jobs:
             git fetch --no-tags origin refs/heads/main
             cleanup_git_auth
             FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
-            if [ "$(wc -l < "$FETCH_HEAD_PATH" | tr -d '[:space:]')" -ne 1 ]; then
+            if ! awk 'END { exit (NR != 1) }' < "$FETCH_HEAD_PATH"; then
               echo "Expected single entry in FETCH_HEAD for refs/heads/main" >&2
               exit 1
             fi
@@ -252,8 +252,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME:-}"
-          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ -z "$TAG" ] || [ -z "${GITHUB_SHA:-}" ]; then
-            echo "Expected tag push with GITHUB_REF_NAME and GITHUB_SHA set" >&2
+          if [ "${GITHUB_REF_TYPE:-}" != "tag" ] || [ -z "$TAG" ] || [ "${GITHUB_REF:-}" != "refs/tags/${TAG}" ] || [ -z "${GITHUB_SHA:-}" ]; then
+            echo "Expected tag push with GITHUB_REF_NAME, matching GITHUB_REF, and GITHUB_SHA set" >&2
             exit 1
           fi
           (
@@ -304,7 +304,7 @@ jobs:
             git fetch --no-tags origin "$EXACT_REF"
             cleanup_git_auth
             FETCH_HEAD_PATH="$(git rev-parse --git-path FETCH_HEAD)"
-            if [ "$(wc -l < "$FETCH_HEAD_PATH" | tr -d '[:space:]')" -ne 1 ]; then
+            if ! awk 'END { exit (NR != 1) }' < "$FETCH_HEAD_PATH"; then
               echo "Expected single entry in FETCH_HEAD for ${EXACT_REF}" >&2
               exit 1
             fi

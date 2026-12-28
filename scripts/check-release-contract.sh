@@ -5,6 +5,10 @@
 set -eu
 
 MAX_BINARY_BYTES=10485760
+MAX_USTAR_EPOCH=8589934591
+SCRIPT_NL='
+'
+SCRIPT_CR="$(printf '\r')"
 
 usage() {
   cat >&2 <<EOF
@@ -20,29 +24,54 @@ EOF
 }
 
 has_line_break() {
-  hlb_nl='
-'
-  hlb_cr="$(printf '\r')"
   case "$1" in
-    *"$hlb_nl"*|*"$hlb_cr"*) return 0 ;;
+    *"$SCRIPT_NL"*|*"$SCRIPT_CR"*) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+is_canonical_uint() {
+  if [ -z "$1" ] || has_line_break "$1"; then return 1; fi
+  case "$1" in
+    0) return 0 ;;
+    [123456789]*[!0123456789]*) return 1 ;;
+    [123456789]*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+validate_semver_core() {
+  vsc_ver="$1"
+  if [ -z "$vsc_ver" ] || has_line_break "$vsc_ver"; then return 1; fi
+  case "$vsc_ver" in
+    *.*.*.*) return 1 ;;
+    *.*.*) ;;
+    *) return 1 ;;
+  esac
+  vsc_rest="${vsc_ver#*.}"
+  is_canonical_uint "${vsc_ver%%.*}" || return 1
+  is_canonical_uint "${vsc_rest%%.*}" || return 1
+  is_canonical_uint "${vsc_rest#*.}" || return 1
 }
 
 validate_semver_tag() {
   vst_tag="$1"
   if [ -z "$vst_tag" ] || has_line_break "$vst_tag"; then
-    echo "check-release-contract: invalid SemVer tag (empty or multiline): ${vst_tag}" >&2
+    echo "check-release-contract: invalid SemVer tag (empty or multiline)" >&2
     return 1
   fi
-  if ! printf '%s\n' "$vst_tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-    echo "check-release-contract: expected canonical SemVer tag v<MAJOR.MINOR.PATCH>, got '${vst_tag}'" >&2
-    return 1
-  fi
-  return 0
+  case "$vst_tag" in
+    v*) validate_semver_core "${vst_tag#v}" && return 0 ;;
+  esac
+  echo "check-release-contract: expected canonical SemVer tag v<MAJOR.MINOR.PATCH>, got '${vst_tag}'" >&2
+  return 1
 }
 
 validate_target() {
+  if [ -z "$1" ] || has_line_break "$1"; then
+    echo "check-release-contract: invalid release target (empty or multiline)" >&2
+    return 1
+  fi
   case "$1" in
     darwin-arm64|linux-x86_64) return 0 ;;
     *)
@@ -85,7 +114,7 @@ resolve_regular_file() {
   rrf_raw="$2"
   RESOLVED_FILE_PATH=""
   if [ -z "$rrf_raw" ] || has_line_break "$rrf_raw"; then
-    echo "check-release-contract: invalid ${rrf_label} path: ${rrf_raw}" >&2
+    echo "check-release-contract: invalid ${rrf_label} path (empty or multiline)" >&2
     return 1
   fi
   require_regular_file "$rrf_label" "$rrf_raw" || return 1
@@ -99,6 +128,10 @@ resolve_regular_file() {
   else
     rrf_abs="${rrf_dir}/${rrf_base}"
   fi
+  if has_line_break "$rrf_abs"; then
+    echo "check-release-contract: invalid resolved ${rrf_label} path" >&2
+    return 1
+  fi
   require_regular_file "$rrf_label" "$rrf_abs" || return 1
   RESOLVED_FILE_PATH="$rrf_abs"
   return 0
@@ -109,7 +142,7 @@ resolve_regular_dir() {
   rrd_raw="$2"
   RESOLVED_DIR_PATH=""
   if [ -z "$rrd_raw" ] || has_line_break "$rrd_raw"; then
-    echo "check-release-contract: invalid ${rrd_label} path: ${rrd_raw}" >&2
+    echo "check-release-contract: invalid ${rrd_label} path (empty or multiline)" >&2
     return 1
   fi
   require_regular_dir "$rrd_label" "$rrd_raw" || return 1
@@ -117,6 +150,10 @@ resolve_regular_dir() {
     echo "check-release-contract: failed to resolve ${rrd_label}: ${rrd_raw}" >&2
     return 1
   }
+  if has_line_break "$rrd_abs"; then
+    echo "check-release-contract: invalid resolved ${rrd_label} path" >&2
+    return 1
+  fi
   require_regular_dir "$rrd_label" "$rrd_abs" || return 1
   RESOLVED_DIR_PATH="$rrd_abs"
   return 0
@@ -143,7 +180,18 @@ sha256_of_file() {
   else
     sof_out="$(shasum -a 256 -- "$sof_path")" || return 1
   fi
-  printf '%s\n' "$sof_out" | awk '{print $1}'
+  sof_hex="$(printf '%s\n' "$sof_out" | awk 'NR == 1 {print $1}')" || return 1
+  if [ "${#sof_hex}" -ne 64 ] || has_line_break "$sof_hex"; then
+    echo "check-release-contract: unexpected sha256 digest length for ${sof_path}" >&2
+    return 1
+  fi
+  case "$sof_hex" in
+    *[!0123456789abcdef]*)
+      echo "check-release-contract: invalid sha256 digest for ${sof_path}" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$sof_hex"
 }
 
 verify_sha256_manifest() {
@@ -202,15 +250,32 @@ list_tar_entries() {
 
 format_touch_utc_stamp() {
   ftu_epoch="$1"
-  if ! printf '%s\n' "$ftu_epoch" | grep -Eq '^[0-9]+$'; then
-    echo "check-release-contract: invalid SOURCE_DATE_EPOCH '${ftu_epoch}'" >&2
+  if ! is_canonical_uint "$ftu_epoch"; then
+    echo "check-release-contract: invalid SOURCE_DATE_EPOCH (expected canonical non-negative integer)" >&2
+    return 1
+  fi
+  if [ "${#ftu_epoch}" -gt 10 ] || [ "$ftu_epoch" -gt "$MAX_USTAR_EPOCH" ]; then
+    echo "check-release-contract: invalid SOURCE_DATE_EPOCH '${ftu_epoch}' (exceeds POSIX ustar maximum ${MAX_USTAR_EPOCH})" >&2
     return 1
   fi
   if [ "$(uname -s)" = "Darwin" ]; then
-    date -u -r "$ftu_epoch" '+%Y%m%d%H%M.%S' || return 1
+    ftu_stamp="$(date -u -r "$ftu_epoch" '+%Y%m%d%H%M.%S')" || return 1
   else
-    date -u -d "@${ftu_epoch}" '+%Y%m%d%H%M.%S' || return 1
+    ftu_stamp="$(date -u -d "@${ftu_epoch}" '+%Y%m%d%H%M.%S')" || return 1
   fi
+  if [ "${#ftu_stamp}" -ne 15 ] || has_line_break "$ftu_stamp"; then
+    echo "check-release-contract: invalid formatted UTC timestamp for SOURCE_DATE_EPOCH '${ftu_epoch}'" >&2
+    return 1
+  fi
+  case "$ftu_stamp" in
+    [0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789][0123456789].[0123456789][0123456789])
+      ;;
+    *)
+      echo "check-release-contract: invalid formatted UTC timestamp for SOURCE_DATE_EPOCH '${ftu_epoch}'" >&2
+      return 1
+      ;;
+  esac
+  printf '%s\n' "$ftu_stamp"
 }
 
 extract_source_version() {
@@ -218,7 +283,7 @@ extract_source_version() {
   esv_file="$RESOLVED_FILE_PATH"
   awk '
     BEGIN { count = 0; ver = ""; bad = 0 }
-    /^def[[:space:]]+toolVersion([[:space:]:]|$)/ {
+    /^[[:space:]]*((private|protected|noncomputable)[[:space:]]+)*def[[:space:]]+toolVersion([[:space:]:]|$)/ {
       count++
       if ($0 ~ /^def toolVersion : String := "[^"]*"$/) {
         s = $0
@@ -241,274 +306,270 @@ extract_source_version() {
   }
 }
 
-validate_notes_hygiene() {
-  resolve_regular_file "release notes" "$1" || return 1
-  vnh_file="$RESOLVED_FILE_PATH"
-  if [ ! -s "$vnh_file" ]; then
-    echo "check-release-contract: release notes are empty" >&2
-    return 1
-  fi
-
-  vnh_p_users="Users"
-  vnh_p_home="home"
-  vnh_p_root="root"
-  vnh_home_re="/(${vnh_p_users}|${vnh_p_home}|${vnh_p_root})/"
-  if grep -Eq -e "$vnh_home_re" -- "$vnh_file"; then
-    echo "check-release-contract: forbidden machine-local home path in release notes" >&2
-    return 1
-  fi
-
+# Single authoritative CommonMark §4.5 (fenced code blocks) + §6.1 (inline code spans)
+# helper for CHANGELOG baseline, version-section extraction, and release-notes hygiene.
+run_markdown_contract() {
   ruby -e '
-    text = File.binread(ARGV.fetch(0))
-    if text.bytes.any? { |b| (b < 32 && b != 9 && b != 10) || b == 127 }
-      abort("check-release-contract: forbidden ASCII control character in release notes")
-    end
-    begin
-      utf8 = text.force_encoding(Encoding::UTF_8)
-      abort("check-release-contract: release notes are not valid UTF-8") unless utf8.valid_encoding?
+    def validate_utf8_and_controls!(raw, label)
+      abort("check-release-contract: forbidden ASCII control character in #{label}") if raw.bytes.any? { |b| (b < 32 && b != 9 && b != 10) || b == 127 }
+      utf8 = raw.dup.force_encoding(Encoding::UTF_8)
+      abort("check-release-contract: #{label} is not valid UTF-8") unless utf8.valid_encoding?
+      utf8
     end
 
-    in_fence = false
-    fence_char = nil
-    fence_len = 0
+    # CommonMark §4.5 fenced code blocks (backtick info strings MUST NOT contain backticks;
+    # closing fences require >= opening run length of same char + [ \t]* only; unclosed fails closed).
+    def parse_fenced_lines(utf8)
+      records = []
+      fence_char = nil
+      fence_len = 0
+      open_line = nil
+      utf8.each_line.with_index(1) do |raw_line, lineno|
+        line = raw_line.chomp("\n")
+        if fence_char.nil?
+          if (m = line.match(/\A {0,3}(?:(\x60{3,})[^\x60]*|(~{3,}).*)\z/))
+            ticks = m[1] || m[2]
+            fence_char, fence_len, open_line = ticks[0], ticks.length, lineno
+            records << [lineno, line, true]
+          else
+            records << [lineno, line, false]
+          end
+        else
+          if line.match?(/\A {0,3}#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
+            fence_char = open_line = nil
+            fence_len = 0
+          end
+          records << [lineno, line, true]
+        end
+      end
+      abort("check-release-contract: unclosed fenced code block starting at line #{open_line}") unless fence_char.nil?
+      records
+    end
 
-    utf8.each_line.with_index(1) do |raw_line, lineno|
-      line = raw_line.chomp
-      if !in_fence
-        if (m = line.match(/\A {0,3}(`{3,}|~{3,})/))
-          in_fence = true
-          fence_char = m[1][0]
-          fence_len = m[1].length
+    # CommonMark §6.1 inline code spans + §2.4 backslash-escaped opening backticks.
+    def strip_inline_code_spans(text)
+      bt = "\x60"
+      out = +""
+      i = 0
+      while i < text.length
+        if text[i] == "\\" && (text[i + 1] == bt || text[i + 1] == "\\")
+          out << text[i, 2]
+          i += 2
+        elsif text[i] == bt
+          j = i
+          j += 1 while text[j] == bt
+          k = j - i
+          pos = j
+          close_at = nil
+          while pos < text.length
+            if text[pos] == bt
+              r = pos
+              r += 1 while text[r] == bt
+              if (r - pos) == k
+                close_at = pos
+                break
+              end
+              pos = r
+            else
+              pos += 1
+            end
+          end
+          if close_at
+            out << text[i...(close_at + k)].gsub(/[^\n]/, " ")
+            i = close_at + k
+          else
+            out << text[i...j]
+            i = j
+          end
+        else
+          out << text[i]
+          i += 1
+        end
+      end
+      out
+    end
+
+    def valid_iso_date?(d)
+      return false unless d.match?(/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/)
+      y, m, day = d.split("-").map(&:to_i)
+      return false if y < 1 || m < 1 || m > 12 || day < 1
+      maxd = m == 2 ? (((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)) ? 29 : 28) : ([4, 6, 9, 11].include?(m) ? 30 : 31)
+      day <= maxd
+    end
+
+    def check_block_html!(block_lines)
+      return if block_lines.empty?
+      first_lineno = block_lines.first.first
+      stripped_block = strip_inline_code_spans(block_lines.map(&:last).join("\n"))
+      stripped_block.split("\n", -1).each_with_index do |stripped, idx|
+        lineno = block_lines.fetch(idx).first
+        abort("check-release-contract: forbidden raw HTML comment in release notes at line #{lineno}") if stripped.include?("<!--") || stripped.include?("-->") || stripped.include?("--!>")
+        content = stripped.sub(/\A[ \t]*(?:>[ \t]*|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*/ , "")
+        abort("check-release-contract: forbidden raw HTML opener in release notes at line #{lineno}") if content.match?(/\A<(?!(?i:https?):\/\/[^\s<>]+>)[A-Za-z\/!?]/)
+      end
+      stripped_block.scan(/<[^<>]+>/) do |tok|
+        next if tok.match?(/\A<https?:\/\/[^\s<>]+>\z/i)
+        if tok.match?(/\A<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?>\z/) || tok.match?(/\A<![^<>]+>\z/) || tok.match?(/\A<\?[^<>]+\?>\z/)
+          abort("check-release-contract: forbidden raw HTML tag in release notes near line #{first_lineno}: #{tok.gsub("\n", " ")}")
+        end
+      end
+      if stripped_block.match?(/<(?:\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?|![^<>]*|\?[^<>]*)\z/) && !stripped_block.match?(/<https?:\/\/[^\s<>]+>\z/i)
+        abort("check-release-contract: forbidden unclosed raw HTML opener in release notes near line #{first_lineno}")
+      end
+    end
+
+    def validate_notes_hygiene!(notes)
+      abort("check-release-contract: release notes are empty") if notes.empty?
+      utf8 = validate_utf8_and_controls!(notes, "release notes")
+      home_re = Regexp.new("/(?:" + ["Users", "home", "root"].join("|") + ")/")
+      abort("check-release-contract: forbidden machine-local home path in release notes") if utf8.match?(home_re)
+
+      block_lines = []
+      in_quote = false
+      flush = -> { check_block_html!(block_lines); block_lines = []; in_quote = false }
+      parse_fenced_lines(utf8).each do |lineno, line, is_fenced|
+        if is_fenced
+          flush.call
           next
         end
-      else
-        if line.match?(/\A {0,3}#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
-          in_fence = false
-          fence_char = nil
-          fence_len = 0
+        is_quote_line = line.match?(/\A {0,3}>/)
+        body = is_quote_line ? line.sub(/\A {0,3}(?:>[ \t]*)+/, "") : line
+        if body.match?(/\A[ \t]*\z/) || body.match?(/\A {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\z/)
+          flush.call
+        elsif body.match?(/\A {0,3}\#{1,6}(?:[ \t]|\z)/)
+          flush.call
+          check_block_html!([[lineno, line]])
+        elsif body.match?(/\A {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]/)
+          flush.call
+          block_lines, in_quote = [[lineno, line]], is_quote_line
+        elsif is_quote_line && !in_quote
+          flush.call
+          block_lines, in_quote = [[lineno, line]], true
+        else
+          block_lines << [lineno, line]
         end
-        next
       end
+      flush.call
+    end
 
-      # Strip inline backtick code spans before checking for raw HTML tags.
-      stripped = +""
-      i = 0
-      n = line.length
-      while i < n
-        if line[i] == "`"
-          j = i
-          j += 1 while j < n && line[j] == "`"
-          ticks = line[i...j]
-          close_idx = line.index(ticks, j)
-          if close_idx
-            stripped << " "
-            i = close_idx + ticks.length
+    def parse_h2_bracket(line)
+      return nil unless line.match?(/\A {0,3}## \[/)
+      rest = line.sub(/\A {0,3}## /, "")
+      close_idx = rest.index("]")
+      return nil unless close_idx && close_idx > 1
+      [rest[1...close_idx], rest[(close_idx + 1)..]]
+    end
+
+    mode = ARGV.fetch(0)
+    case mode
+    when "baseline"
+      records = parse_fenced_lines(validate_utf8_and_controls!(File.binread(ARGV.fetch(1)), "CHANGELOG.md"))
+      abort("check-release-contract: CHANGELOG.md must begin with \"# Changelog\"") if records.empty? || records.first[1] != "# Changelog"
+      unreleased_count = 0
+      seen = {}
+      dups = []
+      records.each do |_lineno, line, is_fenced|
+        next if is_fenced
+        parsed = parse_h2_bracket(line)
+        next unless parsed
+        tok, _suffix = parsed
+        if tok == "Unreleased"
+          abort("check-release-contract: malformed CHANGELOG.md heading: #{line}") unless line == "## [Unreleased]"
+          unreleased_count += 1
+          abort("check-release-contract: duplicate CHANGELOG.md section for [Unreleased]") if unreleased_count > 1
+        else
+          norm = tok.sub(/\Av/, "")
+          dups << norm if seen[norm] && !dups.include?(norm)
+          seen[norm] = true
+        end
+      end
+      abort("check-release-contract: CHANGELOG.md must include \"## [Unreleased]\"") if unreleased_count == 0
+      abort("check-release-contract: duplicate version section(s) in CHANGELOG.md: #{dups.join(", ")}") unless dups.empty?
+
+    when "extract"
+      tag, changelog_path, out_mode, out_path = ARGV.fetch(1), ARGV.fetch(2), ARGV.fetch(3), ARGV[4]
+      records = parse_fenced_lines(validate_utf8_and_controls!(File.binread(changelog_path), "CHANGELOG.md"))
+      target_ver = tag.sub(/\Av/, "")
+      matches = 0
+      capturing = false
+      captured = []
+      records.each do |_lineno, line, is_fenced|
+        if !is_fenced && line.match?(/\A {0,3}## /)
+          capturing = false
+          if (parsed = parse_h2_bracket(line)) && parsed[0].sub(/\Av/, "") == target_ver
+            suffix = parsed[1]
+            ok_suffix = line.start_with?("## [") && (suffix.empty? || (suffix.start_with?(" - ") && valid_iso_date?(suffix[3..])))
+            abort("check-release-contract: malformed CHANGELOG.md heading for #{tag} (expected ## [vX.Y.Z] or ## [X.Y.Z] with optional \" - YYYY-MM-DD\")") unless ok_suffix
+            matches += 1
+            abort("check-release-contract: duplicate CHANGELOG.md section for #{tag}") if matches > 1
+            capturing = true
             next
           end
         end
-        stripped << line[i]
-        i += 1
-      end
-
-      if stripped.include?("<!--") || stripped.include?("-->")
-        abort("check-release-contract: forbidden raw HTML comment in release notes at line #{lineno}")
-      end
-      if stripped.match?(/\A[ \t]*<[A-Za-z\/!]/) && !stripped.match?(/\A[ \t]*<https?:\/\//i)
-        abort("check-release-contract: forbidden raw HTML opener in release notes at line #{lineno}")
-      end
-      stripped.scan(/<[^<>]+>/) do |tok|
-        next if tok.match?(/\A<https?:\/\/[^\s<>]+>\z/i)
-        if tok.match?(/\A<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?>\z/) || tok.match?(/\A<![^<>]+>\z/)
-          abort("check-release-contract: forbidden raw HTML tag in release notes at line #{lineno}: #{tok}")
+        next unless capturing
+        if !is_fenced && line.match?(/\A {0,3}\[[^\]]+\]:[ \t]+<?https?:\/\//)
+          capturing = false
+          next
         end
+        captured << line
       end
+      abort("check-release-contract: missing CHANGELOG.md section for #{tag}") if matches == 0
+      captured.shift while !captured.empty? && captured.first.match?(/\A[ \t]*\z/)
+      captured.pop while !captured.empty? && captured.last.match?(/\A[ \t]*\z/)
+      abort("check-release-contract: empty CHANGELOG.md section for #{tag}") if captured.empty?
+
+      notes = captured.join("\n") + "\n"
+      validate_notes_hygiene!(notes)
+      case out_mode
+      when "check-only"
+      when "stdout"
+        STDOUT.write(notes)
+      when "file"
+        abort("check-release-contract: missing notes output path") if out_path.nil? || out_path.empty?
+        abort("check-release-contract: refusing symlink notes output path: #{out_path}") if File.symlink?(out_path)
+        abort("check-release-contract: refusing non-regular notes output path: #{out_path}") if File.exist?(out_path) && !File.file?(out_path)
+        begin
+          File.open(out_path, File::WRONLY | File::CREAT | File::TRUNC | File::NOFOLLOW, 0o644) do |f|
+            abort("check-release-contract: refusing non-regular notes output path: #{out_path}") unless f.stat.file?
+            f.write(notes)
+          end
+        rescue Errno::ELOOP
+          abort("check-release-contract: refusing symlink notes output path: #{out_path}")
+        end
+      else
+        abort("check-release-contract: internal error: unsupported extract output mode #{out_mode}")
+      end
+    else
+      abort("check-release-contract: internal error: unsupported markdown mode #{mode}")
     end
-  ' -- "$vnh_file" || return 1
+  ' -- "$@" || return 1
+  return 0
+}
+
+check_changelog_baseline() {
+  resolve_regular_file "CHANGELOG.md" "$1" || return 1
+  run_markdown_contract baseline "$RESOLVED_FILE_PATH" || return 1
+  return 0
 }
 
 extract_changelog_notes() {
   ecn_tag="$1"
   ecn_raw_changelog="$2"
-  ecn_has_out="$3"
+  ecn_out_mode="$3"
   ecn_out="$4"
 
   validate_semver_tag "$ecn_tag" || return 1
   resolve_regular_file "CHANGELOG.md" "$ecn_raw_changelog" || return 1
   ecn_changelog="$RESOLVED_FILE_PATH"
-  if [ "$ecn_has_out" -eq 1 ]; then
+  if [ "$ecn_out_mode" = "file" ]; then
     if [ -z "$ecn_out" ] || has_line_break "$ecn_out"; then
-      echo "check-release-contract: invalid notes output path: ${ecn_out}" >&2
+      echo "check-release-contract: invalid notes output path (empty or multiline)" >&2
       return 1
     fi
-    if [ -L "$ecn_out" ]; then
-      echo "check-release-contract: refusing symlink notes output path: ${ecn_out}" >&2
-      return 1
-    fi
-    if [ -d "$ecn_out" ]; then
-      echo "check-release-contract: refusing directory notes output path: ${ecn_out}" >&2
-      return 1
-    fi
-  fi
-  ecn_ver="${ecn_tag#v}"
-
-  ecn_tmp="$(mktemp)" || return 1
-  ecn_err=0
-  awk -v target_ver="$ecn_ver" '
-    function is_leap_year(y) {
-      return ((y % 4 == 0 && y % 100 != 0) || (y % 400 == 0))
-    }
-    function is_valid_date(d,    parts, y, m, day, maxd) {
-      if (d !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) return 0
-      split(d, parts, "-")
-      y = parts[1] + 0
-      m = parts[2] + 0
-      day = parts[3] + 0
-      if (m < 1 || m > 12 || day < 1) return 0
-      if (m == 2) {
-        maxd = is_leap_year(y) ? 29 : 28
-      } else if (m == 4 || m == 6 || m == 9 || m == 11) {
-        maxd = 30
-      } else {
-        maxd = 31
-      }
-      return (day <= maxd)
-    }
-    BEGIN {
-      matches = 0
-      capturing = 0
-      bad_heading = 0
-      nlines = 0
-      in_fence = 0
-      fence_char = ""
-      fence_len = 0
-    }
-    {
-      if (!in_fence) {
-        if (match($0, /^ {0,3}(`{3,}|~{3,})/)) {
-          f = substr($0, RSTART, RLENGTH)
-          sub(/^ */, "", f)
-          in_fence = 1
-          fence_char = substr(f, 1, 1)
-          fence_len = length(f)
-          if (capturing) {
-            lines[++nlines] = $0
-          }
-          next
-        }
-      } else {
-        if (capturing) {
-          lines[++nlines] = $0
-        }
-        tmp = $0
-        sub(/^ {0,3}/, "", tmp)
-        sub(/[ \t]*$/, "", tmp)
-        if (length(tmp) >= fence_len) {
-          all_fc = 1
-          for (fi = 1; fi <= length(tmp); fi++) {
-            if (substr(tmp, fi, 1) != fence_char) {
-              all_fc = 0
-              break
-            }
-          }
-          if (all_fc) {
-            in_fence = 0
-            fence_char = ""
-            fence_len = 0
-          }
-        }
-        next
-      }
-    }
-    /^## / {
-      if (capturing) {
-        capturing = 0
-      }
-      rest = substr($0, 4)
-      if (substr(rest, 1, 1) == "[") {
-        close_pos = index(rest, "]")
-        if (close_pos > 1) {
-          bracket_ver = substr(rest, 2, close_pos - 2)
-          norm_ver = bracket_ver
-          sub(/^v/, "", norm_ver)
-          if (norm_ver == target_ver) {
-            suffix = substr(rest, close_pos + 1)
-            if (suffix == "") {
-              ok_suffix = 1
-            } else if (substr(suffix, 1, 3) == " - ") {
-              ok_suffix = is_valid_date(substr(suffix, 4))
-            } else {
-              ok_suffix = 0
-            }
-            if (!ok_suffix) {
-              bad_heading = 1
-              exit 2
-            }
-            matches++
-            if (matches > 1) {
-              exit 3
-            }
-            capturing = 1
-            next
-          }
-        }
-      }
-    }
-    capturing {
-      if ($0 ~ /^\[[^]]+\]:[[:space:]]+https?:\/\//) {
-        capturing = 0
-        next
-      }
-      lines[++nlines] = $0
-    }
-    END {
-      if (bad_heading) exit 2
-      if (matches == 0) exit 4
-      if (matches > 1) exit 3
-      first = 1
-      while (first <= nlines && lines[first] ~ /^[[:space:]]*$/) first++
-      last = nlines
-      while (last >= first && lines[last] ~ /^[[:space:]]*$/) last--
-      if (first > last) exit 5
-      for (i = first; i <= last; i++) {
-        print lines[i]
-      }
-    }
-  ' < "$ecn_changelog" > "$ecn_tmp" || ecn_err=$?
-
-  if [ "$ecn_err" -ne 0 ]; then
-    rm -f -- "$ecn_tmp"
-    case "$ecn_err" in
-      2) echo "check-release-contract: malformed CHANGELOG.md heading for ${ecn_tag} (expected ## [vX.Y.Z] or ## [X.Y.Z] with optional ' - YYYY-MM-DD')" >&2 ;;
-      3) echo "check-release-contract: duplicate CHANGELOG.md section for ${ecn_tag}" >&2 ;;
-      4) echo "check-release-contract: missing CHANGELOG.md section for ${ecn_tag}" >&2 ;;
-      5) echo "check-release-contract: empty CHANGELOG.md section for ${ecn_tag}" >&2 ;;
-      *) echo "check-release-contract: failed parsing ${ecn_changelog} for ${ecn_tag}" >&2 ;;
-    esac
-    return 1
-  fi
-
-  if ! validate_notes_hygiene "$ecn_tmp"; then
-    rm -f -- "$ecn_tmp"
-    return 1
-  fi
-
-  if [ "$ecn_has_out" -eq 1 ]; then
-    if [ -L "$ecn_out" ]; then
-      rm -f -- "$ecn_tmp"
-      echo "check-release-contract: refusing symlink notes output path: ${ecn_out}" >&2
-      return 1
-    fi
-    if ! cp -- "$ecn_tmp" "$ecn_out"; then
-      rm -f -- "$ecn_tmp"
-      return 1
-    fi
+    run_markdown_contract extract "$ecn_tag" "$ecn_changelog" file "$ecn_out" || return 1
   else
-    if ! cat -- "$ecn_tmp"; then
-      rm -f -- "$ecn_tmp"
-      return 1
-    fi
+    run_markdown_contract extract "$ecn_tag" "$ecn_changelog" "$ecn_out_mode" || return 1
   fi
-  rm -f -- "$ecn_tmp" || return 1
   return 0
 }
 
@@ -519,7 +580,9 @@ check_readme_badge_parity() {
   crbp_readme="$RESOLVED_FILE_PATH"
   ruby -e '
     tag = ARGV.fetch(0)
-    text = File.read(ARGV.fetch(1))
+    raw = File.binread(ARGV.fetch(1))
+    text = raw.force_encoding(Encoding::UTF_8)
+    abort("check-release-contract: README.md is not valid UTF-8") unless text.valid_encoding?
     valid_re = /\A#{Regexp.escape(tag)}-[A-Za-z0-9_]+(?:\?[^\s)"'\''<>]*)?\z/
     text.scan(%r{https://img\.shields\.io/badge/release-([^\s)"'\''<>]*)}) do |m|
       token = m.fetch(0)
@@ -547,8 +610,8 @@ verify_binary_version_and_caps() {
     echo "check-release-contract: binary capabilities --json produced empty output" >&2
     return 1
   fi
-  if ! printf '%s\n' "$vbvc_caps_out" | jq -e --arg ver "$vbvc_expected_ver" \
-    'type == "object" and .tool == "vandv" and .version == $ver and (.commands | type == "array" and length > 0)' >/dev/null 2>&1; then
+  if ! printf '%s\n' "$vbvc_caps_out" | jq -s -e --arg ver "$vbvc_expected_ver" \
+    'length == 1 and (.[0] | type == "object" and .tool == "vandv" and .version == $ver and (.commands | type == "array" and length > 0))' >/dev/null 2>&1; then
     echo "check-release-contract: binary capabilities --json failed contract check for version '${vbvc_expected_ver}'" >&2
     return 1
   fi
@@ -572,12 +635,7 @@ verify_version_parity() {
     return 1
   fi
 
-  vvp_notes_tmp="$(mktemp)" || return 1
-  if ! extract_changelog_notes "$vvp_tag" "${vvp_repo_dir}/CHANGELOG.md" 1 "$vvp_notes_tmp"; then
-    rm -f -- "$vvp_notes_tmp"
-    return 1
-  fi
-  rm -f -- "$vvp_notes_tmp" || return 1
+  extract_changelog_notes "$vvp_tag" "${vvp_repo_dir}/CHANGELOG.md" check-only "" || return 1
 
   check_readme_badge_parity "$vvp_tag" "${vvp_repo_dir}/README.md" || return 1
 
@@ -600,7 +658,7 @@ verify_binary_links() {
       return 1
     fi
     vbl_out="$(otool -L "$vbl_bin")" || return 1
-    vbl_deps="$(printf '%s\n' "$vbl_out" | tail -n +2 | awk '{print $1}' | sed '/^$/d')" || return 1
+    vbl_deps="$(printf '%s\n' "$vbl_out" | tail -n +2 | sed 's/^[[:space:]]*//; s/ (compatibility version [^)]*)$//; /^$/d')" || return 1
     if [ -z "$vbl_deps" ]; then
       echo "check-release-contract: otool -L reported zero dynamic libraries for ${vbl_bin}" >&2
       return 1
@@ -643,9 +701,17 @@ EOF
       case "$vbl_trimmed" in
         *" => "*)
           vbl_rhs="${vbl_trimmed#* => }"
-          vbl_resolved="$(printf '%s' "$vbl_rhs" | awk '{print $1}')"
+          vbl_resolved="${vbl_rhs% (0x*)}"
           case "$vbl_resolved" in
-            /lib/*|/lib64/*|/usr/lib/*) ;;
+            /lib/*|/lib64/*|/usr/lib/*)
+              case "$vbl_resolved" in
+                */../*|*/..|*[[:space:]]*)
+                  echo "check-release-contract: disallowed Linux dynamic library path: ${vbl_resolved}" >&2
+                  vbl_bad=1
+                  continue
+                  ;;
+              esac
+              ;;
             *)
               echo "check-release-contract: disallowed Linux dynamic library path: ${vbl_resolved}" >&2
               vbl_bad=1
@@ -655,7 +721,7 @@ EOF
           vbl_base="$(basename -- "$vbl_resolved")"
           ;;
         *)
-          vbl_tok="$(printf '%s' "$vbl_trimmed" | awk '{print $1}')"
+          vbl_tok="${vbl_trimmed% (0x*)}"
           case "$vbl_tok" in
             linux-vdso.so.1|/lib64/ld-linux-x86-64.so.2|/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2)
               vbl_base="$(basename -- "$vbl_tok")"
@@ -698,7 +764,7 @@ verify_binary_symbols() {
     echo "check-release-contract: nm -g failed for ${vbs_bin}" >&2
     return 1
   }
-  vbs_syms="$(printf '%s\n' "$vbs_raw" | awk '{print $NF}')" || return 1
+  vbs_syms="$(printf '%s\n' "$vbs_raw" | awk 'NF > 0 {print $NF}')" || return 1
   if [ -z "$vbs_syms" ]; then
     echo "check-release-contract: nm -g produced empty symbol output for ${vbs_bin}" >&2
     return 1
@@ -829,6 +895,7 @@ verify_archive_contents() {
         uid_s = blk.byteslice(108, 8).sub(/\0.*\z/m, "").strip
         gid_s = blk.byteslice(116, 8).sub(/\0.*\z/m, "").strip
         size_s = blk.byteslice(124, 12).sub(/\0.*\z/m, "").strip
+        mtime_s = blk.byteslice(136, 12).sub(/\0.*\z/m, "").strip
         typeflag = blk.byteslice(156, 1)
         linkname = blk.byteslice(157, 100).sub(/\0.*\z/m, "")
         magic = blk.byteslice(257, 6)
@@ -854,7 +921,7 @@ verify_archive_contents() {
         if name.match?(%r{(?:\A|/)\._})
           abort("check-release-contract: forbidden AppleDouble metadata entry #{name.inspect} in #{archive}")
         end
-        unless [mode_s, uid_s, gid_s, size_s].all? { |s| s.match?(/\A[0-7]+\z/) }
+        unless [mode_s, uid_s, gid_s, size_s, mtime_s].all? { |s| s.match?(/\A[0-7]+\z/) }
           abort("check-release-contract: non-octal tar metadata for #{name.inspect} in #{archive}")
         end
 
@@ -911,11 +978,6 @@ verify_archive_contents() {
   ' -- "$vac_archive" "$MAX_BINARY_BYTES" || return 1
 
   vac_entries="$(list_tar_entries "$vac_archive")" || return 1
-  if printf '%s\n' "$vac_entries" | grep -Eq '(^|/)\._'; then
-    echo "check-release-contract: forbidden AppleDouble metadata entry in ${vac_archive}" >&2
-    return 1
-  fi
-
   vac_expected="$(printf 'LICENSE\nREADME.md\nvandv')"
   if [ "$vac_entries" != "$vac_expected" ]; then
     echo "check-release-contract: unexpected archive entries in ${vac_archive}; expected LICENSE, README.md, vandv; got:" >&2
@@ -955,7 +1017,7 @@ package_release_archive() {
   pra_stamp="$(format_touch_utc_stamp "$pra_epoch")" || return 1
 
   if [ -z "$pra_raw_out_dir" ] || has_line_break "$pra_raw_out_dir"; then
-    echo "check-release-contract: invalid output directory: ${pra_raw_out_dir}" >&2
+    echo "check-release-contract: invalid output directory (empty or multiline)" >&2
     return 1
   fi
   if [ -L "$pra_raw_out_dir" ]; then
@@ -988,8 +1050,8 @@ package_release_archive() {
 
   pra_archive_name="vandv-${pra_tag}-${pra_target}.tar.gz"
   pra_archive_path="${pra_out_dir}/${pra_archive_name}"
-  if [ -L "$pra_archive_path" ]; then
-    echo "check-release-contract: refusing symlink archive output: ${pra_archive_path}" >&2
+  if [ -L "$pra_archive_path" ] || { [ -e "$pra_archive_path" ] && [ ! -f "$pra_archive_path" ]; }; then
+    echo "check-release-contract: refusing symlink or non-regular archive output: ${pra_archive_path}" >&2
     return 1
   fi
 
@@ -1028,8 +1090,8 @@ package_release_archive() {
   mv -f -- "$pra_tmp_archive" "$pra_archive_path" || return 1
 
   pra_sha="$(sha256_of_file "$pra_archive_path")" || return 1
-  if [ -L "${pra_archive_path}.sha256" ]; then
-    echo "check-release-contract: refusing symlink checksum output: ${pra_archive_path}.sha256" >&2
+  if [ -L "${pra_archive_path}.sha256" ] || { [ -e "${pra_archive_path}.sha256" ] && [ ! -f "${pra_archive_path}.sha256" ]; }; then
+    echo "check-release-contract: refusing symlink or non-regular checksum output: ${pra_archive_path}.sha256" >&2
     return 1
   fi
   printf '%s  %s\n' "$pra_sha" "$pra_archive_name" > "${pra_archive_path}.sha256" || return 1
@@ -1073,8 +1135,8 @@ verify_release_checksums() {
       rm -f -- "$vrc_sidecar" || return 1
     done
 
-    if [ -L "${vrc_dist_dir}/SHA256SUMS.txt" ]; then
-      echo "check-release-contract: refusing symlink SHA256SUMS.txt" >&2
+    if [ -L "${vrc_dist_dir}/SHA256SUMS.txt" ] || { [ -e "${vrc_dist_dir}/SHA256SUMS.txt" ] && [ ! -f "${vrc_dist_dir}/SHA256SUMS.txt" ]; }; then
+      echo "check-release-contract: refusing symlink or non-regular SHA256SUMS.txt" >&2
       return 1
     fi
     vrc_darwin_sha="$(sha256_of_file "${vrc_dist_dir}/${vrc_darwin}")" || return 1
@@ -1283,75 +1345,6 @@ check_release_workflow() {
   ' -- "$crw_path" || return 1
 }
 
-check_changelog_baseline() {
-  resolve_regular_file "CHANGELOG.md" "$1" || return 1
-  ccb_changelog="$RESOLVED_FILE_PATH"
-  if ! head -n 1 < "$ccb_changelog" | grep -Eq '^# Changelog$'; then
-    echo "check-release-contract: CHANGELOG.md must begin with '# Changelog'" >&2
-    return 1
-  fi
-  if ! grep -Eq '^## \[Unreleased\]$' < "$ccb_changelog"; then
-    echo "check-release-contract: CHANGELOG.md must include '## [Unreleased]'" >&2
-    return 1
-  fi
-  ccb_dups="$(awk '
-    BEGIN {
-      in_fence = 0
-      fence_char = ""
-      fence_len = 0
-    }
-    {
-      if (!in_fence) {
-        if (match($0, /^ {0,3}(`{3,}|~{3,})/)) {
-          f = substr($0, RSTART, RLENGTH)
-          sub(/^ */, "", f)
-          in_fence = 1
-          fence_char = substr(f, 1, 1)
-          fence_len = length(f)
-          next
-        }
-      } else {
-        tmp = $0
-        sub(/^ {0,3}/, "", tmp)
-        sub(/[ \t]*$/, "", tmp)
-        if (length(tmp) >= fence_len) {
-          all_fc = 1
-          for (fi = 1; fi <= length(tmp); fi++) {
-            if (substr(tmp, fi, 1) != fence_char) {
-              all_fc = 0
-              break
-            }
-          }
-          if (all_fc) {
-            in_fence = 0
-            fence_char = ""
-            fence_len = 0
-          }
-        }
-        next
-      }
-    }
-    /^## \[/ {
-      rest = substr($0, 4)
-      close_pos = index(rest, "]")
-      if (close_pos > 1) {
-        tok = substr(rest, 2, close_pos - 2)
-        if (tok == "Unreleased") next
-        sub(/^v/, "", tok)
-        if (tok in seen) {
-          print tok
-        }
-        seen[tok] = 1
-      }
-    }
-  ' < "$ccb_changelog")" || return 1
-  if [ -n "$ccb_dups" ]; then
-    echo "check-release-contract: duplicate version section(s) in CHANGELOG.md: ${ccb_dups}" >&2
-    return 1
-  fi
-  return 0
-}
-
 detect_host_target() {
   dht_os="$(uname -s)"
   dht_arch="$(uname -m)"
@@ -1394,7 +1387,7 @@ run_live_repo_check() {
     rlrc_mode="pre-release"
     rlrc_dry_tag="v0.0.0"
   else
-    if ! printf '%s\n' "$src_ver" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
+    if ! validate_semver_core "$src_ver"; then
       echo "check-release-contract: VandVCore/Version.lean toolVersion '${src_ver}' must be 0.0.0-dev or canonical SemVer" >&2
       return 1
     fi
@@ -1517,6 +1510,25 @@ EOF
     git -C "$mfr_dir" commit -q -m "chore: baseline release fixture"
   }
 
+  make_test_tarball() {
+    mtt_stage="$1"
+    mtt_out="$2"
+    shift 2
+    if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+      LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$mtt_stage" -cf - "$@" | gzip -n > "$mtt_out"
+    else
+      LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$mtt_stage" -cf - "$@" | gzip -n > "$mtt_out"
+    fi
+  }
+
+  write_notes_changelog() {
+    wnc_path="$1"
+    {
+      printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n'
+      cat
+    } > "$wnc_path"
+  }
+
   expect_fail() {
     ef_label="$1"
     ef_expect="$2"
@@ -1540,18 +1552,18 @@ EOF
     efir_repo="$2"
     efir_expect="$3"
     shift 3
-    efir_log="${st_root}/probe.log"
-    efir_rc=0
-    ( cd "$efir_repo" && "$@" ) >"$efir_log" 2>&1 || efir_rc=$?
-    if [ "$efir_rc" -eq 0 ]; then
-      echo "check-release-contract --self-test FAILED (${efir_label}): expected non-zero exit" >&2
-      exit 1
-    fi
-    if [ -n "$efir_expect" ] && ! grep -Fq -- "$efir_expect" "$efir_log"; then
-      echo "check-release-contract --self-test FAILED (${efir_label}): expected '${efir_expect}', got:" >&2
-      cat "$efir_log" >&2
-      exit 1
-    fi
+    ( cd "$efir_repo" && expect_fail "$efir_label" "$efir_expect" "$@" )
+  }
+
+  expect_wf_sed_fail() {
+    ewf_dir="${st_root}/repo-${1}"
+    ewf_label="$1"
+    ewf_sed="$2"
+    ewf_expect="$3"
+    make_fixture_repo "$ewf_dir" "0.0.0-dev"
+    sed "$ewf_sed" "${ewf_dir}/.github/workflows/release.yml" > "${ewf_dir}/wf.tmp"
+    mv "${ewf_dir}/wf.tmp" "${ewf_dir}/.github/workflows/release.yml"
+    expect_fail_in_repo "$ewf_label" "$ewf_dir" "$ewf_expect" "$self_script"
   }
 
   # 1. Unknown CLI args fail closed.
@@ -1598,50 +1610,25 @@ EOF
     "$self_script"
 
   # 3. Workflow structural/security negative probes.
-  st_wf="${st_root}/repo-wf-trigger"
-  make_fixture_repo "$st_wf" "0.0.0-dev"
-  sed 's/^  push:/  pull_request_target:/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
-  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-pull-request-target" "$st_wf" "must trigger strictly on push.tags" \
-    "$self_script"
+  expect_wf_sed_fail "wf-pull-request-target" 's/^  push:/  pull_request_target:/' "must trigger strictly on push.tags"
+  expect_wf_sed_fail "wf-unpinned-action" 's/actions\/checkout@[0-9a-f]\{40\}/actions\/checkout@v7/' "unpinned uses"
+  expect_wf_sed_fail "wf-persist-creds" 's/persist-credentials: false/persist-credentials: true/' "must set persist-credentials: false"
+  expect_wf_sed_fail "wf-missing-ci-call" 's/\.\/\.github\/workflows\/ci\.yml/\.\/\.github\/workflows\/other\.yml/' "unexpected reusable workflow job"
+  expect_wf_sed_fail "wf-missing-annotated-tag-check" 's/git cat-file -t/echo skipped-cat-file/' "missing required check: git cat-file -t"
 
   st_wf="${st_root}/repo-wf-perms"
   make_fixture_repo "$st_wf" "0.0.0-dev"
   awk '{ if ($0 == "permissions: {}") { print "permissions:"; print "  contents: read" } else { print } }' \
     "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
   mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-top-perms" "$st_wf" "must declare top-level permissions: {}" \
-    "$self_script"
-
-  st_wf="${st_root}/repo-wf-unpinned"
-  make_fixture_repo "$st_wf" "0.0.0-dev"
-  sed 's/actions\/checkout@[0-9a-f]\{40\}/actions\/checkout@v7/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
-  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-unpinned-action" "$st_wf" "unpinned uses" \
-    "$self_script"
-
-  st_wf="${st_root}/repo-wf-persist-creds"
-  make_fixture_repo "$st_wf" "0.0.0-dev"
-  sed 's/persist-credentials: false/persist-credentials: true/' "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
-  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-persist-creds" "$st_wf" "must set persist-credentials: false" \
-    "$self_script"
+  expect_fail_in_repo "wf-top-perms" "$st_wf" "must declare top-level permissions: {}" "$self_script"
 
   st_wf="${st_root}/repo-wf-inject"
   make_fixture_repo "$st_wf" "0.0.0-dev"
   awk '{ print } /gh release create/ { print "          echo ${{ github.ref_name }}" }' \
     "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
   mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-run-interpolation" "$st_wf" "interpolates" \
-    "$self_script"
-
-  st_wf="${st_root}/repo-wf-no-ci"
-  make_fixture_repo "$st_wf" "0.0.0-dev"
-  sed 's/\.\/\.github\/workflows\/ci\.yml/\.\/\.github\/workflows\/other\.yml/' \
-    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
-  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-missing-ci-call" "$st_wf" "unexpected reusable workflow job" \
-    "$self_script"
+  expect_fail_in_repo "wf-run-interpolation" "$st_wf" "interpolates" "$self_script"
 
   st_wf="${st_root}/repo-wf-rogue-job"
   make_fixture_repo "$st_wf" "0.0.0-dev"
@@ -1655,16 +1642,7 @@ EOF
     steps:
       - run: echo rogue
 EOF
-  expect_fail_in_repo "wf-rogue-extra-job" "$st_wf" "must define strictly 3 closed jobs" \
-    "$self_script"
-
-  st_wf="${st_root}/repo-wf-no-annotated-tag"
-  make_fixture_repo "$st_wf" "0.0.0-dev"
-  sed 's/git cat-file -t/echo skipped-cat-file/' \
-    "${st_wf}/.github/workflows/release.yml" > "${st_wf}/wf.tmp"
-  mv "${st_wf}/wf.tmp" "${st_wf}/.github/workflows/release.yml"
-  expect_fail_in_repo "wf-missing-annotated-tag-check" "$st_wf" "missing required check: git cat-file -t" \
-    "$self_script"
+  expect_fail_in_repo "wf-rogue-extra-job" "$st_wf" "must define strictly 3 closed jobs" "$self_script"
 
   # 4. --verify-version positive & negative probes.
   "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel"
@@ -1680,10 +1658,8 @@ EOF
     expect_fail "bad-semver-${bad_tag}" "expected canonical SemVer tag" \
       "$self_script" --verify-version "$bad_tag" --repo-dir "$st_rel"
   done
-  st_nl='
-'
   expect_fail "bad-semver-newline" "invalid SemVer tag" \
-    "$self_script" --verify-version "v0.1.0${st_nl}extra" --repo-dir "$st_rel"
+    "$self_script" --verify-version "v0.1.0${SCRIPT_NL}extra" --repo-dir "$st_rel"
 
   expect_fail "version-mismatch" "does not match tag '0.1.0'" \
     "$self_script" --verify-version v0.1.0 --repo-dir "$st_dev"
@@ -1773,13 +1749,7 @@ EOF
   fi
 
   st_html_cl="${st_root}/html-changelog.md"
-  cat <<'EOF' > "$st_html_cl"
-# Changelog
-
-## [Unreleased]
-
-## [0.1.0] - 2026-12-26
-
+  write_notes_changelog "$st_html_cl" <<'EOF'
 <div>raw html</div>
 EOF
   expect_fail "notes-raw-html" "forbidden raw HTML" \
@@ -1787,13 +1757,7 @@ EOF
 
   st_p_users="Users"
   st_home_cl="${st_root}/home-changelog.md"
-  cat <<EOF > "$st_home_cl"
-# Changelog
-
-## [Unreleased]
-
-## [0.1.0] - 2026-12-26
-
+  write_notes_changelog "$st_home_cl" <<EOF
 - Built under /${st_p_users}/alice/src
 EOF
   expect_fail "notes-home-path" "forbidden machine-local home path" \
@@ -1963,89 +1927,61 @@ EOF
   expect_fail "binary-bad-dynlib" "disallowed" \
     env PATH="${st_shim_badlib}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Forbidden Lean initializer symbol fails closed.
+  make_nm_shim() {
+    mns_dir="$1"
+    mkdir -p "$mns_dir"
+    cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$mns_dir/"
+    cat > "${mns_dir}/nm"
+    chmod 0755 "${mns_dir}/nm"
+  }
+
+  # Forbidden Lean / Lake / VandVAudit symbols, missing anchors, and non-zero nm all fail closed.
   st_shim_lean="${st_root}/shim-lean"
-  mkdir -p "$st_shim_lean"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lean/"
-  cat <<'EOF' > "${st_shim_lean}/nm"
+  make_nm_shim "$st_shim_lean" <<'EOF'
 #!/bin/sh
-printf '000000010034e444 T _runtime_initialize_Init\n'
-printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
-printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
-printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
-printf '000000010031e450 T _initialize_Lean\n'
+printf '000000010034e444 T _runtime_initialize_Init\n0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n000000010031e450 T _initialize_Lean\n'
 EOF
-  chmod 0755 "${st_shim_lean}/nm"
   expect_fail "binary-lean-symbol" "forbidden non-Init/Std module initializer" \
     env PATH="${st_shim_lean}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Forbidden Lake initializer symbol fails closed.
   st_shim_lake="${st_root}/shim-lake"
-  mkdir -p "$st_shim_lake"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_lake/"
-  cat <<'EOF' > "${st_shim_lake}/nm"
+  make_nm_shim "$st_shim_lake" <<'EOF'
 #!/bin/sh
-printf '000000010034e444 T _runtime_initialize_Init\n'
-printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
-printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
-printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
-printf '000000010031e450 T _initialize_Lake\n'
+printf '000000010034e444 T _runtime_initialize_Init\n0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n000000010031e450 T _initialize_Lake\n'
 EOF
-  chmod 0755 "${st_shim_lake}/nm"
   expect_fail "binary-lake-symbol" "forbidden non-Init/Std module initializer" \
     env PATH="${st_shim_lake}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Forbidden VandVAudit symbol fails closed.
   st_shim_audit="${st_root}/shim-audit"
-  mkdir -p "$st_shim_audit"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_audit/"
-  cat <<'EOF' > "${st_shim_audit}/nm"
+  make_nm_shim "$st_shim_audit" <<'EOF'
 #!/bin/sh
-printf '000000010034e444 T _runtime_initialize_Init\n'
-printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
-printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
-printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
-printf '000000010031e450 T _runtime_initialize_vandv_VandVAudit_Main\n'
+printf '000000010034e444 T _runtime_initialize_Init\n0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n000000010031e450 T _runtime_initialize_vandv_VandVAudit_Main\n'
 EOF
-  chmod 0755 "${st_shim_audit}/nm"
   expect_fail "binary-audit-symbol" "forbidden non-Init/Std module initializer" \
     env PATH="${st_shim_audit}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Stripped/missing module initializer anchors (anti-vacuous check) fail closed.
   st_shim_empty="${st_root}/shim-empty"
-  mkdir -p "$st_shim_empty"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_empty/"
-  cat <<'EOF' > "${st_shim_empty}/nm"
+  make_nm_shim "$st_shim_empty" <<'EOF'
 #!/bin/sh
 printf '0000000100000000 T _main\n'
 EOF
-  chmod 0755 "${st_shim_empty}/nm"
   expect_fail "binary-missing-init" "missing Init module initializer" \
     env PATH="${st_shim_empty}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
   st_shim_nocli="${st_root}/shim-nocli"
-  mkdir -p "$st_shim_nocli"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_nocli/"
-  cat <<'EOF' > "${st_shim_nocli}/nm"
+  make_nm_shim "$st_shim_nocli" <<'EOF'
 #!/bin/sh
-printf '000000010034e444 T _runtime_initialize_Init\n'
-printf '0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n'
-printf '00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
+printf '000000010034e444 T _runtime_initialize_Init\n0000000100160640 T _runtime_initialize_vandv_VandVCore_Version\n00000001003a0bb8 T _runtime_initialize_vandv_VandVShell_Driver\n'
 EOF
-  chmod 0755 "${st_shim_nocli}/nm"
   expect_fail "binary-missing-cli-init" "missing VandVCLI module initializer" \
     env PATH="${st_shim_nocli}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
-  # Non-zero nm failure fails closed even if nm emitted partial stdout.
   st_shim_nmfail="${st_root}/shim-nmfail"
-  mkdir -p "$st_shim_nmfail"
-  cp -- "${st_shim_ok}/otool" "${st_shim_ok}/ldd" "$st_shim_nmfail/"
-  cat <<'EOF' > "${st_shim_nmfail}/nm"
+  make_nm_shim "$st_shim_nmfail" <<'EOF'
 #!/bin/sh
 printf '00000001004029a4 T _runtime_initialize_vandv_VandVCLI\n'
 exit 1
 EOF
-  chmod 0755 "${st_shim_nmfail}/nm"
   expect_fail "binary-nm-nonzero" "nm -g failed" \
     env PATH="${st_shim_nmfail}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" v0.1.0
 
@@ -2098,11 +2034,7 @@ EOF
   printf '#!/bin/sh\necho ok\n' > "${st_sym_stage}/vandv"
   chmod 0644 "${st_sym_stage}/README.md"
   chmod 0755 "${st_sym_stage}/vandv"
-  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_sym_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  else
-    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_sym_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  fi
+  make_test_tarball "$st_sym_stage" "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz" LICENSE README.md vandv
   st_sym_sha="$(sha256_of_file "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz")"
   printf '%s  %s\n' "$st_sym_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_sym_arch}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
   st_lin_sha="$(sha256_of_file "${st_sym_arch}/vandv-v0.1.0-linux-x86_64.tar.gz")"
@@ -2119,11 +2051,7 @@ EOF
   printf '# vandv\n' > "${st_mode_stage}/README.md"
   printf '#!/bin/sh\necho ok\n' > "${st_mode_stage}/vandv"
   chmod 0644 "${st_mode_stage}/LICENSE" "${st_mode_stage}/README.md" "${st_mode_stage}/vandv"
-  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_mode_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  else
-    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_mode_stage" -cf - LICENSE README.md vandv | gzip -n > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  fi
+  make_test_tarball "$st_mode_stage" "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz" LICENSE README.md vandv
   st_mode_sha="$(sha256_of_file "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz")"
   printf '%s  %s\n' "$st_mode_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_mode_arch}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
   printf '%s  %s\n' "$st_lin_sha" "vandv-v0.1.0-linux-x86_64.tar.gz" > "${st_mode_arch}/vandv-v0.1.0-linux-x86_64.tar.gz.sha256"
@@ -2192,11 +2120,7 @@ EOF
   printf 'junk\n' > "${st_bad_stage}/._vandv"
   chmod -- 0644 "${st_bad_stage}/LICENSE" "${st_bad_stage}/README.md" "${st_bad_stage}/._vandv"
   chmod -- 0755 "${st_bad_stage}/vandv"
-  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_bad_stage" -cf - LICENSE README.md vandv ._vandv | gzip -n > "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  else
-    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_bad_stage" -cf - LICENSE README.md vandv ._vandv | gzip -n > "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz"
-  fi
+  make_test_tarball "$st_bad_stage" "${st_extra}/vandv-v0.1.0-darwin-arm64.tar.gz" LICENSE README.md vandv ._vandv
   expect_fail "appledouble-archive-entry" "AppleDouble metadata entry" \
     "$self_script" --verify-checksums "$st_extra" v0.1.0 --write
 
@@ -2345,16 +2269,213 @@ EOF
   st_m2_stage="${st_root}/member2-stage"
   mkdir -p "$st_m2_stage"
   printf 'smuggled\n' > "${st_m2_stage}/payload.txt"
-  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
-    LC_ALL=C tar --format=ustar --numeric-owner --owner=0 --group=0 -C "$st_m2_stage" -cf "${st_m2_stage}/m2.tar" payload.txt
-  else
-    LC_ALL=C COPYFILE_DISABLE=1 tar --format ustar --no-xattrs --no-fflags --no-acls --numeric-owner --uid 0 --gid 0 --uname "" --gname "" -C "$st_m2_stage" -cf "${st_m2_stage}/m2.tar" payload.txt
-  fi
-  gzip -n -9 < "${st_m2_stage}/m2.tar" >> "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz"
+  make_test_tarball "$st_m2_stage" "${st_m2_stage}/m2.tar.gz" payload.txt
+  cat -- "${st_m2_stage}/m2.tar.gz" >> "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz"
   st_cc_sha="$(sha256_of_file "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz")"
   printf '%s  %s\n' "$st_cc_sha" "vandv-v0.1.0-darwin-arm64.tar.gz" > "${st_tr_concat}/vandv-v0.1.0-darwin-arm64.tar.gz.sha256"
   expect_fail "archive-concatenated-gzip-member" "trailing bytes or concatenated gzip member" \
     "$self_script" --verify-checksums "$st_tr_concat" v0.1.0 --write
+
+  # 8g. Multiline LF/CRLF and scalar-bound negative/positive probes across all CLI modes.
+  st_crlf="${SCRIPT_CR}${SCRIPT_NL}"
+  for bad_ep in "1766707200${SCRIPT_NL}9999" "1766707200${st_crlf}" "1766707200${SCRIPT_CR}" "01766707200" "-1" "1766707200abc" "8589934592" "999999999999999999999999999999"; do
+    expect_fail "bad-epoch" "invalid SOURCE_DATE_EPOCH" \
+      "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "${st_root}/dist-bad-ep" \
+      --repo-dir "$st_rel" --source-date-epoch "$bad_ep"
+  done
+  "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "${st_root}/dist-epoch0" \
+    --repo-dir "$st_rel" --source-date-epoch 0
+
+  for ml_sep in "$SCRIPT_NL" "$st_crlf" "$SCRIPT_CR"; do
+    expect_fail "verify-version-ml-tag" "invalid SemVer tag" \
+      "$self_script" --verify-version "v0.1.0${ml_sep}extra" --repo-dir "$st_rel"
+    expect_fail "verify-version-ml-repo" "invalid repository directory path" \
+      "$self_script" --verify-version v0.1.0 --repo-dir "${st_rel}${ml_sep}extra"
+    expect_fail "verify-version-ml-bin" "invalid vandv binary path" \
+      "$self_script" --verify-version v0.1.0 --repo-dir "$st_rel" --binary "${st_fake_vandv}${ml_sep}extra"
+    expect_fail "verify-binary-ml-bin" "invalid vandv binary path" \
+      env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "${st_fake_vandv}${ml_sep}x" "$st_host_target" v0.1.0
+    expect_fail "verify-binary-ml-target" "invalid release target" \
+      env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "${st_host_target}${ml_sep}x" v0.1.0
+    expect_fail "verify-binary-ml-tag" "invalid SemVer tag" \
+      env PATH="${st_shim_ok}:${PATH}" "$self_script" --verify-binary "$st_fake_vandv" "$st_host_target" "v0.1.0${ml_sep}x"
+    expect_fail "package-ml-bin" "invalid vandv binary path" \
+      "$self_script" --package "${st_fake_vandv}${ml_sep}x" darwin-arm64 v0.1.0 "${st_root}/dist-ml" --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+    expect_fail "package-ml-target" "invalid release target" \
+      "$self_script" --package "$st_fake_vandv" "darwin-arm64${ml_sep}x" v0.1.0 "${st_root}/dist-ml" --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+    expect_fail "package-ml-tag" "invalid SemVer tag" \
+      "$self_script" --package "$st_fake_vandv" darwin-arm64 "v0.1.0${ml_sep}x" "${st_root}/dist-ml" --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+    expect_fail "package-ml-outdir" "invalid output directory" \
+      "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "${st_root}/dist-ml${ml_sep}x" --repo-dir "$st_rel" --source-date-epoch "$st_epoch"
+    expect_fail "package-ml-repo" "invalid repository directory path" \
+      "$self_script" --package "$st_fake_vandv" darwin-arm64 v0.1.0 "${st_root}/dist-ml" --repo-dir "${st_rel}${ml_sep}x" --source-date-epoch "$st_epoch"
+  done
+
+  # 8h. Unified CommonMark §4.5 fenced code block & §6.1 inline code span positive/negative probes.
+  # Backtick-in-info-string inline triple-backtick span MUST NOT open a fence and hide raw HTML.
+  st_cm_cl="${st_root}/cm-probe.md"
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+```foo```
+<div>smuggled after inline triple-backtick span</div>
+EOF
+  expect_fail "cm-inline-triple-backtick-not-fence" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+```foo``` <div>same-line raw html</div>
+EOF
+  expect_fail "cm-inline-triple-backtick-same-line-html" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # Inline triple-backtick span in [Unreleased] MUST NOT open a fence to swallow headings or hide duplicates.
+  st_cm_repo="${st_root}/repo-cm-inline-fence"
+  make_fixture_repo "$st_cm_repo" "0.1.0"
+  cat <<'EOF' > "${st_cm_repo}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+```inline-span```
+
+## [0.1.0] - 2026-12-26
+
+- Real entry visible after inline triple-backtick span.
+EOF
+  ( cd "$st_cm_repo" && "$self_script" ) >/dev/null
+  "$self_script" --verify-version v0.1.0 --repo-dir "$st_cm_repo"
+
+  cat <<'EOF' >> "${st_cm_repo}/CHANGELOG.md"
+
+## [v0.1.0] - 2026-12-27
+
+- Duplicate entry after inline triple-backtick span.
+EOF
+  expect_fail_in_repo "cm-inline-triple-backtick-dup-baseline" "$st_cm_repo" "duplicate version section(s) in CHANGELOG.md" \
+    "$self_script"
+  expect_fail "cm-inline-triple-backtick-dup-extract" "duplicate CHANGELOG.md section for v0.1.0" \
+    "$self_script" --extract-notes v0.1.0 --changelog "${st_cm_repo}/CHANGELOG.md"
+
+  # Exact CommonMark §6.1 backtick run-length matching (no substring index misparse).
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+``a``` <div>exact-run-length-bypass</div> `
+EOF
+  expect_fail "cm-span-exact-run-len-2-3-1" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+``` `` <div>exact-run-length-bypass</div> `
+EOF
+  expect_fail "cm-span-exact-run-len-3-2-1" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # Backslash-escaped opening backtick does not open a code span.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+\`<div>escaped-opening-backtick</div>`
+EOF
+  expect_fail "cm-escaped-open-backtick" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # Cross-line paragraph backtick parity flip exposes raw HTML on line 2.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+foo `bar
+baz ` <div>cross-line-parity-flip</div> ` qux
+EOF
+  expect_fail "cm-cross-line-parity-flip" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # HTML comments, multi-line tags, container openers, and unclosed fences fail closed.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Note <!-- hidden comment -->
+EOF
+  expect_fail "cm-html-comment" "forbidden raw HTML comment" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+Hello <img
+src="x">
+EOF
+  expect_fail "cm-multiline-html-tag" "forbidden raw HTML tag" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+> <div
+EOF
+  expect_fail "cm-blockquote-html-opener" "forbidden raw HTML opener" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+```markdown
+<div>inside unclosed fence</div>
+EOF
+  expect_fail "cm-unclosed-fence" "unclosed fenced code block" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # Positive CommonMark §4.5 + §6.1: nested backtick spans, escaped backslash, autolink,
+  # 3-backtick/4-backtick/tilde fences containing HTML comments & tags all pass cleanly.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Supports `` `<div>` ``, `` ```<span>``` ``, \\`<b>ok</b>`, `<!-- safe -->`, and <https://github.com/rbeauchamp/vandv>.
+``` `` <div>nested-triple-span</div> `` ```
+
+```html
+<!-- comment inside 3-backtick fence -->
+<div>safe inside fence</div>
+```
+
+````markdown
+```html
+<!-- comment inside 4-backtick fence -->
+<div>safe inside nested fence</div>
+```
+````
+
+~~~text
+```
+<div>safe inside tilde fence</div>
+~~~
+EOF
+  "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl" >/dev/null
+
+  # Changelog baseline: fenced-only [Unreleased], duplicate [Unreleased], leap-year dates, CR control char, symlink --out.
+  st_cl_base="${st_root}/repo-cl-edge"
+  make_fixture_repo "$st_cl_base" "0.0.0-dev"
+  cat <<'EOF' > "${st_cl_base}/CHANGELOG.md"
+# Changelog
+
+```markdown
+## [Unreleased]
+```
+
+## [0.1.0] - 2024-02-29
+
+- Leap day release.
+EOF
+  expect_fail_in_repo "cl-fenced-only-unreleased" "$st_cl_base" "must include \"## [Unreleased]\"" \
+    "$self_script"
+  "$self_script" --extract-notes v0.1.0 --changelog "${st_cl_base}/CHANGELOG.md" >/dev/null
+
+  cat <<'EOF' > "${st_cl_base}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+## [Unreleased]
+
+## [0.1.0] - 2025-02-29
+
+- Invalid non-leap day.
+EOF
+  expect_fail_in_repo "cl-dup-unreleased" "$st_cl_base" "duplicate CHANGELOG.md section for [Unreleased]" \
+    "$self_script"
+  expect_fail "cl-non-leap-day" "malformed CHANGELOG.md heading" \
+    "$self_script" --extract-notes v0.1.0 --changelog "${st_cl_base}/CHANGELOG.md"
+
+  printf '# Changelog%s\n## [Unreleased]\n\n## [0.1.0] - 2026-12-26\n\n- crlf\n' "$SCRIPT_CR" > "${st_root}/cr-changelog.md"
+  expect_fail "cl-cr-control-char" "forbidden ASCII control character" \
+    "$self_script" --extract-notes v0.1.0 --changelog "${st_root}/cr-changelog.md"
+
+  ln -s "${st_root}/sym-target.md" "${st_root}/notes-out-link.md"
+  expect_fail "extract-notes-symlink-out" "refusing symlink notes output path" \
+    "$self_script" --extract-notes v0.1.0 --changelog "${st_rel}/CHANGELOG.md" --out "${st_root}/notes-out-link.md"
 
   echo "check-release-contract --self-test: OK"
 }
@@ -2432,7 +2553,7 @@ case "$1" in
     arg_tag="$1"
     shift
     arg_changelog="CHANGELOG.md"
-    arg_out_set=0
+    arg_out_mode="stdout"
     arg_out=""
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -2445,7 +2566,7 @@ case "$1" in
         --out)
           [ "$#" -ge 2 ] || { usage; exit 2; }
           require_nonempty_flag_value "--out" "$2"
-          arg_out_set=1
+          arg_out_mode="file"
           arg_out="$2"
           shift 2
           ;;
@@ -2455,7 +2576,7 @@ case "$1" in
           ;;
       esac
     done
-    extract_changelog_notes "$arg_tag" "$arg_changelog" "$arg_out_set" "$arg_out"
+    extract_changelog_notes "$arg_tag" "$arg_changelog" "$arg_out_mode" "$arg_out"
     ;;
   --verify-binary)
     if [ "$#" -ne 4 ]; then

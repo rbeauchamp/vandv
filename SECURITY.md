@@ -55,7 +55,7 @@ git tag -v vX.Y.Z
 sha256sum --check --strict SHA256SUMS.txt
 
 # Verify the downloaded archive checksum (macOS)
-shasum -a 256 -c SHA256SUMS.txt
+shasum -a 256 -c --strict SHA256SUMS.txt
 
 # Verify the GitHub SLSA build provenance attestation via GitHub CLI
 gh attestation verify vandv-vX.Y.Z-<os>-<arch>.tar.gz \
