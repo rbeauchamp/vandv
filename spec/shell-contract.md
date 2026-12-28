@@ -11,7 +11,7 @@ The shell is strictly a mechanical driver that performs five operations:
 4. Invoke pure `step state nowMs event`, match on `StepJournalDisposition`:
    - on `.appended s' cmds`: **fsync the resulting `JournalEntry` (including `timestampMs`) and materialized `PendingEffect` before executing any external side effect**, execute the exact `EffectCommand`s returned, and feed raw decoded results back to `step`;
    - on `.idempotentNoOp s`: **never append a journal row** and never advance `seqNo` (settled duplicate `effectCompleted` / `reconcilePendingEffect` delivery).
-5. Render pure core read-only projections (`projectRunStatus`, `projectBranchStatus`, `projectPendingObligations`, `projectPendingRecovery`, `projectFVMetrics`, `projectWindowFVMetrics`, `projectRollingFVMetrics`, `projectAuditReceipt`) without mutating state.
+5. Render pure core read-only projections (`projectRunStatus`, `projectBranchStatus`, `projectPendingObligations`, `projectPendingRecovery`, `projectFVMetrics`, `projectWindowFVMetrics`, `projectRollingFVMetrics`, `projectAuditReceipt`, `projectSM1Standing`) without mutating state.
 
 **Hard shell prohibitions (enforceable by [`scripts/check-shell-boundaries.sh`](../scripts/check-shell-boundaries.sh) via `make check-shell-boundaries` and code review; implemented in [`VandVShell/Driver.lean`](../VandVShell/Driver.lean) and `VandVShell/Driver/*.lean`):**
 

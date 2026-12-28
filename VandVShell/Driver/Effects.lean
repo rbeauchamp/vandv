@@ -686,7 +686,7 @@ def execReadOnlyRca
     { turnKind := .readOnlyRca
       disableProjectSettings := pol.disableProjectSettings
       targetWorktreePath := wtDir
-      prompt := buildRcaPrompt spec br.defects
+      prompt := buildRcaPrompt spec br.defects state.ledger.sm1 (some cfg.fixerActor)
       timeoutMs := cfg.agentTimeoutMs
       tempRootOverride := cfg.tempRootOverride }
   match Agent.validatePolicyReadOnlyRequest .readOnlyRca pol req with
