@@ -306,8 +306,8 @@ extract_source_version() {
   }
 }
 
-# Single authoritative CommonMark §4.5 (fenced code blocks) + §6.1 (inline code spans)
-# helper for CHANGELOG baseline, version-section extraction, and release-notes hygiene.
+# Single authoritative CommonMark §4.5 (column-0 fenced code blocks) + §6.1/§6.6
+# single-pass left-to-right per-line lexer for CHANGELOG baseline, extraction, and notes hygiene.
 run_markdown_contract() {
   ruby -e '
     def validate_utf8_and_controls!(raw, label)
@@ -317,8 +317,9 @@ run_markdown_contract() {
       utf8
     end
 
-    # CommonMark §4.5 fenced code blocks (backtick info strings MUST NOT contain backticks;
-    # closing fences require >= opening run length of same char + [ \t]* only; unclosed fails closed).
+    # Column-0 fences only: reject indented/container-embedded openers, indented closers, and unclosed fences fail-closed.
+    INDENTED_FENCE_RE = /\A(?:[ \t]+|[ \t]*(?:>[ \t]*|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)+)(?:\x60{3,}[^\x60]*|~{3,}.*)\z/
+
     def parse_fenced_lines(utf8)
       records = []
       fence_char = nil
@@ -327,66 +328,27 @@ run_markdown_contract() {
       utf8.each_line.with_index(1) do |raw_line, lineno|
         line = raw_line.chomp("\n")
         if fence_char.nil?
-          if (m = line.match(/\A {0,3}(?:(\x60{3,})[^\x60]*|(~{3,}).*)\z/))
+          if (m = line.match(/\A(?:(\x60{3,})[^\x60]*|(~{3,}).*)\z/))
             ticks = m[1] || m[2]
             fence_char, fence_len, open_line = ticks[0], ticks.length, lineno
             records << [lineno, line, true]
+          elsif line.match?(INDENTED_FENCE_RE)
+            abort("check-release-contract: indented or container-embedded fenced code block not allowed at line #{lineno}")
           else
             records << [lineno, line, false]
           end
         else
-          if line.match?(/\A {0,3}#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
+          if line.match?(/\A#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
             fence_char = open_line = nil
             fence_len = 0
+          elsif line.match?(/\A {1,3}#{Regexp.escape(fence_char)}{#{fence_len},}[ \t]*\z/)
+            abort("check-release-contract: indented closing code fence not allowed at line #{lineno}")
           end
           records << [lineno, line, true]
         end
       end
       abort("check-release-contract: unclosed fenced code block starting at line #{open_line}") unless fence_char.nil?
       records
-    end
-
-    # CommonMark §6.1 inline code spans + §2.4 backslash-escaped opening backticks.
-    def strip_inline_code_spans(text)
-      bt = "\x60"
-      out = +""
-      i = 0
-      while i < text.length
-        if text[i] == "\\" && (text[i + 1] == bt || text[i + 1] == "\\")
-          out << text[i, 2]
-          i += 2
-        elsif text[i] == bt
-          j = i
-          j += 1 while text[j] == bt
-          k = j - i
-          pos = j
-          close_at = nil
-          while pos < text.length
-            if text[pos] == bt
-              r = pos
-              r += 1 while text[r] == bt
-              if (r - pos) == k
-                close_at = pos
-                break
-              end
-              pos = r
-            else
-              pos += 1
-            end
-          end
-          if close_at
-            out << text[i...(close_at + k)].gsub(/[^\n]/, " ")
-            i = close_at + k
-          else
-            out << text[i...j]
-            i = j
-          end
-        else
-          out << text[i]
-          i += 1
-        end
-      end
-      out
     end
 
     def valid_iso_date?(d)
@@ -397,24 +359,75 @@ run_markdown_contract() {
       day <= maxd
     end
 
-    def check_block_html!(block_lines)
-      return if block_lines.empty?
-      first_lineno = block_lines.first.first
-      stripped_block = strip_inline_code_spans(block_lines.map(&:last).join("\n"))
-      stripped_block.split("\n", -1).each_with_index do |stripped, idx|
-        lineno = block_lines.fetch(idx).first
-        abort("check-release-contract: forbidden raw HTML comment in release notes at line #{lineno}") if stripped.include?("<!--") || stripped.include?("-->") || stripped.include?("--!>")
-        content = stripped.sub(/\A[ \t]*(?:>[ \t]*|(?:[-+*]|[0-9]{1,9}[.)])[ \t]+)*/ , "")
-        abort("check-release-contract: forbidden raw HTML opener in release notes at line #{lineno}") if content.match?(/\A<(?!(?i:https?):\/\/[^\s<>]+>)[A-Za-z\/!?]/)
-      end
-      stripped_block.scan(/<[^<>]+>/) do |tok|
-        next if tok.match?(/\A<https?:\/\/[^\s<>]+>\z/i)
-        if tok.match?(/\A<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?>\z/) || tok.match?(/\A<![^<>]+>\z/) || tok.match?(/\A<\?[^<>]+\?>\z/)
-          abort("check-release-contract: forbidden raw HTML tag in release notes near line #{first_lineno}: #{tok.gsub("\n", " ")}")
+    # Single-pass left-to-right per-line inline lexer (zero two-pass stripping, zero HTML tag regexes).
+    # Unmatched inline backticks fail closed so code spans can never cross line or HTML-block boundaries.
+    def lex_non_fenced_line!(line, lineno)
+      bt = "\x60"
+      i = 0
+      n = line.length
+      seen_lbracket = false
+      while i < n
+        ch = line[i]
+        if ch == "\\" && i + 1 < n && (line[i + 1] == bt || line[i + 1] == "\\")
+          i += 2
+        elsif ch == bt
+          j = i
+          j += 1 while j < n && line[j] == bt
+          k = j - i
+          pos = j
+          close_at = nil
+          while pos < n
+            if line[pos] == bt
+              r = pos
+              r += 1 while r < n && line[r] == bt
+              if (r - pos) == k
+                close_at = pos
+                break
+              end
+              pos = r
+            else
+              pos += 1
+            end
+          end
+          abort("check-release-contract: unmatched inline backtick delimiter in release notes at line #{lineno}") if close_at.nil?
+          i = close_at + k
+        elsif ch == "["
+          seen_lbracket = true
+          i += 1
+        elsif seen_lbracket && ch == "]" && i + 1 < n && line[i + 1] == "("
+          p_idx = i + 2
+          depth = 1
+          in_quote = nil
+          while p_idx < n && depth > 0
+            pc = line[p_idx]
+            if pc == "\\" && p_idx + 1 < n && "\\()\"\x27".include?(line[p_idx + 1])
+              p_idx += 2
+              next
+            end
+            if in_quote
+              in_quote = nil if pc == in_quote
+            elsif (pc == "\"" || pc == "\x27") && (line[p_idx - 1] == " " || line[p_idx - 1] == "\t")
+              in_quote = pc
+            elsif pc == "("
+              depth += 1
+            elsif pc == ")"
+              depth -= 1
+            end
+            if depth > 0
+              abort("check-release-contract: forbidden backtick inside Markdown link at line #{lineno}") if pc == bt
+              abort("check-release-contract: forbidden raw HTML or angle-bracket opener inside Markdown link at line #{lineno}") if pc == "<" && p_idx + 1 < n && line[p_idx + 1].match?(/\A[A-Za-z\/!?]\z/)
+              abort("check-release-contract: forbidden raw HTML comment closer inside Markdown link at line #{lineno}") if pc == "-" && (line[p_idx, 3] == "-->" || line[p_idx, 4] == "--!>")
+            end
+            p_idx += 1
+          end
+          i = (depth == 0) ? p_idx : (i + 1)
+        elsif ch == "<" && i + 1 < n && line[i + 1].match?(/\A[A-Za-z\/!?]\z/)
+          abort("check-release-contract: forbidden raw HTML or angle-bracket opener in release notes at line #{lineno}")
+        elsif ch == "-" && (line[i, 3] == "-->" || line[i, 4] == "--!>")
+          abort("check-release-contract: forbidden raw HTML comment closer in release notes at line #{lineno}")
+        else
+          i += 1
         end
-      end
-      if stripped_block.match?(/<(?:\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/][^<>]*)?|![^<>]*|\?[^<>]*)\z/) && !stripped_block.match?(/<https?:\/\/[^\s<>]+>\z/i)
-        abort("check-release-contract: forbidden unclosed raw HTML opener in release notes near line #{first_lineno}")
       end
     end
 
@@ -423,33 +436,9 @@ run_markdown_contract() {
       utf8 = validate_utf8_and_controls!(notes, "release notes")
       home_re = Regexp.new("/(?:" + ["Users", "home", "root"].join("|") + ")/")
       abort("check-release-contract: forbidden machine-local home path in release notes") if utf8.match?(home_re)
-
-      block_lines = []
-      in_quote = false
-      flush = -> { check_block_html!(block_lines); block_lines = []; in_quote = false }
       parse_fenced_lines(utf8).each do |lineno, line, is_fenced|
-        if is_fenced
-          flush.call
-          next
-        end
-        is_quote_line = line.match?(/\A {0,3}>/)
-        body = is_quote_line ? line.sub(/\A {0,3}(?:>[ \t]*)+/, "") : line
-        if body.match?(/\A[ \t]*\z/) || body.match?(/\A {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\z/)
-          flush.call
-        elsif body.match?(/\A {0,3}\#{1,6}(?:[ \t]|\z)/)
-          flush.call
-          check_block_html!([[lineno, line]])
-        elsif body.match?(/\A {0,3}(?:[-+*]|[0-9]{1,9}[.)])[ \t]/)
-          flush.call
-          block_lines, in_quote = [[lineno, line]], is_quote_line
-        elsif is_quote_line && !in_quote
-          flush.call
-          block_lines, in_quote = [[lineno, line]], true
-        else
-          block_lines << [lineno, line]
-        end
+        lex_non_fenced_line!(line, lineno) unless is_fenced
       end
-      flush.call
     end
 
     def parse_h2_bracket(line)
@@ -2355,17 +2344,17 @@ EOF
   expect_fail "cm-inline-triple-backtick-dup-extract" "duplicate CHANGELOG.md section for v0.1.0" \
     "$self_script" --extract-notes v0.1.0 --changelog "${st_cm_repo}/CHANGELOG.md"
 
-  # Exact CommonMark §6.1 backtick run-length matching (no substring index misparse).
+  # Exact CommonMark §6.1 backtick run-length matching & unmatched-backtick fail-closed checks.
   write_notes_changelog "$st_cm_cl" <<'EOF'
 ``a``` <div>exact-run-length-bypass</div> `
 EOF
-  expect_fail "cm-span-exact-run-len-2-3-1" "forbidden raw HTML" \
+  expect_fail "cm-span-exact-run-len-2-3-1" "unmatched inline backtick delimiter" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
 ``` `` <div>exact-run-length-bypass</div> `
 EOF
-  expect_fail "cm-span-exact-run-len-3-2-1" "forbidden raw HTML" \
+  expect_fail "cm-span-exact-run-len-3-2-1" "unmatched inline backtick delimiter" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   # Backslash-escaped opening backtick does not open a code span.
@@ -2375,32 +2364,131 @@ EOF
   expect_fail "cm-escaped-open-backtick" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
-  # Cross-line paragraph backtick parity flip exposes raw HTML on line 2.
+  # Cross-line unmatched backtick / CommonMark §4.6 HTML block interruption probes (all fail closed).
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+Hello `open
+<div>SMUGGLED RAW HTML</div> `
+EOF
+  expect_fail "cm-html-block-interrupt-div" "unmatched inline backtick delimiter" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+Hello `open
+<!-- SMUGGLED HTML COMMENT --> `
+EOF
+  expect_fail "cm-html-block-interrupt-comment" "unmatched inline backtick delimiter" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
   write_notes_changelog "$st_cm_cl" <<'EOF'
 foo `bar
 baz ` <div>cross-line-parity-flip</div> ` qux
 EOF
-  expect_fail "cm-cross-line-parity-flip" "forbidden raw HTML" \
+  expect_fail "cm-cross-line-parity-flip" "unmatched inline backtick delimiter" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
-  # HTML comments, multi-line tags, container openers, and unclosed fences fail closed.
+  # Single-pass left-to-right CommonMark §6.6 quoted-attr '<'/backtick, CDATA, PI, comment, autolink, & link-backtick probes.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Hello <img alt="1<2" src="x">
+EOF
+  expect_fail "cm-html-quoted-attr-lt" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Hello <![CDATA[1<2]]>
+EOF
+  expect_fail "cm-cdata-lt" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Hello <script data-x="`">alert(1)</script>` (1 < 2)
+EOF
+  expect_fail "cm-script-attr-backtick" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
   write_notes_changelog "$st_cm_cl" <<'EOF'
 - Note <!-- hidden comment -->
 EOF
-  expect_fail "cm-html-comment" "forbidden raw HTML comment" \
+  expect_fail "cm-html-comment" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- Stray closer --> and --!>
+EOF
+  expect_fail "cm-html-comment-closer" "forbidden raw HTML comment closer" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- See <https://github.com/rbeauchamp/vandv>
+EOF
+  expect_fail "cm-angle-autolink" "forbidden raw HTML or angle-bracket opener" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
 Hello <img
 src="x">
 EOF
-  expect_fail "cm-multiline-html-tag" "forbidden raw HTML tag" \
+  expect_fail "cm-multiline-html-tag" "forbidden raw HTML" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
 > <div
 EOF
-  expect_fail "cm-blockquote-html-opener" "forbidden raw HTML opener" \
+  expect_fail "cm-blockquote-html-opener" "forbidden raw HTML" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- [click](https://example.com/`foo) <div>SMUGGLED</div> `
+EOF
+  expect_fail "cm-link-dest-backtick" "forbidden backtick inside Markdown link" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- [click](https://example.com "a ` title") <div>SMUGGLED</div> `
+EOF
+  expect_fail "cm-link-title-backtick" "forbidden backtick inside Markdown link" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  # Indented / list-contained / blockquote fences, indented closing fences, and unclosed fences fail closed.
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+- item
+  ```
+<script>alert(1)</script>
+  ```
+EOF
+  expect_fail "cm-list-indented-fence" "indented or container-embedded fenced code block not allowed" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  st_cl_ind="${st_root}/repo-cl-indented-fence"
+  make_fixture_repo "$st_cl_ind" "0.0.0-dev"
+  cat <<'EOF' > "${st_cl_ind}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+- item
+  ```
+## [0.1.0] - 2026-12-26
+  ```
+EOF
+  expect_fail_in_repo "cl-list-indented-fence-baseline" "$st_cl_ind" "indented or container-embedded fenced code block not allowed" \
+    "$self_script"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+> ```html
+> <div>blockquote fence</div>
+> ```
+EOF
+  expect_fail "cm-blockquote-fence" "indented or container-embedded fenced code block not allowed" \
+    "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
+
+  write_notes_changelog "$st_cm_cl" <<'EOF'
+```markdown
+safe
+  ```
+<script>alert(1)</script>
+```
+EOF
+  expect_fail "cm-indented-closing-fence" "indented closing code fence not allowed" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
   write_notes_changelog "$st_cm_cl" <<'EOF'
@@ -2410,10 +2498,10 @@ EOF
   expect_fail "cm-unclosed-fence" "unclosed fenced code block" \
     "$self_script" --extract-notes v0.1.0 --changelog "$st_cm_cl"
 
-  # Positive CommonMark §4.5 + §6.1: nested backtick spans, escaped backslash, autolink,
-  # 3-backtick/4-backtick/tilde fences containing HTML comments & tags all pass cleanly.
+  # Positive single-pass CommonMark checks: inline spans (`Option<T>`, `<= 10 MiB`, nested backticks),
+  # prose comparisons (a < b, <= 10 MiB), Markdown links, bare URLs, and column-0 fenced code blocks pass.
   write_notes_changelog "$st_cm_cl" <<'EOF'
-- Supports `` `<div>` ``, `` ```<span>``` ``, \\`<b>ok</b>`, `<!-- safe -->`, and <https://github.com/rbeauchamp/vandv>.
+- Supports `Option<T>`, `<= 10 MiB`, a < b, x <= 10, `` `<div>` ``, `` ```<span>``` ``, \\`<b>ok</b>`, `<!-- safe -->`, [vandv](https://github.com/rbeauchamp/vandv), [O'Brien](https://example.com/O'Brien) `<div>` [O'Connor](https://example.com/O'Connor), and https://github.com/rbeauchamp/vandv.
 ``` `` <div>nested-triple-span</div> `` ```
 
 ```html
@@ -2424,6 +2512,7 @@ EOF
 ````markdown
 ```html
 <!-- comment inside 4-backtick fence -->
+  ```
 <div>safe inside nested fence</div>
 ```
 ````
