@@ -284,6 +284,254 @@ def annotateNofileError (nofileLimit? : Option UInt64) (msg : String) : String :
   else
     msg
 
+def isSecretLogToken (tok : String) : Bool :=
+  VandVShell.GitHub.credentialTokenPrefixes.any (fun pat => VandVShell.Host.containsSubstr tok pat) ||
+  (VandVShell.GitHub.splitByPred VandVShell.GitHub.isAlnumAscii tok).any VandVShell.GitHub.isAkiaToken
+
+def sanitizeLogChar (c : Char) : Char :=
+  if c == '\t' || (32 ≤ c.toNat && c.toNat ≤ 126) || c.toNat ≥ 128 then c else '?'
+
+def redactSecretTokensInLine (line : String) : String :=
+  let flushTok (tokRev : List Char) (outRev : List Char) : List Char :=
+    if tokRev.isEmpty then
+      outRev
+    else
+      let tok := String.ofList tokRev.reverse
+      if isSecretLogToken tok then
+        "[REDACTED]".toList.reverse ++ outRev
+      else
+        tokRev ++ outRev
+  let rec go (cs : List Char) (tokRev : List Char) (outRev : List Char) : List Char :=
+    match cs with
+    | [] => (flushTok tokRev outRev).reverse
+    | c :: rest =>
+      if VandVShell.GitHub.isTokenIdChar c then
+        go rest (c :: tokRev) outRev
+      else
+        let out' := flushTok tokRev outRev
+        go rest [] (sanitizeLogChar c :: out')
+  String.ofList (go line.toList [] [])
+
+def isPrivateKeyStartLine (line : String) : Bool :=
+  VandVShell.GitHub.privateKeyHeaderMarkers.any (fun pat => VandVShell.Host.containsSubstr line pat)
+
+def isPrivateKeyEndLine (line : String) : Bool :=
+  VandVShell.Host.containsSubstr line "END " &&
+  VandVShell.Host.containsSubstr line "PRIVATE KEY"
+
+def redactSecretsForLog (text : String) : String :=
+  let step (acc : Bool × List String) (line : String) : Bool × List String :=
+    let (inKey, outRev) := acc
+    if inKey then
+      if isPrivateKeyEndLine line then (false, outRev)
+      else (true, outRev)
+    else if isPrivateKeyStartLine line then
+      let stillIn := !isPrivateKeyEndLine line
+      (stillIn, "[REDACTED_PRIVATE_KEY]" :: outRev)
+    else
+      (false, redactSecretTokensInLine line :: outRev)
+  let (_, revLines) := (VandVShell.Host.splitLines text).foldl step (false, [])
+  String.intercalate "\n" revLines.reverse
+
+def formatConfirmedFindingBrief (f : ConfirmedDefectFinding) : String :=
+  s!"{f.findingId.value} ({f.source.render}): {redactSecretsForLog f.description}"
+
+def formatVerifyVerdictBrief : VerifyVerdict → String
+  | .go cs _ => s!"go ({cs.length} claim(s))"
+  | .noGo cs => s!"no-go ({cs.length} claim(s))"
+  | .inconclusive r => s!"inconclusive ({redactSecretsForLog r})"
+  | .noSurface cs => s!"no-surface ({cs.length} claim(s))"
+
+def formatInstanceProposalBrief : InstanceProposal → String
+  | .fixedBeforeLanding => "fixed-before-landing"
+  | .requestScopedShippedException _ => "scoped-shipped-exception"
+
+def formatSystemicProposalBrief : SystemicProposal → String
+  | .keepStanding => "keep-standing"
+  | .proposeEliminatedUpstream _ _ => "eliminated-upstream"
+  | .proposeDeferredWithinBounds _ => "deferred-within-bounds"
+  | .requestOwnerAcceptedRisk _ => "owner-accepted-risk"
+
+def formatPass1AutoEditBrief : Pass1AutoEditKind → String
+  | .documentFactualDefect => "document-factual-defect"
+  | .lintFactualDefect => "lint-factual-defect"
+  | .deterministicMechanicalFormat => "deterministic-mechanical-format"
+
+def journalEventDetail (ev : PersistedEvent) : Option String :=
+  let raw? : Option String :=
+    match ev with
+    | .enterChangeSet req =>
+      some s!"branch={req.branch.branch} changes={req.changes.length}"
+    | .reviewStepReported _ rep =>
+      let confirmed := rep.findings.filterMap fun
+        | .confirmedDefect f => some (formatConfirmedFindingBrief f)
+        | _ => none
+      if confirmed.isEmpty then
+        some s!"clean (reviewed={rep.reviewedPaths.length}, 0 confirmed defects)"
+      else
+        some s!"{confirmed.length} confirmed defect(s): {String.intercalate "; " confirmed}"
+    | .verifyStepReported _ rep =>
+      let vStr := formatVerifyVerdictBrief rep.verdict
+      let confirmed := rep.findings.filterMap fun
+        | .confirmedDefect f => some (formatConfirmedFindingBrief f)
+        | _ => none
+      if confirmed.isEmpty then
+        some s!"verdict={vStr}"
+      else
+        some s!"verdict={vStr}; {confirmed.length} confirmed defect(s): {String.intercalate "; " confirmed}"
+    | .pass1AutoEditReported _ step kind _ _ _ defect? =>
+      match defect? with
+      | some f =>
+        some s!"{checkStepWireName step} ({formatPass1AutoEditBrief kind}): {formatConfirmedFindingBrief f}"
+      | none =>
+        some s!"{checkStepWireName step} ({formatPass1AutoEditBrief kind})"
+    | .cleanStepCompleted _ step _ =>
+      some s!"{checkStepWireName step} clean"
+    | .submitClosureProposals _ ps =>
+      let items := ps.toList.map fun p =>
+        s!"{p.defectId.value} ({formatInstanceProposalBrief p.instanceAction}/{formatSystemicProposalBrief p.systemicAction})"
+      some s!"{ps.length} proposal(s): {String.intercalate "; " items}"
+    | .ownerDecided _ dec =>
+      some s!"actor={dec.authorityRecord.actor.value} ({dec.authorityRecord.principal.wireName})"
+    | .ejectChange _ cid dst =>
+      some s!"change={cid.value} destination={dst.value}"
+    | .effectCompleted key outcome =>
+      match outcome with
+      | .effectFailed detail => some s!"{key.tag.wireName} failed: {redactSecretsForLog detail}"
+      | .pushCasConflict obs => some s!"{key.tag.wireName} CAS conflict (remote={obs.value})"
+      | .pullRequestPublished prRef _ _ _ _ => some s!"{key.tag.wireName} published {prRef.value}"
+      | _ => some s!"{key.tag.wireName} completed"
+    | .reconcilePendingEffect key _ =>
+      some s!"reconciled {key.tag.wireName}"
+    | .resumeInterruptedStep _ head _ =>
+      some s!"resumed at {head.value}"
+    | .forgeCIReported _ ci =>
+      match ci with
+      | .checksPassed _ => some "CI checks passed"
+      | .noCiConfigured _ => some "no CI configured"
+      | .emptyChecksRefused _ => some "empty CI checks refused"
+      | .checksPending _ => some "CI checks pending"
+      | .checksFailed _ names => some s!"CI checks failed: {String.intercalate ", " names.toList}"
+      | .reviewBotParked _ bot => some s!"CI review bot parked: {bot}"
+    | .recordGateEscape esc =>
+      some s!"gate escape {esc.escapeId.value} ({esc.source.render}): {redactSecretsForLog esc.description}"
+  raw?.map redactSecretsForLog
+
+def journalEntrySummaryJson (e : JournalEntry) : JsonValue :=
+  let rid? := (VandVShell.Store.eventRunId? e.event).map (·.value)
+  .obj
+    [ ("seq_no", JsonValue.ofNat e.seqNo)
+    , ("timestamp_ms", JsonValue.ofNat e.timestampMs)
+    , ("run_id", match rid? with | some r => .str r | none => .null)
+    , ("kind", .str (VandVShell.Store.Codec.persistedEventKind e.event))
+    , ("detail", match journalEventDetail e.event with | some d => .str d | none => .null) ]
+
+def defectToLogJson (runId : RunId) (branchName : Option String) (d : ChangeDefect) : JsonValue :=
+  .obj
+    [ ("defect_id", .str d.defectId.value)
+    , ("run_id", .str runId.value)
+    , ("branch", match branchName with | some b => .str b | none => .null)
+    , ("source", .str d.source.render)
+    , ("attributed_changes", .arr (d.attributedChanges.toList.map fun c => .str c.value))
+    , ("description", .str (redactSecretsForLog d.description))
+    , ("root_causes", .arr (d.rootCauses.toList.map fun rc =>
+        .obj [("stage", .str rc.stage.wireName), ("summary", .str (redactSecretsForLog rc.summary))]))
+    , ("repair_introduced", .bool d.repairIntroduced)
+    , ("detected_at_head", .str d.detectedAtHead.value)
+    , ("status", .str (if d.isClosed then "closed" else "open"))
+    , ("instance_closure", match d.instanceClosure with
+        | some ic => .str (VandVShell.Store.Codec.instanceClosureKindWire ic)
+        | none => .null)
+    , ("systemic_closure", match d.systemicClosure with
+        | some sc => .str (VandVShell.Store.Codec.systemicClosureKindWire sc)
+        | none => .null) ]
+
+def historicalFindingToLogJson
+    (runId : RunId)
+    (branchName? : Option String)
+    (headSha : CommitSha)
+    (f : ConfirmedDefectFinding) : JsonValue :=
+  .obj
+    [ ("defect_id", .str s!"def-{f.findingId.value}")
+    , ("run_id", .str runId.value)
+    , ("branch", match branchName? with | some b => .str b | none => .null)
+    , ("source", .str f.source.render)
+    , ("attributed_changes", .arr (f.attributedChanges.toList.map fun c => .str c.value))
+    , ("description", .str (redactSecretsForLog f.description))
+    , ("root_causes", .arr (f.rootCauses.toList.map fun rc =>
+        .obj [("stage", .str rc.stage.wireName), ("summary", .str (redactSecretsForLog rc.summary))]))
+    , ("repair_introduced", .bool f.repairIntroduced)
+    , ("detected_at_head", .str headSha.value)
+    , ("status", .str "historical")
+    , ("instance_closure", .null)
+    , ("systemic_closure", .null) ]
+
+def extractHistoricalDefectsFromEntries
+    (entries : List JournalEntry)
+    (coveredRunIds : List RunId) : List JsonValue :=
+  let branchByRun : List (RunId × String) :=
+    entries.filterMap fun e =>
+      match e.event with
+      | .enterChangeSet req => some (req.runId, req.branch.branch)
+      | _ => none
+  let lookupBranch (rid : RunId) : Option String :=
+    (branchByRun.find? fun p => p.1 == rid).map Prod.snd
+  let rec collectFindings
+      (xs : List JournalEntry)
+      (seenKeys : List (RunId × DefectSource × OccurrenceKey × String × Bool))
+      (accRev : List JsonValue) : List JsonValue :=
+    match xs with
+    | [] => accRev.reverse
+    | e :: rest =>
+      let pairs : List (RunId × CommitSha × ConfirmedDefectFinding) :=
+        match e.event with
+        | .reviewStepReported rid rep =>
+          rep.findings.filterMap fun
+            | .confirmedDefect f => some (rid, rep.headSha, f)
+            | _ => none
+        | .verifyStepReported rid rep =>
+          rep.findings.filterMap fun
+            | .confirmedDefect f => some (rid, rep.headSha, f)
+            | _ => none
+        | .pass1AutoEditReported rid _ kind headSha _ _ (some f) =>
+          if kind.emitsConfirmedDefect then [(rid, headSha, f)] else []
+        | _ => []
+      let (seen', acc') :=
+        pairs.foldl
+          (fun (sAcc, jAcc) (rid, sha, f) =>
+            if coveredRunIds.contains rid then
+              (sAcc, jAcc)
+            else
+              let key := (rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced)
+              if sAcc.contains key then
+                (sAcc, jAcc)
+              else
+                (key :: sAcc, historicalFindingToLogJson rid (lookupBranch rid) sha f :: jAcc))
+          (seenKeys, accRev)
+      collectFindings rest seen' acc'
+  collectFindings entries [] []
+
+def logsViewToJson
+    (repoLabel : String)
+    (runId? : Option RunId)
+    (coldMissingHome : Bool)
+    (status? : Option String)
+    (parked : Bool)
+    (parkingReasons : List String)
+    (defects : List JsonValue)
+    (entries : List JournalEntry)
+    (stepLogs : List JsonValue) : JsonValue :=
+  .obj
+    [ ("repo", .str repoLabel)
+    , ("run_id", match runId? with | some r => .str r.value | none => .null)
+    , ("cold_missing_home", .bool coldMissingHome)
+    , ("status", match status? with | some s => .str s | none => .null)
+    , ("parked", .bool parked)
+    , ("parking_reasons", .arr (parkingReasons.map fun r => .str (redactSecretsForLog r)))
+    , ("defects", .arr defects)
+    , ("entries", .arr (entries.map journalEntrySummaryJson))
+    , ("step_logs", .arr stepLogs) ]
+
 def emitError (asJson : Bool) (nofileLimit? : Option UInt64) (code : UInt32) (msg : String) : IO UInt32 := do
   let annotated := annotateNofileError nofileLimit? msg
   if asJson then

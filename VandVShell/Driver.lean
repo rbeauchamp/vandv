@@ -125,6 +125,27 @@ private def verifyBranchLeaseBinding
     else
       .ok (some br)
 
+private def seedVerifyEvidenceFromStore
+    (store : Store.StoreHandle)
+    (rt : DriverRuntime)
+    (repo : RepoId)
+    (runId : RunId) : IO Unit := do
+  match ← Store.loadAllJournalEntries store repo with
+  | .error _ => pure ()
+  | .ok entries =>
+    let latest? :=
+      entries.foldl
+        (fun acc e =>
+          match e.event with
+          | .verifyStepReported rid rep =>
+            if rid == runId then
+              some { headSha := rep.headSha, report := rep, cmdRecords := [] }
+            else
+              acc
+          | _ => acc)
+        none
+    rt.lastVerifyEvidenceRef.set latest?
+
 def recoverAndDrive
     (cfg : DriverConfig)
     (expectedOwnership : RepoOwnership)
@@ -149,6 +170,7 @@ def recoverAndDrive
         | .error e => return .error e
         | .ok none => return .error (.missingRunState runId)
         | .ok (some b) => pure b
+      seedVerifyEvidenceFromStore store rt expectedOwnership.repo runId
       match projectPendingRecovery state runId with
       | .noneRequired =>
         return .ok (← buildDriverResult rt state runId)
@@ -259,6 +281,7 @@ def respondOwner
       let boundBr? ← match verifyBranchLeaseBinding state branch runId with
         | .error e => return .error e
         | .ok b? => pure b?
+      seedVerifyEvidenceFromStore store rt expectedOwnership.repo runId
       let authEv ←
         match cfg.authProbe with
         | some probe => probe

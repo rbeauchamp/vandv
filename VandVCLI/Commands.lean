@@ -161,14 +161,6 @@ def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt
       Format.emitView opts.json (Format.statusProbeToJson ctx.repoId.value fallbackBr probe nowMs)
       return exitOk
 
-def journalEntrySummaryJson (e : JournalEntry) : JsonValue :=
-  let rid? := (Store.eventRunId? e.event).map (·.value)
-  .obj
-    [ ("seq_no", JsonValue.ofNat e.seqNo)
-    , ("timestamp_ms", JsonValue.ofNat e.timestampMs)
-    , ("run_id", match rid? with | some r => .str r | none => .null)
-    , ("kind", .str (Store.Codec.persistedEventKind e.event)) ]
-
 def readArtifactLogsReadOnly (resolvedHome : String) (repo : RepoId) (runId? : Option RunId) :
     IO (List JsonValue) := do
   match runId? with
@@ -193,7 +185,7 @@ def readArtifactLogsReadOnly (resolvedHome : String) (repo : RepoId) (runId? : O
             | .ok confined =>
               match ← Git.readUtf8FileNoFollowBounded confined 65536 with
               | .ok txt =>
-                logs := logs ++ [.obj [("file", .str nm), ("content", .str txt)]]
+                logs := logs ++ [.obj [("file", .str nm), ("content", .str (Format.redactSecretsForLog txt))]]
               | .error _ => pure ()
             | .error _ => pure ()
         return logs
@@ -204,6 +196,51 @@ inductive LogsTarget where
   | forRun (rid : RunId)
   | empty
   deriving @[expose] DecidableEq
+
+private def inferPersistedOwnershipForLogs
+    (ro : Store.ReadOnlyStore)
+    (repoId : RepoId)
+    (allEntries : List JournalEntry) : IO (Option RepoOwnership) := do
+  match ← Store.loadLatestSnapshotFromDb ro.db repoId with
+  | .ok (some snap) =>
+    if snap.schemaVersion == currentSchemaVersion &&
+       snap.repo == repoId &&
+       snap.state.ledger.repo == repoId &&
+       snap.state.ledger.ownership.repo == repoId then
+      return some snap.state.ledger.ownership
+    else
+      return none
+  | _ =>
+    match allEntries.findSome? fun e =>
+      match e.event with
+      | .enterChangeSet req =>
+        if e.repo == repoId && req.repo == repoId && req.ownership.repo == repoId then
+          some req.ownership
+        else none
+      | _ => none with
+    | some own => return some own
+    | none => return none
+
+private def collectDefectsForLogs
+    (target : LogsTarget)
+    (state? : Option KernelState)
+    (filteredEntries : List JournalEntry) : List JsonValue :=
+  match target with
+  | .empty => []
+  | .forRun rid =>
+    match state?.bind (fun st => findBranchRunByRunId? st rid) with
+    | some br => br.defects.map (Format.defectToLogJson br.runId (some br.branch.branch))
+    | none => Format.extractHistoricalDefectsFromEntries filteredEntries []
+  | .all =>
+    let (liveDefects, coveredRuns) :=
+      match state? with
+      | some st =>
+        let ds := st.branchRuns.flatMap fun br =>
+          br.defects.map (Format.defectToLogJson br.runId (some br.branch.branch))
+        let rids := st.branchRuns.map (·.runId)
+        (ds, rids)
+      | none => ([], [])
+    liveDefects ++ Format.extractHistoricalDefectsFromEntries filteredEntries coveredRuns
 
 def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
   let vandvHome ← match ← Context.resolveVandvHomeCli with
@@ -223,22 +260,12 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
   match ← Locks.inspectReadOnlyHome vandvHome with
   | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"inspect VANDV_HOME failed: {reprStr e}"
   | .ok none =>
-    Format.emitView opts.json (.obj
-      [ ("repo", .str repoLabel)
-      , ("run_id", .null)
-      , ("cold_missing_home", .bool true)
-      , ("entries", .arr [])
-      , ("step_logs", .arr []) ])
+    Format.emitView opts.json (Format.logsViewToJson repoLabel none true none false [] [] [] [])
     return exitOk
   | .ok (some resolvedHome) =>
     match repoId? with
     | none =>
-      Format.emitView opts.json (.obj
-        [ ("repo", .str "")
-        , ("run_id", .null)
-        , ("cold_missing_home", .bool false)
-        , ("entries", .arr [])
-        , ("step_logs", .arr []) ])
+      Format.emitView opts.json (Format.logsViewToJson "" none false none false [] [] [] [])
       return exitOk
     | some repoId =>
       let explicitRunId? ← match opts.runId with
@@ -267,34 +294,52 @@ def runLogsCmd (opts : LogsOptions) (nofileLimit? : Option UInt64) : IO UInt32 :
         | .error e => return .error e
         | .ok target =>
           match target with
-          | .empty => return .ok (.empty, [])
+          | .empty => return .ok (.empty, [], none)
           | .all | .forRun _ =>
             match ← Store.loadJournalEntriesFromDb ro.db repoId 0 with
             | .error e => return .error e
-            | .ok allEntries => return .ok (target, allEntries)
+            | .ok allEntries =>
+              let state? ←
+                match ← inferPersistedOwnershipForLogs ro repoId allEntries with
+                | none => pure none
+                | some own =>
+                  match ← Store.rehydrateFromDb ro.db own with
+                  | .ok st => pure (some st)
+                  | .error _ => pure none
+              return .ok (target, allEntries, state?)
       match dbRead with
       | .error .notFound =>
-        Format.emitView opts.json (.obj
-          [ ("repo", .str repoId.value)
-          , ("run_id", match explicitRunId? with | some r => .str r.value | none => .null)
-          , ("cold_missing_home", .bool false)
-          , ("entries", .arr [])
-          , ("step_logs", .arr []) ])
+        Format.emitView opts.json (Format.logsViewToJson repoId.value explicitRunId? false none false [] [] [] [])
         return exitOk
       | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"logs read failed: {reprStr e}"
-      | .ok (target, allEntries) =>
+      | .ok (target, allEntries, state?) =>
         let (filtered, runIdOpt?) :=
           match target with
           | .all => (allEntries, none)
           | .forRun rid => (allEntries.filter (fun e => Store.eventRunId? e.event == some rid), some rid)
           | .empty => ([], none)
+        let (status?, parked, parkingReasons) ←
+          match runIdOpt? with
+          | none => pure (none, false, [])
+          | some rid =>
+            match ← Locks.probeRunLiveness vandvHome repoId rid with
+            | .ok probe =>
+              let isParked := (probe.status.map (·.parked)).getD false
+              let reasons := (probe.status.map fun v => v.parkingReasons.map reprStr).getD []
+              pure (some probe.observed.wireName, isParked, reasons)
+            | .error _ =>
+              match state?.bind (fun st => findBranchRunByRunId? st rid) with
+              | some _ =>
+                match state? with
+                | some st =>
+                  let v := projectRunStatus st rid
+                  pure (some v.liveness.wireName, v.parked, v.parkingReasons.map reprStr)
+                | none => pure (none, false, [])
+              | none => pure (none, false, [])
+        let defects := collectDefectsForLogs target state? filtered
         let stepLogs ← readArtifactLogsReadOnly resolvedHome repoId runIdOpt?
-        Format.emitView opts.json (.obj
-          [ ("repo", .str repoId.value)
-          , ("run_id", match runIdOpt? with | some r => .str r.value | none => .null)
-          , ("cold_missing_home", .bool false)
-          , ("entries", .arr (filtered.map journalEntrySummaryJson))
-          , ("step_logs", .arr stepLogs) ])
+        Format.emitView opts.json
+          (Format.logsViewToJson repoId.value runIdOpt? false status? parked parkingReasons defects filtered stepLogs)
         return exitOk
 
 def runSyncCmd (opts : SyncOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do

@@ -414,6 +414,192 @@ structure PRRenderInput where
   riskSummary : String := ""
   deriving DecidableEq
 
+def extractTemplateH1Sections (md : String) : List (String × String) :=
+  let flush (cur? : Option String) (bodyRev : List String) (acc : List (String × String)) :
+      List (String × String) :=
+    match cur? with
+    | none => acc
+    | some h => (h, trimRightNewlines (trimLeftNewlines (String.intercalate "\n" bodyRev.reverse))) :: acc
+  let step (acc : FenceState × Option String × List String × List (String × String)) (line : String) :
+      FenceState × Option String × List String × List (String × String) :=
+    let (fence, cur?, bodyRev, doneRev) := acc
+    let wasOpen := fence.isOpen
+    let nextFence := updateFenceState fence line
+    if wasOpen || nextFence.isOpen then
+      (nextFence, cur?, (match cur? with | some _ => line :: bodyRev | none => bodyRev), doneRev)
+    else if isTopLevelH1Line line then
+      (nextFence, some (VandVCore.trimStr line), [], flush cur? bodyRev doneRev)
+    else
+      (nextFence, cur?, (match cur? with | some _ => line :: bodyRev | none => bodyRev), doneRev)
+  let (_, lastCur?, lastBodyRev, doneRev) := (splitLines md).foldl step ({}, none, [], [])
+  (flush lastCur? lastBodyRev doneRev).reverse
+
+def stripTrailingPeriods (s : String) : String :=
+  let rev := s.toList.reverse.dropWhile (· == '.')
+  String.ofList rev.reverse
+
+def isEmptySectionBody (rawBody : String) : Bool :=
+  (VandVCore.trimStr (stripTemplateHtmlComments rawBody)).isEmpty
+
+def isStubSectionBody (rawBody : String) : Bool :=
+  let cleaned := VandVCore.trimStr (stripTemplateHtmlComments rawBody)
+  let norm := stripTrailingPeriods (VandVCore.asciiLower (collapseInlineSpaces cleaned))
+  norm.isEmpty ||
+  ["none", "none known", "n/a", "na", "tbd", "todo", "nil", "-"].contains norm
+
+def matchRequiredSectionsInOrder :
+    List String → List (String × String) → Option (List (String × String))
+  | [], _ => some []
+  | _ :: _, [] => none
+  | req :: reqRest, (h, body) :: secRest =>
+    if req == h then
+      match matchRequiredSectionsInOrder reqRest secRest with
+      | some matchedRest => some ((req, body) :: matchedRest)
+      | none => none
+    else
+      matchRequiredSectionsInOrder (req :: reqRest) secRest
+
+def validatePopulatedTemplateSections
+    (requiredHeadings : List String)
+    (narrative : String) : Except HostError Unit :=
+  if requiredHeadings.isEmpty then
+    .ok ()
+  else
+    let sections := extractTemplateH1Sections narrative
+    match matchRequiredSectionsInOrder requiredHeadings sections with
+    | none =>
+      .error (.hygieneViolation
+        ["author narrative is missing or reordered required trusted pr.template headings"])
+    | some matched =>
+      let emptyErrs := matched.filterMap fun (h, body) =>
+        if isEmptySectionBody body then
+          some s!"trusted pr.template section '{h}' must not be empty"
+        else
+          none
+      if !emptyErrs.isEmpty then
+        .error (.hygieneViolation emptyErrs)
+      else if matched.all (fun (_, body) => isStubSectionBody body) then
+        .error (.hygieneViolation
+          ["trusted pr.template narrative contains only placeholder/None stubs; populate sections from validated gate artifacts"])
+      else
+        .ok ()
+
+def isRawHtmlOpenerLine (trimmed : String) : Bool :=
+  match trimmed.toList with
+  | '<' :: '/' :: c :: _ => VandVCore.isAsciiLetter c
+  | '<' :: '!' :: _ => true
+  | '<' :: '?' :: _ => true
+  | '<' :: c :: rest =>
+    if !VandVCore.isAsciiLetter c then false
+    else
+      let afterName := rest.dropWhile (fun ch => VandVCore.isAsciiLetter ch || VandVCore.isAsciiDigit ch || ch == '-')
+      match afterName with
+      | [] => true
+      | '>' :: _ => true
+      | '/' :: _ => true
+      | ' ' :: _ => true
+      | '\t' :: _ => true
+      | _ => false
+  | _ => false
+
+def isCheckedTaskBoxLine (trimmed : String) : Bool :=
+  match trimmed.toList with
+  | m :: ' ' :: '[' :: x :: ']' :: rest =>
+    (m == '-' || m == '*' || m == '+') &&
+    (x == 'x' || x == 'X') &&
+    (match rest with | [] => true | ' ' :: _ => true | '\t' :: _ => true | _ => false)
+  | _ => false
+
+def isMarkdownAtxHeadingLine (rawLine : String) : Bool :=
+  let chars := rawLine.toList
+  let leadSpaces := countLeadingChar ' ' chars
+  if leadSpaces > 3 then false
+  else
+    let rest := chars.drop leadSpaces
+    let hashes := countLeadingChar '#' rest
+    if hashes < 1 || hashes > 6 then false
+    else
+      match rest.drop hashes with
+      | [] => true
+      | ' ' :: _ => true
+      | '\t' :: _ => true
+      | _ => false
+
+def isMarkdownThematicBreakLine (trimmed : String) : Bool :=
+  match trimmed.toList with
+  | c :: _ =>
+    if c != '-' && c != '*' && c != '_' then false
+    else
+      let nonSpace := trimmed.toList.filter (fun ch => ch != ' ' && ch != '\t')
+      nonSpace.length >= 3 && nonSpace.all (· == c)
+  | [] => false
+
+def isMarkdownListStartLine (trimmed : String) : Bool :=
+  match trimmed.toList with
+  | '-' :: ' ' :: _ | '-' :: '\t' :: _
+  | '*' :: ' ' :: _ | '*' :: '\t' :: _
+  | '+' :: ' ' :: _ | '+' :: '\t' :: _ => true
+  | cs =>
+    let digits := cs.takeWhile VandVCore.isAsciiDigit
+    if digits.isEmpty then false
+    else
+      match cs.drop digits.length with
+      | '.' :: ' ' :: _ | '.' :: '\t' :: _
+      | ')' :: ' ' :: _ | ')' :: '\t' :: _ => true
+      | _ => false
+
+def validateNarrativeMarkdownHygiene (label text : String) : Except HostError Unit :=
+  let step
+      (acc : FenceState × Bool × List String)
+      (line : String) : FenceState × Bool × List String :=
+    let (fence, prevProseOrList, errsRev) := acc
+    let wasOpen := fence.isOpen
+    let nextFence := updateFenceState fence line
+    if wasOpen || nextFence.isOpen then
+      (nextFence, false, errsRev)
+    else
+      let trimmed := VandVCore.trimStr line
+      if trimmed.isEmpty then
+        (nextFence, false, errsRev)
+      else
+        let commentErr :=
+          if containsSubstr line "<!--" || containsSubstr line "-->" then
+            [s!"{label} must not contain raw HTML comments outside fenced code blocks"]
+          else []
+        let htmlErr :=
+          if commentErr.isEmpty && isRawHtmlOpenerLine trimmed then
+            [s!"{label} must not contain raw HTML tags outside fenced code blocks"]
+          else []
+        let taskErr :=
+          if isCheckedTaskBoxLine trimmed then
+            [s!"{label} must not contain checked self-review task boxes"]
+          else []
+        let isBlockBreak :=
+          isMarkdownAtxHeadingLine line ||
+          isMarkdownThematicBreakLine trimmed ||
+          trimmed.startsWith ">" ||
+          trimmed.startsWith "|"
+        let isListStart := isMarkdownListStartLine trimmed
+        let (nextPrev, wrapErr) :=
+          if isBlockBreak then
+            (false, [])
+          else if isListStart then
+            (true, [])
+          else if prevProseOrList then
+            (true, [s!"{label} contains hard-wrapped prose or list item lines; write each paragraph and list item on a single line"])
+          else
+            (true, [])
+        let added := commentErr ++ htmlErr ++ taskErr ++ wrapErr
+        (nextFence, nextPrev, added.reverse ++ errsRev)
+  let (endFence, _, errsRev) := (splitLines text).foldl step ({}, false, [])
+  let fenceErr :=
+    if endFence.isOpen then
+      [s!"{label} contains an unclosed Markdown code fence"]
+    else []
+  let allErrs := (errsRev.reverse ++ fenceErr).eraseDups
+  if allErrs.isEmpty then .ok ()
+  else .error (.hygieneViolation allErrs)
+
 def renderNarrativeSection (input : PRRenderInput) : Except HostError String :=
   let summaryClean := VandVCore.trimStr (normalizeNewlines input.summary)
   let baseRes : Except HostError String :=
@@ -427,7 +613,11 @@ def renderNarrativeSection (input : PRRenderInput) : Except HostError String :=
         match input.authorNarrative with
         | some auth =>
           let authClean := VandVCore.trimStr (normalizeNewlines auth)
-          if authClean.isEmpty then .ok summaryClean
+          if authClean.isEmpty then
+            if summaryClean.isEmpty then
+              .error (.hygieneViolation ["PR narrative summary must not be empty"])
+            else
+              .ok summaryClean
           else .ok authClean
         | none =>
           if summaryClean.isEmpty then
@@ -439,33 +629,59 @@ def renderNarrativeSection (input : PRRenderInput) : Except HostError String :=
       | .error err => .error err
       | .ok () =>
         let requiredHeadings := extractTemplateH1Headings tpl
-        let skeleton := fillEmptyTemplateSections (stripTemplateHtmlComments tpl)
-        match input.authorNarrative with
-        | none =>
-          if summaryClean.isEmpty && skeleton.isEmpty then
-            .error (.hygieneViolation ["PR narrative summary must not be empty"])
-          else
-            .ok (joinMarkdownBlocks [summaryClean, skeleton])
-        | some auth =>
-          let authClean := VandVCore.trimStr (normalizeNewlines auth)
-          if authClean.isEmpty then
-            .ok (joinMarkdownBlocks [summaryClean, skeleton])
-          else
-            let authHeadings := extractTemplateH1Headings authClean
-            if requiredHeadings.isEmpty || headingsPresentInOrder requiredHeadings authHeadings then
-              .ok authClean
-            else if requiredHeadings.all (fun h => !authHeadings.contains h) then
-              .ok (joinMarkdownBlocks [authClean, skeleton])
+        let strippedTpl := stripTemplateHtmlComments tpl
+        if requiredHeadings.isEmpty then
+          match input.authorNarrative with
+          | some auth =>
+            let authClean := VandVCore.trimStr (normalizeNewlines auth)
+            if !authClean.isEmpty then .ok authClean
             else
-              .error (.hygieneViolation
-                ["author narrative is missing or reordered required trusted pr.template headings"])
+              let fallback := joinMarkdownBlocks [summaryClean, strippedTpl]
+              if fallback.isEmpty then .error (.hygieneViolation ["PR narrative summary must not be empty"])
+              else .ok fallback
+          | none =>
+            let fallback := joinMarkdownBlocks [summaryClean, strippedTpl]
+            if fallback.isEmpty then .error (.hygieneViolation ["PR narrative summary must not be empty"])
+            else .ok fallback
+        else
+          let skeleton := fillEmptyTemplateSections strippedTpl
+          match input.authorNarrative with
+          | none =>
+            let fallback := joinMarkdownBlocks [summaryClean, skeleton]
+            if fallback.isEmpty then
+              .error (.hygieneViolation ["PR narrative summary must not be empty"])
+            else
+              match validatePopulatedTemplateSections requiredHeadings fallback with
+              | .error err => .error err
+              | .ok () => .ok fallback
+          | some auth =>
+            let authClean := VandVCore.trimStr (normalizeNewlines auth)
+            if authClean.isEmpty then
+              let fallback := joinMarkdownBlocks [summaryClean, skeleton]
+              if fallback.isEmpty then
+                .error (.hygieneViolation ["PR narrative summary must not be empty"])
+              else
+                match validatePopulatedTemplateSections requiredHeadings fallback with
+                | .error err => .error err
+                | .ok () => .ok fallback
+            else
+              let authHeadings := extractTemplateH1Headings authClean
+              if headingsPresentInOrder requiredHeadings authHeadings then
+                match validatePopulatedTemplateSections requiredHeadings authClean with
+                | .error err => .error err
+                | .ok () => .ok authClean
+              else
+                .error (.hygieneViolation
+                  ["author narrative is missing or reordered required trusted pr.template headings"])
   match baseRes with
   | .error err => .error err
   | .ok narrative =>
     if hasReservedAppendixToken narrative || hasReservedAttestationToken narrative then
       .error (.hygieneViolation ["PR narrative must not contain reserved vandv appendix/attestation markers"])
     else
-      .ok narrative
+      match validateNarrativeMarkdownHygiene "PR narrative" narrative with
+      | .error err => .error err
+      | .ok () => .ok narrative
 
 def renderAppendixBlock (input : PRRenderInput) : String :=
   let marker := renderAttestationMarker input.headSha input.policy.digest
@@ -508,43 +724,53 @@ def renderPullRequestBody (input : PRRenderInput) : Except HostError String :=
       match renderNarrativeSection input with
       | .error err => .error err
       | .ok narrative =>
-        let shouldPublishIntent := input.policy.prPublishIntent && input.callerPublishIntent
-        let intentBlock :=
-          if shouldPublishIntent then
-            match input.intentText with
-            | some rawIntent =>
-              let cleanIntent := VandVCore.trimStr (normalizeNewlines rawIntent)
-              if cleanIntent.isEmpty then ""
-              else "## Intent\n\n" ++ cleanIntent
-            | none => ""
-          else ""
-        let appendixBlock := renderAppendixBlock input
-        let alreadyClosed := extractStandaloneClosingTargets input.repoSlug narrative
-        let remainingCloses := normClosing.filter (fun r => !alreadyClosed.contains r)
-        let issuesBlock :=
-          if remainingCloses.isEmpty then ""
-          else "## Issues\n\n" ++ String.intercalate "\n\n" (remainingCloses.map renderClosingLine)
-        let body := joinMarkdownBlocks [narrative, intentBlock, appendixBlock, issuesBlock]
-        match checkOutboundLeakHygiene "" body (some input.runId.value) with
+        let riskClean := VandVCore.trimStr (normalizeNewlines input.riskSummary)
+        let verClean := VandVCore.trimStr (normalizeNewlines input.verificationSummary)
+        let summaryCheck : Except HostError Unit := do
+          if !riskClean.isEmpty then
+            validateNarrativeMarkdownHygiene "PR riskSummary" riskClean
+          if !verClean.isEmpty then
+            validateNarrativeMarkdownHygiene "PR verificationSummary" verClean
+        match summaryCheck with
         | .error err => .error err
         | .ok () =>
-          if body.length > githubMaxPRBodyCodePoints then
-            .error (.hygieneViolation
-              [s!"rendered PR body exceeds GitHub limit of {githubMaxPRBodyCodePoints} code points ({body.length})"])
-          else
-            match extractLiveAttestation body with
-            | .error err =>
+          let shouldPublishIntent := input.policy.prPublishIntent && input.callerPublishIntent
+          let intentBlock :=
+            if shouldPublishIntent then
+              match input.intentText with
+              | some rawIntent =>
+                let cleanIntent := VandVCore.trimStr (normalizeNewlines rawIntent)
+                if cleanIntent.isEmpty then ""
+                else "## Intent\n\n" ++ cleanIntent
+              | none => ""
+            else ""
+          let appendixBlock := renderAppendixBlock input
+          let alreadyClosed := extractStandaloneClosingTargets input.repoSlug narrative
+          let remainingCloses := normClosing.filter (fun r => !alreadyClosed.contains r)
+          let issuesBlock :=
+            if remainingCloses.isEmpty then ""
+            else "## Issues\n\n" ++ String.intercalate "\n\n" (remainingCloses.map renderClosingLine)
+          let body := joinMarkdownBlocks [narrative, intentBlock, appendixBlock, issuesBlock]
+          match checkOutboundLeakHygiene "" body (some input.runId.value) with
+          | .error err => .error err
+          | .ok () =>
+            if body.length > githubMaxPRBodyCodePoints then
               .error (.hygieneViolation
-                [s!"rendered PR body failed attestation round-trip: {err.describe}"])
-            | .ok none =>
-              .error (.hygieneViolation
-                ["rendered PR body missing parseable vandv attestation marker"])
-            | .ok (some parsed) =>
-              if parsed.headSha != input.headSha || parsed.policyDigest != input.policy.digest then
+                [s!"rendered PR body exceeds GitHub limit of {githubMaxPRBodyCodePoints} code points ({body.length})"])
+            else
+              match extractLiveAttestation body with
+              | .error err =>
                 .error (.hygieneViolation
-                  ["rendered PR body attestation round-trip mismatch"])
-              else
-                .ok body
+                  [s!"rendered PR body failed attestation round-trip: {err.describe}"])
+              | .ok none =>
+                .error (.hygieneViolation
+                  ["rendered PR body missing parseable vandv attestation marker"])
+              | .ok (some parsed) =>
+                if parsed.headSha != input.headSha || parsed.policyDigest != input.policy.digest then
+                  .error (.hygieneViolation
+                    ["rendered PR body attestation round-trip mismatch"])
+                else
+                  .ok body
 
 def renderPullRequest (title : String) (input : PRRenderInput) : Except HostError PRContent :=
   let cleanTitle := VandVCore.trimStr title

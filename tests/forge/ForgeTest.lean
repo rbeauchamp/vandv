@@ -940,6 +940,23 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     (prPublishIntent := false)
     (prMinimalAppendix := true)
     (prTemplatePath := some ".github/pull_request_template.md")
+  let strippedTpl := stripTemplateHtmlComments trustedTpl
+  requireTrue "s6a stripTemplateHtmlComments removes HTML prompt comments"
+    (!containsSubstr strippedTpl "<!-- prompt comment -->" && !containsSubstr strippedTpl "<!-- details -->")
+  let populatedTplNarrative :=
+    "Implement forge-neutral Host port and GitHub adapter. AI-assisted drafting verified by make test-forge.\n\n" ++
+    "# Mission accounting\n\n" ++
+    "- Mission properties: Forge-neutral Host port isolates GitHub transport with fail-closed hygiene.\n" ++
+    "- Formal claims: Verified by tests/forge/ForgeTest.lean and make test-forge.\n" ++
+    "- Trusted base: Host gh CLI binary and local filesystem.\n" ++
+    "- Where proof would shrink it: Shell transport rests on integration tests outside VandVCore.\n" ++
+    "- Specifications: None.\n\n" ++
+    "# Decisions\n\n" ++
+    "Kept Host port pure and isolated from CLI parsing.\n\n" ++
+    "# Accepted risk\n\n" ++
+    "None known.\n\n" ++
+    "# Root cause\n\n" ++
+    "None; this change repairs no defect."
   let renderedMin ← expectOk "s6a render minimal + template + no intent"
     (renderPullRequestBody
       { policy := policyNoIntentMin
@@ -950,6 +967,7 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         intentText := some "SECRET PRIVATE OWNER INTENT MUST NOT PUBLISH"
         callerPublishIntent := true
         trustedTemplate := some trustedTpl
+        authorNarrative := some populatedTplNarrative
         closingRefs := ["17", "example-org/example-repo#17", "#23", "other-org/other-repo#9"]
         verificationSummary := "Verbose verification details omitted in minimal appendix."
         riskSummary := "Low risk; isolated shell adapter." })
@@ -958,6 +976,8 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
       ["# Mission accounting", "# Decisions", "# Accepted risk", "# Root cause"])
   requireTrue "s6a strips template HTML prompt comments"
     (!containsSubstr renderedMin "<!-- prompt comment -->")
+  requireTrue "s6a preserves populated mission accounting bullets"
+    (containsSubstr renderedMin "- Mission properties: Forge-neutral Host port")
   requireTrue "s6a honors pr.publish_intent: false even when caller opts in"
     (!containsSubstr renderedMin "SECRET PRIVATE OWNER INTENT")
   requireTrue "s6a pr.appendix: minimal omits verbose Verification heading"
@@ -1031,6 +1051,63 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         repoSlug := "example-org/example-repo"
         summary := "Summary without loaded template."
         trustedTemplate := none })
+
+  let allNoneStub :=
+    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let emptyMissionStub :=
+    "# Mission accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let checkedBoxNarrative :=
+    "# Mission accounting\n\n- Mission properties: Guarded.\n- [x] Self-reviewed manually\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let htmlCommentNarrative :=
+    "<!-- leftover comment -->\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let rawHtmlNarrative :=
+    "<details>\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let hardWrappedNarrative :=
+    "# Mission accounting\n\nLine one of paragraph\nwrapped onto line two.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+  let hardWrappedListNarrative :=
+    "# Mission accounting\n\n- Bullet line one\n  wrapped continuation line.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+
+  for (label, badAuth?) in
+      [ ("omitted-authorNarrative-all-none-fallback", none),
+        ("empty-authorNarrative-all-none-fallback", some "   "),
+        ("missing-all-headings-no-skeleton-fallback", some "Plain prose without required headings."),
+        ("all-none-template-stub", some allNoneStub),
+        ("empty-required-section", some emptyMissionStub),
+        ("checked-self-review-box", some checkedBoxNarrative),
+        ("leftover-html-comment", some htmlCommentNarrative),
+        ("raw-html-tag-opener", some rawHtmlNarrative),
+        ("hard-wrapped-paragraph", some hardWrappedNarrative),
+        ("hard-wrapped-list-item", some hardWrappedListNarrative) ] do
+    let tplErr ← expectErr s!"s6d2 rejects {label}"
+      (renderPullRequestBody
+        { policy := policyNoIntentMin
+          runId := runId
+          headSha := sha
+          repoSlug := "example-org/example-repo"
+          summary := "Summary."
+          trustedTemplate := some trustedTpl
+          authorNarrative := badAuth?
+          verificationSummary := "Verified cleanly."
+          riskSummary := "Low risk." })
+    match tplErr with
+    | .hygieneViolation reasons =>
+      requireTrue s!"s6d2 {label} has non-empty reasons" (!reasons.isEmpty)
+    | other => failTest s!"s6d2 {label} expected hygieneViolation, got {reprStr other}"
+
+  let autolinkNarrative :=
+    "Grounded narrative referencing <https://example.invalid/spec> without raw HTML.\n\n" ++
+    "```sh\n# Inside code fence\nline1\nline2\n```"
+  let renderedAutolink ← expectOk "s6d3 allows GFM autolink and fenced code without pr.template"
+    (renderPullRequestBody
+      { policy := policyAllowIntent
+        runId := runId
+        headSha := sha
+        repoSlug := "example-org/example-repo"
+        summary := "Fallback summary."
+        authorNarrative := some autolinkNarrative
+        verificationSummary := "make test-forge passed."
+        riskSummary := "Low risk." })
+  requireTrue "s6d3 preserved autolink narrative" (containsSubstr renderedAutolink "<https://example.invalid/spec>")
 
   let _ ← expectErr "s6e rejects comma-joined closing ref input"
     (renderPullRequestBody

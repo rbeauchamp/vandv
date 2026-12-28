@@ -482,7 +482,7 @@ inductive RefTxnOp where
       [ "url", "pushurl", "fetch", "push", "tagopt", "prune", "prunetags",
         "mirror", "skipfetchall", "skipdefaultupdate" ].contains keyLower
     | "branch" =>
-      [ "remote", "merge", "rebase", "description", "pushremote" ].contains keyLower
+      [ "remote", "merge", "rebase", "description", "pushremote", "vscode-merge-base" ].contains keyLower
     | "submodule" =>
       keyLower == "active" || keyLower == "url"
     | _ => false

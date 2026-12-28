@@ -144,6 +144,12 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
     (isAllowedConfigKey "core" false "protectntfs" "true")
   requireTrue "isAllowedConfigKey rejects core.protectNTFS=false"
     (!isAllowedConfigKey "core" false "protectntfs" "false")
+  requireTrue "isAllowedConfigKey permits branch.<name>.vscode-merge-base"
+    (isAllowedConfigKey "branch" true "vscode-merge-base" "origin/main")
+  requireTrue "isAllowedConfigKey rejects section-level branch.vscode-merge-base without subsection"
+    (!isAllowedConfigKey "branch" false "vscode-merge-base" "origin/main")
+  requireTrue "isAllowedConfigKey rejects unknown branch.<name> key"
+    (!isAllowedConfigKey "branch" true "unknownkey" "value")
   requireTrue "default args do not allow file protocol" (!defaultArgs.contains "protocol.file.allow=always")
   let fileArgs := neutralizationConfigArgs [.file]
   requireTrue "file transport enables protocol.file.allow=always" (fileArgs.contains "protocol.file.allow=always")
@@ -435,6 +441,22 @@ def testAll27DangerousConfigKeys (base : String) : IO Unit := do
       ("promisorAcceptFromServer", "[promisor]\n\tacceptFromServer = all\n"),
       ("extensionsPartialClone", "[extensions]\n\tpartialClone = evil\n") ]
   let cfg : GitExecConfig := {}
+  let vscodeBranchRepo := base ++ "/benign-vscode-branch-meta"
+  initTestWorkRepo vscodeBranchRepo
+  let _ ← commitFile vscodeBranchRepo "f.txt" "content\n" "init"
+  let vscodeCfgPath := vscodeBranchRepo ++ "/.git/config"
+  let vscodeExisting ← IO.FS.readFile (System.FilePath.mk vscodeCfgPath)
+  IO.FS.writeFile (System.FilePath.mk vscodeCfgPath)
+    (vscodeExisting ++ "\n[branch \"main\"]\n\tvscode-merge-base = origin/main\n")
+  let vscodeClean ← expectOk "benign branch.main.vscode-merge-base permitted by repo config scan"
+    (← probeWorktreeCleanliness cfg vscodeBranchRepo)
+  requireTrue "benign branch.main.vscode-merge-base repo reports clean" (vscodeClean == .clean)
+  IO.FS.writeFile (System.FilePath.mk vscodeCfgPath)
+    (vscodeExisting ++ "\n[branch \"main\"]\n\tvscode-merge-base = origin/main\n\tunknownkey = evil\n")
+  expectErr "unknown branch.main.unknownkey still rejected fail-closed"
+    (fun | .dangerousConfigKey _ key _ => key == "branch.*.unknownkey" | _ => false)
+    (← probeWorktreeCleanliness cfg vscodeBranchRepo)
+
   for (name, extraCfg) in liveCases do
     let hRepo := base ++ "/hostile-" ++ name
     initTestWorkRepo hRepo

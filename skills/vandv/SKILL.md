@@ -252,7 +252,7 @@ Watchdog `status --json` schema:
 - `status: "dead"` means the writer exited abnormally while non-terminal; recover via `vandv respond --run <id> --action retry`.
 - `status: "terminal"` or `"idle"` means no active gate work is running.
 
-Inspect journal summaries and confined step artifact logs read-only:
+Inspect journal summaries, actionable defect details (`status`, `parked`, `parking_reasons`, `defects`, and entry `detail`), and secret-redacted confined step artifact logs read-only:
 
 ```sh
 vandv logs --run run-feature-01 --branch current --repo . --remote origin --json

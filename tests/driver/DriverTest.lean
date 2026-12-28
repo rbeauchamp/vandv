@@ -2716,6 +2716,178 @@ def scenarioJ_RcaSm1GroundingAndAutoRepair (env : TestHarnessEnv) : IO Unit := d
   requireTrue "scen-j5b Fork 4 refusal did not advance journal seqNo"
     (stJ5bAfter.seqNo == resJ5b.finalSeqNo)
 
+def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO Unit := do
+  let pr51Intent := "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom, tighten CI parity"
+  let pr51Title := sanitizeSingleLineTitle pr51Intent "feat: fallback"
+  requireTrue s!"scen-j title <= 72 chars (got len={pr51Title.length}, val={reprStr pr51Title})"
+    (pr51Title.length <= 72)
+  requireTrue s!"scen-j title never clips mid-word (got {reprStr pr51Title})"
+    (!pr51Title.endsWith "tighten C" &&
+     pr51Title == "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom, tighten")
+
+  let commaIntent := "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom, tightenings"
+  let commaTitle := sanitizeSingleLineTitle commaIntent "feat: fallback"
+  requireTrue s!"scen-j trims trailing dangling comma (got {reprStr commaTitle})"
+    (commaTitle == "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom" &&
+     !commaTitle.endsWith ",")
+
+  let multiLineIntent := "\n  \n  feat(driver): synthesize PR narratives from gate artifacts  \n\nSecond paragraph details that must never spill into the title."
+  let multiLineTitle := sanitizeSingleLineTitle multiLineIntent "feat: fallback"
+  requireTrue s!"scen-j respects first non-empty line (got {reprStr multiLineTitle})"
+    (multiLineTitle == "feat(driver): synthesize PR narratives from gate artifacts")
+
+  let longToken := String.ofList (List.replicate 80 'x')
+  let ccLongToken := sanitizeSingleLineTitle ("feat(scope): " ++ longToken) "feat: fallback"
+  requireTrue s!"scen-j CC prefix with oversized single token keeps non-empty description (got {reprStr ccLongToken})"
+    (ccLongToken.length == 72 && ccLongToken.startsWith "feat(scope): xxx")
+  let ccSepLongToken := sanitizeSingleLineTitle ("feat(scope): - " ++ longToken) "feat: fallback"
+  requireTrue s!"scen-j CC prefix followed by separator and oversized token preserves colon and description (got {reprStr ccSepLongToken})"
+    (ccSepLongToken.length == 72 && ccSepLongToken.startsWith "feat(scope): - xxx")
+
+  let blankTitle := sanitizeSingleLineTitle "   \n\t  \n" "feat: update branch"
+  requireTrue s!"scen-j whitespace-only intent uses fallback (got {reprStr blankTitle})"
+    (blankTitle == "feat: update branch")
+
+  let tplContent :=
+    "<!-- PR template comment -->\n\n" ++
+    "# Mission accounting\n\n<!-- five parts -->\n\n" ++
+    "# Decisions\n\n<!-- decisions -->\n\n" ++
+    "# Accepted risk\n\n<!-- risk -->\n\n" ++
+    "# Root cause\n\n<!-- root cause -->\n"
+  let yamlWithTpl :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo TPL_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n" ++
+    "pr:\n" ++
+    "  template: \".github/pull_request_template.md\"\n" ++
+    "  appendix: minimal\n"
+  let (remTpl, srcTpl, _) ← initBareAndWorkRepo env.workDir "scen-j-tpl" yamlWithTpl
+  writeText (srcTpl ++ "/.github/pull_request_template.md") tplContent
+  let _ ← runGitSetup srcTpl #["add", ".github/pull_request_template.md"]
+  let _ ← runGitSetup srcTpl #["commit", "-q", "-m", "chore: add trusted PR template"]
+  let _ ← runGitSetup srcTpl #["push", "-q", "origin", "main"]
+
+  let shaTpl ← checkoutNewBranchAndCommit srcTpl "feat/j-populated-tpl"
+    [("src/app.txt", "populated_template=true\n")] "feat: populated template PR"
+  let homeTpl ← mkSubDir env.workDir "scen-j-tpl-home"
+  let ghTpl ← mkSubDir env.workDir "scen-j-tpl-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgTpl ← mkTestDriverConfig env homeTpl srcTpl remTpl ghTpl
+  let reqTpl : RawGateEntryRequest :=
+    { repoId := "example-org/example-repo"
+      changeSetId := "cs-j-tpl"
+      runId := "run-j-tpl-internal"
+      branch := "feat/j-populated-tpl"
+      defaultBranch := "main"
+      submittedHeadSha := shaTpl.value
+      repoOwners := ["owner-alice"]
+      humanOnlyGovernance := false
+      changes :=
+        [ { changeId := "chg-j-tpl"
+            intent := pr51Intent
+            authorsAndFixers := ["author-j"] } ]
+      nestedGateContext := false
+      closingRefs := ["#53"] }
+  let resTpl ← expectOk "scen-j populated template runGate" (← runGate cfgTpl reqTpl)
+  requireTrue "scen-j populated template passed cleanly"
+    (resTpl.status.liveness == .terminal && resTpl.receipt.passed && resTpl.worktreeDir.isNone)
+  requireTrue "scen-j pr_narrative ran once" ((← readCounterFile env.fakeAgyDir "pr_narrative") == 1)
+  requireTrue "scen-j created 1 PR" ((← readCounterFile ghTpl "pr_create") == 1)
+  let prPrompt ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_pr_narrative_1.txt")
+  requireTrue "scen-j pr_narrative prompt includes validated head_sha, changed path, verify evidence, and template"
+    (Host.containsSubstr prPrompt shaTpl.value &&
+     Host.containsSubstr prPrompt "- src/app.txt" &&
+     Host.containsSubstr prPrompt "TPL_VERIFY_OK" &&
+     Host.containsSubstr prPrompt "# Mission accounting")
+  requireTrue "scen-j pr_narrative prompt omits internal run_id"
+    (!Host.containsSubstr prPrompt "run-j-tpl-internal")
+  let prJsonRaw ← readTextOrEmpty (ghTpl ++ "/pr_77.json")
+  let prVal ← expectOk "scen-j parse pr_77.json" (parseJson prJsonRaw)
+  let prTitle := ((prVal.getField? "title").bind JsonValue.asString?).getD ""
+  let prBody := ((prVal.getField? "body").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-j live PR title clean non-mid-word (got {reprStr prTitle})"
+    (prTitle == "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom, tighten")
+  requireTrue "scen-j live PR body preserves all 4 template headings in order"
+    (GitHub.extractTemplateH1Headings prBody ==
+      ["# Mission accounting", "# Decisions", "# Accepted risk", "# Root cause"])
+  requireTrue "scen-j live PR body has populated mission accounting and AI disclosure"
+    (Host.containsSubstr prBody "- Mission properties:" &&
+     Host.containsSubstr prBody "AI-assisted" &&
+     Host.containsSubstr prBody "Closes #53." &&
+     Host.containsSubstr prBody Host.appendixStartMarker &&
+     Host.containsSubstr prBody Host.attestationPrefix)
+  requireTrue "scen-j live PR body never leaks run_id"
+    (!Host.containsSubstr prBody "run-j-tpl-internal")
+
+  let shaRetry ← checkoutNewBranchAndCommit srcTpl "feat/j-stub-retry"
+    [("src/app.txt", "stub_retry=true\n")] "feat: stub retry recovery"
+  let homeRetry ← mkSubDir env.workDir "scen-j-retry-home"
+  let ghRetry ← mkSubDir env.workDir "scen-j-retry-gh"
+  resetFakeAgyDir env.fakeAgyDir "pr-narrative-stub-then-fix"
+  let cfgRetry ← mkTestDriverConfig env homeRetry srcTpl remTpl ghRetry
+  let resRetry ← expectOk "scen-j stub-then-fix retries and passes"
+    (← runGate cfgRetry (mkSimpleReq "j-retry" "feat/j-stub-retry" shaRetry
+      "Recover from accidental all-None template stub within bounded correction budget"))
+  requireTrue "scen-j stub-then-fix passed cleanly"
+    (resRetry.status.liveness == .terminal && resRetry.receipt.passed)
+  requireTrue s!"scen-j stub-then-fix invoked pr_narrative twice (got {← readCounterFile env.fakeAgyDir "pr_narrative"})"
+    ((← readCounterFile env.fakeAgyDir "pr_narrative") == 2)
+  requireTrue "scen-j stub-then-fix created 1 PR after correction"
+    ((← readCounterFile ghRetry "pr_create") == 1)
+
+  for (tag, badScenario) in
+      [ ("always-stub", "pr-narrative-always-stub"),
+        ("always-leak", "pr-narrative-always-leak"),
+        ("always-reordered", "pr-narrative-always-reordered"),
+        ("always-checkbox", "pr-narrative-always-checkbox") ] do
+    let shaBad ← checkoutNewBranchAndCommit srcTpl ("feat/j-" ++ tag)
+      [("src/app.txt", tag ++ "=true\n")] ("feat: fail-closed " ++ tag)
+    let homeBad ← mkSubDir env.workDir ("scen-j-" ++ tag ++ "-home")
+    let ghBad ← mkSubDir env.workDir ("scen-j-" ++ tag ++ "-gh")
+    resetFakeAgyDir env.fakeAgyDir badScenario
+    let cfgBad ← mkTestDriverConfig env homeBad srcTpl remTpl ghBad
+    let resBad ← expectOk s!"scen-j {tag} parks fail-closed"
+      (← runGate cfgBad (mkSimpleReq ("j-" ++ tag) ("feat/j-" ++ tag) shaBad
+        s!"Verify fail-closed refusal for {tag}"))
+    requireTrue s!"scen-j {tag} parked without passing"
+      (resBad.status.liveness == .parked && resBad.status.parked && !resBad.receipt.passed)
+    requireTrue s!"scen-j {tag} exhausted bounded 2-attempt narrative correction"
+      ((← readCounterFile env.fakeAgyDir "pr_narrative") == 2)
+    requireTrue s!"scen-j {tag} created 0 PRs on GitHub"
+      ((← readCounterFile ghBad "pr_create") == 0)
+
+  let yamlNoTpl :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo NO_TPL_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remNoTpl, srcNoTpl, _) ← initBareAndWorkRepo env.workDir "scen-j-notpl" yamlNoTpl
+  let shaNoTpl ← checkoutNewBranchAndCommit srcNoTpl "feat/j-no-tpl"
+    [("src/app.txt", "no_template=true\n")] "feat: repo without pr.template"
+  let homeNoTpl ← mkSubDir env.workDir "scen-j-notpl-home"
+  let ghNoTpl ← mkSubDir env.workDir "scen-j-notpl-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgNoTpl ← mkTestDriverConfig env homeNoTpl srcNoTpl remNoTpl ghNoTpl
+  let resNoTpl ← expectOk "scen-j repo without pr.template passes"
+    (← runGate cfgNoTpl (mkSimpleReq "j-notpl" "feat/j-no-tpl" shaNoTpl
+      "Verify repositories without pr.template publish clean grounded narratives"))
+  requireTrue "scen-j repo without pr.template passed cleanly"
+    (resNoTpl.status.liveness == .terminal && resNoTpl.receipt.passed)
+  let noTplPrJson ← readTextOrEmpty (ghNoTpl ++ "/pr_77.json")
+  let noTplVal ← expectOk "scen-j parse no-tpl pr_77.json" (parseJson noTplPrJson)
+  let noTplBody := ((noTplVal.getField? "body").bind JsonValue.asString?).getD ""
+  requireTrue "scen-j no-template PR publishes grounded narrative, Verification, Risk Assessment, and attestation"
+    (Host.containsSubstr noTplBody "src/app.txt" &&
+     Host.containsSubstr noTplBody "## Verification" &&
+     Host.containsSubstr noTplBody "## Risk Assessment" &&
+     Host.containsSubstr noTplBody Host.attestationPrefix &&
+     !Host.containsSubstr noTplBody "# Mission accounting")
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -2738,7 +2910,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioH_EmptyChecksGraceAndFailClosed env
     scenarioI_PromptSchemasAndDecoderContract
     scenarioJ_RcaSm1GroundingAndAutoRepair env
-    IO.println "DriverTest: ALL 10 SCENARIO GROUPS PASSED"
+    scenarioK_PRNarrativeTemplateSynthesisAndTitles env
+    IO.println "DriverTest: ALL 11 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"
