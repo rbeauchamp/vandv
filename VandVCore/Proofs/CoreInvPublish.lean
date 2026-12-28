@@ -3710,6 +3710,29 @@ theorem handleForgeCIReported_preserves
             (hInv.settledSeqLe br hbr) (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
         exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
           (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
+      have hRetryCI :
+          StepPost ownership s
+            { ledger := s.ledger, seqNo := s.seqNo + 1, lastTimestampMs := nowMs,
+              branchRuns := upsertBranchRun s.branchRuns
+                { br with phase := .awaitingCI headSha prRef, ciPollAttempts := br.ciPollAttempts + 1, lastActivityAtMs := nowMs } }
+            [.pollForgeCI br.runId prRef headSha] := by
+        let brNew : BranchRunState := { br with ciPollAttempts := br.ciPollAttempts + 1 }
+        have hCore1 : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brNew } :=
+          coreInv_of_meta_update hInv hbr (br' := brNew) rfl rfl rfl rfl rfl rfl (fun h => h)
+            hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.1
+            hBrVal.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.2
+            (hInv.pendingAgentSafe br hbr) (hInv.prePushSafe br hbr)
+            (hInv.recheckWF br hbr)
+            (hInv.settledSeqLe br hbr) (hInv.pendingMetaValid br hbr) (hInv.custodyValid br hbr)
+        have ⟨hAg, hPub, hPush⟩ := cmds_singleton_nonAgent_nonPublish_safe
+          { s with branchRuns := upsertBranchRun s.branchRuns brNew } (.pollForgeCI br.runId prRef headSha)
+          (fun _ h => by cases h) (fun _ => rfl) (fun _ _ h => by cases h)
+        have hFin := stepPost_finalize (s := s) (nowMs := nowMs) hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
+        have hBrEq : { brNew with lastActivityAtMs := nowMs } =
+            { br with phase := .awaitingCI headSha prRef, ciPollAttempts := br.ciPollAttempts + 1, lastActivityAtMs := nowMs } := by
+          simp only [brNew, ← hPh]
+        rw [hBrEq] at hFin
+        exact hFin
       cases ci with
       | checksPassed _ =>
         exact hCleanOrPass hStep
@@ -3722,25 +3745,15 @@ theorem handleForgeCIReported_preserves
           exact hParkCI _
         · simp only [hLim, ↓reduceIte] at hStep
           injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
-          let brNew : BranchRunState := { br with ciPollAttempts := br.ciPollAttempts + 1 }
-          have hCore1 : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brNew } :=
-            coreInv_of_meta_update hInv hbr (br' := brNew) rfl rfl rfl rfl rfl rfl (fun h => h)
-              hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.1
-              hBrVal.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.2
-              (hInv.pendingAgentSafe br hbr) (hInv.prePushSafe br hbr)
-              (hInv.recheckWF br hbr)
-              (hInv.settledSeqLe br hbr) (hInv.pendingMetaValid br hbr) (hInv.custodyValid br hbr)
-          have ⟨hAg, hPub, hPush⟩ := cmds_singleton_nonAgent_nonPublish_safe
-            { s with branchRuns := upsertBranchRun s.branchRuns brNew } (.pollForgeCI br.runId prRef headSha)
-            (fun _ h => by cases h) (fun _ => rfl) (fun _ _ h => by cases h)
-          have hFin := stepPost_finalize (s := s) (nowMs := nowMs) hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
-          have hBrEq : { brNew with lastActivityAtMs := nowMs } =
-              { br with phase := .awaitingCI headSha prRef, ciPollAttempts := br.ciPollAttempts + 1, lastActivityAtMs := nowMs } := by
-            simp only [brNew, ← hPh]
-          rw [hBrEq] at hFin; exact hFin
+          exact hRetryCI
       | emptyChecksRefused _ =>
-        injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
-        exact hParkCI _
+        by_cases hGrace : br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts
+        · simp only [hGrace, ↓reduceIte] at hStep
+          injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
+          exact hRetryCI
+        · simp only [hGrace, ↓reduceIte] at hStep
+          injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
+          exact hParkCI _
       | reviewBotParked _ _ =>
         injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
         exact hParkCI _

@@ -1683,6 +1683,81 @@ def scenarioG_OperatorSigningAndIdentity (env : TestHarnessEnv) : IO Unit := do
   | .gitError (.symlinkOrTraversalRefused _ _) => pure ()
   | other => failTest s!"scen-g expected symlinkOrTraversalRefused, got {other.describe}"
 
+def scenarioH_EmptyChecksGraceAndFailClosed (env : TestHarnessEnv) : IO Unit := do
+  requireTrue s!"scen-h defaultMaxEmptyCIPollAttempts == 4 (got {defaultMaxEmptyCIPollAttempts})"
+    (defaultMaxEmptyCIPollAttempts == 4)
+  requireTrue s!"scen-h defaultMaxCIPollAttempts == 240 (got {defaultMaxCIPollAttempts})"
+    (defaultMaxCIPollAttempts == 240)
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: false\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'echo VERIFY_CI_RACE_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+
+  let (remGrace, srcGrace, _) ← initBareAndWorkRepo env.workDir "scen-h1-grace" yaml
+  let shaGrace ← checkoutNewBranchAndCommit srcGrace "feat/ci-empty-grace"
+    [("src/app.txt", "ci_grace=true\n")] "feat: test transient empty CI check registration grace"
+  let homeGrace ← mkSubDir env.workDir "scen-h1-grace-home"
+  let ghGrace ← mkSubDir env.workDir "scen-h1-grace-gh"
+  writeText (ghGrace ++ "/graphql_call_1.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_2.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_3.json") (mkGraphQLRollupJson [])
+  writeText (ghGrace ++ "/graphql_call_4.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "IN_PROGRESS" none])
+  writeText (ghGrace ++ "/graphql.json")
+    (mkGraphQLRollupJson [mkCheckRunNode "verify" "COMPLETED" (some "SUCCESS")])
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgGrace ← mkTestDriverConfig env homeGrace srcGrace remGrace ghGrace
+  let resGrace ← expectOk "scen-h1 transient empty checks then pass"
+    (← runGate cfgGrace (mkSimpleReq "h1-grace" "feat/ci-empty-grace" shaGrace
+      "Tolerate transient empty CI check list during registration window until checks appear and pass"))
+  requireTrue s!"scen-h1 terminal pass without override (liveness={resGrace.status.liveness.wireName}, parked={resGrace.status.parked}, reasons={reprStr resGrace.status.parkingReasons})"
+    (resGrace.status.liveness == .terminal && !resGrace.status.parked &&
+     resGrace.receipt.passed && !resGrace.receipt.passedWithOverride)
+  requireTrue "scen-h1 prRef assigned and worktree cleaned"
+    (resGrace.receipt.prRef.isSome && resGrace.worktreeDir.isNone)
+  let gracePolls ← readCounterFile ghGrace "graphql"
+  requireTrue s!"scen-h1 GraphQL poll count == 5 (> 1 reachability witness; got {gracePolls})"
+    (gracePolls == 5 && gracePolls > 1)
+  let (_, entriesGrace) ← loadRehydratedState homeGrace ownership
+  assertConsecutiveJournal "scen-h1" entriesGrace resGrace.finalSeqNo
+
+  let (remPersist, srcPersist, _) ← initBareAndWorkRepo env.workDir "scen-h2-persist" yaml
+  let shaPersist ← checkoutNewBranchAndCommit srcPersist "feat/ci-empty-persist"
+    [("src/app.txt", "ci_persist_empty=true\n")] "feat: test persistent empty CI checks fail closed"
+  let homePersist ← mkSubDir env.workDir "scen-h2-persist-home"
+  let ghPersist ← mkSubDir env.workDir "scen-h2-persist-gh"
+  writeText (ghPersist ++ "/graphql.json") (mkGraphQLRollupJson [])
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgPersist ← mkTestDriverConfig env homePersist srcPersist remPersist ghPersist
+  let resPersist ← expectOk "scen-h2 persistent empty checks parks fail-closed"
+    (← runGate cfgPersist (mkSimpleReq "h2-persist" "feat/ci-empty-persist" shaPersist
+      "Park fail-closed when forge persistently reports zero CI checks with no_ci false"))
+  requireTrue s!"scen-h2 parked fail-closed without passing (liveness={resPersist.status.liveness.wireName}, parked={resPersist.status.parked}, passed={resPersist.receipt.passed})"
+    (resPersist.status.liveness == .parked && resPersist.status.parked && !resPersist.receipt.passed)
+  let expectedReason := ParkingReason.forgeCIBlocking "forge reported zero CI checks while no_ci is false"
+  requireTrue s!"scen-h2 exact forgeCIBlocking reason (got {reprStr resPersist.status.parkingReasons})"
+    (resPersist.status.parkingReasons == [expectedReason])
+  let persistPolls ← readCounterFile ghPersist "graphql"
+  requireTrue s!"scen-h2 GraphQL poll count == 4 (defaultMaxEmptyCIPollAttempts; got {persistPolls})"
+    (persistPolls == 4 && persistPolls == defaultMaxEmptyCIPollAttempts)
+  let (stPersist, entriesPersist) ← loadRehydratedState homePersist ownership
+  assertConsecutiveJournal "scen-h2" entriesPersist resPersist.finalSeqNo
+  let runIdPersist ← expectOk "scen-h2 runId" (RunId.parse "run-h2-persist")
+  match findBranchRunByRunId? stPersist runIdPersist with
+  | some brPersist =>
+    requireTrue s!"scen-h2 ciPollAttempts reset to 0 on park (got {brPersist.ciPollAttempts})"
+      (brPersist.ciPollAttempts == 0)
+    match brPersist.phase with
+    | .parkedForOwner rs (.resumeCI _ _) =>
+      requireTrue s!"scen-h2 persisted phase carries exact forgeCIBlocking reason"
+        (rs == NonEmptyList.singleton expectedReason)
+    | other => failTest s!"scen-h2 expected parkedForOwner(resumeCI), got {reprStr other}"
+  | none => failTest "scen-h2 missing persisted BranchRunState"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -1702,7 +1777,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioF1_ConfinementBranchLeaseAndRecoveryDiff env
     scenarioF2_DocLintRcaCommandsAndPublishCleanup env
     scenarioG_OperatorSigningAndIdentity env
-    IO.println "DriverTest: ALL 6 SCENARIO GROUPS PASSED"
+    scenarioH_EmptyChecksGraceAndFailClosed env
+    IO.println "DriverTest: ALL 8 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

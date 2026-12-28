@@ -751,12 +751,16 @@ def handleForgeCIReported
             .ok (finalizeTransition s s.ledger
               { br with ciPollAttempts := br.ciPollAttempts + 1 } nowMs [.pollForgeCI br.runId prRef headSha])
         | .emptyChecksRefused _ =>
-          let pr := ParkingReason.forgeCIBlocking "forge reported zero CI checks while no_ci is false"
-          .ok (finalizeTransition s s.ledger
-            { br with
-              ciPollAttempts := 0
-              phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeCI headSha prRef)
-              stepStartedAtMs := nowMs } nowMs [])
+          if br.ciPollAttempts + 1 < defaultMaxEmptyCIPollAttempts then
+            .ok (finalizeTransition s s.ledger
+              { br with ciPollAttempts := br.ciPollAttempts + 1 } nowMs [.pollForgeCI br.runId prRef headSha])
+          else
+            let pr := ParkingReason.forgeCIBlocking "forge reported zero CI checks while no_ci is false"
+            .ok (finalizeTransition s s.ledger
+              { br with
+                ciPollAttempts := 0
+                phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeCI headSha prRef)
+                stepStartedAtMs := nowMs } nowMs [])
         | .reviewBotParked _ appName =>
           let pr := ParkingReason.forgeCIBlocking s!"review bot check requires owner review: {appName}"
           .ok (finalizeTransition s s.ledger

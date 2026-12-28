@@ -2193,7 +2193,14 @@ theorem extraInv_stepPersisted
                   fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
               · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
                   fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => by simp [isPublishCmdFor] at hm)
-            | emptyChecksRefused _ | reviewBotParked _ _ | checksFailed _ _ =>
+            | emptyChecksRefused _ =>
+              dsimp only at h
+              split at h
+              · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
+                  fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => by simp [isPublishCmdFor] at hm)
+              · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
+                  fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+            | reviewBotParked _ _ | checksFailed _ _ =>
               exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
                 fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
         | _ => rw [hPh] at h; dsimp only at h; cases h
