@@ -185,7 +185,9 @@ def credentialTokenPrefixes : List String :=
     "github_" ++ "pat_",
     "xo" ++ "xb-",
     "xo" ++ "xp-",
-    "xo" ++ "xa-" ]
+    "xo" ++ "xa-",
+    "xo" ++ "xo-",
+    "xo" ++ "xs-" ]
 
 def isAlnumAscii (c : Char) : Bool :=
   VandVCore.isAsciiLetter c || VandVCore.isAsciiDigit c
@@ -237,13 +239,21 @@ def isInternalRunIdToken (tok : String) : Bool :=
     t.toList.all isTokenIdChar &&
     t.toList.any VandVCore.isAsciiDigit
 
-def isAkiaToken (tok : String) : Bool :=
-  let akiaPrefix := "AK" ++ "IA"
-  match stripPrefixOpt tok akiaPrefix with
+def isAwsKeyWithPrefix (pfx tok : String) : Bool :=
+  match stripPrefixOpt tok pfx with
   | none => false
   | some rest =>
     rest.length == 16 &&
     rest.toList.all (fun c => ('0' <= c && c <= '9') || ('A' <= c && c <= 'Z'))
+
+def isAkiaToken (tok : String) : Bool :=
+  isAwsKeyWithPrefix ("AK" ++ "IA") tok
+
+def isAsiaToken (tok : String) : Bool :=
+  isAwsKeyWithPrefix ("AS" ++ "IA") tok
+
+def isAwsAccessKeyToken (tok : String) : Bool :=
+  isAkiaToken tok || isAsiaToken tok
 
 def hasConsecutivePair (a b : String) : List String → Bool
   | x :: y :: rest => (x == a && y == b) || hasConsecutivePair a b (y :: rest)
@@ -312,7 +322,7 @@ def collectLeakViolationsForText (label text : String) (forbiddenRunId : Option 
       [s!"{label} contains a private key header"]
     else []
   let tokenErrs :=
-    if credentialTokenPrefixes.any (fun pat => containsSubstr text pat) || alnumTokens.any isAkiaToken then
+    if credentialTokenPrefixes.any (fun pat => containsSubstr text pat) || alnumTokens.any isAwsAccessKeyToken then
       [s!"{label} contains a credential token pattern"]
     else []
   ctrlErrs ++ homeErrs ++ ledgerErrs ++ explicitRunIdErrs ++ runLabelErrs ++

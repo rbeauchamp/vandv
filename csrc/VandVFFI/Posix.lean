@@ -66,7 +66,11 @@ def callerIds : IO (UInt64 × UInt32) :=
   pure (0, 0)
 
 @[extern "lean_vandv_proc_info"]
-def procInfo (_pid : UInt32) : IO (UInt64 × UInt32 × String) :=
-  pure (0, 0, "")
+def procInfo (_pid : UInt32) : IO (UInt64 × UInt32 × String × Array String) :=
+  pure (0, 0, "", #[])
+
+@[extern "lean_vandv_ambient_env"]
+def ambientEnv : IO (UInt64 × Array String) :=
+  pure (0, #[])
 
 end VandVFFI.Posix

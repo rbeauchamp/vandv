@@ -23,6 +23,8 @@
 #define PATH_MAX 4096
 #endif
 
+extern char **environ;
+
 static void die(const char *msg, int line) {
   fprintf(stderr, "FAIL (line %d): %s (errno=%d)\n", line, msg, errno);
   exit(1);
@@ -490,9 +492,132 @@ static void test_pgid_multithreaded(const char *base) {
   }
 }
 
-static void test_rlimit_and_ancestry(void) {
-  uint32_t pid = 0, ppid = 0, tty = 0, obs_ppid = 0, grand_ppid = 0;
-  char comm[PATH_MAX] = "", pcomm[PATH_MAX] = "";
+static int child_null_environ_test(const char *unused) {
+  char *buf = NULL;
+  size_t len = 99u, count = 99u;
+  int e = 0;
+  (void)unused;
+  environ = NULL;
+  if (vv_ambient_env(&buf, &len, &count, &e) != VV_OK) return 70;
+  if (buf != NULL || len != 0u || count != 0u) return 71;
+  return 0;
+}
+
+static int find_nul_token(const char *buf, size_t len, const char *needle) {
+  size_t pos = 0u;
+  while (pos < len) {
+    const char *z = (const char *)memchr(buf + pos, '\0', len - pos);
+    size_t slen = z ? (size_t)(z - (buf + pos)) : (len - pos);
+    if (strlen(needle) == slen && memcmp(buf + pos, needle, slen) == 0) return 1;
+    if (!z) break;
+    pos = (size_t)(z - buf) + 1u;
+  }
+  return 0;
+}
+
+static size_t count_nul_tokens(const char *buf, size_t len) {
+  size_t count = 0u, pos = 0u;
+  while (pos < len) {
+    const char *z = (const char *)memchr(buf + pos, '\0', len - pos);
+    count++;
+    if (!z) break;
+    pos = (size_t)(z - buf) + 1u;
+  }
+  return count;
+}
+
+static int nul_token_equals(const char *buf, size_t len, size_t want_idx, const char *want) {
+  size_t idx = 0u, pos = 0u;
+  while (pos < len) {
+    const char *z = (const char *)memchr(buf + pos, '\0', len - pos);
+    size_t slen = z ? (size_t)(z - (buf + pos)) : (len - pos);
+    if (idx == want_idx) {
+      return strlen(want) == slen && (slen == 0u || memcmp(buf + pos, want, slen) == 0);
+    }
+    idx++;
+    if (!z) break;
+    pos = (size_t)(z - buf) + 1u;
+  }
+  return 0;
+}
+
+static void check_live_child_argv(const char *exe, char *const cargv[], size_t want_argc, uint32_t self_pid, size_t bounded_fail_cap) {
+  int out_pfd[2] = {-1, -1}, in_pfd[2] = {-1, -1};
+  CHECK(pipe(out_pfd) == 0);
+  CHECK(pipe(in_pfd) == 0);
+  pid_t cp = fork();
+  CHECK(cp >= 0);
+  if (cp == 0) {
+    close(out_pfd[0]);
+    close(in_pfd[1]);
+    if (dup2(in_pfd[0], STDIN_FILENO) < 0 || dup2(out_pfd[1], STDOUT_FILENO) < 0) _exit(126);
+    close(in_pfd[0]);
+    close(out_pfd[1]);
+    char *cenv[] = {
+      "VV_TEST_HOLD_ARGV=1",
+      "VV_CANARY_ENV=MUST_NOT_LEAK_INTO_ARGV",
+      "PATH=/usr/bin:/bin",
+      NULL
+    };
+    execve(exe, cargv, cenv);
+    _exit(127);
+  }
+  close(out_pfd[1]);
+  close(in_pfd[0]);
+  char ready = 0;
+  ssize_t rn = read(out_pfd[0], &ready, 1);
+  close(out_pfd[0]);
+  CHECK(rn == 1 && ready == 'R');
+
+  uint32_t c_ppid = 0u;
+  char c_comm[PATH_MAX] = "";
+  char *c_argv = NULL;
+  size_t c_argv_len = 0u;
+  int e = 0;
+  CHECK(vv_proc_info((uint32_t)cp, &c_ppid, c_comm, sizeof(c_comm), &c_argv, &c_argv_len, &e) == VV_OK);
+  CHECK(c_ppid == self_pid && c_comm[0] != '\0' && c_argv != NULL && c_argv_len > 0u);
+  CHECK(count_nul_tokens(c_argv, c_argv_len) == want_argc);
+  for (size_t i = 0u; i < want_argc; i++) {
+    CHECK(nul_token_equals(c_argv, c_argv_len, i, cargv[i]) == 1);
+  }
+  CHECK(find_nul_token(c_argv, c_argv_len, "VV_TEST_HOLD_ARGV=1") == 0);
+  CHECK(find_nul_token(c_argv, c_argv_len, "VV_CANARY_ENV=MUST_NOT_LEAK_INTO_ARGV") == 0);
+  vv_free_buf(c_argv, c_argv_len);
+
+  if (bounded_fail_cap > 0u) {
+    char *ov_argv = NULL;
+    size_t ov_len = 99u;
+    int oe = 0;
+    CHECK(vv_proc_info_bounded((uint32_t)cp, &c_ppid, c_comm, sizeof(c_comm), &ov_argv, &ov_len, bounded_fail_cap, &oe) == VV_ERR_OS);
+    CHECK(oe == EOVERFLOW && ov_argv == NULL && ov_len == 0u);
+  }
+
+  close(in_pfd[1]);
+  int wst = 0;
+  while (waitpid(cp, &wst, 0) < 0 && errno == EINTR) {}
+  CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+}
+
+static void test_ambient_env(void) {
+  char *buf = NULL;
+  size_t len = 0u, count = 0u;
+  int e = 0;
+  CHECK(vv_ambient_env(NULL, &len, &count, &e) == VV_ERR_INVALID);
+  CHECK(vv_ambient_env(&buf, NULL, &count, &e) == VV_ERR_INVALID);
+  vv_free_buf(NULL, 0u);
+  CHECK(setenv("VANDV_TEST_AMBIENT_SECRET", "in-memory-only-42", 1) == 0);
+  CHECK(vv_ambient_env(&buf, &len, &count, &e) == VV_OK);
+  CHECK(buf != NULL && len > 0u && count > 0u);
+  CHECK(find_nul_token(buf, len, "VANDV_TEST_AMBIENT_SECRET=in-memory-only-42") == 1);
+  vv_free_buf(buf, len);
+  CHECK(run_child_check(child_null_environ_test, NULL) == 0);
+}
+
+static void test_rlimit_and_ancestry(const char *self_exe, const char *base) {
+  uint32_t pid = 0, ppid = 0, tty = 0, obs_ppid = 0, grand_ppid = 0, init_ppid = 99u;
+  char comm[PATH_MAX] = "", pcomm[PATH_MAX] = "", init_comm[PATH_MAX] = "";
+  char *argv_buf = NULL, *p_argv_buf = NULL, *tiny_argv = NULL, *init_argv = NULL;
+  size_t argv_len = 0u, p_argv_len = 0u, tiny_len = 99u, init_argv_len = 0u;
   int e = 0;
 
   CHECK(run_child_check(child_rlimit_test, NULL) == 0);
@@ -502,16 +627,111 @@ static void test_rlimit_and_ancestry(void) {
   CHECK(ppid == (uint32_t)getppid());
   CHECK(((tty & VV_TTY_STDIN) != 0) == (isatty(STDIN_FILENO) == 1));
 
-  CHECK(vv_proc_info(pid, &obs_ppid, comm, sizeof(comm), &e) == VV_OK);
-  CHECK(obs_ppid == ppid && comm[0] != '\0');
-  CHECK(vv_proc_info(ppid, &grand_ppid, pcomm, sizeof(pcomm), &e) == VV_OK);
+  CHECK(vv_proc_info(pid, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_OK);
+  CHECK(obs_ppid == ppid && comm[0] != '\0' && argv_buf != NULL && argv_len > 0u);
+  vv_free_buf(argv_buf, argv_len);
+  argv_buf = NULL;
+  CHECK(vv_proc_info(pid, &obs_ppid, comm, sizeof(comm), NULL, NULL, &e) == VV_OK);
+  /* Bounded truncation must fail closed with VV_ERR_OS (EOVERFLOW), never returning partial argv as VV_OK. */
+  CHECK(vv_proc_info_bounded(pid, &obs_ppid, comm, sizeof(comm), &tiny_argv, &tiny_len, 4u, &e) == VV_ERR_OS);
+  CHECK(e == EOVERFLOW && tiny_argv == NULL && tiny_len == 0u);
+  CHECK(vv_proc_info_bounded(pid, &obs_ppid, comm, sizeof(comm), &tiny_argv, &tiny_len, 0u, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info_bounded(pid, &obs_ppid, comm, sizeof(comm), &tiny_argv, &tiny_len, (size_t)VV_PROC_ARGV_MAX_CAP + 1u, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info(pid, &obs_ppid, comm, sizeof(comm), NULL, &argv_len, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info(pid, &obs_ppid, comm, sizeof(comm), &argv_buf, NULL, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info(ppid, &grand_ppid, pcomm, sizeof(pcomm), &p_argv_buf, &p_argv_len, &e) == VV_OK);
   CHECK(pcomm[0] != '\0');
-  CHECK(vv_proc_info(0u, &obs_ppid, comm, sizeof(comm), &e) == VV_ERR_INVALID);
-  CHECK(vv_proc_info(0x80000000u, &obs_ppid, comm, sizeof(comm), &e) == VV_ERR_INVALID);
-  CHECK(vv_proc_info(99999999u, &obs_ppid, comm, sizeof(comm), &e) == VV_ERR_NOT_FOUND);
+  vv_free_buf(p_argv_buf, p_argv_len);
+  CHECK(vv_proc_info(1u, &init_ppid, init_comm, sizeof(init_comm), &init_argv, &init_argv_len, &e) == VV_OK);
+  CHECK(init_ppid == 0u && init_comm[0] != '\0');
+  vv_free_buf(init_argv, init_argv_len);
+  CHECK(vv_proc_info(0u, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info(0x80000000u, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_ERR_INVALID);
+  CHECK(vv_proc_info(99999999u, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_ERR_NOT_FOUND);
+
+  /* Exact argv boundaries across all 8 exec_path length modulos (normal, empty argv[0], empty argv[0..1], empty middle, envp isolation). */
+  {
+    char real_self[PATH_MAX], link_dir[PATH_MAX];
+    CHECK(realpath(self_exe, real_self) != NULL);
+    join2(link_dir, sizeof(link_dir), base, "argv-mod8");
+    CHECK(vv_mkdir_0700(link_dir, 1, &e) == VV_OK);
+    for (int pad = 0; pad < 8; pad++) {
+      char link_p[PATH_MAX];
+      int n = snprintf(link_p, sizeof(link_p), "%s/s%.*s", link_dir, pad, "aaaaaaaa");
+      CHECK(n > 0 && (size_t)n < sizeof(link_p));
+      CHECK(symlink(real_self, link_p) == 0);
+      char *av_norm[] = { link_p, "arg with spaces", "A2", NULL };
+      check_live_child_argv(link_p, av_norm, 3u, pid, 0u);
+      char *av_emp0[] = { "", "-o", "pipefail", "/tmp/dir with spaces/claude", NULL };
+      check_live_child_argv(link_p, av_emp0, 4u, pid, 0u);
+      char *av_emp01[] = { "", "", "A2", NULL };
+      check_live_child_argv(link_p, av_emp01, 3u, pid, 0u);
+      char *av_mid[] = { link_p, "", "A2", NULL };
+      check_live_child_argv(link_p, av_mid, 3u, pid, 0u);
+    }
+
+    /* >256 KiB multi-argument argv (~300 KiB, works on both macOS and Linux) captured in full; 256 KiB cap fails closed with EOVERFLOW. */
+    {
+      size_t chunk_len = 102400u;
+      char *pad100k = (char *)malloc(chunk_len + 1u);
+      CHECK(pad100k != NULL);
+      memset(pad100k, 'x', chunk_len);
+      pad100k[chunk_len] = '\0';
+      char *av_300k[] = {
+        real_self,
+        "--rcfile", pad100k,
+        "--rcfile", pad100k,
+        "--rcfile", pad100k,
+        "/tmp/after-300k/claude",
+        NULL
+      };
+      check_live_child_argv(real_self, av_300k, 8u, pid, 262144u);
+      free(pad100k);
+    }
+
+#if defined(__APPLE__)
+    /* >256 KiB single argv[0] (270 KiB) captured in full on macOS; 256 KiB cap fails closed with EOVERFLOW. */
+    {
+      size_t huge_len = 276480u;
+      char *pad270k = (char *)malloc(huge_len + 1u);
+      CHECK(pad270k != NULL);
+      memset(pad270k, 'z', huge_len);
+      pad270k[huge_len] = '\0';
+      char *av_270k[] = { pad270k, "/tmp/after-270k/claude", NULL };
+      check_live_child_argv(real_self, av_270k, 2u, pid, 262144u);
+      free(pad270k);
+    }
+#endif
+  }
+
+  /* Live /bin/sh process argv inspection with spaces and empty argv[0] + value-taking -o flag. */
+  {
+    char spaced_dir[PATH_MAX], script_p[PATH_MAX];
+    join2(spaced_dir, sizeof(spaced_dir), base, "dir with spaces");
+    CHECK(vv_mkdir_0700(spaced_dir, 1, &e) == VV_OK);
+    join2(script_p, sizeof(script_p), spaced_dir, "claude");
+    int sfd = -1;
+    CHECK(vv_open_nofollow(script_p, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &sfd, &e) == VV_OK);
+    const char *body = "#!/bin/sh\nprintf R\nread _done || true\n";
+    CHECK(write(sfd, body, strlen(body)) == (ssize_t)strlen(body));
+    CHECK(vv_close_fd(sfd, &e) == VV_OK);
+    CHECK(chmod(script_p, 0700) == 0);
+
+    char *av_sh_norm[] = { "/bin/sh", script_p, "arg with spaces", NULL };
+    check_live_child_argv("/bin/sh", av_sh_norm, 3u, pid, 0u);
+
+    char *av_sh_emp0[] = { "", "-o", "errexit", script_p, "arg with spaces", NULL };
+    check_live_child_argv("/bin/sh", av_sh_emp0, 5u, pid, 0u);
+  }
 }
 
 int main(int argc, char **argv) {
+  if (getenv("VV_TEST_HOLD_ARGV") != NULL) {
+    char ready = 'R', done = 0;
+    if (write(STDOUT_FILENO, &ready, 1) != 1) return 1;
+    if (read(STDIN_FILENO, &done, 1) < 0) return 0;
+    return 0;
+  }
   if (argc != 2 || !argv[1] || !argv[1][0]) {
     fprintf(stderr, "usage: %s <temp-dir>\n", argv[0]);
     return 2;
@@ -522,7 +742,8 @@ int main(int argc, char **argv) {
   test_fsync_and_local_fs(argv[1]);
   test_pgid_reaping_and_env(argv[1]);
   test_pgid_multithreaded(argv[1]);
-  test_rlimit_and_ancestry();
+  test_ambient_env();
+  test_rlimit_and_ancestry(argv[0], argv[1]);
   printf("test_posix (C/ASan+UBSan): all POSIX FFI checks passed\n");
   return 0;
 }

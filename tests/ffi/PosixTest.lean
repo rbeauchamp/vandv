@@ -168,6 +168,11 @@ public def main (args : List String) : IO UInt32 := do
   requireTrue "pid > 0" (pid > 0)
   let selfInfo ← expectOk "procInfo self" (← procInfo pid)
   requireTrue "selfInfo matches pid/ppid" (selfInfo.pid == pid && selfInfo.ppid == ppid && !selfInfo.command.isEmpty)
+  requireTrue "selfInfo argv includes program and base dir arg"
+    (selfInfo.argv.size >= 2 && selfInfo.argv[1]? == some base)
+  let ambEntries ← expectOk "ambientEnv in-memory" (← ambientEnv)
+  requireTrue "ambientEnv captures GH_TOKEN directly from environ"
+    (ambEntries.contains "GH_TOKEN=should-not-leak")
   let chain ← procAncestry pid 32
   match chain with
   | first :: second :: _ =>
