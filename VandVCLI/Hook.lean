@@ -125,13 +125,25 @@ def configureGateRemoteSafe
     return .error s!"refusing to modify multi-url remote '{gateRemote}'"
 
 def verifyTrustedConfigBootstrap
+    (vandvHome : String)
     (bareWorktreeDir : String)
     (ctx : Context.RepoContext)
     (defaultBranch : String) : IO (Except String (CommitSha × PolicyDigest)) := do
   match ctx.remoteUrl with
   | some url =>
     match ← Git.loadTrustedRepoConfig {} bareWorktreeDir ctx.repoId url defaultBranch ctx.transports with
-    | .ok loaded => return .ok (loaded.trustedCommitSha, loaded.decoded.policy.digest)
+    | .ok loaded =>
+      let resRef ← IO.mkRef (Except.error "bare mirror base ref sync uninitialized" : Except String Unit)
+      match ← Locks.withRepoCommitLeaseStandalone vandvHome ctx.repoId (fun _ => do
+        match ← Git.syncBareMirrorBaseRefs {} bareWorktreeDir ctx.remoteName defaultBranch loaded.trustedCommitSha true with
+        | .ok () => resRef.set (.ok ())
+        | .error e => resRef.set (.error s!"bare mirror base ref sync failed for '{ctx.remoteName}' ({defaultBranch}): {reprStr e}")
+        return .ok ()) with
+      | .error e => return .error s!"repo commit lock failed during bare mirror sync: {reprStr e}"
+      | .ok () =>
+        match ← resRef.get with
+        | .error msg => return .error msg
+        | .ok () => return .ok (loaded.trustedCommitSha, loaded.decoded.policy.digest)
     | .error e => return .error s!"trusted config bootstrap failed from remote '{ctx.remoteName}' ({defaultBranch}): {reprStr e}"
   | none =>
     let sha ← match ← Git.revParseCommit {} ctx.layout.repoDir ("refs/heads/" ++ defaultBranch) with
@@ -204,7 +216,7 @@ def runInit (opts : InitOptions) (nofileLimit? : Option UInt64) : IO UInt32 := d
   match ← configureGateRemoteSafe ctx.layout.repoDir opts.gateRemote absGateDir with
   | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   | .ok () => pure ()
-  let (trustedSha, policyDigest) ← match ← verifyTrustedConfigBootstrap driverPaths.bareGateDir ctx defaultBranch with
+  let (trustedSha, policyDigest) ← match ← verifyTrustedConfigBootstrap driverPaths.vandvHome driverPaths.bareGateDir ctx defaultBranch with
     | .ok v => pure v
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   let payload : JsonValue :=

@@ -3138,6 +3138,165 @@ def testGithubHttpsAuthAndOperatorSigningConfig (base : String) : IO Unit := do
     (← loadOperatorGlobalGitConfigFrom (some (base ++ "/no-such-home")) (some (base ++ "/no-such-xdg")))
   requireTrue "missing dirs defaults" (fromMissing.userName.isNone && !fromMissing.commitGpgSign)
 
+def testBareMirrorBaseRefSyncAndBoundaryProbes (base : String) : IO Unit := do
+  requireTrue "mirrorRemoteNamespace origin" (mirrorRemoteNamespace "origin" == "origin")
+  requireTrue "mirrorRemoteNamespace trims custom remote" (mirrorRemoteNamespace "  upstream  " == "upstream")
+  requireTrue "mirrorRemoteNamespace accepts safe punctuation" (mirrorRemoteNamespace "my-remote_1.0" == "my-remote_1.0")
+  for fallbackRemote in
+      [ "",
+        "   ",
+        "/tmp/origin.git",
+        "./rel.git",
+        "../rel.git",
+        "-evil",
+        "file:///tmp/origin.git",
+        "https://github.com/example-org/repo.git",
+        "git@github.com:example-org/repo.git",
+        "foo/bar",
+        "foo\\bar",
+        "bad..ns",
+        "bad.lock",
+        "bad@{0}" ] do
+    requireTrue s!"mirrorRemoteNamespace fallback to origin for '{fallbackRemote}'"
+      (mirrorRemoteNamespace fallbackRemote == "origin")
+
+  let cfg : GitExecConfig := {}
+  let remoteBare := base ++ "/mirror-sync-remote.git"
+  let srcWork := base ++ "/mirror-sync-src"
+  let gateBare := base ++ "/mirror-sync-gate.git"
+  let wtParent := base ++ "/mirror-sync-wt-parent"
+  initTestBareRepo remoteBare "main"
+  initTestWorkRepo srcWork "main"
+  let c1 ← commitFile srcWork "base.txt" "v1\n" "base v1"
+  let _ ← setupGit srcWork #["remote", "add", "origin", remoteBare]
+  let _ ← setupGit srcWork #["push", "-q", "origin", "main"]
+  let _ ← expectOk "initBareGateRepo for mirror sync" (← initBareGateRepo cfg gateBare)
+
+  let fetched1 ← expectOk "fetchTrustedDefaultBranch into bare mirror"
+    (← fetchTrustedDefaultBranch cfg gateBare remoteBare "main" [.file])
+  requireTrue "fetched1 == c1" (fetched1 == c1)
+  let showRefBefore ← expectOk "git show-ref before syncBareMirrorBaseRefs"
+    (← runGitOnRepo cfg gateBare #["show-ref"])
+  requireTrue "fetchTrustedDefaultBranch leaves zero refs in bare mirror"
+    (showRefBefore.exitCode != 0)
+
+  let _ ← expectOk "syncBareMirrorBaseRefs creates origin/main, main, and origin/HEAD"
+    (← syncBareMirrorBaseRefs cfg gateBare "origin" "main" c1 true)
+  let refOriginMain1 ← expectOk "origin/main after sync1" (← directRefTarget cfg gateBare "refs/remotes/origin/main")
+  let refHeadMain1 ← expectOk "main after sync1" (← directRefTarget cfg gateBare "refs/heads/main")
+  let refOriginHead1 ← expectOk "origin/HEAD resolves c1" (← revParseCommit cfg gateBare "origin/HEAD")
+  let symOriginHead1 ← expectOk "refs/remotes/origin/HEAD symref target"
+    (← runGitOnRepoChecked cfg gateBare #["symbolic-ref", "refs/remotes/origin/HEAD"])
+  requireTrue "refs/remotes/origin/main == c1" (refOriginMain1 == some c1)
+  requireTrue "refs/heads/main == c1" (refHeadMain1 == some c1)
+  requireTrue "origin/HEAD == c1" (refOriginHead1 == c1)
+  requireTrue "refs/remotes/origin/HEAD -> refs/remotes/origin/main"
+    (VandVCore.trimStr symOriginHead1 == "refs/remotes/origin/main")
+
+  let c2 ← commitFile srcWork "base.txt" "v2\n" "base v2"
+  let _ ← setupGit srcWork #["push", "-q", "origin", "main"]
+  let fetched2 ← expectOk "fetchTrustedDefaultBranch v2 into bare mirror"
+    (← fetchTrustedDefaultBranch cfg gateBare remoteBare "main" [.file])
+  requireTrue "fetched2 == c2" (fetched2 == c2)
+  let _ ← expectOk "syncBareMirrorBaseRefs strips refs/heads/ prefix and updates atomically"
+    (← syncBareMirrorBaseRefs cfg gateBare "origin" "refs/heads/main" c2 true)
+  requireTrue "refs/remotes/origin/main advanced to c2"
+    ((← expectOk "origin/main v2" (← directRefTarget cfg gateBare "refs/remotes/origin/main")) == some c2)
+  requireTrue "refs/heads/main advanced to c2"
+    ((← expectOk "main v2" (← directRefTarget cfg gateBare "refs/heads/main")) == some c2)
+  requireTrue "origin/HEAD advanced to c2"
+    ((← expectOk "origin/HEAD v2" (← revParseCommit cfg gateBare "origin/HEAD")) == c2)
+
+  let _ ← expectOk "syncBareMirrorBaseRefs custom remote namespace upstream"
+    (← syncBareMirrorBaseRefs cfg gateBare "upstream" "main" c2 true)
+  requireTrue "refs/remotes/upstream/main == c2"
+    ((← expectOk "upstream/main" (← directRefTarget cfg gateBare "refs/remotes/upstream/main")) == some c2)
+  let symUpstreamHead ← expectOk "refs/remotes/upstream/HEAD symref target"
+    (← runGitOnRepoChecked cfg gateBare #["symbolic-ref", "refs/remotes/upstream/HEAD"])
+  requireTrue "refs/remotes/upstream/HEAD -> refs/remotes/upstream/main"
+    (VandVCore.trimStr symUpstreamHead == "refs/remotes/upstream/main")
+
+  let _ ← expectOk "syncBareMirrorBaseRefs local path remote falls back to origin without clobbering origin/HEAD"
+    (← syncBareMirrorBaseRefs cfg gateBare remoteBare "release/v1" c1 false)
+  requireTrue "refs/remotes/origin/release/v1 == c1"
+    ((← expectOk "origin/release/v1" (← directRefTarget cfg gateBare "refs/remotes/origin/release/v1")) == some c1)
+  requireTrue "refs/heads/release/v1 == c1"
+    ((← expectOk "release/v1" (← directRefTarget cfg gateBare "refs/heads/release/v1")) == some c1)
+  let symAfterLocalRel ← expectOk "origin/HEAD preserved after updateRemoteHead=false"
+    (← runGitOnRepoChecked cfg gateBare #["symbolic-ref", "refs/remotes/origin/HEAD"])
+  requireTrue "origin/HEAD still points to refs/remotes/origin/main"
+    (VandVCore.trimStr symAfterLocalRel == "refs/remotes/origin/main")
+
+  let _ ← expectOk "syncBareMirrorBaseRefs https URL remote falls back to origin"
+    (← syncBareMirrorBaseRefs cfg gateBare "https://github.com/example-org/repo.git" "release/v2" c2 false)
+  requireTrue "refs/remotes/origin/release/v2 == c2"
+    ((← expectOk "origin/release/v2" (← directRefTarget cfg gateBare "refs/remotes/origin/release/v2")) == some c2)
+  requireTrue "refs/heads/release/v2 == c2"
+    ((← expectOk "release/v2" (← directRefTarget cfg gateBare "refs/heads/release/v2")) == some c2)
+
+  let _ ← setupGit srcWork #["checkout", "-q", "-b", "feat/mirror-wt"]
+  let featSha ← commitFile srcWork "feature.txt" "hello mirror\n" "feat commit"
+  let _ ← expectOk "fetch featSha into gateBare"
+    (← fetchCommitBetweenLocalRepos cfg gateBare srcWork featSha "refs/vandv/probe/mirror-wt")
+  let wtDir ← expectOk "addDetachedWorktree on synced gateBare"
+    (← addDetachedWorktree cfg gateBare wtParent "wt-mirror-1" featSha)
+  requireTrue "detached worktree resolves origin/main == c2"
+    ((← expectOk "wt origin/main" (← revParseCommit cfg wtDir "origin/main")) == c2)
+  requireTrue "detached worktree resolves main == c2"
+    ((← expectOk "wt main" (← revParseCommit cfg wtDir "main")) == c2)
+  requireTrue "detached worktree resolves origin/HEAD == c2"
+    ((← expectOk "wt origin/HEAD" (← revParseCommit cfg wtDir "origin/HEAD")) == c2)
+  let wtDiff ← expectOk "detached worktree diff against origin/main...HEAD"
+    (← diffNoExt cfg wtDir #["--name-only", "origin/main...HEAD"])
+  requireTrue "detached worktree diff reports feature.txt"
+    (VandVCore.trimStr wtDiff == "feature.txt")
+
+  expectErr "boundary probe: syncBareMirrorBaseRefs rejects non-bare worktree checkout fail-closed"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← syncBareMirrorBaseRefs cfg srcWork "origin" "main" c1 true)
+  requireTrue "non-bare checkout refs/heads/main remained untouched at c2"
+    ((← setupGit srcWork #["rev-parse", "refs/heads/main"]) == c2.value)
+  expectErr "boundary probe: syncBareMirrorBaseRefs rejects non-bare .git dir passed directly"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← syncBareMirrorBaseRefs cfg (srcWork ++ "/.git") "origin" "main" c1 true)
+  expectErr "boundary probe: syncBareMirrorBaseRefs rejects detached gate worktree fail-closed"
+    (fun | .invalidGitDir _ _ => true | _ => false)
+    (← syncBareMirrorBaseRefs cfg wtDir "origin" "main" c1 true)
+
+  for badBranch in
+      [ "../evil",
+        "bad..ref",
+        "",
+        "   ",
+        "refs/heads/",
+        "foo.lock",
+        "bad@{0}",
+        "-flag",
+        "HEAD",
+        "@",
+        "bad:ref",
+        "bad~1" ] do
+    expectErr s!"boundary probe: syncBareMirrorBaseRefs rejects invalid branch '{badBranch}'"
+      (fun | .invalidArgument _ => true | _ => false)
+      (← syncBareMirrorBaseRefs cfg gateBare "origin" badBranch c2 true)
+
+  let missingSha ← expectOk "parse missingSha"
+    (VandVCore.CommitSha.parse "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+  expectErr "boundary probe: syncBareMirrorBaseRefs rejects missing commit SHA fail-closed"
+    (fun | .commandFailed _ _ => true | _ => false)
+    (← syncBareMirrorBaseRefs cfg gateBare "origin" "main" missingSha true)
+  let blobOidRaw ← setupGit srcWork #["rev-parse", s!"{c2.value}:base.txt"]
+  let blobSha ← expectOk "parse blobSha" (VandVCore.CommitSha.parse blobOidRaw)
+  expectErr "boundary probe: syncBareMirrorBaseRefs rejects non-commit blob SHA fail-closed"
+    (fun | .commandFailed _ _ => true | _ => false)
+    (← syncBareMirrorBaseRefs cfg gateBare "origin" "main" blobSha true)
+  requireTrue "existing refs/remotes/origin/main stayed intact at c2 after rejected sync probes"
+    ((← expectOk "origin/main intact" (← directRefTarget cfg gateBare "refs/remotes/origin/main")) == some c2)
+  requireTrue "existing refs/heads/main stayed intact at c2 after rejected sync probes"
+    ((← expectOk "main intact" (← directRefTarget cfg gateBare "refs/heads/main")) == some c2)
+
+  let _ ← expectOk "cleanup wt-mirror-1" (← removeDetachedWorktree cfg gateBare wtParent wtDir)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -3154,6 +3313,7 @@ public def main (args : List String) : IO UInt32 := do
   testClosedAllowlistsAndSubmoduleScanning base
   testUnpopulatedModulesAndWorktrees base
   testFetchRefmapIsolation base
+  testBareMirrorBaseRefSyncAndBoundaryProbes base
   testTrustedPolicyBlobLoader base
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base

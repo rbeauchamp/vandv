@@ -449,6 +449,22 @@ def verifyConfinedWorktreeDir
       | .ok _ => pure ()
     return .ok (some confinedWt)
 
+def syncBareMirrorBaseRefsLocked
+    (cfg : DriverConfig)
+    (rt : DriverRuntime)
+    (repo : RepoId)
+    (baseBranch : String)
+    (baseSha : CommitSha)
+    (updateRemoteHead : Bool := true) : IO (Except DriverError Unit) := do
+  let resRef ← IO.mkRef (Except.error (.ioError "syncBareMirrorBaseRefsLocked" "uninitialized") : Except DriverError Unit)
+  match ← Locks.withRepoCommitLeaseStandalone cfg.vandvHome repo (fun _ => do
+    match ← Git.syncBareMirrorBaseRefs cfg.gitConfig rt.paths.bareGateDir cfg.remote baseBranch baseSha updateRemoteHead with
+    | .ok () => resRef.set (.ok ())
+    | .error e => resRef.set (.error (.gitError e))
+    return .ok ()) with
+  | .error e => return .error (.lockError e)
+  | .ok () => resRef.get
+
 def resolveEffectiveDiffBaseSha
     (cfg : DriverConfig)
     (rt : DriverRuntime)
@@ -467,8 +483,11 @@ def resolveEffectiveDiffBaseSha
   match ← Git.fetchTrustedDefaultBranch cfg.gitConfig worktreeDir remoteUrl baseBranch cfg.transports with
   | .error e => return .error (.gitError e)
   | .ok sha =>
-    rt.effectiveBaseShaRef.set (some sha)
-    return .ok sha
+    match ← syncBareMirrorBaseRefsLocked cfg rt policy.repo baseBranch sha policy.prBaseBranchOverride.isNone with
+    | .error e => return .error e
+    | .ok () =>
+      rt.effectiveBaseShaRef.set (some sha)
+      return .ok sha
 
 def executeRebaseOrMerge
     (cfg : DriverConfig)
@@ -484,6 +503,9 @@ def executeRebaseOrMerge
   let targetBaseSha ← match ← Git.fetchTrustedDefaultBranch cfg.gitConfig worktreeDir remoteUrl baseBranch cfg.transports with
     | .ok sha => pure sha
     | .error e => return .error (.gitError e)
+  match ← syncBareMirrorBaseRefsLocked cfg rt policy.repo baseBranch targetBaseSha policy.prBaseBranchOverride.isNone with
+  | .error e => return .error e
+  | .ok () => pure ()
   rt.effectiveBaseShaRef.set (some targetBaseSha)
   let alreadyAnc ← match ← Git.isAncestor cfg.gitConfig worktreeDir targetBaseSha beforeHead with
     | .ok b => pure b
