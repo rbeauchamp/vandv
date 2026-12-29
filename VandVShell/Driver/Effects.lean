@@ -279,14 +279,17 @@ def execLoadTrustedPolicy
       match ← Git.loadTrustedRepoConfig cfg.gitConfig rt.paths.bareGateDir repo remoteUrl defaultBranch cfg.transports with
       | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
       | .ok loaded =>
-        rt.policyMetaRef.set (some
-          { digest := loaded.decoded.policy.digest
-            trustedCommitSha := loaded.trustedCommitSha
-            resourceHints := loaded.decoded.resourceHints
-            verifyInstructions := loaded.decoded.verifyInstructions
-            documentInstructions := loaded.decoded.documentInstructions
-            prTemplateContent := loaded.prTemplateContent })
-        return .ok (.effectCompleted key (.policyLoaded loaded.decoded.policy))
+        match ← syncBareMirrorBaseRefsLocked cfg rt repo defaultBranch loaded.trustedCommitSha true with
+        | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+        | .ok () =>
+          rt.policyMetaRef.set (some
+            { digest := loaded.decoded.policy.digest
+              trustedCommitSha := loaded.trustedCommitSha
+              resourceHints := loaded.decoded.resourceHints
+              verifyInstructions := loaded.decoded.verifyInstructions
+              documentInstructions := loaded.decoded.documentInstructions
+              prTemplateContent := loaded.prTemplateContent })
+          return .ok (.effectCompleted key (.policyLoaded loaded.decoded.policy))
 
 def execPrepareWorktree
     (cfg : DriverConfig)
@@ -318,6 +321,9 @@ def execPrepareWorktree
           | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
       match requireRunAndPolicy state runId with
       | .ok (_, pol) =>
+        match ← syncBareMirrorBaseRefsLocked cfg rt pol.repo pol.trustedDefaultBranch pol.trustedCommitSha true with
+        | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+        | .ok () => pure ()
         match pol.commands.prepare with
         | some prepCmd =>
           let metaVal ← match ← ensurePolicyMeta cfg rt pol with
@@ -1011,6 +1017,9 @@ private def probeRebaseForRecovery
       let targetBase ← match ← Git.fetchTrustedDefaultBranch cfg.gitConfig wtDir remoteUrl baseBranch cfg.transports with
         | .ok sha => pure sha
         | .error e => return .error (.gitError e)
+      match ← syncBareMirrorBaseRefsLocked cfg rt pol.repo baseBranch targetBase pol.prBaseBranchOverride.isNone with
+      | .error e => return .error e
+      | .ok () => pure ()
       rt.effectiveBaseShaRef.set (some targetBase)
       let baseAnc ← match ← Git.isAncestor cfg.gitConfig wtDir targetBase curHead with
         | .ok b => pure b
@@ -1097,7 +1106,10 @@ def probePendingEffectForRecovery
         | .error e => return .error e
       match ← Git.loadTrustedRepoConfig cfg.gitConfig rt.paths.bareGateDir repo remoteUrl defaultBranch cfg.transports with
       | .error e => return .error (.gitError e)
-      | .ok loaded => return .ok (.policyObserved loaded.decoded.policy)
+      | .ok loaded =>
+        match ← syncBareMirrorBaseRefsLocked cfg rt repo defaultBranch loaded.trustedCommitSha true with
+        | .error e => return .error e
+        | .ok () => return .ok (.policyObserved loaded.decoded.policy)
   | .prepareWorktree _ repo _ _ =>
     let wtName ← match worktreeNameForRun repo runId with
       | .ok w => pure w
