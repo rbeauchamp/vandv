@@ -40,11 +40,12 @@ Choose a canonical `.vandv.yaml` template on the default branch:
 - Proved Lean 4 repositories (`verify.tests_as_evidence.policy: forbid`): copy `examples/vandv-lean-proved.yaml` to `.vandv.yaml`.
 - Test-backed repositories (`verify.tests_as_evidence.policy: allow`): copy `examples/vandv-test-backed.yaml` to `.vandv.yaml`.
 
-Migrate a legacy v1 `.no-mistakes.yaml` or validate an existing `.vandv.yaml` fail-closed:
+Migrate a legacy v1 `.no-mistakes.yaml`, validate an existing `.vandv.yaml`, or strip retired global keys from `config.yaml` fail-closed:
 
 ```sh
 vandv migrate config --from /path/to/repo --json
 vandv migrate config --from /path/to/repo --write --json
+vandv migrate config --from "$HOME/.vandv/config.yaml" --write --json
 ```
 
 Migrate a legacy v1 SQLite database (`--dry-run` first for cold read-only 10-table and 7d/30d FV parity verification without writing `VANDV_HOME`, then live import with automatic `0600` pre-migration backup):
@@ -102,7 +103,7 @@ vandv run \
   --json
 ```
 
-Omitting `--owner` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository owners and `humanOnlyGovernance` read-only from `VANDV_HOME` without creating files when cold (so migrated or multi-owner repositories do not require repeating `--owner`, while explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`; see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
+Omitting `--owner` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository owners and `humanOnlyGovernance` read-only from `VANDV_HOME` without creating files when cold (so migrated or multi-owner repositories do not require repeating `--owner`, while explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`), while `.vandv.yaml` `heavy_steps.<step>.timeout` overrides per-step command timeouts and `heavy_steps.<step>.limit` populates `vandv admit` claim/waiter `limit` records (see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
 
 If exit code is `11`, inspect the incumbent non-terminal run via `vandv status --json` rather than launching overlapping same-branch runs. If exit code is `10`, the run parked fail-closed for explicit authorized Owner resolution via `vandv respond`.
 

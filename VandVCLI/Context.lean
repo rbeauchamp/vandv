@@ -472,24 +472,29 @@ def loadGlobalConfigReadOnly (vandvHome : String) : IO (Except String GlobalConf
   | .ok c => return .ok c
   | .error e => return .error s!"global config error: {reprStr e}"
 
-def admitConfigFromGlobal (vandvHome : String) (gcfg : GlobalConfig) : Admit.AdmitConfig :=
+def admitConfigFromHeavyWork (vandvHome : String) (hw : HeavyWorkConfig) : Admit.AdmitConfig :=
+  let ⟨memoryReserveMiB, defaultTimeoutSec⟩ := hw
   let reservePolicy : Admit.ReservePolicy :=
-    match gcfg.heavyWork.memoryReserveMiB with
+    match memoryReserveMiB with
     | some mib => .fixedBytes (mib * 1048576)
     | none => .halfPhysical
   let timeoutMs : Nat :=
-    match gcfg.heavyWork.defaultTimeoutSec with
+    match defaultTimeoutSec with
     | some sec => sec * 1000
     | none => Admit.defaultAdmitTimeoutMs
   { vandvHome := vandvHome
     reservePolicy := reservePolicy
     defaultTimeoutMs := timeoutMs }
 
+def admitConfigFromGlobal (vandvHome : String) (gcfg : GlobalConfig) : Admit.AdmitConfig :=
+  admitConfigFromHeavyWork vandvHome gcfg.heavyWork
+
 def buildDriverConfig
     (vandvHome : String)
     (ctx : RepoContext)
     (gcfg : GlobalConfig) : IO (Except String Driver.DriverConfig) := do
-  let admitCfg := admitConfigFromGlobal vandvHome gcfg
+  let ⟨harnessKind, antigravityCfg, publishIntent, heavyWork, githubDraftPullRequests⟩ := gcfg
+  let admitCfg := admitConfigFromHeavyWork vandvHome heavyWork
   if admitCfg.defaultTimeoutMs == 0 || admitCfg.defaultTimeoutMs > Admit.maxDurationMs then
     return .error s!"heavy_work.default_timeout ({admitCfg.defaultTimeoutMs}ms) must be positive and <= {Admit.maxDurationMs}ms"
   let checker ← match ActorId.parse "vandv-checker" with
@@ -505,10 +510,12 @@ def buildDriverConfig
   let ghCfg : GitHub.GitHubConfig :=
     { host := ctx.forgeHost
       repoSlug := ctx.repoSlug
-      draft := gcfg.githubDraftPullRequests
+      draft := githubDraftPullRequests
       workDir := ctx.layout.repoDir }
   let host := GitHub.mkHost ghCfg (fun ms => IO.sleep (Admit.clampSleepMs ms))
-  let harness := Agent.agyHarnessFromGlobalConfig gcfg
+  let harness :=
+    match harnessKind with
+    | .auto | .antigravity => Agent.mkAgyHarness (Agent.agyConfigFromHarness antigravityCfg)
   return .ok
     { vandvHome := vandvHome
       sourceRepoDir := ctx.layout.repoDir
@@ -525,7 +532,7 @@ def buildDriverConfig
       docEditorActor := docEd
       lintEditorActor := lintEd
       formatterActor := fmtEd
-      callerPublishIntent := gcfg.publishIntent
+      callerPublishIntent := publishIntent
       prTitleOverride := none
       prSummaryOverride := none
       ciPollIntervalMs := 15000

@@ -3,7 +3,7 @@
 `vandv` splits configuration strictly along a trust boundary:
 
 1. **Repository policy (`.vandv.yaml`):** Committed on the repository's **trusted default branch** (never loaded from the untrusted feature branch under check). Controls verification methodology, repo commands opt-in, path instructions, protected paths, auto-fix budgets, heavy-step memory bounds, PR options, and chronic-churn thresholds.
-2. **Global operator config (`$VANDV_HOME/config.yaml`, default `~/.vandv/config.yaml`):** Local to the operator's machine (`0600` regular non-symlink file, `<= 1 MiB`). Actively configures agent harness selection, pinned model/effort, PR intent publication, machine memory reserve and runtime timeouts, and GitHub draft PR preferences (with five additional keys — `log_level`, `auto_fix`, `review.max_fix_rounds`, `verify.max_fix_rounds`, and `rebase.strategy` — currently schema-validated fail-closed and reserved).
+2. **Global operator config (`$VANDV_HOME/config.yaml`, default `~/.vandv/config.yaml`):** Local to the operator's machine (`0600` regular non-symlink file, `<= 1 MiB`). Configures agent harness selection, pinned model/effort, PR intent publication, machine memory reserve and default runtime timeouts, and GitHub draft PR preferences (all `7` top-level keys are runtime-wired; repository policy lives solely in trusted default-branch `.vandv.yaml`).
 
 Both files use `vandv`'s strict zero-anchor YAML subset and fail closed on any unknown or retired key. For the complete key-by-key grammar, defaults, and closed enums, see [Configuration Reference](../reference/config.md).
 
@@ -109,7 +109,6 @@ auto_fix:
   verify: 3
   lint: 3
   document: 3
-  ci: 3
 heavy_steps:
   verify:
     memory: 8GiB
@@ -127,8 +126,8 @@ pr:
   appendix: minimal
 ```
 
-- **`auto_fix.*`:** Defaults are `review: 0`, `verify: 3`, `lint: 3`, `document: 3`, `ci: 3` (each capped at `20`). Review fixes stay `0` by default so architectural and intent flaws route to Owner judgment rather than silent rework loops.
-- **`heavy_steps.<step>`:** Declares memory claims coordinated via `vandv admit` (`memory` requires an explicit unit such as `4GiB` or `512MiB` — bare numbers are refused; `limit` is required non-empty during schema validation; optional `timeout` is validated in `s`, `m`, or `h` while runtime command timeouts come from `heavy_work.default_timeout` / `DriverConfig.repoCommandTimeoutMs`).
+- **`auto_fix.*`:** Defaults are `review: 0`, `verify: 3`, `lint: 3`, `document: 3` (each capped at `20`; blocking forge CI always parks fail-closed as `forgeCIBlocking`). Review fixes stay `0` by default so architectural and intent flaws route to Owner judgment rather than silent rework loops.
+- **`heavy_steps.<step>`:** Declares memory claims coordinated via `vandv admit`: `memory` requires an explicit unit such as `4GiB` or `512MiB` (bare numbers are refused); `limit` is a required non-empty policy string (`<= 512` bytes) recorded directly in `vandv admit` claims and waiters; optional `timeout` (`s`, `m`, or `h`, bounded `<= 31,536,000,000` ms) overrides `heavy_work.default_timeout` / `DriverConfig.repoCommandTimeoutMs` for that heavy step (explicit `verify.tests_as_evidence.list_timeout_sec` still takes precedence for `list_command`).
 - **`chronic_churn_threshold`:** Minimum `2`, default `3`. Controls how many distinct occurrences past the Owner-acknowledged churn watermark trip a chronic-churn pause on a scoped `DefectSource`.
 - **`no_ci`:** Default `false`. When `false`, an empty CI check list on the forge fails closed (`emptyChecksRefused`); set `no_ci: true` only on repositories with zero CI workflows.
 - **`pr.publish_intent`:** Publishes ChangeSet intent into the PR body only when **both** global `intent.publish_intent` and repo `pr.publish_intent` are `true` (both default to `true`).
@@ -158,8 +157,8 @@ providers:
     draft_pull_requests: false
 ```
 
-Five additional global keys (`log_level`, `auto_fix.{review,verify,lint,document,ci}`, `review.max_fix_rounds`, `verify.max_fix_rounds`, and `rebase.strategy`) are parsed and validated fail-closed on load, but are currently reserved and do **not** yet override `.vandv.yaml` defaults or runtime log verbosity — set per-repo budgets, fix-round caps, and rebase strategies in `.vandv.yaml`.
+Repository policy keys (`auto_fix`, `review`, `verify`, `rebase`) and retired `log_level` are rejected fail-closed in `~/.vandv/config.yaml` so repository verification rules remain single-authoritative in trusted default-branch `.vandv.yaml`. If upgrading a legacy global config file, run `vandv migrate config --from ~/.vandv/config.yaml --write --json` to strip retired keys cleanly while preserving mode `0600`.
 
-If `~/.vandv/config.yaml` is absent, `vandv` uses built-in defaults (`agent: auto`, `intent.publish_intent: true`, `50%` physical RAM reserve for `vandv admit`, `30m` default timeout for `vandv admit` plus gate agent turns and repository commands, `draft_pull_requests: false`). When `heavy_work.default_timeout` is set (positive duration `<= 31,536,000,000` ms), `vandv` wires it into `vandv admit`, `repoCommandTimeoutMs`, and `agentTimeoutMs`.
+If `~/.vandv/config.yaml` is absent, `vandv` uses built-in defaults (`agent: auto`, `intent.publish_intent: true`, `50%` physical RAM reserve for `vandv admit`, `30m` default timeout for `vandv admit` plus gate agent turns and repository commands, `draft_pull_requests: false`). When `heavy_work.default_timeout` is set (positive duration `<= 31,536,000,000` ms), `vandv` wires it into `vandv admit`, `repoCommandTimeoutMs` (unless overridden per step by `heavy_steps.<step>.timeout`), and `agentTimeoutMs`.
 
 Next: see [Configuration Reference](../reference/config.md) for every field's exact constraints, or [Harnesses Guide](harnesses.md) to configure agent execution and neutralization.

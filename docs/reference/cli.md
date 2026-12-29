@@ -15,7 +15,7 @@ vandv <command> [options]
   - `vandv admit -- <cmd...>` forwards wrapped-command `stdout` and `stderr` directly (binding `stdin` to `/dev/null`) and rejects `--json` (use `vandv admit status --json`).
   - `vandv admit status` without `--json` prints a concise human-readable text summary.
   - `vandv admit-push` without `--json` prints a plain stage-and-prompt line (`vandv: staged refs/heads/<branch> (<short-sha>). Run 'vandv run'`).
-  - `vandv migrate config --from <path>` without `--write` or `--json` prints migration guidance to stderr and canonical `.vandv.yaml` to stdout.
+  - `vandv migrate config --from <path>` without `--write` or `--json` prints migration guidance to stderr and canonical `.vandv.yaml` (or global `config.yaml`) to stdout.
 - **JSON error envelope:** When `--json` is passed (before `--`), errors print a single JSON object to stdout alongside the process exit code:
 
 ```json
@@ -330,7 +330,7 @@ vandv gc [--retention-ms <ms>] [--json]
 
 ### `vandv migrate db` & `vandv migrate config`
 
-One-shot deterministic migration from legacy v1 `no-mistakes` SQLite databases and `.no-mistakes.yaml` files. See [Migration Guide](../guides/migration-from-no-mistakes.md).
+One-shot deterministic migration from legacy v1 `no-mistakes` SQLite databases, `.no-mistakes.yaml` repository configs, and global `config.yaml` files. See [Migration Guide](../guides/migration-from-no-mistakes.md).
 
 ```sh
 vandv migrate db --from <v1-db> [--dry-run] [--owner <actor>]... [--as-of-ms <ms>] [--json]

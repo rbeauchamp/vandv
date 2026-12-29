@@ -106,7 +106,6 @@ def mkPolicy (repoStr : String) : IO TrustedPolicySnapshot := do
       , "  verify: 3"
       , "  lint: 3"
       , "  document: 3"
-      , "  ci: 3"
       , "chronic_churn_threshold: 3" ]
   let decoded ← expectOk "pol-yaml" (decodeRepoConfigYaml ctx (.content yamlStr))
   pure decoded.policy

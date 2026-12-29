@@ -14,10 +14,10 @@ namespace VandVShell.Admit
 @[expose] def defaultPollIntervalMs : Nat := 100
 @[expose] def defaultGraceMs : UInt64 := 1000
 @[expose] def maxRecordBytes : UInt64 := 65536
-@[expose] def maxLimitBytes : Nat := 512
+@[expose] def maxLimitBytes : Nat := VandVCore.maxHeavyStepLimitBytes
 @[expose] def maxOwnerBytes : Nat := 256
 @[expose] def maxUInt64Nat : Nat := 18446744073709551615
-@[expose] def maxDurationMs : Nat := 31536000000
+@[expose] def maxDurationMs : Nat := VandVCore.maxDurationMs
 @[expose] def maxCoordinatorLockWaitMs : Nat := 5000
 
 @[expose] def exitCodeTimedOut : UInt32 := 124
@@ -771,38 +771,57 @@ def renderAdmitStatusText (status : AdmitStatus) : String :=
     (timeoutMs : Option Nat := none)
     (owner : String := "")
     (worktree : String := "") : Except AdmitError AdmitRequest :=
-  let normStep := normalizeStepName spec.stepName
+  let ⟨stepName, estimatedMemMiB, limit?, specTimeoutMs?⟩ := spec
+  let normStep := normalizeStepName stepName
   if normStep.isEmpty then
     .error (.invalidArgs "heavy step name must not be empty")
-  else if spec.estimatedMemMiB == 0 then
-    .error (.invalidMemory s!"heavy step '{spec.stepName}' estimatedMemMiB must be greater than zero")
+  else if estimatedMemMiB == 0 then
+    .error (.invalidMemory s!"heavy step '{stepName}' estimatedMemMiB must be greater than zero")
   else
-    let memBytes := spec.estimatedMemMiB * 1048576
+    let memBytes := estimatedMemMiB * 1048576
     if memBytes > maxUInt64Nat then
-      .error (.invalidMemory s!"heavy step '{spec.stepName}' memory exceeds 64-bit byte range")
+      .error (.invalidMemory s!"heavy step '{stepName}' memory exceeds 64-bit byte range")
     else
-      let lim := s!"heavy_step:{normStep} ({spec.estimatedMemMiB}MiB)"
-      let own := if owner.isEmpty then s!"heavy_step:{normStep}" else owner
-      match timeoutMs with
-      | some t =>
-        if t == 0 || t > maxDurationMs then
-          .error (.invalidDuration "heavy step timeout must be positive and within range")
-        else
-          .ok
-            { memoryBytes := memBytes
-              limit := lim
-              timeoutMs := some t
-              waitTimeoutMs := none
-              owner := own
-              worktree := worktree }
-      | none =>
-        .ok
-          { memoryBytes := memBytes
-            limit := lim
-            timeoutMs := none
-            waitTimeoutMs := none
-            owner := own
-            worktree := worktree }
+      let limRes : Except AdmitError String :=
+        match limit? with
+        | some rawLim => parseLimitPolicy rawLim
+        | none => .ok s!"heavy_step:{normStep} ({estimatedMemMiB}MiB)"
+      match limRes with
+      | .error e => .error e
+      | .ok lim =>
+        let own := if owner.isEmpty then s!"heavy_step:{normStep}" else owner
+        let specTimeoutOk : Except AdmitError Unit :=
+          match specTimeoutMs? with
+          | none => .ok ()
+          | some st =>
+            if st == 0 || st > maxDurationMs then
+              .error (.invalidDuration s!"heavy step '{stepName}' timeout must be positive and within range")
+            else
+              .ok ()
+        match specTimeoutOk with
+        | .error e => .error e
+        | .ok () =>
+          let effTimeoutMs? := timeoutMs.orElse (fun _ => specTimeoutMs?)
+          match effTimeoutMs? with
+          | some t =>
+            if t == 0 || t > maxDurationMs then
+              .error (.invalidDuration "heavy step timeout must be positive and within range")
+            else
+              .ok
+                { memoryBytes := memBytes
+                  limit := lim
+                  timeoutMs := some t
+                  waitTimeoutMs := none
+                  owner := own
+                  worktree := worktree }
+          | none =>
+            .ok
+              { memoryBytes := memBytes
+                limit := lim
+                timeoutMs := none
+                waitTimeoutMs := none
+                owner := own
+                worktree := worktree }
 
 structure ParsedCliFlags where
   isStatus : Bool := false

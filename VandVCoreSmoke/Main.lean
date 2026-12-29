@@ -102,7 +102,6 @@ def mkPolicy
        , "  verify: 3"
        , "  lint: 3"
        , "  document: 3"
-       , "  ci: 3"
        , s!"chronic_churn_threshold: {churnThreshold}" ])
   let decoded ← expectOk label (decodeRepoConfigYaml ctx (.content yamlStr))
   pure decoded.policy

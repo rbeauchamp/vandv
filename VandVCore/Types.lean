@@ -84,6 +84,8 @@ def pendingArchiveRef : String := archiveRefPrefix ++ "pending"
 def maxIdentifierBytes : Nat := 256
 def maxDefectScopeBytes : Nat := 128
 def maxTrackingRefBytes : Nat := 512
+def maxHeavyStepLimitBytes : Nat := 512
+def maxDurationMs : Nat := 31536000000
 def maxOwnerIntentBytes : Nat := 65536
 def maxRationaleBytes : Nat := 16384
 def defaultChronicChurnThreshold : Nat := 3
@@ -1240,12 +1242,13 @@ structure AutoFixBudgets where
   verify : Nat
   lint : Nat
   document : Nat
-  ci : Nat
   deriving @[expose] Repr, @[expose] DecidableEq
 
 structure HeavyStepSpec where
   stepName : String
   estimatedMemMiB : Nat
+  limit : Option String := none
+  timeoutMs : Option Nat := none
   deriving @[expose] Repr, @[expose] DecidableEq
 
 structure ShellResourceHints where

@@ -208,7 +208,27 @@ def runPureTests : IO Unit := do
   requireTrue "matchHeavyStep non-match" (matchHeavyStep hints "lint" == none)
   let hsReq ← expectOk "heavyStepRequest valid" (heavyStepRequest { stepName := "verify", estimatedMemMiB := 1024 } (some 5000))
   requireTrue "heavyStepRequest bytes" (hsReq.memoryBytes == 1024 * 1048576 && hsReq.timeoutMs == some 5000)
+  let hsReqWired ← expectOk "heavyStepRequest wires limit and timeoutMs"
+    (heavyStepRequest { stepName := "verify", estimatedMemMiB := 512, limit := some "lean -M 512", timeoutMs := some 9000 })
+  requireTrue "heavyStepRequest preserves configured limit and timeoutMs"
+    (hsReqWired.memoryBytes == 512 * 1048576 && hsReqWired.limit == "lean -M 512" && hsReqWired.timeoutMs == some 9000)
+  let hsReqOverride ← expectOk "heavyStepRequest explicit timeout overrides spec timeoutMs"
+    (heavyStepRequest { stepName := "verify", estimatedMemMiB := 512, limit := some "lean -M 512", timeoutMs := some 9000 } (some 4000))
+  requireTrue "heavyStepRequest explicit timeout precedence"
+    (hsReqOverride.limit == "lean -M 512" && hsReqOverride.timeoutMs == some 4000)
   expectErr "heavyStepRequest zero MiB rejected" (heavyStepRequest { stepName := "bad_zero", estimatedMemMiB := 0 })
+  requireTrue "heavyStepRequest zero spec timeoutMs rejected with invalidDuration"
+    (match heavyStepRequest { stepName := "verify", estimatedMemMiB := 512, limit := some "cap", timeoutMs := some 0 } with
+     | .error (.invalidDuration _) => true
+     | _ => false)
+  requireTrue "heavyStepRequest overflow spec timeoutMs rejected with invalidDuration"
+    (match heavyStepRequest { stepName := "verify", estimatedMemMiB := 512, limit := some "cap", timeoutMs := some (maxDurationMs + 1) } with
+     | .error (.invalidDuration _) => true
+     | _ => false)
+  requireTrue "heavyStepRequest empty spec limit rejected with invalidLimit"
+    (match heavyStepRequest { stepName := "verify", estimatedMemMiB := 512, limit := some "" } with
+     | .error (.invalidLimit _) => true
+     | _ => false)
 
   expectOkEq "parseAdmitArgs status" (.status false) (parseAdmitArgs ["status"])
   expectOkEq "parseAdmitArgs status --json" (.status true) (parseAdmitArgs ["status", "--json"])

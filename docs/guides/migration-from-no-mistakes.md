@@ -51,7 +51,7 @@ vandv migrate config --from /path/to/repo --write --json
 
 - `build_outputs` and `*.tests_as_evidence.list_reads_build_outputs` -> move caching/setup into `commands.prepare`.
 - `ci` and `ci.release_after_checks_pass` -> retired because zero-daemon `vandv` always exits at `checks-passed` (use `no_ci: true` only for 0-workflow repos).
-- `daemon`, `daemon_*`, `ipc`, `ipc_*` (other unlisted `daemon*`/`ipc*` keys fail closed in `migrate config`), `update`, `jev`, `fv`, `commit`, `worktree`, `pr.title_format`, `auto_fix.rebase`, `review.lenses`, `review.agent_timeout`, `{test,verify}.{prepare,base_attribution,evidence}`.
+- `daemon`, `daemon_*`, `ipc`, `ipc_*` (other unlisted `daemon*`/`ipc*` keys fail closed in `migrate config`), `update`, `jev`, `fv`, `commit`, `worktree`, `pr.title_format`, `auto_fix.ci` (blocking forge CI always parks fail-closed as `forgeCIBlocking`), `auto_fix.rebase`, `review.lenses`, `review.agent_timeout`, `{test,verify}.{prepare,base_attribution,evidence}`.
 - Repo-level `agent` and `providers` -> move harness and GitHub draft PR settings to `~/.vandv/config.yaml`.
 
 ### Keys Refused Fail-Closed (Manual Review Required)
@@ -67,7 +67,14 @@ To guarantee migration never silently weakens enforcement, `vandv migrate config
 
 ### Global Config (`~/.no-mistakes/config.yaml` -> `~/.vandv/config.yaml`)
 
-Create `~/.vandv/config.yaml` (`0600`) using only the `12` supported global keys documented in [Configuration Reference](../reference/config.md#2-global-operator-config-vandv_homeconfigyaml). Omit retired v1 global keys (`daemon*`, `ipc*`, `update`, `eval`, `quota_routing`, `acpx_path`, `acp_registry_overrides`, `forgejo_axi_path`, `forge_profiles`, `provider_plugins`, `gate_reconcile_interval`, `gate_reconcile_timeout`, `ci_timeout`, `ci.*`, `build_outputs`, `jev`, `test`, `auto_fix.test`, `agent_config.antigravity.quota_provider`, and `intent.{enabled,threshold,slack_days,disabled_readers}`). Verify cleanly via `vandv doctor --json`.
+Migrate an existing global `config.yaml` directly with `vandv migrate config` (preview first, then `--write` to update atomically with mode `0600`):
+
+```sh
+vandv migrate config --from "$HOME/.no-mistakes/config.yaml" --json
+vandv migrate config --from "$HOME/.vandv/config.yaml" --write --json
+```
+
+Only the `7` runtime-wired global keys documented in [Configuration Reference](../reference/config.md#2-global-operator-config-vandv_homeconfigyaml) are accepted. Retired global keys (`log_level`, `auto_fix`, `review`, `verify`, `rebase`, `daemon*`, `ipc*`, `update`, `eval`, `quota_routing`, `acpx_path`, `acp_registry_overrides`, `forgejo_axi_path`, `forge_profiles`, `provider_plugins`, `gate_reconcile_interval`, `gate_reconcile_timeout`, `ci_timeout`, `ci.*`, `build_outputs`, `jev`, `test`, `auto_fix.test`, `agent_config.antigravity.quota_provider`, and `intent.{enabled,threshold,slack_days,disabled_readers}`) are dropped with explicit guidance during migration and rejected fail-closed at runtime. Verify cleanly via `vandv doctor --json`.
 
 ## Step 2: Migrate v1 SQLite Custody Database (`vandv migrate db`)
 
