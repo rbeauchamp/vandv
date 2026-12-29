@@ -2353,6 +2353,72 @@ def fetchTrustedDefaultBranch
           return .error (.commandFailed 1 s!"fetched {remoteRef} resolved to {fetchedSha.value}, expected {expectedSha.value}")
         return .ok fetchedSha
 
+@[expose] def mirrorRemoteNamespace (rawRemote : String) : String :=
+  let trimmed := VandVCore.trimStr rawRemote
+  if !trimmed.isEmpty &&
+     !trimmed.startsWith "/" &&
+     !trimmed.startsWith "." &&
+     !trimmed.startsWith "-" &&
+     (trimmed.splitOn "://").length == 1 &&
+     !trimmed.toList.contains ':' &&
+     !trimmed.toList.contains '/' &&
+     !trimmed.toList.contains '\\' &&
+     isValidRefName ("refs/remotes/" ++ trimmed ++ "/head") then
+    trimmed
+  else
+    "origin"
+
+def syncBareMirrorBaseRefs
+    (cfg : GitExecConfig)
+    (bareDir : String)
+    (rawRemote : String)
+    (baseBranch : String)
+    (baseSha : VandVCore.CommitSha)
+    (updateRemoteHead : Bool := true) : IO (Except GitError Unit) := do
+  let branch := VandVCore.BranchRef.stripHeadsPrefix (VandVCore.trimStr baseBranch)
+  let remoteNs := mirrorRemoteNamespace rawRemote
+  let remoteRef := s!"refs/remotes/{remoteNs}/{branch}"
+  let headRef := s!"refs/heads/{branch}"
+  let remoteHeadRef := s!"refs/remotes/{remoteNs}/HEAD"
+  if branch.isEmpty || branch.startsWith "-" || branch == "HEAD" || branch == "@" ||
+     !isValidRefName remoteRef || !isValidRefName headRef || !isValidRefName remoteHeadRef then
+    return .error (.invalidArgument s!"invalid bare mirror base ref for branch '{baseBranch}'")
+  let layout ← match ← resolveAndScanRepo cfg bareDir with
+    | .ok l => pure l
+    | .error e => return .error e
+  if !layout.isBare then
+    return .error (.invalidGitDir bareDir "syncBareMirrorBaseRefs requires a bare repository")
+  let bareFlag ← match ← runGitOnVerifiedLayout cfg layout #["rev-parse", "--is-bare-repository"] with
+    | .error e => return .error e
+    | .ok out =>
+      if out.exitCode != 0 then
+        return .error (.commandFailed out.exitCode (VandVCore.trimStr out.stderr))
+      match String.fromUTF8? out.stdoutBytes with
+      | some s => pure (VandVCore.trimStr s)
+      | none => return .error (.invalidUtf8 "rev-parse --is-bare-repository")
+  if bareFlag != "true" then
+    return .error (.invalidGitDir bareDir "syncBareMirrorBaseRefs requires a bare repository")
+  match ← commitObjectExists cfg bareDir baseSha with
+  | .error e => return .error e
+  | .ok false =>
+    return .error (.commandFailed 1 s!"base commit {baseSha.value} not found in bare mirror")
+  | .ok true => pure ()
+  let payload :=
+    s!"update {remoteRef} {baseSha.value}\n" ++
+    s!"update {headRef} {baseSha.value}\n"
+  match ← runGitOnVerifiedLayout cfg layout #["update-ref", "--no-deref", "--stdin"] [] [] (some payload) with
+  | .error e => return .error e
+  | .ok out =>
+    if out.exitCode != 0 then
+      return .error (.commandFailed out.exitCode (VandVCore.trimStr out.stderr))
+  if updateRemoteHead then
+    match ← runGitOnVerifiedLayout cfg layout #["symbolic-ref", remoteHeadRef, remoteRef] with
+    | .error e => return .error e
+    | .ok out =>
+      if out.exitCode != 0 then
+        return .error (.commandFailed out.exitCode (VandVCore.trimStr out.stderr))
+  return .ok ()
+
 @[expose] def parseSingleLsTreeRecord (relPath : String) (recStr : String) :
     Except GitError (String × String × String) :=
   match recStr.splitOn "\t" with

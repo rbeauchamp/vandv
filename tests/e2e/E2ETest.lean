@@ -1943,7 +1943,50 @@ def journey7LegacyRegressions (ee : E2EEnv) : IO Unit := do
   let res420Es ← expectObj "#420 res" (← expectJson "#420 res" approve420.stdout)
   requireTrue "#420 outcome=checks-passed" ((← expectStrField "#420" res420Es "outcome") == "checks-passed")
   let _ ← assertConsecutiveLogs ee "#420" rh420.vandvHome rh420.srcDir
-  IO.println "E2E Journey 7 (Legacy regressions #402, #403, #407, #408, #409, #420 locked out): OK"
+
+  let yaml60 :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  prepare: \"sh -c 'set -eu; git show-ref >/dev/null; test x$(git rev-parse --verify origin/main) = x$(git rev-parse --verify main) && test x$(git symbolic-ref refs/remotes/origin/HEAD) = xrefs/remotes/origin/main'\"\n" ++
+    "  verify: \"sh -c 'set -eu; git show-ref >/dev/null; echo E2E_ORIGIN_MAIN=$(git rev-parse --verify origin/main); echo E2E_LOCAL_MAIN=$(git rev-parse --verify main); echo E2E_ORIGIN_HEAD=$(git rev-parse --verify origin/HEAD); echo E2E_DIFF=$(git diff --name-only origin/main...HEAD | paste -sd , -); echo E2E_MIRROR_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let rh60 ← initRepoHarness ee ee.workDir "j7-reg-60" yaml60 "clean-pass"
+  let env60 : Array (String × Option String) :=
+    #[("TMPDIR", some ee.cleanTmp), ("PATH", some rh60.pathEnv)]
+  let init60 ← runVandv ee #["init", "--repo", rh60.srcDir, "--json"] rh60.vandvHome (some ee.cleanTmp) env60
+  requireTrue s!"#60 vandv init exit 0 (stdout={init60.stdout}, stderr={init60.stderr})" (init60.exitCode == 0)
+  let init60Es ← expectObj "#60 init" (← expectJson "#60 init" init60.stdout)
+  let bare60 ← expectStrField "#60 init" init60Es "worktree_repo"
+  requireTrue "#60 init materialized refs/remotes/origin/main in bare gate mirror"
+    ((← runRealGitChecked ee bare60 #["rev-parse", "--verify", "refs/remotes/origin/main"]) == rh60.mainSha)
+  requireTrue "#60 init materialized refs/heads/main in bare gate mirror"
+    ((← runRealGitChecked ee bare60 #["rev-parse", "--verify", "refs/heads/main"]) == rh60.mainSha)
+  requireTrue "#60 init materialized refs/remotes/origin/HEAD -> refs/remotes/origin/main"
+    ((← runRealGitChecked ee bare60 #["symbolic-ref", "refs/remotes/origin/HEAD"]) == "refs/remotes/origin/main")
+
+  let _ ← checkoutBranchWithFiles ee rh60.srcDir "feat/r60-mirror-refs"
+    [("src/app.txt", "mirror60=1\n")] "feat: verify base refs in isolated E2E gate worktree"
+  let out60 ← runVandv ee
+    #["run", "--repo", rh60.srcDir, "--branch", "feat/r60-mirror-refs",
+      "--intent", "Lock out #60 missing base refs in isolated bare gate mirror",
+      "--author", "author-60", "--owner", "owner-alice", "--json"]
+    rh60.vandvHome (some ee.cleanTmp) env60
+  requireTrue s!"#60 vandv run exit 0 (got {out60.exitCode}, stdout={out60.stdout}, stderr={out60.stderr})"
+    (out60.exitCode == 0)
+  let res60Es ← expectObj "#60 res" (← expectJson "#60 res" out60.stdout)
+  requireTrue "#60 outcome=checks-passed" ((← expectStrField "#60" res60Es "outcome") == "checks-passed")
+  let verPrompt60 ← readTextOrEmpty (rh60.agyDir ++ "/prompt_verify_1.txt")
+  requireTrue s!"#60 E2E commands.verify resolved origin/main, main, origin/HEAD, and exact diff (prompt={verPrompt60})"
+    (hasSubstr verPrompt60 "exit_code: 0" &&
+     hasSubstr verPrompt60 s!"E2E_ORIGIN_MAIN={rh60.mainSha}" &&
+     hasSubstr verPrompt60 s!"E2E_LOCAL_MAIN={rh60.mainSha}" &&
+     hasSubstr verPrompt60 s!"E2E_ORIGIN_HEAD={rh60.mainSha}" &&
+     hasSubstr verPrompt60 "E2E_DIFF=src/app.txt" &&
+     hasSubstr verPrompt60 "E2E_MIRROR_OK")
+  let _ ← assertConsecutiveLogs ee "#60" rh60.vandvHome rh60.srcDir
+  IO.println "E2E Journey 7 (Legacy regressions #402, #403, #407, #408, #409, #420, #60 locked out): OK"
 
 public def main (args : List String) : IO UInt32 := do
   match args with

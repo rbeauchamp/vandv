@@ -2891,6 +2891,106 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
      Host.containsSubstr noTplBody Host.attestationPrefix &&
      !Host.containsSubstr noTplBody "# Mission accounting")
 
+def scenarioL_BareMirrorBaseRefsAndPrBaseOverride (env : TestHarnessEnv) : IO Unit := do
+  let yamlDefault :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  prepare: \"sh -c 'set -eu; git show-ref >/dev/null; m1=$(git rev-parse --verify origin/main); m2=$(git rev-parse --verify main); m3=$(git rev-parse --verify origin/HEAD); sym=$(git symbolic-ref refs/remotes/origin/HEAD); test x$m1 = x$m2 && test x$m1 = x$m3 && test x$sym = xrefs/remotes/origin/main'\"\n" ++
+    "  verify: \"sh -c 'set -eu; git show-ref >/dev/null; echo ORIGIN_MAIN=$(git rev-parse --verify origin/main); echo LOCAL_MAIN=$(git rev-parse --verify main); echo ORIGIN_HEAD=$(git rev-parse --verify origin/HEAD); echo ORIGIN_HEAD_SYM=$(git symbolic-ref refs/remotes/origin/HEAD); echo DIFF_ORIGIN_MAIN=$(git diff --name-only origin/main...HEAD | paste -sd , -); echo DIFF_LOCAL_MAIN=$(git diff --name-only main...HEAD | paste -sd , -); echo MIRROR_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remDef, srcDef, mainSha1) ← initBareAndWorkRepo env.workDir "scen-l-def" yamlDefault
+  let shaDef1 ← checkoutNewBranchAndCommit srcDef "feat/l-mirror-default"
+    [("src/app.txt", "mirror_default_v1=true\n")] "feat: verify default mirror refs in isolated gate worktree"
+  let homeDef ← mkSubDir env.workDir "scen-l-def-home"
+  let ghDef1 ← mkSubDir env.workDir "scen-l-def-gh1"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgDef1 ← mkTestDriverConfig env homeDef srcDef remDef ghDef1
+  let resDef1 ← expectOk "scen-l1 default mirror refs runGate"
+    (← runGate cfgDef1 (mkSimpleReq "l1-def" "feat/l-mirror-default" shaDef1
+      "Verify commands.prepare and commands.verify resolve origin/main, main, origin/HEAD, and diff in isolated gate worktree"))
+  requireTrue s!"scen-l1 passed cleanly (liveness={resDef1.status.liveness.wireName}, parked={resDef1.status.parked}, reasons={reprStr resDef1.status.parkingReasons})"
+    (resDef1.status.liveness == .terminal && !resDef1.status.parked && resDef1.receipt.passed)
+  let verPromptDef1 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_verify_1.txt")
+  requireTrue s!"scen-l1 commands.verify exited 0 with exact mirror base refs and non-empty diff (prompt={verPromptDef1})"
+    (Host.containsSubstr verPromptDef1 "exit_code: 0" &&
+     Host.containsSubstr verPromptDef1 s!"ORIGIN_MAIN={mainSha1.value}" &&
+     Host.containsSubstr verPromptDef1 s!"LOCAL_MAIN={mainSha1.value}" &&
+     Host.containsSubstr verPromptDef1 s!"ORIGIN_HEAD={mainSha1.value}" &&
+     Host.containsSubstr verPromptDef1 "ORIGIN_HEAD_SYM=refs/remotes/origin/main" &&
+     Host.containsSubstr verPromptDef1 "DIFF_ORIGIN_MAIN=src/app.txt" &&
+     Host.containsSubstr verPromptDef1 "DIFF_LOCAL_MAIN=src/app.txt" &&
+     Host.containsSubstr verPromptDef1 "MIRROR_VERIFY_OK")
+
+  let _ ← runGitSetup srcDef #["checkout", "-q", "main"]
+  writeText (srcDef ++ "/docs/main_v2.md") "main advanced\n"
+  let _ ← runGitSetup srcDef #["add", "-A"]
+  let _ ← runGitSetup srcDef #["commit", "-q", "-m", "chore: advance main to v2"]
+  let _ ← runGitSetup srcDef #["push", "-q", "origin", "main"]
+  let mainSha2Raw ← runGitSetup srcDef #["rev-parse", "HEAD"]
+  let mainSha2 ← expectOk "scen-l2 mainSha2" (CommitSha.parse mainSha2Raw)
+  requireTrue "scen-l2 mainSha2 advanced" (mainSha2 != mainSha1)
+  let shaDef2 ← checkoutNewBranchAndCommit srcDef "feat/l-mirror-advance"
+    [("src/app.txt", "mirror_default_v2=true\n")] "feat: verify mirror base refs advance when remote main moves"
+  let ghDef2 ← mkSubDir env.workDir "scen-l-def-gh2"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgDef2 ← mkTestDriverConfig env homeDef srcDef remDef ghDef2
+  let resDef2 ← expectOk "scen-l2 advanced main mirror refs runGate"
+    (← runGate cfgDef2 (mkSimpleReq "l2-adv" "feat/l-mirror-advance" shaDef2
+      "Verify mirror base refs update atomically when remote main advances"))
+  requireTrue s!"scen-l2 passed cleanly (liveness={resDef2.status.liveness.wireName}, parked={resDef2.status.parked}, reasons={reprStr resDef2.status.parkingReasons})"
+    (resDef2.status.liveness == .terminal && !resDef2.status.parked && resDef2.receipt.passed)
+  let verPromptDef2 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_verify_1.txt")
+  requireTrue "scen-l2 commands.verify resolved advanced mainSha2"
+    (Host.containsSubstr verPromptDef2 "exit_code: 0" &&
+     Host.containsSubstr verPromptDef2 s!"ORIGIN_MAIN={mainSha2.value}" &&
+     Host.containsSubstr verPromptDef2 s!"LOCAL_MAIN={mainSha2.value}" &&
+     Host.containsSubstr verPromptDef2 s!"ORIGIN_HEAD={mainSha2.value}" &&
+     Host.containsSubstr verPromptDef2 "DIFF_ORIGIN_MAIN=src/app.txt" &&
+     Host.containsSubstr verPromptDef2 "MIRROR_VERIFY_OK")
+
+  let yamlRel :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "pr:\n" ++
+    "  base_branch: \"release/v1\"\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'set -eu; git show-ref >/dev/null; echo ORIGIN_REL=$(git rev-parse --verify origin/release/v1); echo LOCAL_REL=$(git rev-parse --verify release/v1); echo ORIGIN_MAIN=$(git rev-parse --verify origin/main); echo ORIGIN_HEAD=$(git rev-parse --verify origin/HEAD); echo ORIGIN_HEAD_SYM=$(git symbolic-ref refs/remotes/origin/HEAD); echo DIFF_ORIGIN_REL=$(git diff --name-only origin/release/v1...HEAD | paste -sd , -); echo DIFF_LOCAL_REL=$(git diff --name-only release/v1...HEAD | paste -sd , -); echo REL_MIRROR_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remRel, srcRel, relMainSha) ← initBareAndWorkRepo env.workDir "scen-l-rel" yamlRel
+  let relBaseSha ← checkoutNewBranchAndCommit srcRel "release/v1"
+    [("release_only/base_file.txt", "release v1 base\n")] "chore: create release/v1 base branch"
+  let _ ← runGitSetup srcRel #["push", "-q", "-u", "origin", "release/v1"]
+  let _ ← runGitSetup srcRel #["checkout", "-q", "-b", "feat/l-rel-override"]
+  writeText (srcRel ++ "/src/app.txt") "release_override_mirror=true\n"
+  let _ ← runGitSetup srcRel #["add", "-A"]
+  let _ ← runGitSetup srcRel #["commit", "-q", "-m", "feat: branch off release/v1"]
+  let shaRelRaw ← runGitSetup srcRel #["rev-parse", "HEAD"]
+  let shaRel ← expectOk "scen-l3 shaRel" (CommitSha.parse shaRelRaw)
+  let homeRel ← mkSubDir env.workDir "scen-l-rel-home"
+  let ghRel ← mkSubDir env.workDir "scen-l-rel-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgRel ← mkTestDriverConfig env homeRel srcRel remRel ghRel
+  let resRel ← expectOk "scen-l3 prBaseBranchOverride mirror refs runGate"
+    (← runGate cfgRel (mkSimpleReq "l3-rel" "feat/l-rel-override" shaRel
+      "Verify prBaseBranchOverride materializes origin/release/v1 and release/v1 before verify without clobbering origin/HEAD"))
+  requireTrue s!"scen-l3 passed cleanly (liveness={resRel.status.liveness.wireName}, parked={resRel.status.parked}, reasons={reprStr resRel.status.parkingReasons})"
+    (resRel.status.liveness == .terminal && !resRel.status.parked && resRel.receipt.passed)
+  let verPromptRel ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_verify_1.txt")
+  requireTrue s!"scen-l3 commands.verify resolved release/v1 override and preserved origin/HEAD -> origin/main (prompt={verPromptRel})"
+    (Host.containsSubstr verPromptRel "exit_code: 0" &&
+     Host.containsSubstr verPromptRel s!"ORIGIN_REL={relBaseSha.value}" &&
+     Host.containsSubstr verPromptRel s!"LOCAL_REL={relBaseSha.value}" &&
+     Host.containsSubstr verPromptRel s!"ORIGIN_MAIN={relMainSha.value}" &&
+     Host.containsSubstr verPromptRel s!"ORIGIN_HEAD={relMainSha.value}" &&
+     Host.containsSubstr verPromptRel "ORIGIN_HEAD_SYM=refs/remotes/origin/main" &&
+     Host.containsSubstr verPromptRel "DIFF_ORIGIN_REL=src/app.txt" &&
+     Host.containsSubstr verPromptRel "DIFF_LOCAL_REL=src/app.txt" &&
+     !Host.containsSubstr verPromptRel "release_only/base_file.txt" &&
+     Host.containsSubstr verPromptRel "REL_MIRROR_VERIFY_OK")
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -2914,7 +3014,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioI_PromptSchemasAndDecoderContract
     scenarioJ_RcaSm1GroundingAndAutoRepair env
     scenarioK_PRNarrativeTemplateSynthesisAndTitles env
-    IO.println "DriverTest: ALL 11 SCENARIO GROUPS PASSED"
+    scenarioL_BareMirrorBaseRefsAndPrBaseOverride env
+    IO.println "DriverTest: ALL 12 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"
