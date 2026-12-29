@@ -286,7 +286,7 @@ def annotateNofileError (nofileLimit? : Option UInt64) (msg : String) : String :
 
 def isSecretLogToken (tok : String) : Bool :=
   VandVShell.GitHub.credentialTokenPrefixes.any (fun pat => VandVShell.Host.containsSubstr tok pat) ||
-  (VandVShell.GitHub.splitByPred VandVShell.GitHub.isAlnumAscii tok).any VandVShell.GitHub.isAkiaToken
+  (VandVShell.GitHub.splitByPred VandVShell.GitHub.isAlnumAscii tok).any VandVShell.GitHub.isAwsAccessKeyToken
 
 def sanitizeLogChar (c : Char) : Char :=
   if c == '\t' || (32 ≤ c.toNat && c.toNat ≤ 126) || c.toNat ≥ 128 then c else '?'

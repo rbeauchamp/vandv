@@ -6,10 +6,10 @@ cd "$repo_root"
 
 cc_bin="${CC:-cc}"
 
-clean_dir="$(mktemp -d /tmp/vandv-cli-clean-XXXXXX)"
+clean_dir="$(mktemp -d /tmp/vv-cli-clean-XXXXXX)"
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
-work_dir="$(mktemp -d "${tmp_base}/vandv-cli-work-XXXXXX")"
+work_dir="$(mktemp -d "${tmp_base}/vv-cli-work-XXXXXX")"
 hostile_fallback=""
 
 cleanup() {
@@ -34,7 +34,7 @@ chmod 0755 "$pty_runner"
 if git -C "$tmp_base" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   hostile_tmp="$work_dir"
 else
-  hostile_fallback="$(mktemp -d /tmp/vandv-cli-hostile-XXXXXX)"
+  hostile_fallback="$(mktemp -d /tmp/vv-cli-hostile-XXXXXX)"
   git init -q "$hostile_fallback"
   hostile_tmp="${hostile_fallback}/inherited-tmpdir"
   while [ "${#hostile_tmp}" -lt 92 ]; do

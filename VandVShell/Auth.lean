@@ -115,6 +115,14 @@ inductive AuthError where
 @[expose] def strStartsWith (s pre : String) : Bool :=
   hasPrefixChars pre.toList s.toList
 
+@[expose] def dropPrefixChars : List Char → List Char → List Char
+  | [], ys => ys
+  | _ :: _, [] => []
+  | p :: ps, y :: ys => if p == y then dropPrefixChars ps ys else y :: ys
+
+@[expose] def strDropPrefix (s pre : String) : String :=
+  if strStartsWith s pre then String.ofList (dropPrefixChars pre.toList s.toList) else s
+
 @[expose] def isForbiddenEnvKey (rawKey : String) : Bool :=
   let key := asciiLower (VandVCore.trimStr rawKey)
   key.isEmpty ||
@@ -172,131 +180,10 @@ inductive AuthError where
       kl != "git_terminal_prompt"
   (cleaned.push "GIT_TERMINAL_PROMPT=0").push (repoCommandEnvVar ++ "=1")
 
-def splitNullTerminatedBytes (data : ByteArray) : Array String :=
-  let n := data.size
-  let rec go (idx start : Nat) (acc : Array String) : Nat → Array String
-    | 0 => acc
-    | fuel + 1 =>
-      if idx >= n then
-        if start < n then
-          match String.fromUTF8? (data.extract start n) with
-          | some s => if s.isEmpty then acc else acc.push s
-          | none => acc
-        else
-          acc
-      else
-        if data[idx]? == some 0 then
-          let acc' :=
-            if start < idx then
-              match String.fromUTF8? (data.extract start idx) with
-              | some s => if s.isEmpty then acc else acc.push s
-              | none => acc
-            else
-              acc
-          go (idx + 1) (idx + 1) acc' fuel
-        else
-          go (idx + 1) start acc fuel
-  go 0 0 #[] (n + 1)
-
-def loaderEnvUnsetArgs : Array String :=
-  #[ "-u", "LD_PRELOAD",
-     "-u", "LD_LIBRARY_PATH",
-     "-u", "LD_AUDIT",
-     "-u", "LD_DEBUG",
-     "-u", "DYLD_INSERT_LIBRARIES",
-     "-u", "DYLD_LIBRARY_PATH",
-     "-u", "DYLD_FALLBACK_LIBRARY_PATH",
-     "-u", "DYLD_FRAMEWORK_PATH",
-     "-u", "DYLD_FALLBACK_FRAMEWORK_PATH",
-     "-u", "DYLD_FORCE_FLAT_NAMESPACE",
-     "-u", "DYLD_IMAGE_SUFFIX",
-     "-u", "DYLD_SHARED_REGION",
-     "-0" ]
-
-private def stripTrailingSlashesAuth (p : String) : String :=
-  if p.isEmpty then
-    ""
-  else
-    let rev := p.toList.reverse.dropWhile (· == '/')
-    if rev.isEmpty then "/" else String.ofList rev.reverse
-
-private def allocTempCaptureDir (baseRoot : String) (dirPrefix : String) :
-    IO (Except AuthError (String × Posix.StatInfo)) := do
-  let pid ← Posix.getPid
-  let cleanRoot := stripTrailingSlashesAuth baseRoot
-  let rec attempt : Nat → IO (Except AuthError (String × Posix.StatInfo))
-    | 0 => pure (.error (.envCaptureFailed s!"failed to allocate temp capture dir under {cleanRoot}"))
-    | fuel + 1 => do
-      let ns ← IO.monoNanosNow
-      let rnd ← IO.rand 0 0xFFFFFFFF
-      let cand := s!"{cleanRoot}/{dirPrefix}-{pid}-{ns}-{rnd}"
-      match ← Posix.mkdir0700 cand false with
-      | .ok () =>
-        match ← Posix.lstatPath cand with
-        | .ok st =>
-          if st.kind == .dir && st.mode == 0o700 then
-            return .ok (cand, st)
-          else
-            return .error (.envCaptureFailed s!"temp capture dir {cand} failed 0700 check")
-        | .error e => return .error (.envCaptureFailed s!"lstat temp capture dir failed: {reprStr e}")
-      | .error (.osError _) => attempt fuel
-      | .error e => return .error (.envCaptureFailed s!"mkdir0700 temp capture dir failed: {reprStr e}")
-  attempt 16
-
-private def cleanupTempCaptureDir (dir : String) (expectedStat : Posix.StatInfo) : IO Unit := do
-  match ← Posix.lstatPath dir with
-  | .ok st =>
-    if st.kind == .dir && st.dev == expectedStat.dev && st.ino == expectedStat.ino then
-      try
-        IO.FS.removeDirAll (System.FilePath.mk dir)
-      catch _ =>
-        pure ()
-  | .error _ => pure ()
-
 def captureAmbientEnv : IO (Except AuthError (Array String)) := do
-  let procEnvironRes ←
-    try
-      let bytes ← IO.FS.readBinFile (System.FilePath.mk "/proc/self/environ")
-      pure (some (splitNullTerminatedBytes bytes))
-    catch _ =>
-      pure none
-  match procEnvironRes with
-  | some entries => return .ok entries
-  | none =>
-    let tmpBase :=
-      match ← IO.getEnv "TMPDIR" with
-      | some t =>
-        let trimmed := VandVCore.trimStr t
-        if trimmed.isEmpty then "/tmp" else trimmed
-      | none => "/tmp"
-    match ← allocTempCaptureDir tmpBase "vandv-env" with
-    | .error err => return .error err
-    | .ok (tmpDir, dirStat) =>
-      let outPath := tmpDir ++ "/env.out"
-      try
-        match ← Posix.openFile0600 outPath true true with
-        | .error err => return .error (.envCaptureFailed s!"open env capture file failed: {reprStr err}")
-        | .ok outFd =>
-          let runRes ← Posix.runPgid "/usr/bin/env" loaderEnvUnsetArgs true #[] "" (some outFd) none 5000 1000
-          let _ ← Posix.closeFd outFd
-          match runRes with
-          | .error err => return .error (.envCaptureFailed s!"/usr/bin/env -0 runPgid failed: {reprStr err}")
-          | .ok procRes =>
-            if procRes.timedOut then
-              return .error (.envCaptureFailed "/usr/bin/env -0 timed out")
-            if procRes.exitCode != 0 then
-              return .error (.envCaptureFailed s!"/usr/bin/env -0 exited with code {procRes.exitCode}")
-            let bytesRes : Except AuthError ByteArray ←
-              try
-                let bytes ← IO.FS.readBinFile (System.FilePath.mk outPath)
-                pure (.ok bytes)
-              catch e =>
-                pure (.error (.envCaptureFailed (toString e)))
-            match bytesRes with
-            | .ok bytes => return .ok (splitNullTerminatedBytes bytes)
-            | .error err => return .error err
-      finally
-        cleanupTempCaptureDir tmpDir dirStat
+  match ← Posix.ambientEnv with
+  | .ok entries => return .ok entries
+  | .error err => return .error (.envCaptureFailed s!"ambientEnv failed: {reprStr err}")
 
 def scrubCurrentAgentEnv (extraEnv : Array String := #[]) : IO (Except AuthError (Array String)) := do
   match ← captureAmbientEnv with
@@ -314,241 +201,447 @@ def scrubCurrentRepoCommandEnv (extraEnv : Array String := #[]) : IO (Except Aut
   let baseRev := revNoSlash.takeWhile (· != '/')
   String.ofList baseRev.reverse
 
-@[expose] def splitAsciiSpaceTokens (s : String) : List String :=
-  let rec go : List Char → List Char → List String → List String
-    | [], cur, acc =>
+@[expose] def splitAsciiWhitespaceTokens (s : String) : List String :=
+  let rec go (cur : List Char) (acc : List String) : List Char → List String
+    | [] =>
       let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
       acc'.reverse
-    | c :: rest, cur, acc =>
-      if c == ' ' || c == '\t' || c == '\n' || c == '\r' then
+    | c :: rest =>
+      if VandVCore.isAsciiWhitespace c then
         let acc' := if cur.isEmpty then acc else String.ofList cur.reverse :: acc
-        go rest [] acc'
+        go [] acc' rest
       else
-        go rest (c :: cur) acc
-  go s.toList [] []
+        go (c :: cur) acc rest
+  go [] [] s.toList
+
+@[expose] def hexDigitVal? (c : Char) : Option Nat :=
+  if '0' <= c && c <= '9' then some (c.toNat - '0'.toNat)
+  else if 'a' <= c && c <= 'f' then some (c.toNat - 'a'.toNat + 10)
+  else if 'A' <= c && c <= 'F' then some (c.toNat - 'A'.toNat + 10)
+  else none
+
+@[expose] def percentDecodeAscii (s : String) : String :=
+  let rec go : List Char → List Char → String
+    | [], acc => String.ofList acc.reverse
+    | '%' :: h1 :: h2 :: rest, acc =>
+      match hexDigitVal? h1, hexDigitVal? h2 with
+      | some v1, some v2 =>
+        let byte := v1 * 16 + v2
+        if byte > 0 && byte < 128 then
+          go rest (Char.ofNat byte :: acc)
+        else
+          go rest (h2 :: h1 :: '%' :: acc)
+      | _, _ => go (h1 :: h2 :: rest) ('%' :: acc)
+    | c :: rest, acc => go rest (c :: acc)
+  go s.toList []
+
+@[expose] def hasSubstrChars : List Char → List Char → Bool
+  | _, [] => false
+  | [], _ :: _ => false
+  | h :: hs, needle =>
+    hasPrefixChars needle (h :: hs) || hasSubstrChars hs needle
+
+@[expose] def hasSubstr (haystack needle : String) : Bool :=
+  hasSubstrChars haystack.toList needle.toList
+
+@[expose] def stripAsciiQuotes (s : String) : String :=
+  String.ofList (s.toList.filter fun c => c != '\'' && c != '"')
+
+@[expose] def stripAsciiControls (s : String) : String :=
+  String.ofList (s.toList.filter fun c => c.toNat >= 32)
+
+@[expose] def fallbackHaystacks (tok : String) : List String :=
+  let h0 := asciiLower tok
+  let noQuotes := stripAsciiQuotes tok
+  let h1 := asciiLower noQuotes
+  let noCtrlQuotes := stripAsciiControls noQuotes
+  let h2 := asciiLower noCtrlQuotes
+  let hs0 := [h0]
+  let hs1 := if hs0.contains h1 then hs0 else hs0 ++ [h1]
+  let hs2 := if hs1.contains h2 then hs1 else hs1 ++ [h2]
+  if noCtrlQuotes.toList.contains '%' then
+    let h3 := asciiLower (stripAsciiControls (stripAsciiQuotes (percentDecodeAscii noCtrlQuotes)))
+    if hs2.contains h3 then hs2 else hs2 ++ [h3]
+  else
+    hs2
+
+@[expose] def matchBlockedInFallback (blockedLower : List String) (tokens : List String) : Option String :=
+  let nonEmptyBlocked := blockedLower.filter (!·.isEmpty)
+  if nonEmptyBlocked.isEmpty then
+    none
+  else
+    tokens.findSome? fun tok =>
+      let haystacks := fallbackHaystacks tok
+      nonEmptyBlocked.find? fun b => haystacks.any fun h => hasSubstr h b
+
+@[expose] def isVersionSuffix (s : String) : Bool :=
+  match s.toList with
+  | [] => true
+  | c :: rest => VandVCore.isAsciiDigit c && rest.all (fun ch => VandVCore.isAsciiDigit ch || ch == '.')
+
+@[expose] def isVersionedName (base : String) (name : String) : Bool :=
+  strStartsWith name base && isVersionSuffix (strDropPrefix name base)
+
+inductive PosixShellKind where
+  | bashLike
+  | zsh
+  | ksh
+  | dashLike
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+@[expose] def classifyPosixShellCore? (name : String) : Option PosixShellKind :=
+  if name == "sh" || isVersionedName "bash" name then some .bashLike
+  else if isVersionedName "zsh" name then some .zsh
+  else if isVersionedName "ksh" name then some .ksh
+  else if name == "dash" || name == "ash" then some .dashLike
+  else none
+
+@[expose] def classifyPosixShell? (name : String) : Option PosixShellKind :=
+  match classifyPosixShellCore? name with
+  | some k => some k
+  | none =>
+    if strStartsWith name "-" then
+      classifyPosixShellCore? (strDropPrefix name "-")
+    else
+      none
 
 @[expose] def isPosixShellName (name : String) : Bool :=
-  ["sh", "bash", "zsh", "dash", "ash", "ksh"].contains name
+  (classifyPosixShell? name).isSome
+
+@[expose] def isPythonWrapperName (name : String) : Bool :=
+  isVersionedName "python" name
+
+@[expose] def isNodeWrapperName (name : String) : Bool :=
+  isVersionedName "node" name || isVersionedName "nodejs" name
+
+@[expose] def isRubyWrapperName (name : String) : Bool :=
+  isVersionedName "ruby" name
+
+@[expose] def isPerlWrapperName (name : String) : Bool :=
+  isVersionedName "perl" name
+
+@[expose] def isNonPosixInterpreterName (name : String) : Bool :=
+  isPythonWrapperName name ||
+  isNodeWrapperName name ||
+  isRubyWrapperName name ||
+  isPerlWrapperName name
 
 @[expose] def isShellWrapperName (name : String) : Bool :=
-  isPosixShellName name || ["node", "python", "python3", "ruby", "perl"].contains name
+  isPosixShellName name || isNonPosixInterpreterName name
+
+inductive WrapperTarget where
+  | inlineEval
+  | exactTarget (target : String) (rest : List String)
+  | unknownFallback (remaining : List String)
+  deriving @[expose] DecidableEq, @[expose] Repr
 
 inductive EnvShortFlagEffect where
   | takesNextArg
-  | splitString (inlineRest : String)
   | standalone
+  | unknown
   deriving @[expose] DecidableEq, @[expose] Repr
 
 @[expose] def classifyEnvShortFlags : List Char → EnvShortFlagEffect
   | [] => .standalone
+  | 'i' :: rest => classifyEnvShortFlags rest
+  | 'v' :: rest => classifyEnvShortFlags rest
+  | '0' :: rest => classifyEnvShortFlags rest
   | 'u' :: [] => .takesNextArg
   | 'u' :: _ => .standalone
   | 'C' :: [] => .takesNextArg
   | 'C' :: _ => .standalone
+  | 'P' :: [] => .takesNextArg
+  | 'P' :: _ => .standalone
   | 'a' :: [] => .takesNextArg
   | 'a' :: _ => .standalone
-  | 'S' :: rest => .splitString (String.ofList rest)
-  | _ :: rest => classifyEnvShortFlags rest
+  | _ :: _ => .unknown
 
-@[expose] def skipEnvAssignments : List String → Option (String × List String)
-  | [] => none
+@[expose] def skipEnvAssignments : List String → WrapperTarget
+  | [] => .inlineEval
   | tok :: rest =>
     if tok.toList.contains '=' then
       skipEnvAssignments rest
     else
-      some (tok, rest)
+      .exactTarget tok rest
 
-@[expose] def envTargetAndRestAux : Nat → List String → Option (String × List String)
-  | 0, _ => none
-  | _, [] => none
+@[expose] def envZeroArgLongFlags : List String :=
+  ["--ignore-environment", "--null", "--debug", "--verbose"]
+
+@[expose] def envOneArgLongFlags : List String :=
+  ["--unset", "--chdir", "--argv0"]
+
+@[expose] def isEnvInlineValueLongFlag (tok : String) : Bool :=
+  strStartsWith tok "--unset=" ||
+  strStartsWith tok "--chdir=" ||
+  strStartsWith tok "--argv0="
+
+@[expose] def envTargetAndRestAux : Nat → List String → WrapperTarget
+  | 0, toks => .unknownFallback toks
+  | _, [] => .inlineEval
   | fuel + 1, tok :: rest =>
     if tok == "--" then
       skipEnvAssignments rest
-    else if tok == "--unset" || tok == "--chdir" || tok == "--argv0" then
+    else if tok == "-" then
+      envTargetAndRestAux fuel rest
+    else if envZeroArgLongFlags.contains tok || isEnvInlineValueLongFlag tok then
+      envTargetAndRestAux fuel rest
+    else if envOneArgLongFlags.contains tok then
       match rest with
       | _ :: tail => envTargetAndRestAux fuel tail
-      | [] => none
-    else if tok == "--split-string" then
-      envTargetAndRestAux fuel rest
-    else if tok.startsWith "--split-string=" then
-      let sub := (tok.dropPrefix "--split-string=").toString
-      if sub.isEmpty then envTargetAndRestAux fuel rest
-      else envTargetAndRestAux fuel (sub :: rest)
-    else if tok.startsWith "--" || tok == "-" then
-      envTargetAndRestAux fuel rest
-    else if tok.startsWith "-" then
-      match classifyEnvShortFlags ((tok.dropPrefix "-").toString.toList) with
+      | [] => .inlineEval
+    else if strStartsWith tok "--" then
+      .unknownFallback (tok :: rest)
+    else if strStartsWith tok "-" then
+      match classifyEnvShortFlags ((strDropPrefix tok "-").toList) with
       | .takesNextArg =>
         match rest with
         | _ :: tail => envTargetAndRestAux fuel tail
-        | [] => none
-      | .splitString inlineRest =>
-        if inlineRest.isEmpty then envTargetAndRestAux fuel rest
-        else envTargetAndRestAux fuel (inlineRest :: rest)
+        | [] => .inlineEval
       | .standalone => envTargetAndRestAux fuel rest
+      | .unknown => .unknownFallback (tok :: rest)
     else if tok.toList.contains '=' then
-      envTargetAndRestAux fuel rest
+      skipEnvAssignments rest
     else
-      some (tok, rest)
+      .exactTarget tok rest
 
-@[expose] def envTargetAndRest (tokens : List String) : Option (String × List String) :=
-  envTargetAndRestAux (tokens.length * 2 + 1) tokens
+@[expose] def envTargetAndRest (tokens : List String) : WrapperTarget :=
+  let fuel := tokens.foldl (fun acc t => acc + t.length + 2) 1
+  envTargetAndRestAux fuel tokens
 
 inductive ShortFlagEffect where
-  | inlineCommand
-  | consumeArgs (count : Nat)
+  | endOfOptions (consumeCount : Nat) (nextInline : Bool)
+  | consumeArgs (count : Nat) (nextInline : Bool)
+  | unknown
   deriving @[expose] DecidableEq, @[expose] Repr
 
-@[expose] def classifyPosixShellShortFlags (allowInlineC : Bool) (chars : List Char) : ShortFlagEffect :=
-  if allowInlineC && chars.contains 'c' then
-    .inlineCommand
-  else
-    .consumeArgs (chars.filter (· == 'o')).length
+@[expose] def bashZeroArgChars : List Char :=
+  ['a', 'b', 'e', 'f', 'h', 'i', 'k', 'l', 'm', 'n', 'p', 'r', 's', 't', 'u', 'v', 'x', 'B', 'C', 'D', 'H', 'P']
 
-@[expose] def dropExactArgs? : Nat → List String → Option (List String)
+@[expose] def dashZeroArgChars : List Char :=
+  ['a', 'b', 'e', 'f', 'h', 'i', 'l', 'm', 'n', 'p', 's', 'u', 'v', 'x', 'C', 'E', 'I', 'V']
+
+@[expose] def zshZeroArgChars : List Char :=
+  ['a', 'd', 'e', 'f', 'g', 'h', 'i', 'k', 'l', 'm', 'n', 'p', 'r', 's', 't', 'u', 'v', 'w', 'x', 'C', 'O']
+
+@[expose] def kshZeroArgChars : List Char :=
+  ['a', 'e', 'f', 'h', 'i', 'l', 'm', 'n', 'p', 'r', 's', 't', 'u', 'v', 'x', 'C']
+
+@[expose] def posixShellZeroArgLongFlags (kind : PosixShellKind) : List String :=
+  match kind with
+  | .bashLike => ["--noprofile", "--norc", "--login", "--posix", "--restricted", "--verbose", "--noediting"]
+  | .zsh => ["--login", "--interactive", "--norcs", "--noglobalrcs"]
+  | .ksh => ["--login", "--noprofile", "--norc", "--posix", "--restricted"]
+  | .dashLike => ["--login", "--posix"]
+
+@[expose] def classifyPosixShellShortFlagsAux
+    (kind : PosixShellKind)
+    (isMinus : Bool)
+    (consumeCount : Nat)
+    (endOpts : Bool)
+    (inlineCmd : Bool) : List Char → ShortFlagEffect
+  | [] =>
+    if endOpts then .endOfOptions consumeCount inlineCmd else .consumeArgs consumeCount inlineCmd
+  | c :: rest =>
+    if c == 'c' then
+      classifyPosixShellShortFlagsAux kind isMinus consumeCount endOpts isMinus rest
+    else
+      match kind with
+      | .bashLike =>
+        if c == 'o' || c == 'O' then
+          classifyPosixShellShortFlagsAux kind isMinus (consumeCount + 1) endOpts inlineCmd rest
+        else if bashZeroArgChars.contains c then
+          classifyPosixShellShortFlagsAux kind isMinus consumeCount endOpts inlineCmd rest
+        else
+          .unknown
+      | .dashLike =>
+        if c == 'o' then
+          classifyPosixShellShortFlagsAux kind isMinus (consumeCount + 1) endOpts inlineCmd rest
+        else if dashZeroArgChars.contains c then
+          classifyPosixShellShortFlagsAux kind isMinus consumeCount endOpts inlineCmd rest
+        else
+          .unknown
+      | .zsh =>
+        if c == 'o' then
+          let finalCount := if rest.isEmpty then consumeCount + 1 else consumeCount
+          if endOpts then .endOfOptions finalCount inlineCmd else .consumeArgs finalCount inlineCmd
+        else if isMinus && c == 'b' then
+          classifyPosixShellShortFlagsAux kind isMinus consumeCount true inlineCmd rest
+        else if zshZeroArgChars.contains c then
+          classifyPosixShellShortFlagsAux kind isMinus consumeCount endOpts inlineCmd rest
+        else
+          .unknown
+      | .ksh =>
+        if c == 'o' || (isMinus && c == 'R') then
+          let finalCount := if rest.isEmpty then consumeCount + 1 else consumeCount
+          if endOpts then .endOfOptions finalCount inlineCmd else .consumeArgs finalCount inlineCmd
+        else if kshZeroArgChars.contains c then
+          classifyPosixShellShortFlagsAux kind isMinus consumeCount endOpts inlineCmd rest
+        else
+          .unknown
+
+@[expose] def classifyPosixShellShortFlags
+    (kind : PosixShellKind)
+    (isMinus : Bool)
+    (inlineCmd : Bool)
+    (chars : List Char) : ShortFlagEffect :=
+  classifyPosixShellShortFlagsAux kind isMinus 0 false inlineCmd chars
+
+@[expose] def startsWithOptionPrefix (tok : String) : Bool :=
+  strStartsWith tok "-" || strStartsWith tok "+"
+
+@[expose] def dropOptionNameArgs? : Nat → List String → Option (List String)
   | 0, xs => some xs
   | _ + 1, [] => none
-  | n + 1, _ :: xs => dropExactArgs? n xs
+  | n + 1, x :: xs =>
+    if x.isEmpty || startsWithOptionPrefix x then
+      none
+    else
+      dropOptionNameArgs? n xs
 
-@[expose] def nodeValueFlags : List String :=
-  [ "-r",
-    "--require",
-    "--import",
-    "--loader",
-    "-C",
-    "--conditions",
-    "--env-file",
-    "--redirect-warnings",
-    "--title",
-    "--diagnostic-dir",
-    "--icu-data-dir",
-    "--inspect-port",
-    "--max-old-space-size",
-    "--heapsnapshot-signal" ]
+@[expose] def endOptionsOrFallback (tok : String) (rest : List String) : WrapperTarget :=
+  match rest with
+  | [] => .inlineEval
+  | script :: tail =>
+    if startsWithOptionPrefix script then
+      .unknownFallback (tok :: rest)
+    else
+      .exactTarget script tail
 
-@[expose] def shellScriptTargetAndRestAux (wrapper : String) :
-    Nat → List String → Option (String × List String)
-  | 0, _ => none
-  | _, [] => none
+@[expose] def posixShellTargetAndRestAux (shellKind : PosixShellKind) (inlineCmd : Bool) :
+    Nat → List String → WrapperTarget
+  | 0, toks => .unknownFallback toks
+  | _, [] => .inlineEval
   | fuel + 1, tok :: rest =>
     if tok == "--" then
-      match rest with
-      | script :: tail => some (script, tail)
-      | [] => none
-    else if isPosixShellName wrapper then
-      if tok == "-" then
-        match rest with
-        | script :: tail => some (script, tail)
-        | [] => none
-      else if tok.startsWith "--" then
-        if tok == "--rcfile" || tok == "--init-file" then
-          match rest with
-          | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
-          | [] => none
-        else
-          shellScriptTargetAndRestAux wrapper fuel rest
-      else if tok.startsWith "-" then
-        match classifyPosixShellShortFlags true ((tok.dropPrefix "-").toString.toList) with
-        | .inlineCommand => none
-        | .consumeArgs n =>
-          match dropExactArgs? n rest with
-          | some tail => shellScriptTargetAndRestAux wrapper fuel tail
-          | none => none
-      else if tok.startsWith "+" && tok != "+" && !tok.startsWith "++" then
-        match classifyPosixShellShortFlags false ((tok.dropPrefix "+").toString.toList) with
-        | .inlineCommand => none
-        | .consumeArgs n =>
-          match dropExactArgs? n rest with
-          | some tail => shellScriptTargetAndRestAux wrapper fuel tail
-          | none => none
+      if inlineCmd then
+        .inlineEval
       else
-        some (tok, rest)
-    else if wrapper == "node" then
-      if tok == "-e" || tok == "--eval" || tok == "-p" || tok == "--print" ||
-         tok.startsWith "--eval=" || tok.startsWith "--print=" then
-        none
-      else if nodeValueFlags.contains tok then
         match rest with
-        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
-        | [] => none
-      else if tok.startsWith "-" then
-        shellScriptTargetAndRestAux wrapper fuel rest
+        | script :: tail => .exactTarget script tail
+        | [] => .inlineEval
+    else if tok == "+" then
+      match shellKind with
+      | .bashLike | .dashLike => posixShellTargetAndRestAux shellKind inlineCmd fuel rest
+      | .zsh | .ksh => if inlineCmd then .inlineEval else endOptionsOrFallback tok rest
+    else if tok == "++" then
+      if shellKind == .ksh then
+        if inlineCmd then .inlineEval else endOptionsOrFallback tok rest
       else
-        some (tok, rest)
-    else if wrapper == "python" || wrapper == "python3" then
-      if tok == "-m" then
-        match rest with
-        | modName :: tail => some (modName, tail)
-        | [] => none
-      else if tok == "-W" || tok == "-X" then
-        match rest with
-        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
-        | [] => none
-      else if tok.startsWith "--" then
-        shellScriptTargetAndRestAux wrapper fuel rest
-      else if tok.startsWith "-" then
-        if ((tok.dropPrefix "-").toString.toList).contains 'c' then none
-        else shellScriptTargetAndRestAux wrapper fuel rest
+        .unknownFallback (tok :: rest)
+    else if tok == "-" then
+      if shellKind == .ksh then
+        posixShellTargetAndRestAux shellKind inlineCmd fuel rest
+      else if inlineCmd then
+        .inlineEval
       else
-        some (tok, rest)
+        endOptionsOrFallback tok rest
+    else if strStartsWith tok "--" then
+      if (posixShellZeroArgLongFlags shellKind).contains tok then
+        posixShellTargetAndRestAux shellKind inlineCmd fuel rest
+      else
+        .unknownFallback (tok :: rest)
+    else if strStartsWith tok "-" then
+      match classifyPosixShellShortFlags shellKind true inlineCmd ((strDropPrefix tok "-").toList) with
+      | .endOfOptions n nextInline =>
+        match dropOptionNameArgs? n rest with
+        | some tail => if nextInline then .inlineEval else endOptionsOrFallback tok tail
+        | none => .unknownFallback (tok :: rest)
+      | .consumeArgs n nextInline =>
+        match dropOptionNameArgs? n rest with
+        | some tail => posixShellTargetAndRestAux shellKind nextInline fuel tail
+        | none => .unknownFallback (tok :: rest)
+      | .unknown => .unknownFallback (tok :: rest)
+    else if strStartsWith tok "+" then
+      match classifyPosixShellShortFlags shellKind false inlineCmd ((strDropPrefix tok "+").toList) with
+      | .endOfOptions n nextInline =>
+        match dropOptionNameArgs? n rest with
+        | some tail => if nextInline then .inlineEval else endOptionsOrFallback tok tail
+        | none => .unknownFallback (tok :: rest)
+      | .consumeArgs n nextInline =>
+        match dropOptionNameArgs? n rest with
+        | some tail => posixShellTargetAndRestAux shellKind nextInline fuel tail
+        | none => .unknownFallback (tok :: rest)
+      | .unknown => .unknownFallback (tok :: rest)
+    else if inlineCmd then
+      .inlineEval
     else
-      if tok == "-e" || tok == "-E" then
-        none
-      else if tok == "-I" || tok == "-r" || tok == "-C" then
-        match rest with
-        | _ :: tail => shellScriptTargetAndRestAux wrapper fuel tail
-        | [] => none
-      else if tok.startsWith "-" then
-        shellScriptTargetAndRestAux wrapper fuel rest
-      else
-        some (tok, rest)
+      .exactTarget tok rest
 
-@[expose] def shellScriptTargetAndRest (wrapper : String) (tokens : List String) :
-    Option (String × List String) :=
-  shellScriptTargetAndRestAux wrapper (tokens.length + 1) tokens
+@[expose] def shellScriptTargetAndRest (wrapper : String) (tokens : List String) : WrapperTarget :=
+  match classifyPosixShell? wrapper with
+  | some shellKind => posixShellTargetAndRestAux shellKind false (tokens.length + 1) tokens
+  | none => .unknownFallback tokens
 
-@[expose] def extractWrappedExeNamesAux : Nat → List String → List String → List String
-  | 0, _, acc => acc.reverse
-  | _ + 1, [], acc => acc.reverse
+structure ProcessAncestryExtract where
+  exactNames : List String
+  fallbackTokens : List String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+@[expose] def extractWrappedAncestryAux : Nat → List String → List String → ProcessAncestryExtract
+  | 0, toks, acc => { exactNames := acc.reverse, fallbackTokens := toks }
+  | _ + 1, [], acc => { exactNames := acc.reverse, fallbackTokens := [] }
   | fuel + 1, first :: rest, acc =>
     let b0 := asciiLower (basenameOf first)
     if b0.isEmpty then
-      acc.reverse
+      { exactNames := acc.reverse, fallbackTokens := [] }
     else
       let acc' := if acc.contains b0 then acc else b0 :: acc
       if b0 == "env" then
         match envTargetAndRest rest with
-        | some (wrapped, wrappedRest) =>
-          extractWrappedExeNamesAux fuel (wrapped :: wrappedRest) acc'
-        | none => acc'.reverse
-      else if isShellWrapperName b0 then
+        | .inlineEval => { exactNames := acc'.reverse, fallbackTokens := [] }
+        | .exactTarget wrapped wrappedRest =>
+          extractWrappedAncestryAux fuel (wrapped :: wrappedRest) acc'
+        | .unknownFallback remaining =>
+          { exactNames := acc'.reverse, fallbackTokens := remaining }
+      else if isPosixShellName b0 then
         match shellScriptTargetAndRest b0 rest with
-        | some (scriptTok, scriptRest) =>
-          extractWrappedExeNamesAux fuel (scriptTok :: scriptRest) acc'
-        | none => acc'.reverse
+        | .inlineEval => { exactNames := acc'.reverse, fallbackTokens := [] }
+        | .exactTarget scriptTok scriptRest =>
+          extractWrappedAncestryAux fuel (scriptTok :: scriptRest) acc'
+        | .unknownFallback remaining =>
+          { exactNames := acc'.reverse, fallbackTokens := remaining }
+      else if isNonPosixInterpreterName b0 then
+        { exactNames := acc'.reverse, fallbackTokens := rest }
       else
-        acc'.reverse
+        { exactNames := acc'.reverse, fallbackTokens := [] }
 
-@[expose] def extractProcessExeNames (isSinglePath : Bool) (command : String) : List String :=
+@[expose] def extractProcessAncestry (isSinglePath : Bool) (command : String) : ProcessAncestryExtract :=
   let trimmed := VandVCore.trimStr command
   if trimmed.isEmpty then
-    []
+    { exactNames := [], fallbackTokens := [] }
   else if isSinglePath then
     let base := asciiLower (basenameOf trimmed)
-    if base.isEmpty then [] else [base]
+    { exactNames := if base.isEmpty then [] else [base], fallbackTokens := [] }
   else
-    extractWrappedExeNamesAux 8 (splitAsciiSpaceTokens trimmed) []
+    extractWrappedAncestryAux 8 (splitAsciiWhitespaceTokens trimmed) []
+
+@[expose] def extractProcInfoAncestry (isSinglePathFallback : Bool) (info : Posix.ProcInfo) : ProcessAncestryExtract :=
+  let argvList := info.argv.toList
+  if !argvList.isEmpty then
+    let fromArgv := extractWrappedAncestryAux 8 argvList []
+    let cmdTrimmed := VandVCore.trimStr info.command
+    if cmdTrimmed.isEmpty || cmdTrimmed == argvList.headD "" then
+      fromArgv
+    else
+      let fromCmd := extractWrappedAncestryAux 8 (cmdTrimmed :: argvList.drop 1) []
+      { exactNames := (fromArgv.exactNames ++ fromCmd.exactNames).eraseDups
+        fallbackTokens := (fromArgv.fallbackTokens ++ fromCmd.fallbackTokens).eraseDups }
+  else
+    extractProcessAncestry isSinglePathFallback info.command
 
 @[expose] def firstBlockedToken? (blockedLower : List String) (candidates : List String) : Option String :=
-  candidates.find? fun c => blockedLower.contains c
+  let nonEmptyBlocked := blockedLower.filter (!·.isEmpty)
+  candidates.find? fun c => !c.isEmpty && nonEmptyBlocked.contains c
 
 @[expose] def findBlockedAncestor?
     (blockedLower : List String)
     (isSinglePath : Bool)
     (ancestors : List Posix.ProcInfo) : Option (Posix.ProcInfo × String) :=
   ancestors.findSome? fun info =>
-    let names := extractProcessExeNames isSinglePath info.command
-    (firstBlockedToken? blockedLower names).map fun tok => (info, tok)
+    let ext := extractProcInfoAncestry isSinglePath info
+    match firstBlockedToken? blockedLower ext.exactNames with
+    | some tok => some (info, tok)
+    | none => (matchBlockedInFallback blockedLower ext.fallbackTokens).map fun tok => (info, tok)
 
 @[expose] def ancestryChainValidAux (seen : List UInt32) : List Posix.ProcInfo → Bool
   | [] => false
@@ -637,7 +730,7 @@ def probeOwnerAuth (maxDepth : Nat := 64) : IO OwnerAuthEvidence := do
       selfPid := selfPid
       ancestry := ancestry
       envMarkers := envMarkers
-      isSinglePathCommand := System.Platform.isOSX }
+      isSinglePathCommand := true }
 
 def authenticateOwner
     (cfg : OwnerAuthConfig)

@@ -44,6 +44,10 @@ enum {
   VV_TTY_CTRL = 2u
 };
 
+enum {
+  VV_PROC_ARGV_MAX_CAP = 4194304u
+};
+
 typedef struct {
   uint64_t dev;
   uint64_t ino;
@@ -75,6 +79,11 @@ int vv_run_pgid(const char *exe, char *const argv[], char *const envp[], const c
                 int out_fd, int err_fd, uint64_t timeout_ms, uint64_t grace_ms,
                 vv_proc_result_t *res, int *out_errno);
 void vv_caller_ids(uint32_t *out_pid, uint32_t *out_ppid, uint32_t *out_tty);
-int vv_proc_info(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t cap, int *out_errno);
+int vv_proc_info(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t comm_cap,
+                 char **out_argv, size_t *out_argv_len, int *out_errno);
+int vv_proc_info_bounded(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_t comm_cap,
+                         char **out_argv, size_t *out_argv_len, size_t max_argv_bytes, int *out_errno);
+int vv_ambient_env(char **out_buf, size_t *out_len, size_t *out_count, int *out_errno);
+void vv_free_buf(char *buf, size_t len);
 
 #endif

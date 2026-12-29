@@ -6,7 +6,7 @@ cd "$repo_root"
 
 cc_bin="${CC:-cc}"
 
-clean_dir="$(mktemp -d /tmp/vandv-agent-clean-XXXXXX)"
+clean_dir="$(mktemp -d /tmp/vv-harness-clean-XXXXXX)"
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"
 hostile_work="$(mktemp -d "${tmp_base}/vandv-agent-hostile-XXXXXX")"

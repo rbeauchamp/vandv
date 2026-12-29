@@ -153,6 +153,39 @@ def runAuthProbe (mode : String) : IO UInt32 := do
     | .error err =>
       IO.println s!"ERR:other:{reprStr err}"
       return 0
+  | "env-in-memory" =>
+    match ← captureAmbientEnv with
+    | .error err =>
+      IO.println s!"ERR:capture:{reprStr err}"
+      return 0
+    | .ok amb =>
+      let hasSecret := amb.contains "GH_TOKEN=mem-only-secret"
+      match ← scrubCurrentAgentEnv #["EXTRA_OK=1"] with
+      | .error err =>
+        IO.println s!"ERR:scrub:{reprStr err}"
+        return 0
+      | .ok scrubbed =>
+        let scrubbedSecret := !scrubbed.any (fun e => e.startsWith "GH_TOKEN=")
+        let hasExtra := scrubbed.contains "EXTRA_OK=1"
+        if hasSecret && scrubbedSecret && hasExtra then
+          IO.println "OK:env-in-memory"
+        else
+          IO.println s!"ERR:mismatch:{hasSecret}:{scrubbedSecret}:{hasExtra}"
+        return 0
+  | "parent-argv" =>
+    let pid ← getPid
+    let chain ← procAncestry pid 8
+    match chain with
+    | _ :: parent :: _ =>
+      let hasCanary := parent.argv.any (fun a => (a.splitOn "VV_CANARY_SECRET").length > 1)
+      let a0 := parent.argv[0]?.getD "<missing>"
+      let a1 := parent.argv[1]?.getD "<missing>"
+      let a2 := parent.argv[2]?.getD "<missing>"
+      IO.println s!"PARENT_ARGV:canary={hasCanary}:a0={a0}:a1={a1}:a2={a2}"
+      return 0
+    | _ =>
+      IO.println "ERR:no-parent"
+      return 0
   | _ =>
     IO.eprintln s!"unknown auth-probe mode: {mode}"
     return 2
@@ -918,6 +951,35 @@ def testSuite3ReadOnlyMutationGuard
   | other => failTest s!"injected WorktreeSnapshotProbe did not trigger mutation refusal: {reprStr other}"
   requireTrue "injected probe called exactly twice (before and after)" ((← probeCountRef.get) == 2)
 
+  let canonicalRepo3 ← expectPosixOk "resolve canonicalRepo3" (← resolveConfined "/" repoDir)
+  let exactName := "bounded-exact.bin"
+  let exactPath := repoDir ++ "/" ++ exactName
+  let exactBytes := ByteArray.mk (Array.replicate 32 (65 : UInt8))
+  IO.FS.writeBinFile (System.FilePath.mk exactPath) exactBytes
+  let exactHash ← expectAgentOk "hashConfinedUntrackedEntry exact limit"
+    (← hashConfinedUntrackedEntry canonicalRepo3 exactName 32)
+  requireTrue "bounded hash at exact limit matches digestByteArray"
+    (exactHash.endsWith (":" ++ digestByteArray exactBytes))
+  IO.FS.removeFile (System.FilePath.mk exactPath)
+
+  let overName := "bounded-over.bin"
+  let overPath := repoDir ++ "/" ++ overName
+  IO.FS.writeBinFile (System.FilePath.mk overPath) (ByteArray.mk (Array.replicate 33 (66 : UInt8)))
+  match ← hashConfinedUntrackedEntry canonicalRepo3 overName 32 with
+  | .error (.worktreeProbeFailed _) => pure ()
+  | other => failTest s!"hashConfinedUntrackedEntry did not reject oversized untracked file: {reprStr other}"
+  IO.FS.removeFile (System.FilePath.mk overPath)
+
+  let multiChunkName := "bounded-multichunk.bin"
+  let multiChunkPath := repoDir ++ "/" ++ multiChunkName
+  let multiChunkBytes := ByteArray.mk (Array.replicate 100000 (67 : UInt8))
+  IO.FS.writeBinFile (System.FilePath.mk multiChunkPath) multiChunkBytes
+  let multiHash ← expectAgentOk "hashConfinedUntrackedEntry multi-chunk"
+    (← hashConfinedUntrackedEntry canonicalRepo3 multiChunkName 131072)
+  requireTrue "streaming multi-chunk hash matches digestByteArray bit-for-bit"
+    (multiHash.endsWith (":" ++ digestByteArray multiChunkBytes))
+  IO.FS.removeFile (System.FilePath.mk multiChunkPath)
+
 def testSuite4TimeoutReaping (cleanDir repoDir fakeAgy : String) : IO Unit := do
   let isoRoot := cleanDir ++ "/iso-suite4"
   let recDir := cleanDir ++ "/rec-suite4"
@@ -951,7 +1013,7 @@ def testSuite4TimeoutReaping (cleanDir repoDir fakeAgy : String) : IO Unit := do
   let lastPwd := trimStr (← IO.FS.readFile (System.FilePath.mk (recDir ++ "/last.pwd")))
   requireTrue "isolated cwd removed after timeout" (!(← fileExistsPath lastPwd))
 
-def testSuite5EnvScrubbing (cleanDir : String) : IO Unit := do
+def testSuite5EnvScrubbing (cleanDir selfBin : String) : IO Unit := do
   requireTrue "parent GH_TOKEN present" ((← IO.getEnv "GH_TOKEN") == some "test-gh-token-must-not-leak")
   requireTrue "parent GITHUB_TOKEN present" ((← IO.getEnv "GITHUB_TOKEN") == some "test-github-token-must-not-leak")
   requireTrue "parent SSH_AUTH_SOCK present" ((← IO.getEnv "SSH_AUTH_SOCK") == some "/tmp/test-ssh-auth.sock")
@@ -1011,6 +1073,22 @@ def testSuite5EnvScrubbing (cleanDir : String) : IO Unit := do
   requireTrue "repo command child exit 0" (!procRes.timedOut && procRes.exitCode == 0)
   requireTrue s!"repo command child env scrubbed (got '{outText}')" (outText == "clean:clean:clean:1:0")
 
+  let watchTmp := cleanDir ++ "/no-env-spill-tmpdir"
+  let _ ← expectPosixOk "mkdir watchTmp" (← mkdir0700 watchTmp true)
+  let baseAmb ←
+    match ← captureAmbientEnv with
+    | .ok amb => pure amb
+    | .error err => failTest s!"captureAmbientEnv baseline failed: {reprStr err}"
+  let watchEnv := mergeEnvEntries baseAmb #["TMPDIR=" ++ watchTmp, "GH_TOKEN=mem-only-secret"]
+  let watchOut ← runAuthProbeSubprocess selfBin #["--auth-probe", "env-in-memory"] watchEnv cleanDir cleanDir
+  requireTrue s!"in-memory ambientEnv with watched TMPDIR (got '{watchOut}')" (watchOut == "OK:env-in-memory")
+  let watchEntries ← (System.FilePath.mk watchTmp).readDir
+  requireTrue "ambientEnv writes zero temp files to TMPDIR" watchEntries.isEmpty
+
+  let badTmpEnv := mergeEnvEntries baseAmb #["TMPDIR=/nonexistent-vandv-tmpdir/blocked", "GH_TOKEN=mem-only-secret"]
+  let badTmpOut ← runAuthProbeSubprocess selfBin #["--auth-probe", "env-in-memory"] badTmpEnv cleanDir cleanDir
+  requireTrue s!"in-memory ambientEnv ignores nonexistent TMPDIR (got '{badTmpOut}')" (badTmpOut == "OK:env-in-memory")
+
 def testSuite6OwnerAuth
     (cleanDir agyWrapper vandvWrapper selfBin : String) : IO Unit := do
   let cleanEnv ←
@@ -1041,6 +1119,426 @@ def testSuite6OwnerAuth
   let out6f ← runAuthProbeSubprocess vandvWrapper #[selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
   requireTrue s!"real vandv parent process ancestry refused without env marker (got '{out6f}')" (out6f == "ERR:ancestry:vandv")
 
+  let spacedDir := cleanDir ++ "/dir with spaces"
+  let _ ← expectPosixOk "mkdir spacedDir" (← mkdir0700 spacedDir true)
+  let shExe ← expectAgentOk "resolve /bin/sh" (← resolveExecutable "/bin/sh")
+  let py3Exe ← expectAgentOk "resolve python3" (← resolveExecutable "python3")
+
+  let claudeScript := cleanDir ++ "/claude"
+  IO.FS.writeFile (System.FilePath.mk claudeScript) "#!/bin/sh\n\"$@\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", claudeScript]
+  let outShClaude ← runAuthProbeSubprocess shExe #[claudeScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"/bin/sh <tmp>/claude ancestry refused (got '{outShClaude}')" (outShClaude == "ERR:ancestry:claude")
+
+  let spacedClaudeScript := spacedDir ++ "/claude"
+  IO.FS.writeFile (System.FilePath.mk spacedClaudeScript) "#!/bin/sh\n\"$@\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", spacedClaudeScript]
+  let outSpacedShClaude ← runAuthProbeSubprocess shExe #[spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"/bin/sh spaced claude ancestry refused (got '{outSpacedShClaude}')" (outSpacedShClaude == "ERR:ancestry:claude")
+
+  let aiderScript := cleanDir ++ "/aider"
+  IO.FS.writeFile (System.FilePath.mk aiderScript) "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let _ ← runCmdChecked "chmod" #["0755", aiderScript]
+  let outPyAider ← runAuthProbeSubprocess py3Exe #[aiderScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"python3 <tmp>/aider ancestry refused (got '{outPyAider}')" (outPyAider == "ERR:ancestry:aider")
+
+  let spacedAiderScript := spacedDir ++ "/aider"
+  IO.FS.writeFile (System.FilePath.mk spacedAiderScript) "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let _ ← runCmdChecked "chmod" #["0755", spacedAiderScript]
+  let outSpacedPyAider ← runAuthProbeSubprocess py3Exe #[spacedAiderScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"python3 spaced aider ancestry refused (got '{outSpacedPyAider}')" (outSpacedPyAider == "ERR:ancestry:aider")
+
+  let spacedVandvScript := spacedDir ++ "/vandv"
+  IO.FS.writeFile (System.FilePath.mk spacedVandvScript) "#!/bin/sh\n\"$@\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", spacedVandvScript]
+  let outSpacedShVandv ← runAuthProbeSubprocess shExe #[spacedVandvScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"/bin/sh spaced vandv ancestry refused (got '{outSpacedShVandv}')" (outSpacedShVandv == "ERR:ancestry:vandv")
+
+  let spacedNoMistakesScript := spacedDir ++ "/no-mistakes"
+  IO.FS.writeFile (System.FilePath.mk spacedNoMistakesScript) "#!/bin/sh\n\"$@\"\n"
+  let _ ← runCmdChecked "chmod" #["0755", spacedNoMistakesScript]
+  let outSpacedShNoMistakes ← runAuthProbeSubprocess shExe #[spacedNoMistakesScript, selfBin, "--auth-probe", "operator-verified"] cleanEnv cleanDir cleanDir
+  requireTrue s!"/bin/sh spaced no-mistakes ancestry refused (got '{outSpacedShNoMistakes}')" (outSpacedShNoMistakes == "ERR:ancestry:no-mistakes")
+
+  let bashExe ← expectAgentOk "resolve /bin/bash" (← resolveExecutable "/bin/bash")
+  let canaryEnv := mergeEnvEntries cleanEnv #["VV_CANARY_SECRET=must-not-leak-via-procargs2"]
+  let outEmptyArgv0Pipefail ← runAuthProbeSubprocess bashExe
+    #["-c", "exec -a '' \"$1\" -o pipefail \"$2\" \"$3\" --auth-probe operator-verified", "_", bashExe, spacedClaudeScript, selfBin]
+    canaryEnv cleanDir cleanDir
+  requireTrue s!"exec -a '' bash -o pipefail claude refused (got '{outEmptyArgv0Pipefail}')"
+    (outEmptyArgv0Pipefail == "ERR:ancestry:claude")
+
+  let outEmptyArgv0ShErrexit ← runAuthProbeSubprocess bashExe
+    #["-c", "exec -a '' \"$1\" -o errexit \"$2\" \"$3\" --auth-probe operator-verified", "_", shExe, spacedClaudeScript, selfBin]
+    canaryEnv cleanDir cleanDir
+  requireTrue s!"exec -a '' sh -o errexit claude refused (got '{outEmptyArgv0ShErrexit}')"
+    (outEmptyArgv0ShErrexit == "ERR:ancestry:claude")
+
+  let outParentArgv ← runAuthProbeSubprocess bashExe
+    #["-c", "exec -a '' \"$1\" -o pipefail \"$2\" \"$3\" --auth-probe parent-argv", "_", bashExe, spacedClaudeScript, selfBin]
+    canaryEnv cleanDir cleanDir
+  requireTrue s!"empty-argv0 parent ProcInfo.argv preserves empty argv[0] without envp leak (got '{outParentArgv}')"
+    (outParentArgv == "PARENT_ARGV:canary=false:a0=:a1=-o:a2=pipefail")
+
+  let outBashExtglob ← runAuthProbeSubprocess bashExe
+    #["-O", "extglob", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]
+    cleanEnv cleanDir cleanDir
+  requireTrue s!"/bin/bash -O extglob claude refused (got '{outBashExtglob}')"
+    (outBashExtglob == "ERR:ancestry:claude")
+
+  let outPyWonce ← runAuthProbeSubprocess py3Exe
+    #["-Wonce", spacedAiderScript, selfBin, "--auth-probe", "operator-verified"]
+    cleanEnv cleanDir cleanDir
+  requireTrue s!"python3 -Wonce aider refused (got '{outPyWonce}')"
+    (outPyWonce == "ERR:ancestry:aider")
+
+  let outPyWdep ← runAuthProbeSubprocess py3Exe
+    #["-Wignore::DeprecationWarning", spacedAiderScript, selfBin, "--auth-probe", "operator-verified"]
+    cleanEnv cleanDir cleanDir
+  requireTrue s!"python3 -Wignore::DeprecationWarning aider refused (got '{outPyWdep}')"
+    (outPyWdep == "ERR:ancestry:aider")
+
+  let outPyUW ← runAuthProbeSubprocess py3Exe
+    #["-uW", "ignore", spacedAiderScript, selfBin, "--auth-probe", "operator-verified"]
+    cleanEnv cleanDir cleanDir
+  requireTrue s!"python3 -uW ignore aider refused (got '{outPyUW}')"
+    (outPyUW == "ERR:ancestry:aider")
+
+  let pyModDir := cleanDir ++ "/py-mod"
+  let _ ← expectPosixOk "mkdir pyModDir" (← mkdir0700 pyModDir true)
+  let pyModAider := pyModDir ++ "/aider.py"
+  IO.FS.writeFile (System.FilePath.mk pyModAider) "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let pyPkgDir := pyModDir ++ "/pkg"
+  let _ ← expectPosixOk "mkdir pyPkgDir" (← mkdir0700 pyPkgDir true)
+  IO.FS.writeFile (System.FilePath.mk (pyPkgDir ++ "/aider.py")) "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let pyAiderPkgDir := pyModDir ++ "/aider_pkg_tmp"
+  let _ ← expectPosixOk "mkdir pyAiderPkgDir" (← mkdir0700 pyAiderPkgDir true)
+  let pyAiderPkgSub := pyAiderPkgDir ++ "/aider"
+  let _ ← expectPosixOk "mkdir pyAiderPkgSub" (← mkdir0700 pyAiderPkgSub true)
+  IO.FS.writeFile (System.FilePath.mk (pyAiderPkgSub ++ "/main.py")) "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let outPySmAider ← runAuthProbeSubprocess py3Exe
+    #["-Smaider", selfBin, "--auth-probe", "operator-verified"]
+    (mergeEnvEntries cleanEnv #["PYTHONPATH=" ++ pyModDir]) cleanDir cleanDir
+  requireTrue s!"live python3 -Smaider refused (got '{outPySmAider}')"
+    (outPySmAider == "ERR:ancestry:aider")
+  for (lbl, pyPath, pyArgs) in
+    [ ("python3 -m pkg.aider", pyModDir, #["-m", "pkg.aider", selfBin, "--auth-probe", "operator-verified"]),
+      ("python3 -um pkg.aider", pyModDir, #["-um", "pkg.aider", selfBin, "--auth-probe", "operator-verified"]),
+      ("python3 -m aider.main", pyAiderPkgDir, #["-m", "aider.main", selfBin, "--auth-probe", "operator-verified"]) ] do
+    let outPySep ← runAuthProbeSubprocess py3Exe pyArgs
+      (mergeEnvEntries cleanEnv #["PYTHONPATH=" ++ pyPath]) cleanDir cleanDir
+    requireTrue s!"live {lbl} refused (got '{outPySep}')"
+      (outPySep == "ERR:ancestry:aider")
+
+  let zshExe? ←
+    if System.Platform.isOSX then
+      pure (some (← expectAgentOk "resolve /bin/zsh on macOS" (← resolveExecutable "/bin/zsh")))
+    else
+      match ← resolveExecutable "zsh" with
+      | .ok p => pure (some p)
+      | .error _ => pure none
+  match zshExe? with
+  | some zshExe =>
+    for (lbl, zshArgs) in
+      [ ("zsh -O", #["-O", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh +O", #["+O", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh -oerrexit", #["-oerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh +oerrexit", #["+oerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh -eoerrexit", #["-eoerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh -ocorrectall", #["-ocorrectall", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("zsh --emulate sh", #["--emulate", "sh", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outZsh ← runAuthProbeSubprocess zshExe zshArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} claude refused (got '{outZsh}')" (outZsh == "ERR:ancestry:claude")
+    let outZshEmp0 ← runAuthProbeSubprocess bashExe
+      #["-c", "exec -a '' \"$1\" -O \"$2\" \"$3\" --auth-probe operator-verified", "_", zshExe, spacedClaudeScript, selfBin]
+      canaryEnv cleanDir cleanDir
+    requireTrue s!"live exec -a '' zsh -O claude refused (got '{outZshEmp0}')" (outZshEmp0 == "ERR:ancestry:claude")
+  | none => pure ()
+
+  let kshExe? ←
+    if System.Platform.isOSX then
+      pure (some (← expectAgentOk "resolve /bin/ksh on macOS" (← resolveExecutable "/bin/ksh")))
+    else
+      match ← resolveExecutable "ksh" with
+      | .ok p => pure (some p)
+      | .error _ => pure none
+  let outKsh? := kshExe?
+  match outKsh? with
+  | some kshExe =>
+    for (lbl, kshArgs) in
+      [ ("ksh -oerrexit", #["-oerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh +oerrexit", #["+oerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -eoerrexit", #["-eoerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh +", #["+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh ++", #["++", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh ++ +", #["++", "+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -e -", #["-e", "-", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -o -o errexit", #["-o", "-o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh +o -o errexit", #["+o", "-o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -o +o errexit", #["-o", "+o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -o -e -o errexit", #["-o", "-e", "-o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -eo --", #["-eo", "--", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -c +c", #["-c", "+c", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -ec +c", #["-ec", "+c", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -c -o errexit +c", #["-c", "-o", "errexit", "+c", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -c +c --", #["-c", "+c", "--", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+        ("ksh -c +coerrexit", #["-c", "+coerrexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outKsh ← runAuthProbeSubprocess kshExe kshArgs cleanEnv cleanDir cleanDir
+      let lastLine := (outKsh.splitOn "\n").getLast?.getD outKsh
+      requireTrue s!"live {lbl} claude refused (got '{outKsh}')" (lastLine == "ERR:ancestry:claude")
+  | none => pure ()
+
+  for (lbl, shArgs) in
+    [ ("/bin/sh +", #["+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/sh + -e", #["+", "-e", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/sh + --", #["+", "--", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/sh + +", #["+", "+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/sh + -o errexit", #["+", "-o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]) ] do
+    let outShPlus ← runAuthProbeSubprocess shExe shArgs cleanEnv cleanDir cleanDir
+    requireTrue s!"live {lbl} claude refused (got '{outShPlus}')" (outShPlus == "ERR:ancestry:claude")
+
+  for (lbl, bashArgs) in
+    [ ("/bin/bash +", #["+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/bash + -e", #["+", "-e", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/bash + +", #["+", "+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/bash + --", #["+", "--", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]),
+      ("/bin/bash + -o errexit", #["+", "-o", "errexit", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]) ] do
+    let outBashPlus ← runAuthProbeSubprocess bashExe bashArgs cleanEnv cleanDir cleanDir
+    requireTrue s!"live {lbl} claude refused (got '{outBashPlus}')" (outBashPlus == "ERR:ancestry:claude")
+
+  match zshExe? with
+  | some zshExe =>
+    let outZshPlus ← runAuthProbeSubprocess zshExe
+      #["+", spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]
+      cleanEnv cleanDir cleanDir
+    requireTrue s!"live zsh + claude refused (got '{outZshPlus}')" (outZshPlus == "ERR:ancestry:claude")
+  | none => pure ()
+
+  let chunk1k := String.ofList (List.replicate 1024 'a')
+  let mut pad100k := ""
+  for _ in List.range 100 do
+    pad100k := pad100k ++ chunk1k
+  let outBashHugeRcfile ← runAuthProbeSubprocess bashExe
+    #["--rcfile", pad100k, "--rcfile", pad100k, "--rcfile", pad100k,
+      spacedClaudeScript, selfBin, "--auth-probe", "operator-verified"]
+    cleanEnv cleanDir cleanDir
+  requireTrue s!"live >300KiB bash --rcfile x3 claude refused (got '{outBashHugeRcfile}')"
+    (outBashHugeRcfile == "ERR:ancestry:claude")
+
+  if System.Platform.isOSX then
+    let mut pad270k := ""
+    for _ in List.range 270 do
+      pad270k := pad270k ++ chunk1k
+    let outExecA270k ← runAuthProbeSubprocess bashExe
+      #["-c", "exec -a \"$1\" \"$2\" \"$3\" \"$4\" --auth-probe operator-verified",
+        "_", pad270k, shExe, spacedClaudeScript, selfBin]
+      canaryEnv cleanDir cleanDir
+    requireTrue s!"live >270KiB exec -a /bin/sh claude refused (got '{outExecA270k}')"
+      (outExecA270k == "ERR:ancestry:claude")
+
+  let envExe ← expectAgentOk "resolve /usr/bin/env" (← resolveExecutable "/usr/bin/env")
+  let vt := String.singleton (Char.ofNat 11)
+  let ff := String.singleton (Char.ofNat 12)
+  for (lbl, envSArg, envExtra) in
+    [ ("env -S quoted sh +", s!"/bin/sh + '{spacedClaudeScript}' '{selfBin}' --auth-probe operator-verified", #[]),
+      ("env -S escaped-quote hash", s!"FOO='\\' # ' /bin/sh '{spacedClaudeScript}' '{selfBin}' --auth-probe operator-verified", #[]),
+      ("env -S escaped-quote bs-c", s!"FOO='\\' \\c ' /bin/sh '{spacedClaudeScript}' '{selfBin}' --auth-probe operator-verified", #[]),
+      ("env -S var expansion", "${X}" ++ s!" /bin/sh '{spacedClaudeScript}' '{selfBin}' --auth-probe operator-verified", #["X=FOO=1"]),
+      ("env -S vertical-tab 0x0b separator", s!"{claudeScript}{vt}{selfBin}{vt}--auth-probe{vt}operator-verified", #[]),
+      ("env -S form-feed 0x0c separator", s!"{claudeScript}{ff}{selfBin}{ff}--auth-probe{ff}operator-verified", #[]),
+      ("env -S backslash-c trailing slash", s!"{claudeScript}\\c/safe", #[]),
+      ("env -S quote-fused claude", s!"\"{cleanDir}/cl\"\"aude\" '{selfBin}' --auth-probe operator-verified", #[]),
+      ("env -S backslash-underscore claude", s!"FOO=1\\_{claudeScript} '{selfBin}' --auth-probe operator-verified", #[]) ] do
+    let envSFullArgs :=
+      if lbl == "env -S backslash-c trailing slash" then
+        #["-S", envSArg, selfBin, "--auth-probe", "operator-verified"]
+      else
+        #["-S", envSArg]
+    let outEnvS ← runAuthProbeSubprocess envExe
+      envSFullArgs
+      (mergeEnvEntries cleanEnv envExtra) cleanDir cleanDir
+    requireTrue s!"live {lbl} claude refused (got '{outEnvS}')"
+      (outEnvS == "ERR:ancestry:claude")
+
+  let outEnvSPyBsUs ← runAuthProbeSubprocess envExe
+    #["-S", s!"{py3Exe}\\_-maider\\_{selfBin}\\_--auth-probe\\_operator-verified"]
+    (mergeEnvEntries cleanEnv #["PYTHONPATH=" ++ pyModDir]) cleanDir cleanDir
+  requireTrue s!"live env -S python3\\_-maider refused (got '{outEnvSPyBsUs}')"
+    (outEnvSPyBsUs == "ERR:ancestry:aider")
+
+  if System.Platform.isOSX then
+    let outEnvP ← runAuthProbeSubprocess envExe
+      #["-P", spacedDir, "claude", selfBin, "--auth-probe", "operator-verified"]
+      cleanEnv cleanDir cleanDir
+    requireTrue s!"live BSD env -P claude refused (got '{outEnvP}')"
+      (outEnvP == "ERR:ancestry:claude")
+
+  let perlExe? ←
+    match ← resolveExecutable "perl" with
+    | .ok p => pure (some p)
+    | .error _ => pure none
+  match perlExe? with
+  | some perlExe =>
+    let perlWrapDir := spacedDir ++ "/perl wrap"
+    let _ ← expectPosixOk "mkdir perlWrapDir" (← mkdir0700 perlWrapDir true)
+    let perlClaude := perlWrapDir ++ "/claude"
+    IO.FS.writeFile (System.FilePath.mk perlClaude) "system(@ARGV); exit($? >> 8);\n"
+    let _ ← runCmdChecked "chmod" #["0755", perlClaude]
+    for (lbl, pArgs) in
+      [ ("perl -CE", #["-CE", perlClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -i.ext", #["-i.ext", perlClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -0x0e", #["-0x0e", perlClaude, selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outPerl ← runAuthProbeSubprocess perlExe pArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} claude refused (got '{outPerl}')" (outPerl == "ERR:ancestry:claude")
+    let perlModDir := cleanDir ++ "/perl-mod"
+    let _ ← expectPosixOk "mkdir perlModDir" (← mkdir0700 perlModDir true)
+    let perlModFile := perlModDir ++ "/claude.pm"
+    IO.FS.writeFile (System.FilePath.mk perlModFile) "package claude; our $VERSION = 99; system(@ARGV); exit($? >> 8); 1;\n"
+    let perlFooDir := perlModDir ++ "/Foo"
+    let _ ← expectPosixOk "mkdir perlFooDir" (← mkdir0700 perlFooDir true)
+    IO.FS.writeFile (System.FilePath.mk (perlFooDir ++ "/claude.pm")) "package Foo::claude; our $VERSION = 99; system(@ARGV); exit($? >> 8); 1;\n"
+    let perlDevelDir := perlModDir ++ "/Devel"
+    let _ ← expectPosixOk "mkdir perlDevelDir" (← mkdir0700 perlDevelDir true)
+    IO.FS.writeFile (System.FilePath.mk (perlDevelDir ++ "/claude.pm")) "package Devel::claude; our $VERSION = 99; system(@ARGV); exit($? >> 8); 1;\n"
+    let perlDevelFooDir := perlDevelDir ++ "/Foo"
+    let _ ← expectPosixOk "mkdir perlDevelFooDir" (← mkdir0700 perlDevelFooDir true)
+    IO.FS.writeFile (System.FilePath.mk (perlDevelFooDir ++ "/claude.pm")) "package Devel::Foo::claude; our $VERSION = 99; system(@ARGV); exit($? >> 8); 1;\n"
+    for (lbl, pArgs) in
+      [ ("perl -e '' -I dir -Mclaude", #["-e", "", "-I", perlModDir, "-Mclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -m-claude", #["-e", "", "-I", perlModDir, "-m-claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -m-claude=arg1,arg2", #["-e", "", "-I", perlModDir, "-m-claude=arg1,arg2", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -SMclaude", #["-e", "", "-I", perlModDir, "-SMclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Sm-claude", #["-e", "", "-I", perlModDir, "-Sm-claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Sm-claude=arg1,arg2", #["-e", "", "-I", perlModDir, "-Sm-claude=arg1,arg2", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude;", #["-e", "", "-I", perlModDir, "-Mclaude;", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude()", #["-e", "", "-I", perlModDir, "-Mclaude()", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude#x", #["-e", "", "-I", perlModDir, "-Mclaude#x", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -M-claude;", #["-e", "", "-I", perlModDir, "-M-claude;", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -SMclaude;", #["-e", "", "-I", perlModDir, "-SMclaude;", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude+0", #["-e", "", "-I", perlModDir, "-Mclaude+0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude~1", #["-e", "", "-I", perlModDir, "-Mclaude~1", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude\\x0b1", #["-e", "", "-I", perlModDir, "-Mclaude" ++ vt ++ "1", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude\\x0c1", #["-e", "", "-I", perlModDir, "-Mclaude" ++ ff ++ "1", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo'claude", #["-e", "", "-I", perlModDir, "-MFoo'claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -M-Foo'claude", #["-e", "", "-I", perlModDir, "-M-Foo'claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -SMFoo'claude", #["-e", "", "-I", perlModDir, "-SMFoo'claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo'claude;", #["-e", "", "-I", perlModDir, "-MFoo'claude;", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude", #["-e", "", "-I", perlModDir, "-d:claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude=arg", #["-e", "", "-I", perlModDir, "-d:claude=arg", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Sd:claude", #["-e", "", "-I", perlModDir, "-Sd:claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -dt:claude", #["-e", "", "-I", perlModDir, "-dt:claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:Foo::claude", #["-e", "", "-I", perlModDir, "-d:Foo::claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:Foo'claude", #["-e", "", "-I", perlModDir, "-d:Foo'claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude;", #["-e", "", "-I", perlModDir, "-d:claude;", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude=a/b", #["-e", "", "-I", perlModDir, "-d:claude=a/b", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -dt:claude=a/b", #["-e", "", "-I", perlModDir, "-dt:claude=a/b", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude#a/b", #["-e", "", "-I", perlModDir, "-d:claude#a/b", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude;1/2", #["-e", "", "-I", perlModDir, "-d:claude;1/2", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo::claude=a/b", #["-e", "", "-I", perlModDir, "-MFoo::claude=a/b", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo::claude#a/b", #["-e", "", "-I", perlModDir, "-MFoo::claude#a/b", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo::claude;1/2", #["-e", "", "-I", perlModDir, "-MFoo::claude;1/2", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -Mclaude-0", #["-e", "", "-I", perlModDir, "-Mclaude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -M-claude-0", #["-e", "", "-I", perlModDir, "-M-claude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -SMclaude-0", #["-e", "", "-I", perlModDir, "-SMclaude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -d:claude-0", #["-e", "", "-I", perlModDir, "-d:claude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -dt:claude-0", #["-e", "", "-I", perlModDir, "-dt:claude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo::claude-0", #["-e", "", "-I", perlModDir, "-MFoo::claude-0", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("perl -e '' -I dir -MFoo'claude-0", #["-e", "", "-I", perlModDir, "-MFoo'claude-0", "--", selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outPerlPostEval ← runAuthProbeSubprocess perlExe pArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} refused (got '{outPerlPostEval}')" (outPerlPostEval == "ERR:ancestry:claude")
+  | none => pure ()
+
+  let rubyExe? ←
+    match ← resolveExecutable "ruby" with
+    | .ok p => pure (some p)
+    | .error _ => pure none
+  match rubyExe? with
+  | some rubyExe =>
+    let rubyWrapDir := spacedDir ++ "/ruby wrap"
+    let _ ← expectPosixOk "mkdir rubyWrapDir" (← mkdir0700 rubyWrapDir true)
+    let rubyClaude := rubyWrapDir ++ "/claude"
+    IO.FS.writeFile (System.FilePath.mk rubyClaude) "system(*ARGV)\nexit($?.exitstatus || 1)\n"
+    let _ ← runCmdChecked "chmod" #["0755", rubyClaude]
+    for (lbl, rArgs) in
+      [ ("ruby -Fe", #["-Fe", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -Ke", #["-Ke", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -i.r", #["-i.r", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -FI", #["-FI", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby --encoding utf-8", #["--encoding", "utf-8", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby --enable gems", #["--enable", "gems", rubyClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby --disable gems", #["--disable", "gems", rubyClaude, selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outRuby ← runAuthProbeSubprocess rubyExe rArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} claude refused (got '{outRuby}')" (outRuby == "ERR:ancestry:claude")
+    let rubyLibDir := cleanDir ++ "/ruby-lib"
+    let _ ← expectPosixOk "mkdir rubyLibDir" (← mkdir0700 rubyLibDir true)
+    let rubyLibFile := rubyLibDir ++ "/claude.rb"
+    IO.FS.writeFile (System.FilePath.mk rubyLibFile) "system(*ARGV)\nexit($?.exitstatus || 1)\n"
+    for (lbl, rArgs) in
+      [ ("ruby -e '' -I dir -r claude", #["-e", "", "-I", rubyLibDir, "-r", "claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -rclaude", #["-e", "", "-I", rubyLibDir, "-rclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -Srclaude", #["-e", "", "-I", rubyLibDir, "-Srclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -r claude.rb", #["-e", "", "-I", rubyLibDir, "-r", "claude.rb", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -r /path/claude.rb", #["-e", "", "-I", rubyLibDir, "-r", rubyLibFile, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -K-rclaude", #["-e", "", "-I", rubyLibDir, "-K-rclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -wK-rclaude", #["-e", "", "-I", rubyLibDir, "-wK-rclaude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("ruby -e '' -I dir -SK-rclaude", #["-e", "", "-I", rubyLibDir, "-SK-rclaude", "--", selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outRubyPre ← runAuthProbeSubprocess rubyExe rArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} refused (got '{outRubyPre}')" (outRubyPre == "ERR:ancestry:claude")
+  | none => pure ()
+
+  let nodeExe? ←
+    match ← resolveExecutable "node" with
+    | .ok p => pure (some p)
+    | .error _ => pure none
+  match nodeExe? with
+  | some nodeExe =>
+    let nodeWrapDir := spacedDir ++ "/node wrap"
+    let _ ← expectPosixOk "mkdir nodeWrapDir" (← mkdir0700 nodeWrapDir true)
+    let nodeClaude := nodeWrapDir ++ "/claude"
+    IO.FS.writeFile (System.FilePath.mk nodeClaude)
+      "const { spawnSync } = require('child_process'); const r = spawnSync(process.argv[2], process.argv.slice(3), { stdio: 'inherit' }); process.exit(r.status === null ? 1 : r.status);\n"
+    let _ ← runCmdChecked "chmod" #["0755", nodeClaude]
+    for (lbl, nArgs) in
+      [ ("node --dns-result-order ipv4first", #["--dns-result-order", "ipv4first", nodeClaude, selfBin, "--auth-probe", "operator-verified"]),
+        ("node --max-http-header-size 65536", #["--max-http-header-size", "65536", nodeClaude, selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outNode ← runAuthProbeSubprocess nodeExe nArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} claude refused (got '{outNode}')" (outNode == "ERR:ancestry:claude")
+    let nodePreloadDir := cleanDir ++ "/node-preload"
+    let _ ← expectPosixOk "mkdir nodePreloadDir" (← mkdir0700 nodePreloadDir true)
+    let nodePreloadClaude := nodePreloadDir ++ "/claude"
+    IO.FS.writeFile (System.FilePath.mk nodePreloadClaude)
+      "const { spawnSync } = require('child_process'); const r = spawnSync(process.argv[1], process.argv.slice(2), { stdio: 'inherit' }); process.exit(r.status === null ? 1 : r.status);\n"
+    let nodePreloadClaudeJs := nodePreloadDir ++ "/claude.js"
+    IO.FS.writeFile (System.FilePath.mk nodePreloadClaudeJs)
+      "const { spawnSync } = require('child_process'); const r = spawnSync(process.argv[1], process.argv.slice(2), { stdio: 'inherit' }); process.exit(r.status === null ? 1 : r.status);\n"
+    let nodePreloadClaudeMjs := nodePreloadDir ++ "/claude.mjs"
+    IO.FS.writeFile (System.FilePath.mk nodePreloadClaudeMjs)
+      "import { spawnSync } from 'child_process'; const r = spawnSync(process.argv[1], process.argv.slice(2), { stdio: 'inherit' }); process.exit(r.status === null ? 1 : r.status);\n"
+    for (lbl, nArgs) in
+      [ ("node -e '' -r claude", #["-e", "", "-r", nodePreloadClaude, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e '' --require=claude", #["-e", "", "--require=" ++ nodePreloadClaude, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e '' -r claude.js", #["-e", "", "-r", nodePreloadClaudeJs, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e '' --require=claude.js", #["-e", "", "--require=" ++ nodePreloadClaudeJs, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e '' --import=file://claude.mjs", #["-e", "", "--import=file://" ++ nodePreloadClaudeMjs, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e '' --import=file://%63laude.mjs", #["-e", "", "--import=file://" ++ nodePreloadDir ++ "/%63laude.mjs", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -p 1 -r claude", #["-p", "1", "-r", nodePreloadClaude, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node --eval=1 -r claude", #["--eval=1", "-r", nodePreloadClaude, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file://claude", #["-e", "1", "--import=file://" ++ nodePreloadClaude, "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file://%63laude", #["-e", "1", "--import=file://" ++ nodePreloadDir ++ "/%63laude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file:/dir/%63laude", #["-e", "1", "--import=file:" ++ nodePreloadDir ++ "/%63laude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file://dir\\claude", #["-e", "1", "--import=file://" ++ nodePreloadDir ++ "\\claude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file://dir/cl\\taude", #["-e", "1", "--import=file://" ++ nodePreloadDir ++ "/cl\taude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=file:/dir/cl\\naude", #["-e", "1", "--import=file:" ++ nodePreloadDir ++ "/cl\naude", "--", selfBin, "--auth-probe", "operator-verified"]),
+        ("node -e 1 --import=f\\tile:/dir/%6\\t3laude", #["-e", "1", "--import=f\tile:" ++ nodePreloadDir ++ "/%6\t3laude", "--", selfBin, "--auth-probe", "operator-verified"]) ] do
+      let outNodePre ← runAuthProbeSubprocess nodeExe nArgs cleanEnv cleanDir cleanDir
+      requireTrue s!"live {lbl} refused (got '{outNodePre}')" (outNodePre == "ERR:ancestry:claude")
+    let outEnvSNode ← runAuthProbeSubprocess envExe
+      #["-S", s!"'{nodeExe}' --max-http-header-size 65536 '{nodeClaude}' '{selfBin}' --auth-probe operator-verified"]
+      cleanEnv cleanDir cleanDir
+    requireTrue s!"live env -S quoted node --max-http-header-size claude refused (got '{outEnvSNode}')"
+      (outEnvSNode == "ERR:ancestry:claude")
+  | none => pure ()
+
   let selfEv ← probeOwnerAuth 64
   requireTrue "live procAncestry chain reaches init root cleanly"
     (ancestryChainReachesRoot selfEv.ancestry)
@@ -1051,6 +1549,14 @@ def testSuite6OwnerAuth
   match outerBlocked with
   | none =>
     requireTrue s!"clean ancestry operator-verified mints live proof (got '{out6g}')" (out6g == "OK:owner-alice")
+    let benchScript := cleanDir ++ "/bench-nfr.sh"
+    IO.FS.writeFile (System.FilePath.mk benchScript) "#!/bin/sh\nshift\nshift\n\"$@\"\n"
+    let _ ← runCmdChecked "chmod" #["0755", benchScript]
+    let outBenchAllowed ← runAuthProbeSubprocess shExe
+      #["-eu", benchScript, "--inner", "/path/to/vandv", selfBin, "--auth-probe", "operator-verified"]
+      cleanEnv cleanDir cleanDir
+    requireTrue s!"live /bin/sh -eu bench-nfr.sh --inner /path/to/vandv allowed (got '{outBenchAllowed}')"
+      (outBenchAllowed == "OK:owner-alice")
     let outConflict ← runAuthProbeSubprocess selfBin #["--auth-probe", "coordinator-conflict"] cleanEnv cleanDir cleanDir
     requireTrue s!"coordinator conflict refused (got '{outConflict}')" (outConflict == "ERR:authority:authorFixerConflict")
     let outHumanOnly ← runAuthProbeSubprocess selfBin #["--auth-probe", "human-only-coordinator"] cleanEnv cleanDir cleanDir
@@ -1090,7 +1596,7 @@ def testSuite6OwnerAuth
           { pid := 400, ppid := 1, command := "/bin/sh -c /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
   requireTrue "shellScriptTargetAndRest treats -c as inline command"
-    (shellScriptTargetAndRest "sh" ["-c", "/tmp/vandv", "--version"] == none)
+    (shellScriptTargetAndRest "sh" ["-c", "/tmp/vandv", "--version"] == .inlineEval)
   match evaluateOwnerAuth {} linuxCiShellEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -c inline command with blocked leading token falsely rejected: {reprStr err}"
@@ -1102,7 +1608,7 @@ def testSuite6OwnerAuth
           { pid := 400, ppid := 1, command := "/bin/sh -euo pipefail -c /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
   requireTrue "shellScriptTargetAndRest treats -euo pipefail -c as inline command"
-    (shellScriptTargetAndRest "sh" ["-euo", "pipefail", "-c", "/tmp/vandv", "--version"] == none)
+    (shellScriptTargetAndRest "sh" ["-euo", "pipefail", "-c", "/tmp/vandv", "--version"] == .inlineEval)
   match evaluateOwnerAuth {} linuxEuoInlineEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -euo pipefail -c inline command falsely rejected: {reprStr err}"
@@ -1114,13 +1620,54 @@ def testSuite6OwnerAuth
           { pid := 400, ppid := 1, command := "/bin/sh -oc pipefail /tmp/vandv --version" },
           { pid := 1, ppid := 0, command := "/sbin/init" } ] }
   requireTrue "shellScriptTargetAndRest treats -oc as inline command"
-    (shellScriptTargetAndRest "sh" ["-oc", "pipefail", "/tmp/vandv", "--version"] == none)
+    (shellScriptTargetAndRest "sh" ["-oc", "pipefail", "/tmp/vandv", "--version"] == .inlineEval)
   match evaluateOwnerAuth {} linuxOcInlineEv ownership alice .humanOwner [author] with
   | .ok _ => pure ()
   | .error err => failTest s!"Linux sh -oc pipefail inline command falsely rejected: {reprStr err}"
 
-  requireTrue "shellScriptTargetAndRest fails closed when -oo lacks enough option-name args"
-    (shellScriptTargetAndRest "sh" ["-oo", "pipefail"] == none)
+  requireTrue "shellScriptTargetAndRest fails closed via unknownFallback when -oo lacks enough option-name args"
+    (shellScriptTargetAndRest "sh" ["-oo", "pipefail"] == .unknownFallback ["-oo", "pipefail"])
+
+  let allowedPureCases : List (String × String × Array String) :=
+    [ ("sh -eu bench-nfr.sh --inner repo /path/to/vandv",
+        "/bin/sh", #["/bin/sh", "-eu", "scripts/bench-nfr.sh", "--inner", "repo", "/path/to/vandv"]),
+      ("bash --noprofile --norc -euo pipefail bench-nfr.sh /path/to/vandv",
+        "/bin/bash", #["/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "scripts/bench-nfr.sh", "--inner", "repo", "/path/to/vandv"]),
+      ("interactive login -zsh",
+        "/bin/zsh", #["-zsh"]),
+      ("interactive login -zsh -l",
+        "/bin/zsh", #["-zsh", "-l"]),
+      ("sh -c /tmp/vandv --version via exact argv",
+        "/bin/sh", #["/bin/sh", "-c", "/tmp/vandv --version"]),
+      ("sh -c -- /tmp/vandv --version via exact argv",
+        "/bin/sh", #["/bin/sh", "-c", "--", "/tmp/vandv --version"]),
+      ("ksh -c /tmp/vandv --version via exact argv",
+        "/bin/ksh", #["/bin/ksh", "-c", "/tmp/vandv --version"]),
+      ("ksh -c -- /tmp/vandv --version via exact argv",
+        "/bin/ksh", #["/bin/ksh", "-c", "--", "/tmp/vandv --version"]),
+      ("ksh +c -c /tmp/vandv --version via exact argv",
+        "/bin/ksh", #["/bin/ksh", "+c", "-c", "/tmp/vandv --version"]),
+      ("env -u VANDV_AGENT_TURN /bin/sh -c /tmp/vandv --version",
+        "/usr/bin/env", #["/usr/bin/env", "-u", "VANDV_AGENT_TURN", "/bin/sh", "-c", "/tmp/vandv --version"]),
+      ("env -i PATH=/usr/bin:/bin /bin/sh -eu bench-nfr.sh /path/to/vandv",
+        "/usr/bin/env", #["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-eu", "scripts/bench-nfr.sh", "--inner", "repo", "/path/to/vandv"]),
+      ("python3 safe helper script",
+        "/usr/bin/python3", #["python3", "/tmp/safe_helper.py", "--verbose", "-u"]),
+      ("node VS Code ptyHost ancestor",
+        "/usr/local/bin/node", #["node", "/Applications/VSCode/bootstrap-fork.js", "--type=ptyHost"]),
+      ("perl safe helper script",
+        "/usr/bin/perl", #["perl", "-I/tmp/safe_lib", "-w", "/tmp/safe_helper.pl"]) ]
+  for (lbl, cmdPath, argvArr) in allowedPureCases do
+    let ev : OwnerAuthEvidence :=
+      { cleanTtyEv with
+        isSinglePathCommand := true
+        ancestry :=
+          [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "respond"] },
+            { pid := 400, ppid := 1, command := cmdPath, argv := argvArr },
+            { pid := 1, ppid := 0, command := "/sbin/launchd" } ] }
+    match evaluateOwnerAuth {} ev ownership alice .humanOwner [author] with
+    | .ok _ => pure ()
+    | .error err => failTest s!"allowed pure case '{lbl}' falsely rejected: {reprStr err}"
 
   let linuxBlockedCmdCases : List (String × String) :=
     [ ("/bin/sh /tmp/test/agy --print hi", "agy"),
@@ -1146,7 +1693,8 @@ def testSuite6OwnerAuth
       ("/bin/sh -o pipefail /tmp/agy", "agy"),
       ("/bin/bash --norc /tmp/agy", "agy"),
       ("node --no-deprecation /usr/local/bin/claude", "claude"),
-      ("node --trace-warnings /usr/local/bin/agy", "agy") ]
+      ("node --trace-warnings /usr/local/bin/agy", "agy"),
+      ("/usr/bin/env -S \"node --foo '/usr/local/bin/claude'\"", "claude") ]
   for (cmd, expectedTok) in linuxBlockedCmdCases do
     let ev : OwnerAuthEvidence :=
       { cleanTtyEv with
@@ -1158,6 +1706,333 @@ def testSuite6OwnerAuth
     | .error (.agentProcessAncestryDetected 400 _ tok) =>
       requireTrue s!"Linux cmd '{cmd}' expected token '{expectedTok}', got '{tok}'" (tok == expectedTok)
     | other => failTest s!"Linux wrapped blocked ancestor '{cmd}' not rejected: {reprStr other}"
+
+  let exactArgvBlockedCases : List (String × Array String × String) :=
+    [ ("/bin/sh", #["/bin/sh", "/tmp/my dir/claude", "--print"], "claude"),
+      ("/opt/venv/bin/python3.12", #["/opt/venv/bin/python3.12", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-Wonce", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-Wignore::DeprecationWarning", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-uW", "ignore", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-uX", "utf8", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-um", "aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-maider"], "aider"),
+      ("/usr/bin/python3", #["python3", "--check-hash-based-pycs", "always", "/tmp/my dir/aider"], "aider"),
+      ("/bin/sh", #["innocent-argv0", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["", "-o", "pipefail", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["", "-O", "extglob", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "+O", "extglob", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "-oO", "errexit", "extglob", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-O", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "+O", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-fO", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-oerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "+oerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-eoerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-ocorrectall", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-ocshnullcmd", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-b", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "-bo", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "--emulate", "sh", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-oerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "+oerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-onoclobber", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-R", "/tmp/rc", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-R/tmp/rc", "/tmp/my dir/claude"], "claude"),
+      ("/bin/dash", #["/bin/dash", "-o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-E", "utf-8", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-Eutf-8", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-wI", "/tmp", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-wI/tmp", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-Mfeature=say", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1 node /usr/local/bin/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-SFOO=1 /bin/sh /tmp/agy"], "agy"),
+      ("/usr/bin/env", #["/usr/bin/env", "--split-string", "FOO=1 python3 /tmp/aider"], "aider"),
+      ("/bin/sh", #["/bin/sh", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "+", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "+", "--", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "+", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "+", "-o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "+", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "+", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "-O", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "-o", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/dash", #["/bin/dash", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/dash", #["/bin/dash", "+", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "++", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "++", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-", "-e", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-", "--", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-o", "-o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "+o", "-o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-o", "+o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-o", "-e", "-o", "errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-eo", "--", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-ec", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "-o", "errexit", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-co", "errexit", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "+coerrexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "+c", "--", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "+c", "++", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "+c", "+", "/tmp/my dir/claude"], "claude"),
+      ("/bin/ksh", #["/bin/ksh", "-c", "--login", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "-c", "+c", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "--future-flag", "val", "/tmp/my dir/claude"], "claude"),
+      ("/bin/sh", #["/bin/sh", "-oo", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["/bin/zsh", "+-errexit", "/tmp/my dir/claude"], "claude"),
+      ("/bin/zsh", #["-zsh", "/tmp/my dir/claude"], "claude"),
+      ("/bin/bash", #["/bin/bash", "--rcfile", "/tmp/my dir/claude", "-i"], "claude"),
+      ("/usr/bin/perl5.34", #["perl5.34", "-CE", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-i.ext", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-0x0e", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-M-claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-m-claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-m-claude=arg1,arg2"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-Fe", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby3.3", #["ruby3.3", "-Fe", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-Ke", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-i.r", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-FI", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-W:experimental", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "--encoding", "utf-8", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "--enable", "gems", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "--disable", "gems", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-r", "claude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-rclaude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--input-type", "module", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--dns-result-order", "ipv4first", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--max-http-header-size", "65536", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--env-file-if-exists", ".env", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--future-unknown-flag", "val", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/nodejs", #["nodejs", "--future-unknown-flag", "val", "/usr/local/bin/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--import=/usr/local/bin/claude", "/tmp/safe.js"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "-r", "/path/to/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--require=/path/to/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-p", "1", "-r", "/path/to/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--eval=1", "-r", "/path/to/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:///path/to/claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:///path/to/claude?v=2#frag"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:///path/to/%63laude"], "claude"),
+      ("/usr/local/bin/node", #["node", "--print=1", "--require=/path/to/claude"], "claude"),
+      ("/usr/bin/python3.12", #["python3.12", "--future-unknown-flag", "val", "/tmp/my dir/aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-umaider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-Smaider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-uSmaider"], "aider"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-SMclaude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Sm-claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Sm-claude=arg1,arg2"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude()"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude#x"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-M-claude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-SMclaude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude+0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude,b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude" ++ vt ++ "1"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude" ++ ff ++ "1"], "claude"),
+      ("/usr/bin/python3", #["python3", "-mpkg.aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-m", "pkg.aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-m", "aider.main"], "aider"),
+      ("/usr/bin/python3", #["python3", "-um", "pkg.aider"], "aider"),
+      ("/usr/bin/python3", #["python3", "-" ++ String.ofList (List.replicate 70 'u') ++ "maider"], "aider"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-r", "claude.rb"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-r", "/tmp/dir/claude.rb"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-K-rclaude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-wK-rclaude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-SK-rclaude"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-K-rvandv"], "vandv"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-K-rno-mistakes"], "no-mistakes"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S-Sclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S-Svandv"], "vandv"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S-iSclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-iS-Sclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S-Sno-mistakes"], "no-mistakes"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S-S-Sclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--ignore-signal=PIPE", "-S-Svandv"], "vandv"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\t\"cl\"\"aude\""], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\t\"va\"\"ndv\""], "vandv"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "-v\t-S\"cl\"\"aude\""], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "python3\t-Sma\"\"ider"], "aider"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "/usr/bin/perl\t-e\t\"\"\t-I\t/tmp/dir\t-Mcl\"\"aude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--import=file:///tmp/cl%61ude.mjs"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--import=file:///tmp/cl%09aude.mjs"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "-r", "/tmp/dir/claude.js"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--require=/tmp/dir/claude.js"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--import=file:///tmp/dir/claude.mjs"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--import=file:///tmp/dir/%5c%63laude.mjs"], "claude"),
+      ("/usr/local/bin/node", #["node", "-" ++ String.ofList (List.replicate 70 'u') ++ "rfile:/tmp/dir/%63laude.mjs"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo'claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-M-Foo'claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-SMFoo'claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo'claude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude=arg"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Sd:claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-dt:claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:Foo::claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:Foo'claude"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude;"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude=a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-dt:claude=a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Sd:claude=a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude#a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude;1/2"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude/a/"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude=a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-SMFoo::claude=a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude#a/b"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude;1/2"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude/a/"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude-1"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-M-claude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-SMclaude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mclaude-f"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-d:claude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-dt:claude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo::claude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-MFoo'claude-0"], "claude"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-Mcursor-agent-0"], "cursor-agent"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-m-no-mistakes-0"], "no-mistakes"),
+      ("/usr/bin/perl", #["perl", "-e", "", "-I", "/tmp/dir", "-mcopilot-agent"], "copilot-agent"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "/tmp/claude\\c/safe"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "\"/tmp/claude\"\\c/safe"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "'/tmp/claude'\\c/safe"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "claude\\c/safe"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "foo\\_claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "foo\\_no-mistakes"], "no-mistakes"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "python3\\_-maider"], "aider"),
+      ("/usr/bin/env", #["/usr/bin/env", "-iSperl\\_-SMclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\_-Svandv"], "vandv"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\_-Mcursor-agent"], "cursor-agent"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "perl\\t-Mclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "perl\\n-SMclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\v-Svandv"], "vandv"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\f-Mclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\r-Mclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\\\-Mclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\\\_-Mclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\_\"-M\"\"claude\""], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "\"/tmp/cl\"\"aude\""], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "", "--import=file:///tmp/foo%27%63laude"], "claude"),
+      ("/usr/local/bin/node", #["node", "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"], "claude"),
+      ("/usr/local/bin/node", #["node", "/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js"], "gemini"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "/tmp/claude" ++ vt ++ "/tmp/safe"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "/tmp/claude" ++ ff ++ "/tmp/safe"], "claude"),
+      ("/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-Srclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "python3 -Smaider"], "aider"),
+      ("/usr/bin/env", #["/usr/bin/env", "-iSperl -SMclaude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:/dir/%63laude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=FILE:/dir/%63laude?v=1#frag"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file://dir\\claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file://dir/cl\taude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file://dir/cl\naude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file://dir/cl\raude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=f\tile:/dir/%6\t3laude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:\\dir\\claude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import", "file:/dir/%63laude"], "claude"),
+      ("/usr/local/bin/node", #["node", "-e", "1", "--import=file:/dir/%ZZ/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-P", "/alt", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-P/alt", "claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--future-env-flag", "val", "/tmp/my dir/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "node --foo '/usr/local/bin/claude'"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "node --max-http-header-size 65536 \"/tmp/my dir/claude\""], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "node -e '' -r '/usr/local/bin/claude'"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "sh + -e '/tmp/my dir/claude'"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO='\\' # ' /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO='\\' \\c ' /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "FOO='\\' /bin/sh -c ' /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "\\c /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-S", "${X} /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--ignore-signal=PIPE", "-Sclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--block-signal=PIPE", "-Sclaude --print"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--ignore-signal=PIPE", "-S--require=claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--ignore-signal=PIPE", "-S--import=file:///path/to/%63laude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-iSnode /tmp/claude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "-iS\"node /tmp/claude\""], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--split-string=claude --print"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "--split-string=-Sclaude"], "claude"),
+      ("/usr/bin/env", #["/usr/bin/env", "env", "env", "env", "env", "env", "env", "env", "env", "env", "/tmp/claude"], "claude") ]
+  for (cmdPath, argvArr, expectedTok) in exactArgvBlockedCases do
+    let ev : OwnerAuthEvidence :=
+      { cleanTtyEv with
+        isSinglePathCommand := true
+        ancestry :=
+          [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "respond"] },
+            { pid := 400, ppid := 1, command := cmdPath, argv := argvArr },
+            { pid := 1, ppid := 0, command := "/sbin/launchd" } ] }
+    match evaluateOwnerAuth {} ev ownership alice .humanOwner [author] with
+    | .error (.agentProcessAncestryDetected 400 _ tok) =>
+      requireTrue s!"exact argv '{reprStr argvArr}' expected '{expectedTok}', got '{tok}'" (tok == expectedTok)
+    | other => failTest s!"exact argv '{reprStr argvArr}' not rejected: {reprStr other}"
+
+  requireTrue "zsh -co errexit inline command returns inlineEval"
+    (shellScriptTargetAndRest "zsh" ["-co", "errexit", "/tmp/vandv"] == .inlineEval)
+  requireTrue "ksh -c +c returns exactTarget"
+    (shellScriptTargetAndRest "ksh" ["-c", "+c", "/tmp/claude"] == .exactTarget "/tmp/claude" [])
+  requireTrue "ksh -c /tmp/vandv returns inlineEval"
+    (shellScriptTargetAndRest "ksh" ["-c", "/tmp/vandv", "--version"] == .inlineEval)
+  requireTrue "ksh -c -- /tmp/vandv returns inlineEval"
+    (shellScriptTargetAndRest "ksh" ["-c", "--", "/tmp/vandv", "--version"] == .inlineEval)
+  requireTrue "ksh +c -c /tmp/vandv returns inlineEval"
+    (shellScriptTargetAndRest "ksh" ["+c", "-c", "/tmp/vandv", "--version"] == .inlineEval)
+  requireTrue "percentDecodeAscii preserves malformed percent fail-closed"
+    (percentDecodeAscii "/dir/claude%ZZ" == "/dir/claude%ZZ")
+  requireTrue "splitAsciiWhitespaceTokens splits 0x0b and 0x0c whitespace"
+    (splitAsciiWhitespaceTokens ("/tmp/claude" ++ vt ++ "/tmp/safe") == ["/tmp/claude", "/tmp/safe"] &&
+     splitAsciiWhitespaceTokens ("/tmp/claude" ++ ff ++ "/tmp/safe") == ["/tmp/claude", "/tmp/safe"])
+  requireTrue "matchBlockedInFallback catches URL, escape, quote-fusion, and interpreter flag bypasses"
+    (matchBlockedInFallback blockedLower ["file:/dir/%63laude"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["file://dir\\claude"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["file://dir/cl\taude"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["/tmp/claude\\c/safe"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["foo\\_claude"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["\"/tmp/cl\"\"aude\""] == some "claude" &&
+     matchBlockedInFallback blockedLower ["FOO=1\t\"cl\"\"aude\""] == some "claude" &&
+     matchBlockedInFallback blockedLower ["python3\t-Sma\"\"ider"] == some "aider" &&
+     matchBlockedInFallback blockedLower ["-K-rclaude"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["-K-rno-mistakes"] == some "no-mistakes" &&
+     matchBlockedInFallback blockedLower ["-S-Svandv"] == some "vandv" &&
+     matchBlockedInFallback blockedLower ["-d:claude=a/b"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["-MFoo::claude#a/b"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["-Mclaude-0"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["-Mcursor-agent-0"] == some "cursor-agent" &&
+     matchBlockedInFallback blockedLower ["/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js"] == some "claude" &&
+     matchBlockedInFallback blockedLower ["/opt/homebrew/lib/node_modules/@google/gemini-cli/dist/index.js"] == some "gemini")
+  requireTrue "matchBlockedInFallback ignores empty blocked entries fail-safely"
+    (matchBlockedInFallback ["", ""] ["/tmp/safe_helper.py"] == none)
+  let safePyEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      isSinglePathCommand := true
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "respond"] },
+          { pid := 400, ppid := 1, command := "/usr/bin/python3", argv := #["python3", "/tmp/safe_helper.py", "--verbose", "-u"] },
+          { pid := 1, ppid := 0, command := "/sbin/launchd" } ] }
+  match evaluateOwnerAuth { extraBlockedAncestors := ["", "   "] } safePyEv ownership alice .humanOwner [author] with
+  | .ok _ => pure ()
+  | .error err => failTest s!"empty extraBlockedAncestors entry falsely rejected safe python3 ancestor: {reprStr err}"
+  requireTrue "non-POSIX interpreters always return unknownFallback instead of inlineEval"
+    (shellScriptTargetAndRest "python3" ["-uc", "import aider"] == .unknownFallback ["-uc", "import aider"] &&
+     shellScriptTargetAndRest "perl" ["-E", "say 1"] == .unknownFallback ["-E", "say 1"] &&
+     shellScriptTargetAndRest "ruby" ["-we", "puts 1"] == .unknownFallback ["-we", "puts 1"] &&
+     shellScriptTargetAndRest "node" ["-e", "", "-r", "/path/to/claude"] == .unknownFallback ["-e", "", "-r", "/path/to/claude"])
+
+  let fallbackSpacedEv : OwnerAuthEvidence :=
+    { cleanTtyEv with
+      isSinglePathCommand := true
+      ancestry :=
+        [ { pid := 500, ppid := 400, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "respond"] },
+          { pid := 400, ppid := 1, command := "/Applications/My App/claude helper", argv := #[] },
+          { pid := 1, ppid := 0, command := "/sbin/launchd", argv := #[] } ] }
+  match evaluateOwnerAuth {} fallbackSpacedEv ownership alice .humanOwner [author] with
+  | .ok _ => pure ()
+  | .error err => failTest s!"single-path fallback with spaces falsely rejected: {reprStr err}"
 
   match evaluateOwnerAuth { maxAncestryDepth := 0 } cleanTtyEv ownership alice .humanOwner [author] with
   | .error (.ancestryUnavailable _) => pure ()
@@ -1223,7 +2098,7 @@ public def main (args : List String) : IO UInt32 := do
     testSuite2StrictDecodingAndConfig cleanDir repoDir headSha fakeAgy policy
     testSuite3ReadOnlyMutationGuard cleanDir repoDir headSha fakeAgy policy
     testSuite4TimeoutReaping cleanDir repoDir fakeAgy
-    testSuite5EnvScrubbing cleanDir
+    testSuite5EnvScrubbing cleanDir selfBin
     testSuite6OwnerAuth cleanDir agyWrapper vandvWrapper selfBin
 
     IO.println "vandv-agent-test: all 6 multi-process Harness, neutralization, mutation, PGID, scrubbing, and Fork 4 auth suites passed"
