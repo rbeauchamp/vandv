@@ -91,7 +91,7 @@ Inspection of the live `0700`/`0600` local custody store (`state.sqlite3`), `van
 
 - **Data-loss events:** `0` (all `97` migrated v1 changesets and all live journal entries remained intact with a verified `0600` pre-migration SQLite backup and `0` stranded `pending_effects`).
 - **Authority violations:** `0` (`0` unauthorized `owner-decided` events, `0` silent `passed_with_override` runs, and fail-closed exit `10` on all `35` parked runs).
-- **Unrecoverable crash states:** `0` (`0` runs left in `dead` state and `0` non-empty `pending_effects` rows across all `16` repositories).
+- **Unrecoverable crash states:** `0` (`0` non-empty `pending_effects` rows across the local custody store at the pre-commit snapshot, distinct from `3` recoverable pre-`#47`/`#49` `dead` runs from `2026-12-27` with no live `vandv` process—`1` in `rbeauchamp/vandv` stopped at `verify` and `2` in `Repository D` stopped at `review` and `verify`; `HonestLiveness` in `VandVCore/Projections.lean` only persists `idle`, `working`, `parked`, or `terminal` into `run_status_index` and `branch_status_index`, while `classifyObservedLiveness` in `VandVShell/Locks.lean` derives `dead` dynamically during cold read-only `vandv status --json` probes when a persisted `working` row has an `unlocked` or `missing` kernel `flock` lock, reporting `lock_state: "unlocked"`, `run.status: "dead"`, and `run.liveness: "dead"` for all `3` runs).
 - **Process and lock leaks:** `0` (`0` leaked child processes, `0` false-`dead` probes, and `0` orphaned `run-*.lock` files verified by `scripts/bench-nfr.sh --require-audit` on both `ubuntu-24.04` and `macos-latest`).
 - **Gate escapes:** `0` across all `5` active cutover repositories and all `16` migrated repositories.
 
