@@ -489,14 +489,113 @@ def testSuite3InitAndStageAndPromptHook (ce : CliEnv) : IO Unit := do
       group := { read := true, execution := true }
       other := { read := true, execution := true } }
   let nestedAncPush ← runProc fakeNoMistakesBin
-    #["--no-pty", "git", "-C", srcDir, "push", "gate", "feat/hook-stage"] none
+    #["--no-pty", "git", "push", "gate", "feat/hook-stage"] (some srcDir)
     #[ ("VANDV_HOME", some vandvHome)
      , ("GIT_CONFIG_NOSYSTEM", some "1")
      , ("GIT_CONFIG_GLOBAL", some "/dev/null")
      , ("GIT_TERMINAL_PROMPT", some "0") ]
+  let nestedAncCombined := nestedAncPush.stderr ++ nestedAncPush.stdout
   requireTrue "pre-receive rejects real no-mistakes process ancestry" (nestedAncPush.exitCode != 0)
-  requireTrue "real no-mistakes ancestry error mentions nested gate"
-    (hasSubstring (nestedAncPush.stderr ++ nestedAncPush.stdout) "nested gate")
+  requireTrue s!"real no-mistakes ancestry error mentions ancestor pid and (no-mistakes) (got: {nestedAncCombined})"
+    (hasSubstring nestedAncCombined "nested gate ancestor process pid" &&
+     hasSubstring nestedAncCombined "(no-mistakes)")
+
+  let spacedWrapDir := ce.cleanDir ++ "/space wrap dir"
+  IO.FS.createDirAll (System.FilePath.mk spacedWrapDir)
+  let hookPushEnv : Array (String × Option String) :=
+    #[ ("VANDV_HOME", some vandvHome)
+     , ("GIT_CONFIG_NOSYSTEM", some "1")
+     , ("GIT_CONFIG_GLOBAL", some "/dev/null")
+     , ("GIT_TERMINAL_PROMPT", some "0") ]
+  for wrapName in ["vandv", "no-mistakes"] do
+    let wrapScript := spacedWrapDir ++ "/" ++ wrapName
+    writeText wrapScript "#!/bin/sh\n\"$@\"\n"
+    IO.setAccessRights (System.FilePath.mk wrapScript)
+      { user := { read := true, write := true, execution := true }
+        group := { read := true, execution := true }
+        other := { read := true, execution := true } }
+    let assertNestedAncestry (lbl : String) (out : IO.Process.Output) : IO Unit := do
+      let combined := out.stderr ++ out.stdout
+      requireTrue s!"pre-receive rejects {lbl} {wrapName} ancestry (exit={out.exitCode}, out={combined})"
+        (out.exitCode != 0)
+      requireTrue s!"{lbl} {wrapName} ancestry error mentions ancestor pid and ({wrapName}) (got: {combined})"
+        (hasSubstring combined "nested gate ancestor process pid" &&
+         hasSubstring combined s!"({wrapName})")
+    let nestedShellPush ← runProc "/bin/sh"
+      #[wrapScript, "git", "push", "gate", "feat/hook-stage"] (some srcDir) hookPushEnv
+    assertNestedAncestry "shell-wrapped" nestedShellPush
+    let nestedEmptyArgv0Push ← runProc "/bin/bash"
+      #["-c", "exec -a '' /bin/bash -o pipefail \"$1\" git push gate feat/hook-stage", "_", wrapScript] (some srcDir) hookPushEnv
+    assertNestedAncestry "empty-argv0 bash -o pipefail" nestedEmptyArgv0Push
+    let nestedBashExtglobPush ← runProc "/bin/bash"
+      #["-O", "extglob", wrapScript, "git", "push", "gate", "feat/hook-stage"] (some srcDir) hookPushEnv
+    assertNestedAncestry "bash -O extglob" nestedBashExtglobPush
+    let nestedShPlusPush ← runProc "/bin/sh"
+      #["+", "-e", wrapScript, "git", "push", "gate", "feat/hook-stage"] (some srcDir) hookPushEnv
+    assertNestedAncestry "sh + -e" nestedShPlusPush
+    let nestedEnvSQuotedPush ← runProc "/usr/bin/env"
+      #["-S", s!"FOO='\\' # ' /bin/sh + -e '{wrapScript}' git push gate feat/hook-stage"] (some srcDir) hookPushEnv
+    assertNestedAncestry "env -S escaped-quote sh + -e" nestedEnvSQuotedPush
+    let chunk1kCli := String.ofList (List.replicate 1024 'b')
+    let mut pad100kCli := ""
+    for _ in List.range 100 do
+      pad100kCli := pad100kCli ++ chunk1kCli
+    let nestedHugeArgvPush ← runProc "/bin/bash"
+      #["--rcfile", pad100kCli, "--rcfile", pad100kCli, "--rcfile", pad100kCli,
+        wrapScript, "git", "push", "gate", "feat/hook-stage"] (some srcDir) hookPushEnv
+    assertNestedAncestry ">300KiB bash --rcfile x3" nestedHugeArgvPush
+    if System.Platform.isOSX then
+      for zFlag in ["-O", "-oerrexit", "-ocorrectall", "+"] do
+        let nestedZshPush ← runProc "/bin/zsh"
+          #[zFlag, wrapScript, "git", "push", "gate", "feat/hook-stage"] (some srcDir) hookPushEnv
+        assertNestedAncestry s!"zsh {zFlag}" nestedZshPush
+      for (kLbl, kArgs) in
+        [ ("ksh ++", #["++", wrapScript, "git", "push", "gate", "feat/hook-stage"]),
+          ("ksh -o -o errexit", #["-o", "-o", "errexit", wrapScript, "git", "push", "gate", "feat/hook-stage"]),
+          ("ksh +o -o errexit", #["+o", "-o", "errexit", wrapScript, "git", "push", "gate", "feat/hook-stage"]),
+          ("ksh -c +c", #["-c", "+c", wrapScript, "git", "push", "gate", "feat/hook-stage"]),
+          ("ksh -ec +c", #["-ec", "+c", wrapScript, "git", "push", "gate", "feat/hook-stage"]) ] do
+        let nestedKshPush ← runProc "/bin/ksh" kArgs (some srcDir) hookPushEnv
+        assertNestedAncestry kLbl nestedKshPush
+
+  let benignShWrap := spacedWrapDir ++ "/benign-sh-wrapper"
+  writeText benignShWrap "#!/bin/sh\n\"$@\"\n"
+  IO.setAccessRights (System.FilePath.mk benignShWrap)
+    { user := { read := true, write := true, execution := true }
+      group := { read := true, execution := true }
+      other := { read := true, execution := true } }
+  let benignShPush ← runProc "/bin/sh"
+    #[benignShWrap, "git", "push", "gate", "HEAD:refs/heads/feat/hook-benign-sh"] (some srcDir) hookPushEnv
+  requireTrue s!"pre-receive allows benign sh wrapper push (exit={benignShPush.exitCode}, out={benignShPush.stderr ++ benignShPush.stdout})"
+    (benignShPush.exitCode == 0 &&
+     hasSubstring (benignShPush.stderr ++ benignShPush.stdout) "Run 'vandv run'")
+
+  let benignPyWrap := spacedWrapDir ++ "/benign-py-wrapper.py"
+  writeText benignPyWrap "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+  let benignPyPush ← runProc "python3"
+    #[benignPyWrap, "git", "push", "gate", "HEAD:refs/heads/feat/hook-benign-py"] (some srcDir) hookPushEnv
+  requireTrue s!"pre-receive allows benign python3 wrapper push (exit={benignPyPush.exitCode}, out={benignPyPush.stderr ++ benignPyPush.stdout})"
+    (benignPyPush.exitCode == 0 &&
+     hasSubstring (benignPyPush.stderr ++ benignPyPush.stdout) "Run 'vandv run'")
+
+  for (bsLbl, bsCmd, bsArgv, bsExpect) in
+    [ ("env -S FOO=1\\_-Svandv", "/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\_-Svandv"], "(vandv)"),
+      ("env -S FOO=1\\v-Svandv", "/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\v-Svandv"], "(vandv)"),
+      ("env -S FOO=1\\_-Sno-mistakes", "/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\\_-Sno-mistakes"], "(no-mistakes)"),
+      ("env -S-Svandv", "/usr/bin/env", #["/usr/bin/env", "-S-Svandv"], "(vandv)"),
+      ("env -S FOO=1\\t\"va\"\"ndv\"", "/usr/bin/env", #["/usr/bin/env", "-S", "FOO=1\t\"va\"\"ndv\""], "(vandv)"),
+      ("ruby -K-rvandv", "/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-K-rvandv"], "(vandv)"),
+      ("ruby -K-rno-mistakes", "/usr/bin/ruby", #["ruby", "-e", "", "-I", "/tmp/dir", "-K-rno-mistakes"], "(no-mistakes)") ] do
+    let res := VandVCLI.Context.evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := bsCmd, argv := bsArgv }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true
+    match res with
+    | some msg =>
+      requireTrue s!"evaluateNestedGateContext {bsLbl} mentions ancestor pid and {bsExpect} (got: {msg})"
+        (hasSubstring msg "nested gate ancestor process pid" && hasSubstring msg bsExpect)
+    | none => failTest s!"evaluateNestedGateContext {bsLbl} was not rejected fail-closed"
 
   let pushFeat ← runGitRaw srcDir #["push", "gate", "feat/hook-stage"] #[("VANDV_HOME", some vandvHome)]
   requireTrue s!"pre-receive stages feature branch (stderr={pushFeat.stderr})" (pushFeat.exitCode == 0)
@@ -911,6 +1010,10 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   let ghsTok := "gh" ++ "s_1234567890abcdef1234567890"
   let ghrTok := "gh" ++ "r_1234567890abcdef1234567890"
   let akiaTok := "AK" ++ "IA0123456789ABCDEF"
+  let asiaTok := "AS" ++ "IA0123456789ABCDEF"
+  let xoxoTok := "xo" ++ "xo-1234567890-abcdef"
+  let xoxsTok := "xo" ++ "xs-1234567890-abcdef"
+  let safeNonSlack := "xo" ++ "xx-1234567890"
   let privKeyBlock :=
     "-----" ++ "BEGIN " ++ "RSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ "-----\n" ++
     "SECRET_KEY_BODY_SHOULD_BE_STRIPPED\n" ++
@@ -926,7 +1029,7 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   let bareKeyLine := "bare header " ++ "BEGIN " ++ "DSA " ++ "PRIVATE" ++ " " ++ "KEY" ++ " mention"
   let secretArtPath := vandvHome ++ "/artifacts/run-" ++ runKeySuite5 ++ ".verify.log"
   writeFile0600 secretArtPath
-    s!"token={secretTok} prefixed=pfx_{secretTok} o={ghoTok} u={ghuTok} s={ghsTok} r={ghrTok} aws={akiaTok} aws2=aws-{akiaTok}\n{privKeyBlock}\n{encPrivKeyBlock}\n{pgpPrivKeyBlock}\n{bareKeyLine}\nafter-secret-line\n"
+    s!"token={secretTok} prefixed=pfx_{secretTok} o={ghoTok} u={ghuTok} s={ghsTok} r={ghrTok} aws={akiaTok} aws2=aws-{akiaTok} sts={asiaTok} slacko={xoxoTok} slacks={xoxsTok}\n{privKeyBlock}\n{encPrivKeyBlock}\n{pgpPrivKeyBlock}\n{bareKeyLine}\nASIA ASIAN {safeNonSlack} after-secret-line\n"
   let redactLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/parked-flow", "--json"]
     vandvHome (some ce.cleanDir)
   requireTrue "redacted logs --json exit 0" (redactLogsOut.exitCode == 0)
@@ -936,6 +1039,12 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
   requireTrue "logs --json never leaks github server token" (!hasSubstring redactLogsOut.stdout ghsTok)
   requireTrue "logs --json never leaks github refresh token" (!hasSubstring redactLogsOut.stdout ghrTok)
   requireTrue "logs --json never leaks aws key token" (!hasSubstring redactLogsOut.stdout akiaTok)
+  requireTrue "logs --json never leaks aws sts asia token" (!hasSubstring redactLogsOut.stdout asiaTok)
+  requireTrue "logs --json never leaks slack xoxo token" (!hasSubstring redactLogsOut.stdout xoxoTok)
+  requireTrue "logs --json never leaks slack xoxs token" (!hasSubstring redactLogsOut.stdout xoxsTok)
+  requireTrue "logs --json preserves safe non-secret ASIA/xoxx prose"
+    (hasSubstring redactLogsOut.stdout "ASIA ASIAN" &&
+     hasSubstring redactLogsOut.stdout safeNonSlack)
   requireTrue "logs --json never leaks rsa private key body" (!hasSubstring redactLogsOut.stdout "SECRET_KEY_BODY_SHOULD_BE_STRIPPED")
   requireTrue "logs --json never leaks encrypted private key body" (!hasSubstring redactLogsOut.stdout "SECRET_ENC_KEY_BODY_SHOULD_BE_STRIPPED")
   requireTrue "logs --json never leaks pgp private key body" (!hasSubstring redactLogsOut.stdout "SECRET_PGP_KEY_BODY_SHOULD_BE_STRIPPED")

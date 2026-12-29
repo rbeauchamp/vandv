@@ -55,6 +55,7 @@ structure ProcInfo where
   pid : UInt32
   ppid : UInt32
   command : String
+  argv : Array String := #[]
   deriving @[expose] DecidableEq, @[expose] Repr
 
 @[expose] def decodeStatus (packed : UInt64) : Except PosixError Unit :=
@@ -217,9 +218,15 @@ def getPpid : IO UInt32 := do
   return (← VandVFFI.Posix.callerIds).1.toUInt32
 
 def procInfo (pid : UInt32) : IO (Except PosixError ProcInfo) := do
-  let (packed, ppid, command) ← VandVFFI.Posix.procInfo pid
+  let (packed, ppid, command, argv) ← VandVFFI.Posix.procInfo pid
   return match decodeStatus packed with
-  | .ok () => .ok { pid, ppid, command }
+  | .ok () => .ok { pid, ppid, command, argv }
+  | .error e => .error e
+
+def ambientEnv : IO (Except PosixError (Array String)) := do
+  let (packed, entries) ← VandVFFI.Posix.ambientEnv
+  return match decodeStatus packed with
+  | .ok () => .ok entries
   | .error e => .error e
 
 def procAncestryAux (cur : UInt32) (seen : List UInt32) : Nat → IO (List ProcInfo)

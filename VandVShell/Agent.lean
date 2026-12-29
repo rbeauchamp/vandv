@@ -722,7 +722,33 @@ def runCapturedPgid
             paths := decoded :: paths
   return paths.reverse
 
-def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String) :
+def maxUntrackedHashBytes : UInt64 := 16777216
+
+private def hashHandleBoundedAux
+    (relPath : String)
+    (h : IO.FS.Handle)
+    (maxBytes : UInt64)
+    (h1 h2 : UInt64)
+    (total : UInt64) : Nat → IO (Except AgentError String)
+  | 0 => return .error (.worktreeProbeFailed s!"untracked file {relPath} exceeded bounded read chunk limit")
+  | fuel + 1 => do
+    let rem : UInt64 := maxBytes - total
+    let toRead : USize :=
+      if rem >= 65536 then 65536 else (rem + 1).toNat.toUSize
+    let chunk ← h.read toRead
+    if chunk.isEmpty then
+      return .ok (u64Hex h1 ++ u64Hex h2 ++ "-" ++ toString total)
+    else
+      let nextTotal := total + chunk.size.toUInt64
+      if nextTotal > maxBytes then
+        return .error (.worktreeProbeFailed s!"untracked file {relPath} exceeds {maxBytes} byte snapshot limit")
+      else
+        let h1' := fnv1a64Bytes h1 chunk
+        let h2' := fnv1a64Bytes h2 chunk
+        hashHandleBoundedAux relPath h maxBytes h1' h2' nextTotal fuel
+
+def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String)
+    (maxBytes : UInt64 := maxUntrackedHashBytes) :
     IO (Except AgentError String) := do
   let fullPath := stripTrailingSlashes canonicalWt ++ "/" ++ relPath
   match ← Posix.lstatPath fullPath with
@@ -732,6 +758,8 @@ def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String) :
     | .symlink =>
       return .ok s!"L:{relPath}:{st.dev}:{st.ino}:{st.size}:{st.mode}"
     | .file =>
+      if st.size > maxBytes then
+        return .error (.worktreeProbeFailed s!"untracked file {relPath} exceeds {maxBytes} byte snapshot limit ({st.size} bytes)")
       match ← Posix.resolveConfined canonicalWt fullPath with
       | .error err => return .error (.worktreeProbeFailed s!"untracked path outside worktree {relPath}: {reprStr err}")
       | .ok confinedPath =>
@@ -742,19 +770,27 @@ def hashConfinedUntrackedEntry (canonicalWt : String) (relPath : String) :
             match ← Posix.verifyFdInode fd confinedPath with
             | .error err => return .error (.worktreeProbeFailed s!"verifyFdInode pre-read untracked {relPath}: {reprStr err}")
             | .ok () =>
-              let bytesRes : Except AgentError ByteArray ←
-                try
-                  let bs ← IO.FS.readBinFile (System.FilePath.mk confinedPath)
-                  pure (Except.ok bs)
-                catch e =>
-                  pure (Except.error (.worktreeProbeFailed s!"read untracked path {relPath}: {e}"))
-              match bytesRes with
-              | .error err => return .error err
-              | .ok bs =>
-                match ← Posix.verifyFdInode fd confinedPath with
-                | .error err => return .error (.worktreeProbeFailed s!"verifyFdInode post-read untracked {relPath}: {reprStr err}")
-                | .ok () =>
-                  return .ok s!"F:{relPath}:{st.mode}:{digestByteArray bs}"
+              match ← Posix.lstatPath confinedPath with
+              | .error err => return .error (.worktreeProbeFailed s!"lstat post-open untracked {relPath}: {reprStr err}")
+              | .ok st2 =>
+                if st2.kind != .file then
+                  return .error (.worktreeProbeFailed s!"untracked path {relPath} is no longer a regular file")
+                if st2.size > maxBytes then
+                  return .error (.worktreeProbeFailed s!"untracked file {relPath} exceeds {maxBytes} byte snapshot limit ({st2.size} bytes)")
+                let fuel : Nat := (maxBytes.toNat / 4096) + 64
+                let digestRes : Except AgentError String ←
+                  try
+                    let h ← IO.FS.Handle.mk (System.FilePath.mk confinedPath) .read
+                    hashHandleBoundedAux relPath h maxBytes 0xCBF29CE484222325 0xAF63DC4C8601EC8C 0 fuel
+                  catch e =>
+                    pure (Except.error (.worktreeProbeFailed s!"read untracked path {relPath}: {e}"))
+                match digestRes with
+                | .error err => return .error err
+                | .ok digest =>
+                  match ← Posix.verifyFdInode fd confinedPath with
+                  | .error err => return .error (.worktreeProbeFailed s!"verifyFdInode post-read untracked {relPath}: {reprStr err}")
+                  | .ok () =>
+                    return .ok s!"F:{relPath}:{st2.mode}:{digest}"
           finally
             let _ ← Posix.closeFd fd
     | .dir =>

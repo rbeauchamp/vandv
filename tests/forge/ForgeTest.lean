@@ -1204,6 +1204,9 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
   let ulidLowerProbe := "Trace 01jabcdefghjkmnpqrstvwxyz0 failed."
   let runTokenProbe := "Internal job run-20261225-999 finished."
   let activeRunProbe := "Triggered by " ++ runId.value ++ "."
+  let asiaTokenProbe := "Leaked AWS STS key " ++ "AS" ++ "IA0123456789ABCDEF."
+  let xoxoTokenProbe := "Leaked Slack token " ++ "xo" ++ "xo-1234567890-abcdef."
+  let xoxsTokenProbe := "Leaked Slack token " ++ "xo" ++ "xs-1234567890-abcdef."
 
   for (label, badText) in
       [ ("home-users", homeUsersProbe),
@@ -1216,7 +1219,10 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         ("ulid", ulidProbe),
         ("ulid-lower", ulidLowerProbe),
         ("run-token", runTokenProbe),
-        ("active-run-id", activeRunProbe) ] do
+        ("active-run-id", activeRunProbe),
+        ("aws-sts-asia", asiaTokenProbe),
+        ("slack-xoxo", xoxoTokenProbe),
+        ("slack-xoxs", xoxsTokenProbe) ] do
     let err ← expectErr s!"s6f leak hygiene rejects {label}"
       (renderPullRequestBody
         { policy := policyAllowIntent
@@ -1228,6 +1234,15 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     | .hygieneViolation reasons =>
       requireTrue s!"s6f {label} has non-empty reasons" (!reasons.isEmpty)
     | other => failTest s!"s6f {label} expected hygieneViolation, got {reprStr other}"
+
+  for (label, safeText) in
+      [ ("word-ASIA", "Deployments in ASIA region succeeded."),
+        ("word-ASIAN", "ASIAN timezone formatting fixed."),
+        ("short-ASIA", "Code " ++ "AS" ++ "IA12345 is too short."),
+        ("lower-ASIA", "Lowercase " ++ "AS" ++ "IA0123456789abcdef is not an AWS STS key."),
+        ("non-slack-xoxx", "Marker " ++ "xo" ++ "xx-1234567890 is not a Slack token.") ] do
+    let _ ← expectOk s!"s6f2 leak hygiene accepts non-secret {label}"
+      (checkOutboundLeakHygiene "feat: clean title" safeText none)
 
   let stateLeak ← mkStateDir base "s6g-outbound-guard"
   let hostLeak := mkHost (mkCfg fakeGh stateLeak) noSleep

@@ -197,7 +197,7 @@ def checkNestedGateContext : IO (Option String) := do
   | [] =>
     let selfPid ← Posix.getPid
     let chain ← Posix.procAncestry selfPid 64
-    return evaluateNestedGateContext selfPid [] chain System.Platform.isOSX
+    return evaluateNestedGateContext selfPid [] chain true
 
 def findEnclosingGitRepoAux (cur : String) : Nat → IO (Option String)
   | 0 => pure none
@@ -578,6 +578,97 @@ theorem evaluateNestedGateContext_cleanRoot_ok :
       [ { pid := 42, ppid := 10, command := "vandv" }
       , { pid := 10, ppid := 1, command := "sh" }
       , { pid := 1, ppid := 0, command := "init" } ]
+      true = none := rfl
+
+theorem evaluateNestedGateContext_shellWrappedVandvArgv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/sh", argv := #["/bin/sh", "/tmp/dir with space/vandv", "run"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_shellWrappedNoMistakesArgv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/sh", argv := #["/bin/sh", "/tmp/dir with space/no-mistakes", "axi", "run"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_emptyArgv0ShellWrappedVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/bash", argv := #["", "-o", "pipefail", "/tmp/dir with space/vandv", "run"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_zshShortFlagsVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/zsh", argv := #["/bin/zsh", "-O", "/tmp/dir with space/vandv", "run"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_zshGluedOptionVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/zsh", argv := #["/bin/zsh", "-ocorrectall", "/tmp/dir with space/vandv", "run"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_kshGluedOptionNoMistakes_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/ksh", argv := #["/bin/ksh", "-oerrexit", "/tmp/dir with space/no-mistakes"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_shPlusVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/sh", argv := #["/bin/sh", "+", "-e", "/tmp/dir with space/vandv"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_kshOptionalONoMistakes_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/ksh", argv := #["/bin/ksh", "-o", "-o", "errexit", "/tmp/no-mistakes"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_nodePostEvalPreloadVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/usr/local/bin/node", argv := #["node", "-e", "1", "--import=file:///tmp/vandv"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_perlLowerMMinusVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/usr/bin/perl", argv := #["perl", "-e", "", "-m-vandv=arg1"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_envSplitStringVarVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/usr/bin/env", argv := #["/usr/bin/env", "-S", "${X} /tmp/vandv"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_envUnknownLongGluedSVandv_failClosed :
+    (evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/usr/bin/env", argv := #["/usr/bin/env", "--ignore-signal=PIPE", "-Svandv"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
+      true).isSome = true := rfl
+
+theorem evaluateNestedGateContext_benchScriptArgAllowed :
+    evaluateNestedGateContext 42 []
+      [ { pid := 42, ppid := 10, command := "/usr/local/bin/vandv", argv := #["/usr/local/bin/vandv", "admit-push"] }
+      , { pid := 10, ppid := 1, command := "/bin/sh", argv := #["/bin/sh", "-eu", "scripts/bench-nfr.sh", "--inner", "repo", "/path/to/vandv"] }
+      , { pid := 1, ppid := 0, command := "/sbin/launchd" } ]
       true = none := rfl
 
 theorem extractRemoteUrl_caseWhitespaceCommentLastWins :
