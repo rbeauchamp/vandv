@@ -6,7 +6,7 @@ namespace VandVCore
 
 @[expose] public section
 
-def zeroAutoFixBudgets : AutoFixBudgets := ⟨0, 0, 0, 0, 0⟩
+def zeroAutoFixBudgets : AutoFixBudgets := ⟨0, 0, 0, 0⟩
 
 def init (ownership : RepoOwnership) : KernelState :=
   { ledger :=

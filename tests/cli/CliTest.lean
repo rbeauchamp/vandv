@@ -1824,6 +1824,171 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
 
   IO.println "CliTest Suite 8 (runtime timeouts, buildDriverConfig wiring, persisted ownership & Fork 4): OK"
 
+def testSuite9ConfigWiringParityAndDeletedKeys (ce : CliEnv) : IO Unit := do
+  let (remoteCfg, srcCfg, mainShaStr) ← initTestRepoPair ce.workDir "suite9-cfg-repo" defaultRepoYaml
+  let ctxCfg ← expectCliOk "suite9 resolveRepoContextFast"
+    (← VandVCLI.Context.resolveRepoContextFast srcCfg "origin")
+  let mainSha ← expectCliOk "suite9 mainSha" (CommitSha.parse mainShaStr)
+
+  let deletedGlobalCases : List (String × String) :=
+    [ ("log_level", "log_level: debug\n")
+    , ("auto_fix", "auto_fix:\n  review: 2\n")
+    , ("review", "review:\n  max_fix_rounds: 5\n")
+    , ("verify", "verify:\n  max_fix_rounds: 5\n")
+    , ("rebase", "rebase:\n  strategy: merge\n") ]
+  for (keyName, rawYaml) in deletedGlobalCases do
+    match decodeGlobalConfigYaml (.content rawYaml) with
+    | .error (.unknownConfigKey k _) =>
+      requireTrue s!"suite9 decodeGlobalConfigYaml rejects '{keyName}' (got key '{k}')" (k == keyName)
+    | other =>
+      failTest s!"suite9 expected decodeGlobalConfigYaml to reject deleted global key '{keyName}', got {reprStr other}"
+    let badHome := ce.workDir ++ "/suite9-bad-global-" ++ keyName
+    writeFile0600 (badHome ++ "/config.yaml") rawYaml
+    let admitBad ← runVandv ce #["admit", "status", "--json"] badHome (some ce.cleanDir)
+    requireTrue s!"suite9 live CLI admit status rejects deleted global key '{keyName}' (exit={admitBad.exitCode}, out={admitBad.stdout}, err={admitBad.stderr})"
+      (admitBad.exitCode != 0 &&
+       hasSubstring (admitBad.stdout ++ admitBad.stderr) "unknownConfigKey" &&
+       hasSubstring (admitBad.stdout ++ admitBad.stderr) keyName)
+    let docBad ← runVandv ce #["doctor", "--repo", srcCfg, "--json"] badHome (some ce.cleanDir)
+    requireTrue s!"suite9 live CLI doctor reports deleted global key '{keyName}' as failure (out={docBad.stdout}, err={docBad.stderr})"
+      (docBad.exitCode != 0 &&
+       hasSubstring (docBad.stdout ++ docBad.stderr) "unknownConfigKey" &&
+       hasSubstring (docBad.stdout ++ docBad.stderr) keyName)
+
+  match decodeGlobalConfigYaml (.content "heavy_work:\n  default_timeout: 999999h\n") with
+  | .error (.schemaViolation f _) =>
+    requireTrue s!"suite9 decodeGlobalConfigYaml rejects > maxDurationMs default_timeout (field={f})"
+      (f == "heavy_work.default_timeout")
+  | other =>
+    failTest s!"suite9 expected schemaViolation for heavy_work.default_timeout > maxDurationMs, got {reprStr other}"
+
+  let digCi ← expectCliOk "suite9 digest auto_fix.ci" (PolicyDigest.parse (VandVShell.Locks.sha256Hex "auto_fix:\n  ci: 3\n"))
+  let repoTrustCtx : RepoConfigTrustContext :=
+    { fromTrustedDefaultBranch := true
+      repo := ctxCfg.repoId
+      trustedDefaultBranch := "main"
+      trustedCommitSha := mainSha
+      configDigest := digCi
+      prTemplateRegularBlob := false }
+  match decodeRepoConfigYaml repoTrustCtx (.content "auto_fix:\n  ci: 3\n") with
+  | .error (.unknownConfigKey k _) =>
+    requireTrue s!"suite9 decodeRepoConfigYaml rejects deleted repo key auto_fix.ci (got '{k}')" (k == "auto_fix.ci")
+  | .error err =>
+    failTest s!"suite9 expected decodeRepoConfigYaml to reject auto_fix.ci, got {reprStr err}"
+  | .ok _ =>
+    failTest "suite9 expected decodeRepoConfigYaml to reject auto_fix.ci, got ok"
+
+  let homeWire := ce.workDir ++ "/suite9-wire-home"
+  let agyWire := ce.workDir ++ "/suite9-wire-agy"
+  let ghWire := ce.workDir ++ "/suite9-wire-gh"
+  let binWire := ce.workDir ++ "/suite9-wire-bin"
+  let initWire ← runVandv ce #["init", "--repo", srcCfg, "--json"] homeWire (some ce.cleanDir)
+  requireTrue s!"suite9 init exit 0 (stderr={initWire.stderr})" (initWire.exitCode == 0)
+
+  let extraWireA :=
+    "agent: antigravity\n" ++
+    "agent_args_override:\n" ++
+    "  antigravity:\n" ++
+    "    - \"--disable-slash-commands\"\n" ++
+    "intent:\n" ++
+    "  publish_intent: false\n" ++
+    "heavy_work:\n" ++
+    "  memory_reserve: 4GiB\n" ++
+    "  default_timeout: 25m\n" ++
+    "providers:\n" ++
+    "  github:\n" ++
+    "    draft_pull_requests: true\n"
+  let pathWireA ← setupArgLoggingFakeHarness ce homeWire agyWire ghWire remoteCfg binWire "clean-pass" extraWireA
+  let gcfgA ← expectCliOk "suite9 loadGlobalConfig full active config"
+    (← VandVShell.Agent.loadGlobalConfig (homeWire ++ "/config.yaml"))
+  let drvCfgA ← expectCliOk "suite9 buildDriverConfig full active config"
+    (← VandVCLI.Context.buildDriverConfig homeWire ctxCfg gcfgA)
+  requireTrue s!"suite9 harness.name == antigravity (got {drvCfgA.harness.name})"
+    (drvCfgA.harness.name == "antigravity")
+  requireTrue "suite9 callerPublishIntent == false" (!drvCfgA.callerPublishIntent)
+  requireTrue "suite9 reservePolicy == fixedBytes 4GiB"
+    (drvCfgA.admitConfig.reservePolicy == .fixedBytes (4096 * 1048576))
+  requireTrue s!"suite9 admit defaultTimeoutMs == 1500000 (got {drvCfgA.admitConfig.defaultTimeoutMs})"
+    (drvCfgA.admitConfig.defaultTimeoutMs == 1500000)
+  requireTrue s!"suite9 repoCommandTimeoutMs == 1500000 (got {drvCfgA.repoCommandTimeoutMs})"
+    (drvCfgA.repoCommandTimeoutMs == 1500000)
+  requireTrue s!"suite9 agentTimeoutMs == 1500000 (got {drvCfgA.agentTimeoutMs})"
+    (drvCfgA.agentTimeoutMs == 1500000)
+
+  let admitStOut ← runVandv ce #["admit", "status", "--json"] homeWire (some ce.cleanDir)
+  requireTrue s!"suite9 admit status exits 0 (stderr={admitStOut.stderr})" (admitStOut.exitCode == 0)
+  let admitStEs ← expectObj "suite9 admit status" (← expectJson "suite9 admit status" admitStOut.stdout)
+  requireTrue "suite9 live admit status reserve_bytes == 4GiB"
+    ((← expectNatField "suite9 admit status" admitStEs "reserve_bytes") == 4096 * 1048576)
+  requireTrue "suite9 live admit status default_timeout_ms == 1500000"
+    ((← expectNatField "suite9 admit status" admitStEs "default_timeout_ms") == 1500000)
+
+  let docWire ← runVandv ce #["doctor", "--repo", srcCfg, "--json"] homeWire (some ce.cleanDir)
+    #[("PATH", some pathWireA)]
+  requireTrue s!"suite9 doctor exits 0 with custom agent_path_override (out={docWire.stdout}, err={docWire.stderr})"
+    (docWire.exitCode == 0 && hasSubstring docWire.stdout (binWire ++ "/fake-agy-wrapped"))
+
+  let intentTokenA := "Suppress-Intent-Token-Suite9-Alpha"
+  let _ ← checkoutFeatureBranch srcCfg "feat/suite9-wire-a" "src/app.txt" "wire_a=1\n" "feat: exercise all global config keys"
+  let runWireA ← runVandv ce
+    #["run", "--repo", srcCfg, "--branch", "feat/suite9-wire-a",
+      "--intent", s!"Verify {intentTokenA} is omitted when global publish_intent is false", "--json"]
+    homeWire (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWireA)]
+  requireTrue s!"suite9 run A exits 0 (got {runWireA.exitCode}, out={runWireA.stdout}, err={runWireA.stderr})"
+    (runWireA.exitCode == 0)
+  let argsLogA ← IO.FS.readFile (System.FilePath.mk (agyWire ++ "/agy_args.log"))
+  requireTrue s!"suite9 agy received --model gemini-4-neon-xhigh (got {argsLogA})"
+    (hasSubstring argsLogA "--model\ngemini-4-neon-xhigh\n")
+  requireTrue s!"suite9 agy received --effort xhigh (got {argsLogA})"
+    (hasSubstring argsLogA "--effort\nxhigh\n")
+  requireTrue s!"suite9 agy received --disable-slash-commands from agent_args_override (got {argsLogA})"
+    (hasSubstring argsLogA "--disable-slash-commands\n")
+  requireTrue s!"suite9 agy received --print-timeout 1500s from heavy_work.default_timeout (got {argsLogA})"
+    (hasSubstring argsLogA "--print-timeout\n1500s\n")
+  let ghLogA ← IO.FS.readFile (System.FilePath.mk (ghWire ++ "/invocations.log"))
+  requireTrue s!"suite9 gh pr create received --draft from providers.github.draft_pull_requests (got {ghLogA})"
+    (hasSubstring ghLogA "pr create" && hasSubstring ghLogA "--draft")
+  let prJsonA ← expectObj "suite9 pr_77.json" (← expectJson "suite9 pr_77.json"
+    (← IO.FS.readFile (System.FilePath.mk (ghWire ++ "/pr_77.json"))))
+  let prBodyA ← expectStrField "suite9 pr_77.json" prJsonA "body"
+  requireTrue s!"suite9 PR body omitted Owner Intent when intent.publish_intent=false (got {prBodyA})"
+    (!hasSubstring prBodyA "## Intent" && !hasSubstring prBodyA intentTokenA)
+
+  try IO.FS.removeFile (System.FilePath.mk (agyWire ++ "/agy_args.log")) catch _ => pure ()
+  try IO.FS.removeFile (System.FilePath.mk (ghWire ++ "/invocations.log")) catch _ => pure ()
+  let extraWireB :=
+    "agent: auto\n" ++
+    "intent:\n" ++
+    "  publish_intent: true\n" ++
+    "providers:\n" ++
+    "  github:\n" ++
+    "    draft_pull_requests: false\n"
+  let pathWireB ← setupArgLoggingFakeHarness ce homeWire agyWire ghWire remoteCfg binWire "clean-pass" extraWireB
+  let gcfgB ← expectCliOk "suite9 loadGlobalConfig auto + publish_intent true"
+    (← VandVShell.Agent.loadGlobalConfig (homeWire ++ "/config.yaml"))
+  let drvCfgB ← expectCliOk "suite9 buildDriverConfig auto"
+    (← VandVCLI.Context.buildDriverConfig homeWire ctxCfg gcfgB)
+  requireTrue "suite9 agent:auto harness.name == antigravity" (drvCfgB.harness.name == "antigravity")
+  requireTrue "suite9 callerPublishIntent == true" drvCfgB.callerPublishIntent
+  let intentTokenB := "Publish-Intent-Token-Suite9-Beta"
+  let _ ← checkoutFeatureBranch srcCfg "feat/suite9-wire-b" "src/app.txt" "wire_b=1\n" "feat: exercise publish_intent true and draft false"
+  let runWireB ← runVandv ce
+    #["run", "--repo", srcCfg, "--branch", "feat/suite9-wire-b",
+      "--intent", s!"Verify {intentTokenB} appears when global publish_intent is true", "--json"]
+    homeWire (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWireB)]
+  requireTrue s!"suite9 run B exits 0 (got {runWireB.exitCode}, out={runWireB.stdout}, err={runWireB.stderr})"
+    (runWireB.exitCode == 0)
+  let ghLogB ← IO.FS.readFile (System.FilePath.mk (ghWire ++ "/invocations.log"))
+  requireTrue s!"suite9 gh pr create omitted --draft when draft_pull_requests=false (got {ghLogB})"
+    (hasSubstring ghLogB "pr create" && !hasSubstring ghLogB "--draft")
+  let prJsonB ← expectObj "suite9 pr_78.json" (← expectJson "suite9 pr_78.json"
+    (← IO.FS.readFile (System.FilePath.mk (ghWire ++ "/pr_78.json"))))
+  let prBodyB ← expectStrField "suite9 pr_78.json" prJsonB "body"
+  requireTrue s!"suite9 PR body published Owner Intent when intent.publish_intent=true (got {prBodyB})"
+    (hasSubstring prBodyB "## Intent" && hasSubstring prBodyB intentTokenB)
+
+  IO.println "CliTest Suite 9 (100% GlobalConfig runtime wiring parity & 6 deleted key boundary probes): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -1837,7 +2002,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite6SyncAndAdmit ce
     testSuite7DeadRunLivenessAndCoordSeparation ce
     testSuite8RuntimeTimeoutsAndPersistedOwnership ce
-    IO.println "vandv-cli-test: all 8 black-box CLI suites passed"
+    testSuite9ConfigWiringParityAndDeletedKeys ce
+    IO.println "vandv-cli-test: all 9 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

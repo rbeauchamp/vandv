@@ -308,9 +308,23 @@ def runTrustedRepoCommand
               cwd := worktreeDir
               stdoutFd := some outFd
               stderrFd := some errFd }
-          let effTimeout := timeoutMs?.orElse (fun _ => some cfg.repoCommandTimeoutMs)
-          let runRes ← Admit.runHeavyStepWithAdmission cfg.admitConfig hints stepName cmdSpec
-            effTimeout s!"vandv:{stepName}" worktreeDir
+          let runRes ←
+            match Admit.matchHeavyStep hints stepName with
+            | some ⟨hsStepName, hsMemMiB, hsLimit?, hsTimeoutMs?⟩ =>
+              let effTimeout :=
+                timeoutMs?.orElse (fun _ => hsTimeoutMs?.orElse (fun _ => some cfg.repoCommandTimeoutMs))
+              let hsSpec : HeavyStepSpec :=
+                { stepName := hsStepName
+                  estimatedMemMiB := hsMemMiB
+                  limit := hsLimit?
+                  timeoutMs := hsTimeoutMs? }
+              match Admit.heavyStepRequest hsSpec effTimeout s!"vandv:{stepName}" worktreeDir with
+              | .error e => pure (.error e)
+              | .ok req => Admit.runWithAdmission cfg.admitConfig req cmdSpec
+            | none =>
+              let effTimeout := timeoutMs?.orElse (fun _ => some cfg.repoCommandTimeoutMs)
+              Admit.runHeavyStepWithAdmission cfg.admitConfig { heavySteps := [] } stepName cmdSpec
+                effTimeout s!"vandv:{stepName}" worktreeDir
           let _ ← Posix.closeFd outFd
           let _ ← Posix.closeFd errFd
           match runRes with

@@ -45,7 +45,6 @@ auto_fix:
   verify: 3
   lint: 3
   document: 3
-  ci: 3
 heavy_steps:
   verify:
     memory: 4GiB

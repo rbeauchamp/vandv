@@ -80,7 +80,6 @@ def mkPolicy (repoStr : String) : IO TrustedPolicySnapshot := do
       , "  verify: 3"
       , "  lint: 3"
       , "  document: 3"
-      , "  ci: 3"
       , "chronic_churn_threshold: 3" ]
   let decoded ← expectOk "pol-yaml" (decodeRepoConfigYaml ctx (.content yamlStr))
   pure decoded.policy
@@ -458,7 +457,6 @@ def testReviewReportGlobMetacharFallback : IO Unit := do
       , "  verify: 3"
       , "  lint: 3"
       , "  document: 3"
-      , "  ci: 3"
       , "chronic_churn_threshold: 3" ]
   let decoded ← expectOk "meta-pol-yaml" (decodeRepoConfigYaml ctx (.content yamlStr))
   let reviewable := ["src/app.lean", "generated/i/page.tsx", "generated/wildXname11.lock"]
@@ -544,6 +542,45 @@ def testMeasuredLatencies (base : String) : IO Unit := do
   let medColdReadNs := medianNat coldReadDurations
   IO.println s!"vandv-store-test latency (diagnostic): median durable write = {formatMs medWriteNs} ms (N={numWrites}), median indexed status read = {formatMs medReadNs} ms (N={numReads}), median cold RO open+read = {formatMs medColdReadNs} ms (N={numWrites})"
 
+def testAutoFixBudgetsCodecCompat : IO Unit := do
+  let canonical : AutoFixBudgets := { review := 1, verify := 2, lint := 3, document := 4 }
+  let enc := encAutoFixBudgets canonical
+  requireTrue "encAutoFixBudgets omits legacy ci field" ((enc.getField? "ci").isNone)
+  let rt ← expectOk "decAutoFixBudgets canonical 4-field roundtrip" (decAutoFixBudgets enc)
+  requireTrue "decAutoFixBudgets canonical exact equality" (rt == canonical)
+  let legacyJson : JsonValue :=
+    .obj
+      [ ("review", JsonValue.ofNat 1)
+      , ("verify", JsonValue.ofNat 2)
+      , ("lint", JsonValue.ofNat 3)
+      , ("document", JsonValue.ofNat 4)
+      , ("ci", JsonValue.ofNat 3) ]
+  let legRt ← expectOk "decAutoFixBudgets accepts legacy persisted 5-field ci nat" (decAutoFixBudgets legacyJson)
+  requireTrue "decAutoFixBudgets legacy matches canonical" (legRt == canonical)
+  let badCiType : JsonValue :=
+    .obj
+      [ ("review", JsonValue.ofNat 1)
+      , ("verify", JsonValue.ofNat 2)
+      , ("lint", JsonValue.ofNat 3)
+      , ("document", JsonValue.ofNat 4)
+      , ("ci", .str "bad") ]
+  requireTrue "decAutoFixBudgets must reject non-nat legacy ci value"
+    (match decAutoFixBudgets badCiType with
+     | .error (.schemaViolation f _) => f == "auto_fix_budgets.ci"
+     | _ => false)
+  let badUnknownKey : JsonValue :=
+    .obj
+      [ ("review", JsonValue.ofNat 1)
+      , ("verify", JsonValue.ofNat 2)
+      , ("lint", JsonValue.ofNat 3)
+      , ("document", JsonValue.ofNat 4)
+      , ("unknown_field", JsonValue.ofNat 1) ]
+  requireTrue "decAutoFixBudgets must reject unknown field"
+    (match decAutoFixBudgets badUnknownKey with
+     | .error (.schemaViolation f detail) =>
+       f == "auto_fix_budgets" && (detail.splitOn "unknown_field").length > 1
+     | _ => false)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -554,6 +591,7 @@ public def main (args : List String) : IO UInt32 := do
   testPermissionsAndSymlinks base
   testRollbackReplayIdempotencyAndRecovery base
   testReviewReportGlobMetacharFallback
+  testAutoFixBudgetsCodecCompat
   testMeasuredLatencies base
   IO.println "vandv-store-test (Lean FFI + SQLite WAL): all store integration checks passed"
   return 0

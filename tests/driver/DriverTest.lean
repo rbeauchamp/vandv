@@ -2991,6 +2991,179 @@ def scenarioL_BareMirrorBaseRefsAndPrBaseOverride (env : TestHarnessEnv) : IO Un
      !Host.containsSubstr verPromptRel "release_only/base_file.txt" &&
      Host.containsSubstr verPromptRel "REL_MIRROR_VERIFY_OK")
 
+def pollAdmitStatusUntil
+    (admitCfg : Admit.AdmitConfig)
+    (pred : Admit.AdmitStatus → Bool)
+    (attempts : Nat := 120) : IO (Option Admit.AdmitStatus) := do
+  let rec go : Nat → IO (Option Admit.AdmitStatus)
+    | 0 => pure none
+    | n + 1 => do
+      match ← Admit.admitStatus admitCfg with
+      | .ok st =>
+        if pred st then
+          return some st
+        else
+          IO.sleep 25
+          go n
+      | .error _ =>
+        IO.sleep 25
+        go n
+  go attempts
+
+def scenarioM_HeavyStepsTimeoutAndLimitWiring (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "no_ci: true\n" ++
+    "heavy_steps:\n" ++
+    "  verify:\n" ++
+    "    memory: \"128MiB\"\n" ++
+    "    limit: \"bounded-verify-cap-58\"\n" ++
+    "    timeout: \"1s\"\n" ++
+    "  lint:\n" ++
+    "    memory: \"256MiB\"\n" ++
+    "    limit: \"bounded-lint-waiter-58\"\n" ++
+    "    timeout: \"10s\"\n"
+  let (remDir, srcDir, mainSha) ← initBareAndWorkRepo env.workDir "scen-m-heavy" yaml
+  let repoId ← expectOk "scen-m repoId" (RepoId.parse "example-org/example-repo")
+  let digest ← expectOk "scen-m digest" (PolicyDigest.parse (Locks.sha256Hex yaml))
+  let trustCtx : RepoConfigTrustContext :=
+    { fromTrustedDefaultBranch := true
+      repo := repoId
+      trustedDefaultBranch := "main"
+      trustedCommitSha := mainSha
+      configDigest := digest
+      prTemplateRegularBlob := false }
+  let decoded ← expectOk "scen-m decodeRepoConfigYaml" (decodeRepoConfigYaml trustCtx (.content yaml))
+
+  let homeM ← mkSubDir env.workDir "scen-m-home"
+  let ghM ← mkSubDir env.workDir "scen-m-gh"
+  let baseCfg ← mkTestDriverConfig env homeM srcDir remDir ghM
+  let admitCfgM : Admit.AdmitConfig :=
+    { vandvHome := homeM
+      reservePolicy := .fixedBytes (1024 * 1048576)
+      defaultTimeoutMs := 1800000
+      pollIntervalMs := 25
+      physicalRamOverrideBytes := some (2048 * 1048576) }
+  let cfgM : DriverConfig :=
+    { baseCfg with
+      admitConfig := admitCfgM
+      repoCommandTimeoutMs := 1800000 }
+
+  let startMs ← IO.monoMsNow
+  let timeoutRec ← expectOk "scen-m1 heavy_steps.verify.timeout enforces 1s cap over 30m default"
+    (← runTrustedRepoCommand cfgM decoded.resourceHints srcDir .verify "verify" "sleep 5")
+  let elapsedMs := (← IO.monoMsNow) - startMs
+  requireTrue s!"scen-m1 verify ran via admission (admitted={timeoutRec.admitted})" timeoutRec.admitted
+  requireTrue s!"scen-m1 heavy_steps.verify.timeout=1s killed sleep 5 (timedOut={timeoutRec.timedOut}, elapsedMs={elapsedMs})"
+    (timeoutRec.timedOut && elapsedMs < 4000)
+
+  let explicitRec ← expectOk "scen-m1b explicit timeoutMs? overrides heavy_steps.verify.timeout"
+    (← runTrustedRepoCommand cfgM decoded.resourceHints srcDir .verify "verify" "sleep 2 && echo EXPLICIT_OK" (some 5000))
+  requireTrue s!"scen-m1b explicit timeoutMs? succeeded (timedOut={explicitRec.timedOut}, exitCode={explicitRec.exitCode})"
+    (explicitRec.admitted && !explicitRec.timedOut && explicitRec.exitCode == 0 &&
+     Host.containsSubstr explicitRec.stdoutSummary "EXPLICIT_OK")
+
+  let fallbackCfg : DriverConfig := { cfgM with repoCommandTimeoutMs := 1000 }
+  let fallbackRec ← expectOk "scen-m1c non-heavy step uses repoCommandTimeoutMs fallback"
+    (← runTrustedRepoCommand fallbackCfg decoded.resourceHints srcDir .lint "format" "sleep 5")
+  requireTrue s!"scen-m1c non-heavy step timed out without admission (admitted={fallbackRec.admitted}, timedOut={fallbackRec.timedOut})"
+    (!fallbackRec.admitted && fallbackRec.timedOut)
+
+  let holderGrant ← expectOk "scen-m2 acquire 896MiB holder claim"
+    (← Admit.acquireClaim admitCfgM
+      { memoryBytes := 896 * 1048576
+        limit := "holder-claim-58"
+        timeoutMs := some 15000
+        owner := "scen-m2-holder"
+        worktree := srcDir })
+  let lintStarted := homeM ++ "/lint.started"
+  let lintRelease := homeM ++ "/lint.release"
+  let lintCmd := s!"touch '{lintStarted}'; while [ ! -e '{lintRelease}' ]; do sleep 0.05; done; echo LINT_ADMITTED_OK"
+  let lintTask ← IO.asTask (prio := .dedicated)
+    (runTrustedRepoCommand cfgM decoded.resourceHints srcDir .lint "lint" lintCmd)
+  let waitSt? ← pollAdmitStatusUntil admitCfgM (fun st => st.waiting.length == 1)
+  match waitSt? with
+  | none =>
+    Admit.releaseClaim homeM holderGrant
+    writeText lintRelease "release\n"
+    let _ ← IO.wait lintTask
+    failTest "scen-m2 timed out waiting for heavy_steps.lint waiter to queue under contention"
+  | some waitSt =>
+    let lintStartedEarly ← (System.FilePath.mk lintStarted).pathExists
+    if lintStartedEarly then
+      Admit.releaseClaim homeM holderGrant
+      writeText lintRelease "release\n"
+      let _ ← IO.wait lintTask
+      failTest "scen-m2 heavy_steps.lint bypassed memory contention while holder held 896MiB"
+    match waitSt.waiting with
+    | [] =>
+      Admit.releaseClaim homeM holderGrant
+      writeText lintRelease "release\n"
+      let _ ← IO.wait lintTask
+      failTest "scen-m2 expected 1 waiter record"
+    | w :: _ =>
+      Admit.releaseClaim homeM holderGrant
+      requireTrue s!"scen-m2 waiter limit wired from heavy_steps.lint.limit (got '{w.limit}')"
+        (w.limit == "bounded-lint-waiter-58")
+      requireTrue s!"scen-m2 waiter memory == 256MiB (got {w.memoryBytes})"
+        (w.memoryBytes == 256 * 1048576)
+      requireTrue s!"scen-m2 waiter timeoutMs == 10000 (got {w.timeoutMs})"
+        (w.timeoutMs == 10000)
+
+  let admittedSt? ← pollAdmitStatusUntil admitCfgM (fun st => st.admitted.length == 1 && st.waiting.isEmpty)
+  writeText lintRelease "release\n"
+  let lintTaskRes ← IO.wait lintTask
+  let lintRec ← match lintTaskRes with
+    | .ok r => expectOk "scen-m2 lint command finished" r
+    | .error e => failTest s!"scen-m2 lint task threw: {e}"
+  match admittedSt? with
+  | none => failTest "scen-m2 did not observe live admitted claim for heavy_steps.lint"
+  | some admSt =>
+    match admSt.admitted with
+    | [] => failTest "scen-m2 expected 1 admitted claim record"
+    | c :: _ =>
+      requireTrue s!"scen-m2 live claim limit wired from heavy_steps.lint.limit (got '{c.limit}')"
+        (c.limit == "bounded-lint-waiter-58")
+      requireTrue s!"scen-m2 live claim memory == 256MiB (got {c.memoryBytes})"
+        (c.memoryBytes == 256 * 1048576)
+      requireTrue s!"scen-m2 live claim timeoutMs == 10000 (got {c.timeoutMs})"
+        (c.timeoutMs == 10000)
+  requireTrue s!"scen-m2 lint command ran cleanly after admission (admitted={lintRec.admitted}, timedOut={lintRec.timedOut}, exitCode={lintRec.exitCode})"
+    (lintRec.admitted && !lintRec.timedOut && lintRec.exitCode == 0 &&
+     Host.containsSubstr lintRec.stdoutSummary "LINT_ADMITTED_OK")
+
+  match decodeRepoConfigYaml trustCtx (.content "auto_fix:\n  ci: 3\n") with
+  | .error (.unknownConfigKey k _) =>
+    requireTrue s!"scen-m3 deleted auto_fix.ci rejected as auto_fix.ci (got '{k}')" (k == "auto_fix.ci")
+  | .error err =>
+    failTest s!"scen-m3 expected unknownConfigKey for auto_fix.ci, got {reprStr err}"
+  | .ok _ =>
+    failTest "scen-m3 expected unknownConfigKey for auto_fix.ci, got ok"
+  match decodeRepoConfigYaml trustCtx (.content "heavy_steps:\n  verify:\n    memory: 1GiB\n    limit: cap\n    timeout: 0s\n") with
+  | .error (.schemaViolation f _) =>
+    requireTrue s!"scen-m3 zero heavy_steps timeout rejected (field={f})" (f == "heavy_steps.verify.timeout")
+  | .error err =>
+    failTest s!"scen-m3 expected schemaViolation for 0s timeout, got {reprStr err}"
+  | .ok _ =>
+    failTest "scen-m3 expected schemaViolation for 0s timeout, got ok"
+  match decodeRepoConfigYaml trustCtx (.content "heavy_steps:\n  verify:\n    memory: 1GiB\n    limit: cap\n    timeout: 999999h\n") with
+  | .error (.schemaViolation f _) =>
+    requireTrue s!"scen-m3 excessive heavy_steps timeout > maxDurationMs rejected (field={f})" (f == "heavy_steps.verify.timeout")
+  | .error err =>
+    failTest s!"scen-m3 expected schemaViolation for > maxDurationMs timeout, got {reprStr err}"
+  | .ok _ =>
+    failTest "scen-m3 expected schemaViolation for > maxDurationMs timeout, got ok"
+  let oversizedLim := String.ofList (List.replicate 513 'x')
+  match decodeRepoConfigYaml trustCtx (.content ("heavy_steps:\n  verify:\n    memory: 1GiB\n    limit: \"" ++ oversizedLim ++ "\"\n")) with
+  | .error (.tooLong f actual cap) =>
+    requireTrue s!"scen-m3 oversized heavy_steps limit rejected (field={f}, actual={actual}, cap={cap})"
+      (f == "heavy_steps.verify.limit" && actual == 513 && cap == 512)
+  | .error err =>
+    failTest s!"scen-m3 expected tooLong for 513-byte limit, got {reprStr err}"
+  | .ok _ =>
+    failTest "scen-m3 expected tooLong for 513-byte limit, got ok"
+  IO.println "DriverTest Scenario M (heavy_steps timeout, limit admission contention, and auto_fix.ci refusal): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -3015,7 +3188,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioJ_RcaSm1GroundingAndAutoRepair env
     scenarioK_PRNarrativeTemplateSynthesisAndTitles env
     scenarioL_BareMirrorBaseRefsAndPrBaseOverride env
-    IO.println "DriverTest: ALL 12 SCENARIO GROUPS PASSED"
+    scenarioM_HeavyStepsTimeoutAndLimitWiring env
+    IO.println "DriverTest: ALL 13 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

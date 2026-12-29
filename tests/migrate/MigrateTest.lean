@@ -721,6 +721,7 @@ def sampleLegacyConfigYaml : String :=
   "auto_fix:\n" ++
   "  test: 2\n" ++
   "  lint: 1\n" ++
+  "  ci: 3\n" ++
   "  rebase: 1\n" ++
   "heavy_steps:\n" ++
   "  test:\n" ++
@@ -768,6 +769,8 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   requireTrue "preview preserves pr.template" (hasSubstr previewOut.stdout "template: .github/pull_request_template.md")
   requireTrue "preview stderr flags build_outputs -> commands.prepare" (hasSubstr previewOut.stderr "commands.prepare")
   requireTrue "preview stderr flags ci.release_after_checks_pass" (hasSubstr previewOut.stderr "checks-passed")
+  requireTrue "preview drops retired auto_fix.ci" (!(hasSubstr previewOut.stdout "ci: 3"))
+  requireTrue "preview stderr flags retired auto_fix.ci" (hasSubstr previewOut.stderr "auto_fix.ci")
 
   let jsonOut ← runVandv vandvBin #["migrate", "config", "--from", repoDir, "--json"] home
   requireEq "config preview json exit" jsonOut.exitCode 0
@@ -776,7 +779,8 @@ def testMigrateConfigPositive (vandvBin workDir repoRoot : String) : IO Unit := 
   let renames ← expectArrField "cfg.json" jEs "renames"
   let retired ← expectArrField "cfg.json" jEs "retired"
   requireTrue "renames >= 9" (renames.length >= 9)
-  requireTrue "retired >= 8" (retired.length >= 8)
+  requireTrue "retired >= 9" (retired.length >= 9)
+  requireTrue "retired JSON records auto_fix.ci" (hasSubstr jsonOut.stdout "\"auto_fix.ci\"")
 
   let writeOut ← runVandv vandvBin #["migrate", "config", "--from", repoDir, "--write", "--json"] home
   requireEq s!"config write exit (out={writeOut.stdout}, err={writeOut.stderr})" writeOut.exitCode 0
@@ -1191,6 +1195,97 @@ def testMigrateHashRepoIdsAndMerge (vandvBin fixturesDir workDir : String) : IO 
     requireTrue "post-elimination repair-introduced unsettled defect falsifies eliminatedUpstream citing chg-sm-2"
       (match rPostElimRepair.state with | .eliminationFalsified _ fOcc => fOcc == occ2 | _ => false)
 
+def testMigrateGlobalConfig (vandvBin workDir : String) : IO Unit := do
+  let home := workDir ++ "/home-global-cfg"
+  let globalDir := workDir ++ "/legacy-global-dir"
+  let legacyGlobalYaml :=
+    "agent: antigravity\n" ++
+    "agent_config:\n" ++
+    "  antigravity:\n" ++
+    "    model: gemini-4-neon-xhigh\n" ++
+    "    effort: xhigh\n" ++
+    "    quota_provider: legacy-qp\n" ++
+    "agent_path_override:\n" ++
+    "  antigravity: \"/opt/bin/agy\"\n" ++
+    "agent_args_override:\n" ++
+    "  antigravity:\n" ++
+    "    - \"--disable-slash-commands\"\n" ++
+    "intent:\n" ++
+    "  publish_intent: false\n" ++
+    "  enabled: true\n" ++
+    "log_level: debug\n" ++
+    "heavy_work:\n" ++
+    "  memory_reserve: 8GiB\n" ++
+    "  default_timeout: 1h30m\n" ++
+    "auto_fix:\n" ++
+    "  review: 1\n" ++
+    "  ci: 2\n" ++
+    "review:\n" ++
+    "  max_fix_rounds: 5\n" ++
+    "verify:\n" ++
+    "  max_fix_rounds: 4\n" ++
+    "rebase:\n" ++
+    "  strategy: merge\n" ++
+    "daemon_connect_timeout: 3s\n" ++
+    "providers:\n" ++
+    "  github:\n" ++
+    "    draft_pull_requests: true\n"
+  let cfgPath := globalDir ++ "/config.yaml"
+  writeText cfgPath legacyGlobalYaml
+
+  let prevOut ← runVandv vandvBin #["migrate", "config", "--from", cfgPath, "--json"] home
+  requireEq s!"global config preview exit (out={prevOut.stdout}, err={prevOut.stderr})" prevOut.exitCode 0
+  let pEs ← expectObj "global.prev" (← expectJson "global.prev" prevOut.stdout)
+  requireEq "global preview written false" (← expectBoolField "global.prev" pEs "written") false
+  let canonGlobal ← expectStrField "global.prev" pEs "canonical_yaml"
+  match decodeGlobalConfigYaml (.content canonGlobal) with
+  | .ok decodedG =>
+    requireEq "global migrated model" decodedG.antigravity.model (some "gemini-4-neon-xhigh")
+    requireEq "global migrated effort" decodedG.antigravity.effort (some "xhigh")
+    requireEq "global migrated pathOverride" decodedG.antigravity.pathOverride (some "/opt/bin/agy")
+    requireEq "global migrated argsOverride" decodedG.antigravity.argsOverride ["--disable-slash-commands"]
+    requireEq "global migrated publishIntent" decodedG.publishIntent false
+    requireEq "global migrated memoryReserveMiB" decodedG.heavyWork.memoryReserveMiB (some 8192)
+    requireEq "global migrated defaultTimeoutSec" decodedG.heavyWork.defaultTimeoutSec (some 5400)
+    requireEq "global migrated draft PRs" decodedG.githubDraftPullRequests true
+  | .error e =>
+    failTest s!"migrated global config rejected by decodeGlobalConfigYaml: {reprStr e}\nYAML:\n{canonGlobal}"
+  for droppedKey in ["log_level", "auto_fix", "review", "verify", "rebase"] do
+    requireTrue s!"migrated global YAML omits '{droppedKey}:'" (!(hasSubstr canonGlobal (droppedKey ++ ":")))
+    requireTrue s!"global preview retired list records '{droppedKey}'" (hasSubstr prevOut.stdout s!"\"{droppedKey}\"")
+  for v1Drop in ["daemon_connect_timeout", "intent.enabled", "agent_config.antigravity.quota_provider"] do
+    requireTrue s!"global preview retired list records '{v1Drop}'" (hasSubstr prevOut.stdout s!"\"{v1Drop}\"")
+  requireTrue "global preview normalized 1h30m -> 5400s" (hasSubstr canonGlobal "default_timeout: 5400s")
+
+  let writeOut ← runVandv vandvBin #["migrate", "config", "--from", cfgPath, "--write", "--json"] home
+  requireEq s!"global config write exit (out={writeOut.stdout}, err={writeOut.stderr})" writeOut.exitCode 0
+  let wEs ← expectObj "global.write" (← expectJson "global.write" writeOut.stdout)
+  requireEq "global write written true" (← expectBoolField "global.write" wEs "written") true
+  match ← lstatPath cfgPath with
+  | .ok st => requireEq "global config written with 0600 mode" (st.mode &&& 0o777) 0o600
+  | .error e => failTest s!"lstat written global config failed: {reprStr e}"
+  let writtenText ← IO.FS.readFile (System.FilePath.mk cfgPath)
+  requireEq "written global config matches preview" writtenText canonGlobal
+
+  let rerunOut ← runVandv vandvBin #["migrate", "config", "--from", globalDir, "--write", "--json"] home
+  requireEq s!"global config dir rerun exit (out={rerunOut.stdout}, err={rerunOut.stderr})" rerunOut.exitCode 0
+  let rEs ← expectObj "global.rerun" (← expectJson "global.rerun" rerunOut.stdout)
+  requireEq "global rerun written false" (← expectBoolField "global.rerun" rEs "written") false
+  requireEq "global rerun already_canonical true" (← expectBoolField "global.rerun" rEs "already_canonical") true
+
+  let badGlobalDir := workDir ++ "/bad-global-cfg"
+  writeText (badGlobalDir ++ "/config.yaml") "bogus_global_knob: true\n"
+  let badGOut ← runVandv vandvBin #["migrate", "config", "--from", badGlobalDir ++ "/config.yaml", "--json"] home
+  requireJsonErrorContains "unknown global config key refused fail-closed" badGOut "unsupported config key 'bogus_global_knob' refused fail-closed"
+
+  let symGlobalDir := workDir ++ "/sym-global-cfg"
+  writeText (symGlobalDir ++ "/real-global.yaml") "agent: auto\n"
+  makeSymlink (symGlobalDir ++ "/real-global.yaml") (symGlobalDir ++ "/config.yaml")
+  let symGFileOut ← runVandv vandvBin #["migrate", "config", "--from", symGlobalDir ++ "/config.yaml", "--json"] home
+  requireJsonErrorContains "symlink global config.yaml refused" symGFileOut "symlinkRefused"
+  let symGDirOut ← runVandv vandvBin #["migrate", "config", "--from", symGlobalDir, "--json"] home
+  requireJsonErrorContains "symlink global config.yaml via dir refused" symGDirOut "symlinkRefused"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, fixturesDir, workDir, repoRoot, fixtureBin] =>
@@ -1200,6 +1295,7 @@ public def main (args : List String) : IO UInt32 := do
     testMigrateHashRepoIdsAndMerge vandvBin fixturesDir workDir
     testMigrateDbRefusalsAndRollback vandvBin fixturesDir workDir
     testMigrateConfigPositive vandvBin workDir repoRoot
+    testMigrateGlobalConfig vandvBin workDir
     testMigrateConfigRefusalsAndNoFallback vandvBin workDir
     IO.println "MigrateTest: all 10-table DB migration, WAL RO isolation, lock contention, real WAL backup, parity, rollback, config translation, and zero-fallback tests passed"
     return 0

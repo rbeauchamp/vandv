@@ -95,15 +95,23 @@ def parseDurationSec (field raw : String) : Except DecodeError Nat :=
     | none =>
       .error (.schemaViolation field s!"invalid duration magnitude: {raw}")
     | some n =>
-      match String.ofList unitChars with
-      | "s" => .ok n
-      | "m" => .ok (n * 60)
-      | "h" => .ok (n * 3600)
-      | _ =>
-        .error (.schemaViolation field s!"unsupported duration unit in '{raw}' (expected s, m, or h)")
+      let secRes : Except DecodeError Nat :=
+        match String.ofList unitChars with
+        | "s" => .ok n
+        | "m" => .ok (n * 60)
+        | "h" => .ok (n * 3600)
+        | _ =>
+          .error (.schemaViolation field s!"unsupported duration unit in '{raw}' (expected s, m, or h)")
+      match secRes with
+      | .error err => .error err
+      | .ok sec =>
+        if sec * 1000 > maxDurationMs then
+          .error (.schemaViolation field s!"duration '{raw}' exceeds maximum supported bound ({maxDurationMs}ms)")
+        else
+          .ok sec
 
 def defaultAutoFixBudgets : AutoFixBudgets :=
-  { review := 0, verify := 3, lint := 3, document := 3, ci := 3 }
+  { review := 0, verify := 3, lint := 3, document := 3 }
 
 def defaultNoSurfaceFastPath : NoSurfaceFastPathSpec :=
   { enabled := false, allowPaths := [], requireReason := false }
@@ -195,6 +203,9 @@ def classifyRepoUnknownKey (prefixPath key : String) (val : YamlValue) : DecodeE
   else if fullKey == "auto_fix.test" then
     .unknownConfigKey "auto_fix.test"
       "legacy v1 'auto_fix.test' key is removed in vandv; run 'vandv migrate config' to rename it to 'auto_fix.verify'"
+  else if fullKey == "auto_fix.ci" then
+    .unknownConfigKey "auto_fix.ci"
+      "retired key 'auto_fix.ci' is removed in vandv (blocking forge CI always parks fail-closed as forgeCIBlocking); run 'vandv migrate config' to remove it"
   else if fullKey == "lint.covered_by_test" then
     .unknownConfigKey "lint.covered_by_test"
       "legacy v1 'lint.covered_by_test' key is removed in vandv; run 'vandv migrate config' to rename it to 'lint.covered_by_verify'"
@@ -553,7 +564,7 @@ def decodeYamlAutoFixSection (entries : List (String × YamlValue))
   match yamlFindEntry entries "auto_fix" with
   | none | some .null => .ok defaultAutoFixBudgets
   | some (.map afEntries) =>
-    match checkYamlAllowedKeys afEntries ["review", "verify", "lint", "document", "ci"] classifyUnknown with
+    match checkYamlAllowedKeys afEntries ["review", "verify", "lint", "document"] classifyUnknown with
     | .error err => .error err
     | .ok () =>
       match decodeYamlAutoFixBudgetField afEntries "review" "auto_fix.review" 0 with
@@ -568,10 +579,7 @@ def decodeYamlAutoFixSection (entries : List (String × YamlValue))
             match decodeYamlAutoFixBudgetField afEntries "document" "auto_fix.document" 3 with
             | .error err => .error err
             | .ok doc =>
-              match decodeYamlAutoFixBudgetField afEntries "ci" "auto_fix.ci" 3 with
-              | .error err => .error err
-              | .ok ci =>
-                .ok { review := rev, verify := ver, lint := lnt, document := doc, ci := ci }
+              .ok { review := rev, verify := ver, lint := lnt, document := doc }
   | some _ => .error (.schemaViolation "auto_fix" "expected YAML mapping for 'auto_fix'")
 
 def decodeYamlHeavyStepEntry (pair : String × YamlValue) : Except DecodeError HeavyStepSpec :=
@@ -595,17 +603,28 @@ def decodeYamlHeavyStepEntry (pair : String × YamlValue) : Except DecodeError H
           match parseMemoryMiB ("heavy_steps." ++ stepName ++ ".memory") memRaw with
           | .error err => .error err
           | .ok memMiB =>
-            match decodeYamlOptionalNonEmptyString stepEntries "limit" ("heavy_steps." ++ stepName ++ ".limit") false with
+            let limField := "heavy_steps." ++ stepName ++ ".limit"
+            match decodeYamlOptionalNonEmptyString stepEntries "limit" limField false with
             | .error err => .error err
-            | .ok none => .error (.emptyValue ("heavy_steps." ++ stepName ++ ".limit"))
-            | .ok (some _) =>
-              match decodeYamlOptionalNonEmptyString stepEntries "timeout" ("heavy_steps." ++ stepName ++ ".timeout") false with
-              | .error err => .error err
-              | .ok none => .ok { stepName := stepName, estimatedMemMiB := memMiB }
-              | .ok (some toRaw) =>
-                match parseDurationSec ("heavy_steps." ++ stepName ++ ".timeout") toRaw with
+            | .ok none => .error (.emptyValue limField)
+            | .ok (some limRaw) =>
+              if limRaw.utf8ByteSize > maxHeavyStepLimitBytes then
+                .error (.tooLong limField limRaw.utf8ByteSize maxHeavyStepLimitBytes)
+              else
+                let toField := "heavy_steps." ++ stepName ++ ".timeout"
+                match decodeYamlOptionalNonEmptyString stepEntries "timeout" toField false with
                 | .error err => .error err
-                | .ok _ => .ok { stepName := stepName, estimatedMemMiB := memMiB }
+                | .ok none =>
+                  .ok { stepName := stepName, estimatedMemMiB := memMiB, limit := some limRaw, timeoutMs := none }
+                | .ok (some toRaw) =>
+                  match parseDurationSec toField toRaw with
+                  | .error err => .error err
+                  | .ok toSec =>
+                    .ok
+                      { stepName := stepName
+                        estimatedMemMiB := memMiB
+                        limit := some limRaw
+                        timeoutMs := some (toSec * 1000) }
     | _ => .error (.schemaViolation ("heavy_steps." ++ stepName) "expected YAML mapping for heavy step entry")
 
 def decodeYamlHeavyStepsSection (entries : List (String × YamlValue)) :
@@ -778,12 +797,7 @@ structure GlobalConfig where
   harness : HarnessKind
   antigravity : HarnessConfig
   publishIntent : Bool
-  logLevel : String
   heavyWork : HeavyWorkConfig
-  autoFixDefaults : AutoFixBudgets
-  reviewMaxFixRounds : Nat
-  verifyMaxFixRounds : Nat
-  rebaseStrategy : RebaseStrategy
   githubDraftPullRequests : Bool
   deriving @[expose] Repr, @[expose] DecidableEq
 
@@ -791,12 +805,7 @@ def defaultGlobalConfig : GlobalConfig :=
   { harness := .auto
     antigravity := { model := none, effort := none, pathOverride := none, argsOverride := [] }
     publishIntent := true
-    logLevel := "info"
     heavyWork := { memoryReserveMiB := none, defaultTimeoutSec := none }
-    autoFixDefaults := defaultAutoFixBudgets
-    reviewMaxFixRounds := 3
-    verifyMaxFixRounds := 3
-    rebaseStrategy := .rebase
     githubDraftPullRequests := false }
 
 def classifyGlobalUnknownKey (prefixPath key : String) (val : YamlValue) : DecodeError :=
@@ -807,6 +816,12 @@ def classifyGlobalUnknownKey (prefixPath key : String) (val : YamlValue) : Decod
   else if fullKey == "jev" then
     .unknownConfigKey "jev"
       "retired 'jev' configuration is forbidden in vandv; remove it or run 'vandv migrate config'"
+  else if fullKey == "log_level" then
+    .unknownConfigKey "log_level"
+      "retired global key 'log_level' is removed in vandv; remove it or run 'vandv migrate config'"
+  else if fullKey == "auto_fix" || fullKey == "review" || fullKey == "verify" || fullKey == "rebase" then
+    .unknownConfigKey fullKey
+      s!"retired global policy-overlap key '{fullKey}' is removed in vandv; configure '{fullKey}' in trusted default-branch .vandv.yaml or run 'vandv migrate config'"
   else if fullKey == "ci" then
     match val with
     | .map ciEntries =>
@@ -846,12 +861,7 @@ def globalConfigAllowedTopKeys : List String :=
     "agent_path_override",
     "agent_args_override",
     "intent",
-    "log_level",
     "heavy_work",
-    "auto_fix",
-    "review",
-    "verify",
-    "rebase",
     "providers" ]
 
 def decodeGlobalHarnessKind (entries : List (String × YamlValue)) : Except DecodeError HarnessKind :=
@@ -919,17 +929,6 @@ def decodeGlobalIntentSection (entries : List (String × YamlValue)) : Except De
     | .ok () => decodeYamlOptionalBool intEntries "publish_intent" "intent.publish_intent" true
   | some _ => .error (.schemaViolation "intent" "expected YAML mapping for 'intent'")
 
-def decodeGlobalLogLevel (entries : List (String × YamlValue)) : Except DecodeError String :=
-  match decodeYamlOptionalNonEmptyString entries "log_level" "log_level" false with
-  | .error err => .error err
-  | .ok none => .ok "info"
-  | .ok (some s) =>
-    let lvl := asciiLower s
-    if lvl == "debug" || lvl == "info" || lvl == "warn" || lvl == "error" then
-      .ok lvl
-    else
-      .error (.schemaViolation "log_level" s!"invalid log_level '{s}' (expected debug/info/warn/error)")
-
 def decodeGlobalHeavyWorkSection (entries : List (String × YamlValue)) :
     Except DecodeError HeavyWorkConfig :=
   match yamlFindEntry entries "heavy_work" with
@@ -966,21 +965,6 @@ def decodeGlobalHeavyWorkSection (entries : List (String × YamlValue)) :
             | .error err => .error err
             | .ok toSec? => .ok { memoryReserveMiB := memMiB?, defaultTimeoutSec := toSec? }
   | some _ => .error (.schemaViolation "heavy_work" "expected YAML mapping for 'heavy_work'")
-
-def decodeGlobalMaxFixRoundsSection (entries : List (String × YamlValue)) (sectionKey : String) :
-    Except DecodeError Nat :=
-  match yamlFindEntry entries sectionKey with
-  | none | some .null => .ok 3
-  | some (.map secEntries) =>
-    match checkYamlAllowedKeys secEntries ["max_fix_rounds"] (classifyGlobalUnknownKey sectionKey) with
-    | .error err => .error err
-    | .ok () =>
-      match decodeYamlOptionalNat secEntries "max_fix_rounds" (sectionKey ++ ".max_fix_rounds") with
-      | .error err => .error err
-      | .ok none => .ok 3
-      | .ok (some 0) => .error (.invalidThreshold 0)
-      | .ok (some n) => .ok n
-  | some _ => .error (.schemaViolation sectionKey s!"expected YAML mapping for '{sectionKey}'")
 
 def decodeGlobalProvidersSection (entries : List (String × YamlValue)) : Except DecodeError Bool :=
   match yamlFindEntry entries "providers" with
@@ -1020,42 +1004,22 @@ def decodeGlobalConfigEntries (entries : List (String × YamlValue)) :
             match decodeGlobalIntentSection entries with
             | .error err => .error err
             | .ok pubIntent =>
-              match decodeGlobalLogLevel entries with
+              match decodeGlobalHeavyWorkSection entries with
               | .error err => .error err
-              | .ok logLevel =>
-                match decodeGlobalHeavyWorkSection entries with
+              | .ok hw =>
+                match decodeGlobalProvidersSection entries with
                 | .error err => .error err
-                | .ok hw =>
-                  match decodeYamlAutoFixSection entries (classifyGlobalUnknownKey "auto_fix") with
-                  | .error err => .error err
-                  | .ok af =>
-                    match decodeGlobalMaxFixRoundsSection entries "review" with
-                    | .error err => .error err
-                    | .ok revRounds =>
-                      match decodeGlobalMaxFixRoundsSection entries "verify" with
-                      | .error err => .error err
-                      | .ok verRounds =>
-                        match decodeYamlRebaseSection entries (classifyGlobalUnknownKey "rebase") with
-                        | .error err => .error err
-                        | .ok rebStrat =>
-                          match decodeGlobalProvidersSection entries with
-                          | .error err => .error err
-                          | .ok draftPr =>
-                            .ok
-                              { harness := harness
-                                antigravity :=
-                                  { model := model?
-                                    effort := effort?
-                                    pathOverride := pathOv?
-                                    argsOverride := argsOv }
-                                publishIntent := pubIntent
-                                logLevel := logLevel
-                                heavyWork := hw
-                                autoFixDefaults := af
-                                reviewMaxFixRounds := revRounds
-                                verifyMaxFixRounds := verRounds
-                                rebaseStrategy := rebStrat
-                                githubDraftPullRequests := draftPr }
+                | .ok draftPr =>
+                  .ok
+                    { harness := harness
+                      antigravity :=
+                        { model := model?
+                          effort := effort?
+                          pathOverride := pathOv?
+                          argsOverride := argsOv }
+                      publishIntent := pubIntent
+                      heavyWork := hw
+                      githubDraftPullRequests := draftPr }
 
 def decodeGlobalConfigYaml (payload : BoundaryPayload) : Except DecodeError GlobalConfig :=
   match payload with

@@ -98,11 +98,15 @@ structure AgyAdapterConfig where
   argsOverride : List String := []
   deriving @[expose] DecidableEq, @[expose] Repr
 
+@[expose] def agyConfigFromHarness (hc : VandVCore.HarnessConfig) : AgyAdapterConfig :=
+  let ⟨model, effort, pathOverride, argsOverride⟩ := hc
+  { binPath := pathOverride
+    model := model
+    effort := effort
+    argsOverride := argsOverride }
+
 @[expose] def agyConfigFromGlobal (cfg : VandVCore.GlobalConfig) : AgyAdapterConfig :=
-  { binPath := cfg.antigravity.pathOverride
-    model := cfg.antigravity.model
-    effort := cfg.antigravity.effort
-    argsOverride := cfg.antigravity.argsOverride }
+  agyConfigFromHarness cfg.antigravity
 
 @[expose] def stripTrailingSlashes (p : String) : String :=
   if p.isEmpty then
@@ -1356,7 +1360,8 @@ def mkAgyHarness (cfg : AgyAdapterConfig) : Harness :=
     invokeFixer := runAgyFixer cfg }
 
 def agyHarnessFromGlobalConfig (cfg : VandVCore.GlobalConfig) : Harness :=
-  mkAgyHarness (agyConfigFromGlobal cfg)
+  match cfg.harness with
+  | .auto | .antigravity => mkAgyHarness (agyConfigFromHarness cfg.antigravity)
 
 @[expose] def buildJsonCorrectionPrompt (basePrompt : String) (decodeErr : VandVCore.DecodeError) : String :=
   basePrompt ++

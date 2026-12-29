@@ -300,6 +300,15 @@ theorem repoConfigYaml_rejects_legacy_auto_fix_test
   simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
   rfl
 
+theorem repoConfigYaml_rejects_deleted_auto_fix_ci
+    (ctx : RepoConfigTrustContext) (hTrusted : ctx.fromTrustedDefaultBranch = true) :
+    decodeRepoConfigYaml ctx (.content "auto_fix:\n  ci: 3\n") =
+      .error (.unknownConfigKey "auto_fix.ci"
+        "retired key 'auto_fix.ci' is removed in vandv (blocking forge CI always parks fail-closed as forgeCIBlocking); run 'vandv migrate config' to remove it") := by
+  unfold decodeRepoConfigYaml
+  simp only [hTrusted, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  rfl
+
 theorem repoConfigYaml_rejects_legacy_lint_covered_by_test
     (ctx : RepoConfigTrustContext) (hTrusted : ctx.fromTrustedDefaultBranch = true) :
     decodeRepoConfigYaml ctx (.content "lint:\n  covered_by_test: true\n") =
@@ -400,6 +409,24 @@ theorem globalConfigYaml_rejects_retired_daemon_ipc_jev :
         "unsupported or retired harness 'claude' (expected 'auto' or 'antigravity')") :=
   ⟨rfl, rfl, rfl, rfl, rfl⟩
 
+theorem globalConfigYaml_rejects_deleted_unwired_keys :
+    decodeGlobalConfigYaml (.content "log_level: debug\n") =
+      .error (.unknownConfigKey "log_level"
+        "retired global key 'log_level' is removed in vandv; remove it or run 'vandv migrate config'") ∧
+    decodeGlobalConfigYaml (.content "auto_fix:\n  review: 1\n") =
+      .error (.unknownConfigKey "auto_fix"
+        "retired global policy-overlap key 'auto_fix' is removed in vandv; configure 'auto_fix' in trusted default-branch .vandv.yaml or run 'vandv migrate config'") ∧
+    decodeGlobalConfigYaml (.content "review:\n  max_fix_rounds: 5\n") =
+      .error (.unknownConfigKey "review"
+        "retired global policy-overlap key 'review' is removed in vandv; configure 'review' in trusted default-branch .vandv.yaml or run 'vandv migrate config'") ∧
+    decodeGlobalConfigYaml (.content "verify:\n  max_fix_rounds: 5\n") =
+      .error (.unknownConfigKey "verify"
+        "retired global policy-overlap key 'verify' is removed in vandv; configure 'verify' in trusted default-branch .vandv.yaml or run 'vandv migrate config'") ∧
+    decodeGlobalConfigYaml (.content "rebase:\n  strategy: merge\n") =
+      .error (.unknownConfigKey "rebase"
+        "retired global policy-overlap key 'rebase' is removed in vandv; configure 'rebase' in trusted default-branch .vandv.yaml or run 'vandv migrate config'") :=
+  ⟨rfl, rfl, rfl, rfl, rfl⟩
+
 theorem globalConfigYaml_accepts_canonical :
     decodeGlobalConfigYaml
       (.content
@@ -412,12 +439,7 @@ theorem globalConfigYaml_accepts_canonical :
               pathOverride := none
               argsOverride := [] }
           publishIntent := false
-          logLevel := "info"
           heavyWork := { memoryReserveMiB := some 8192, defaultTimeoutSec := some 1800 }
-          autoFixDefaults := defaultAutoFixBudgets
-          reviewMaxFixRounds := 3
-          verifyMaxFixRounds := 3
-          rebaseStrategy := .rebase
           githubDraftPullRequests := true } := rfl
 
 theorem verifyOutputJson_rejects_prose_wrapped_bare_json
@@ -2492,6 +2514,30 @@ theorem decodeYamlHeavyStepEntry_rejects_newline_in_limit :
         .map [("memory", .str "2GiB"), ("limit", .str "1\n2")]) =
       .error (.controlCharacters "heavy_steps.verify.limit") := by
   rfl
+
+theorem decodeYamlHeavyStepEntry_preserves_limit_and_timeoutMs :
+    decodeYamlHeavyStepEntry
+      ("verify",
+        .map [("memory", .str "4GiB"), ("limit", .str "bounded-lean-cap"), ("timeout", .str "2m")]) =
+      .ok
+        { stepName := "verify"
+          estimatedMemMiB := 4096
+          limit := some "bounded-lean-cap"
+          timeoutMs := some 120000 } ∧
+    decodeYamlHeavyStepEntry
+      ("lint",
+        .map [("memory", .str "1GiB"), ("limit", .str "bounded-lint")]) =
+      .ok
+        { stepName := "lint"
+          estimatedMemMiB := 1024
+          limit := some "bounded-lint"
+          timeoutMs := none } ∧
+    decodeYamlHeavyStepEntry
+      ("verify",
+        .map [("memory", .str "1GiB"), ("limit", .str "cap"), ("timeout", .str "999999h")]) =
+      .error (.schemaViolation "heavy_steps.verify.timeout"
+        s!"duration '999999h' exceeds maximum supported bound ({maxDurationMs}ms)") :=
+  ⟨rfl, rfl, rfl⟩
 
 theorem validatePendingEffectCompatibility_rejects_tag_target_mismatch
     (repo : RepoId) (run1 : RunId) (src : DefectSource) (landedSha head1 : CommitSha) :

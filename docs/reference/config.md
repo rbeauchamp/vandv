@@ -37,7 +37,7 @@ Loaded exclusively from a verified regular blob (`100644`/`100755`) on the trust
 | `verify.no_surface_fast_path.allow_paths` | `list<string>` | `[]` | Required non-empty (`1..64` valid POSIX globs) when `mode: exhaustive-deterministic`. |
 | `verify.no_surface_fast_path.require_reason` | `bool` | `false` | Must be literal `true` when `mode: exhaustive-deterministic` (cannot be omitted or `false`). |
 | `verify.open_claims` | `allow \| park` | `allow` | `park` parks whenever an `open` claim lacks a verified `tracked_by` regular blob at `HEAD`. |
-| `verify.allow_approve_over_failure` | `bool` | `false` | Schema-validated boolean persisted in `TrustedPolicySnapshot` (reserved; does not currently alter Owner-step transitions). |
+| `verify.allow_approve_over_failure` | `bool` | `false` | Persisted in `TrustedPolicySnapshot`; does not weaken fail-closed Owner-step transitions. |
 | `verify.tests_as_evidence.policy` | `allow \| forbid` | `allow` | Methodology neutrality switch (`forbid` disallows tests as correctness evidence). |
 | `verify.tests_as_evidence.list_command` | `string?` | `null` | Only valid when `policy: forbid`; command enumerating forbidden test files (stripped by core unless `allow_repo_commands: true`). |
 | `verify.tests_as_evidence.list_timeout_sec` | `nat?` | `null` | Only valid when `policy: forbid`; must be positive (`>= 1`). |
@@ -51,21 +51,20 @@ Loaded exclusively from a verified regular blob (`100644`/`100755`) on the trust
 | `auto_fix.verify` | `nat` | `3` | Cap `0..20`. |
 | `auto_fix.lint` | `nat` | `3` | Cap `0..20`. |
 | `auto_fix.document` | `nat` | `3` | Cap `0..20`. |
-| `auto_fix.ci` | `nat` | `3` | Cap `0..20` (schema-validated and persisted in `AutoFixBudgets`; reserved — blocking forge CI currently parks fail-closed as `forgeCIBlocking`). |
 | `heavy_steps.<step>.memory` | `string` | *(required per step)* | Positive integer + unit (`KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, `TB`); bare numbers forbidden. Step name `test` is forbidden (use `verify`). Wired into `vandv admit` memory claims. |
-| `heavy_steps.<step>.limit` | `string` | *(required per step)* | Required non-empty description of what enforces the declared memory bound (validated fail-closed; runtime admission claim label uses `heavy_step:<step> (<estimatedMemMiB>MiB)`). |
-| `heavy_steps.<step>.timeout` | `string?` | `null` | Optional positive integer + unit (`s`, `m`, or `h`), validated fail-closed only (runtime step command timeout uses `heavy_work.default_timeout` / `DriverConfig.repoCommandTimeoutMs`, or `verify.tests_as_evidence.list_timeout_sec` for `list_command`). |
+| `heavy_steps.<step>.limit` | `string` | *(required per step)* | Required non-empty policy string (`<= 512` bytes, zero control characters) naming what enforces the declared memory bound; wired into `vandv admit` claim and waiter `limit` records. |
+| `heavy_steps.<step>.timeout` | `string?` | `null` | Optional positive integer + unit (`s`, `m`, or `h`, bounded `<= 31,536,000,000` ms / `365` days); overrides `heavy_work.default_timeout` / `DriverConfig.repoCommandTimeoutMs` for matching heavy steps (explicit `verify.tests_as_evidence.list_timeout_sec` takes precedence for `list_command`). |
 | `chronic_churn_threshold` | `nat` | `3` | Must be `>= 2`. |
 
-**Fail-closed retired v1 repository keys:** `test`, `commands.test`, `auto_fix.test`, `lint.covered_by_test`, `heavy_steps.test`, `build_outputs`, `daemon*`, `ipc*`, `ci`, `ci.release_after_checks_pass`, `jev`, and any unlisted key are rejected with actionable `vandv migrate config` errors.
+**Fail-closed retired repository keys:** `test`, `commands.test`, `auto_fix.test`, `auto_fix.ci` (blocking forge CI always parks fail-closed as `forgeCIBlocking`), `lint.covered_by_test`, `heavy_steps.test`, `build_outputs`, `daemon*`, `ipc*`, `ci`, `ci.release_after_checks_pass`, `jev`, and any unlisted key are rejected with actionable `vandv migrate config` errors.
 
 ---
 
 ## 2. Global Operator Config (`$VANDV_HOME/config.yaml`)
 
-Optional regular non-symlink file (`0600`, `<= 1 MiB`) at `$VANDV_HOME/config.yaml` (default `~/.vandv/config.yaml`). Absent file loads built-in defaults. All `12` top-level keys are strictly allowlisted (`7` are wired into runtime behavior; `5` are schema-validated fail-closed and reserved, not yet overriding `.vandv.yaml` defaults or runtime log verbosity):
+Optional regular non-symlink file (`0600`, `<= 1 MiB`) at `$VANDV_HOME/config.yaml` (default `~/.vandv/config.yaml`). Absent file loads built-in defaults. All `7` top-level keys are strictly allowlisted and runtime-wired (zero unwired keys; repository policy keys live exclusively in trusted default-branch `.vandv.yaml`):
 
-| Key | Type | Default | Runtime Status & Constraints |
+| Key | Type | Default | Runtime Wiring & Constraints |
 | :--- | :--- | :--- | :--- |
 | `agent` | `auto \| antigravity` | `auto` | **Runtime-wired:** Active inner-gate agent harness (`auto` and `antigravity` both select the built-in Antigravity adapter). |
 | `agent_config.antigravity.model` | `string?` | `null` | **Runtime-wired:** Pinned model identifier; silent swaps or omitted model fail closed (`modelSwapDetected`). |
@@ -74,15 +73,10 @@ Optional regular non-symlink file (`0600`, `<= 1 MiB`) at `$VANDV_HOME/config.ya
 | `agent_args_override.antigravity` | `list<string>` | `[]` | **Runtime-wired:** Extra CLI flags validated against the closed neutralization allowlist (see [Harnesses](../guides/harnesses.md#neutralized-cli-flag-allowlist)). |
 | `intent.publish_intent` | `bool` | `true` | **Runtime-wired:** Global toggle for publishing owner intent into PR descriptions (requires repo `pr.publish_intent: true` too). |
 | `heavy_work.memory_reserve` | `string?` | `50%` physical RAM | **Runtime-wired:** Positive integer + unit (`KiB`, `MiB`, `GiB`, `TiB`, `KB`, `MB`, `GB`, `TB`) setting the `vandv admit` memory reserve. |
-| `heavy_work.default_timeout` | `string?` | `30m` | **Runtime-wired:** Positive integer + unit (`s`, `m`, or `h`), validated positive and `<= 31,536,000,000` ms (`365` days). Wired into `vandv admit` default timeout as well as gate `DriverConfig` `repoCommandTimeoutMs` and `agentTimeoutMs`. |
+| `heavy_work.default_timeout` | `string?` | `30m` | **Runtime-wired:** Positive integer + unit (`s`, `m`, or `h`), validated positive and `<= 31,536,000,000` ms (`365` days). Wired into `vandv admit` default timeout as well as gate `DriverConfig` `repoCommandTimeoutMs` (unless overridden by `heavy_steps.<step>.timeout`) and `agentTimeoutMs`. |
 | `providers.github.draft_pull_requests` | `bool` | `false` | **Runtime-wired:** Create new GitHub PRs in draft state when `true`. |
-| `log_level` | `debug \| info \| warn \| error` | `info` | **Schema-validated only (reserved):** Validated fail-closed on load; does not yet change runtime log verbosity. |
-| `auto_fix.{review,verify,lint,document,ci}` | `nat` | `0, 3, 3, 3, 3` | **Schema-validated only (reserved):** Each capped at `20`; validated fail-closed on load, but does not yet override `.vandv.yaml` `auto_fix.*` defaults (configure `auto_fix.*` in `.vandv.yaml`). |
-| `review.max_fix_rounds` | `nat` | `3` | **Schema-validated only (reserved):** Must be `>= 1`; validated fail-closed on load, but does not yet override `.vandv.yaml` `review.max_fix_rounds`. |
-| `verify.max_fix_rounds` | `nat` | `3` | **Schema-validated only (reserved):** Must be `>= 1`; validated fail-closed on load, but does not yet override `.vandv.yaml` `verify.max_fix_rounds`. |
-| `rebase.strategy` | `rebase \| merge` | `rebase` | **Schema-validated only (reserved):** Validated fail-closed on load, but does not yet override `.vandv.yaml` `rebase.strategy`. |
 
-**Fail-closed retired v1 global keys:** `daemon*`, `ipc*`, `jev`, `ci`, `ci.release_after_checks_pass`, `test`, `auto_fix.test`, `build_outputs`, `update`, `eval`, `quota_routing`, `acpx_path`, `acp_registry_overrides`, `forgejo_axi_path`, `forge_profiles`, `provider_plugins`, `gate_reconcile_interval`, `gate_reconcile_timeout`, `ci_timeout`, `intent.{enabled,threshold,slack_days,disabled_readers}`, `agent_config.antigravity.quota_provider`, and any unlisted key.
+**Fail-closed retired global keys:** `log_level`, `auto_fix`, `review`, `verify`, `rebase`, `daemon*`, `ipc*`, `jev`, `ci`, `ci.release_after_checks_pass`, `test`, `auto_fix.test`, `build_outputs`, `update`, `eval`, `quota_routing`, `acpx_path`, `acp_registry_overrides`, `forgejo_axi_path`, `forge_profiles`, `provider_plugins`, `gate_reconcile_interval`, `gate_reconcile_timeout`, `ci_timeout`, `intent.{enabled,threshold,slack_days,disabled_readers}`, `agent_config.antigravity.quota_provider`, and any unlisted key. Run `vandv migrate config --from ~/.vandv/config.yaml` to strip supported retired global keys cleanly (for daemon/IPC keys, `migrate config` drops exact `daemon`, `daemon_*`, `ipc`, and `ipc_*` with guidance and fails closed on other unlisted `daemon*`/`ipc*` keys).
 
 ---
 

@@ -299,17 +299,16 @@ def encAutoFixBudgets (b : AutoFixBudgets) : JsonValue :=
     [ ("review", JsonValue.ofNat b.review)
     , ("verify", JsonValue.ofNat b.verify)
     , ("lint", JsonValue.ofNat b.lint)
-    , ("document", JsonValue.ofNat b.document)
-    , ("ci", JsonValue.ofNat b.ci) ]
+    , ("document", JsonValue.ofNat b.document) ]
 
 def decAutoFixBudgets (v : JsonValue) : Except DecodeError AutoFixBudgets := do
   let es ← jsonObjectStrict "auto_fix_budgets" v ["review", "verify", "lint", "document", "ci"]
+  let _ ← optNat "auto_fix_budgets" es "ci"
   .ok
     { review := ← reqNat "auto_fix_budgets" es "review"
       verify := ← reqNat "auto_fix_budgets" es "verify"
       lint := ← reqNat "auto_fix_budgets" es "lint"
-      document := ← reqNat "auto_fix_budgets" es "document"
-      ci := ← reqNat "auto_fix_budgets" es "ci" }
+      document := ← reqNat "auto_fix_budgets" es "document" }
 
 def encTrustedPolicySnapshot (p : TrustedPolicySnapshot) : JsonValue :=
   .obj

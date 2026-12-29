@@ -105,7 +105,7 @@ noncomputable def wPolicyDisable : TrustedPolicySnapshot :=
     noCi := true
     disableProjectSettings := true
     rebaseStrategy := .rebase
-    autoFixBudgets := ⟨3, 3, 1, 1, 0⟩
+    autoFixBudgets := ⟨3, 3, 1, 1⟩
     chronicChurnThreshold := 3
     thresholdValid := by decide }
 

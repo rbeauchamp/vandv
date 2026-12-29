@@ -65,7 +65,7 @@ def mkPolicy
       noCi
       false
       .rebase
-      { review := 0, verify := 3, lint := 3, document := 3, ci := 3 }
+      { review := 0, verify := 3, lint := 3, document := 3 }
       3)
 
 def readCounter (stateDir name : String) : IO Nat := do

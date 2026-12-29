@@ -664,7 +664,7 @@ def translateReviewSection (v : YamlValue) (acc : ConfigTranslateAcc) :
         | _ => return ← .error (.configError "expected YAML sequence for 'review.path_instructions'")
       | "agent_timeout" =>
         curAcc := curAcc.addRetired "review.agent_timeout"
-          "step timeouts are configured via ~/.vandv/config.yaml heavy_work.default_timeout_sec or heavy_steps.<step>.timeout"
+          "step timeouts are configured via ~/.vandv/config.yaml heavy_work.default_timeout or heavy_steps.<step>.timeout"
       | "lenses" =>
         curAcc := curAcc.addRetired "review.lenses"
           "v1 review.lenses is retired; move targeted review guidance into review.path_instructions"
@@ -975,9 +975,12 @@ def translateAutoFixSection (v : YamlValue) (acc : ConfigTranslateAcc) :
     let mut curAcc := acc
     for (k, val) in entries do
       match k with
-      | "review" | "verify" | "lint" | "document" | "ci" =>
+      | "review" | "verify" | "lint" | "document" =>
         if !isEmptyOptionalYaml val then
           out := upsertMapEntry out k val
+      | "ci" =>
+        curAcc := curAcc.addRetired "auto_fix.ci"
+          "v1 auto_fix.ci is retired; blocking forge CI always parks fail-closed as forgeCIBlocking"
       | "test" =>
         if !isEmptyOptionalYaml val then
           out := upsertMapEntry out "verify" val
@@ -991,8 +994,8 @@ def translateAutoFixSection (v : YamlValue) (acc : ConfigTranslateAcc) :
           "v1 custom gates and auto_fix.gates cannot be silently dropped; fold custom gate checks into commands.verify or commands.lint and configure auto_fix.verify/auto_fix.lint")
       | other =>
         return ← .error (.unsupportedConfigKey ("auto_fix." ++ other)
-          "unknown auto_fix key refused fail-closed; supported keys are review, verify, lint, document, ci")
-    let ordered := ["review", "verify", "lint", "document", "ci"].filterMap fun key =>
+          "unknown auto_fix key refused fail-closed; supported keys are review, verify, lint, document")
+    let ordered := ["review", "verify", "lint", "document"].filterMap fun key =>
       (out.find? (fun p => p.1 == key)).map fun p => (key, p.2)
     .ok (if ordered.isEmpty then none else some (.map ordered), curAcc)
   | _ => .error (.configError "expected YAML mapping for 'auto_fix'")
@@ -1165,6 +1168,255 @@ def translateRepoConfigAst (doc : YamlValue) :
       (out.find? (fun p => p.1 == key)).map fun p => (key, p.2)
     .ok (ordered, acc)
   | _ => .error (.configError "top-level config document must be a YAML mapping")
+
+def globalConfigFileName : String := "config.yaml"
+
+inductive ConfigMigrationKind where
+  | repoConfig
+  | globalConfig
+  deriving @[expose] DecidableEq, @[expose] Repr
+
+def retiredGlobalTopLevelGuidance? (key : String) (val : YamlValue) : Option String :=
+  if key == "log_level" then
+    some "retired global key 'log_level' is removed in vandv; no runtime log-level framework exists"
+  else if key == "auto_fix" then
+    some "retired global key 'auto_fix' is removed in vandv; configure auto_fix.{review,verify,lint,document} in trusted default-branch .vandv.yaml instead"
+  else if key == "review" then
+    some "retired global key 'review' is removed in vandv; configure review.max_fix_rounds in trusted default-branch .vandv.yaml instead"
+  else if key == "verify" then
+    some "retired global key 'verify' is removed in vandv; configure verify.max_fix_rounds in trusted default-branch .vandv.yaml instead"
+  else if key == "rebase" then
+    some "retired global key 'rebase' is removed in vandv; configure rebase.strategy in trusted default-branch .vandv.yaml instead"
+  else if key == "daemon" || strStartsWith key "daemon_" || key == "ipc" || strStartsWith key "ipc_" then
+    some "v1 daemon/IPC settings are retired in zero-daemon vandv"
+  else if key == "jev" then
+    some "v1 jev settings are retired; structured verification runs natively in the verify step"
+  else if key == "ci" then
+    match val with
+    | .map ciEntries =>
+      if ciEntries.any (fun p => p.1 == "release_after_checks_pass") then
+        some "ci.release_after_checks_pass and ci.* babysitting are retired because zero-daemon vandv always exits cleanly at checks-passed"
+      else
+        some "v1 ci.* global configuration is retired in zero-daemon vandv"
+    | _ =>
+      some "v1 ci.* global configuration is retired in zero-daemon vandv"
+  else if key == "test" then
+    some "v1 global 'test' configuration is retired; configure 'verify' in trusted default-branch .vandv.yaml"
+  else if key == "build_outputs" || key == "update" || key == "eval" ||
+          key == "quota_routing" || key == "acpx_path" || key == "acp_registry_overrides" ||
+          key == "forgejo_axi_path" || key == "forge_profiles" || key == "provider_plugins" ||
+          key == "gate_reconcile_interval" || key == "gate_reconcile_timeout" || key == "ci_timeout" then
+    some s!"v1 global key '{key}' is retired in vandv"
+  else
+    none
+
+def translateGlobalAgentConfigSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map acEntries =>
+    let mut out : List (String × YamlValue) := []
+    let mut curAcc := acc
+    for (k, val) in acEntries do
+      match k with
+      | "antigravity" =>
+        match val with
+        | .null => pure ()
+        | .map agEntries =>
+          let mut agOut : List (String × YamlValue) := []
+          for (ak, av) in agEntries do
+            match ak with
+            | "model" | "effort" =>
+              if !isEmptyOptionalStringYaml av then
+                agOut := upsertMapEntry agOut ak av
+            | "quota_provider" =>
+              curAcc := curAcc.addRetired "agent_config.antigravity.quota_provider"
+                "v1 agent_config.antigravity.quota_provider is retired in vandv"
+            | other =>
+              return ← .error (.unsupportedConfigKey ("agent_config.antigravity." ++ other)
+                "unknown agent_config.antigravity key refused fail-closed; supported keys are model and effort")
+          let orderedAg := ["model", "effort"].filterMap fun fk =>
+            (agOut.find? (fun p => p.1 == fk)).map fun p => (fk, p.2)
+          if !orderedAg.isEmpty then
+            out := upsertMapEntry out "antigravity" (.map orderedAg)
+        | _ =>
+          return ← .error (.configError "expected YAML mapping for 'agent_config.antigravity'")
+      | other =>
+        return ← .error (.unsupportedConfigKey ("agent_config." ++ other)
+          "unknown agent_config key refused fail-closed; supported key is antigravity")
+    .ok (if out.isEmpty then none else some (.map out), curAcc)
+  | _ => .error (.configError "expected YAML mapping for 'agent_config'")
+
+def translateGlobalPathOverrideSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    for (k, val) in entries do
+      match k with
+      | "antigravity" =>
+        if !isEmptyOptionalStringYaml val then
+          out := upsertMapEntry out k val
+      | other =>
+        return ← .error (.unsupportedConfigKey ("agent_path_override." ++ other)
+          "unknown agent_path_override key refused fail-closed; supported key is antigravity")
+    .ok (if out.isEmpty then none else some (.map out), acc)
+  | _ => .error (.configError "expected YAML mapping for 'agent_path_override'")
+
+def translateGlobalArgsOverrideSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    for (k, val) in entries do
+      match k with
+      | "antigravity" =>
+        if !isEmptyOptionalYaml val then
+          out := upsertMapEntry out k val
+      | other =>
+        return ← .error (.unsupportedConfigKey ("agent_args_override." ++ other)
+          "unknown agent_args_override key refused fail-closed; supported key is antigravity")
+    .ok (if out.isEmpty then none else some (.map out), acc)
+  | _ => .error (.configError "expected YAML mapping for 'agent_args_override'")
+
+def translateGlobalIntentSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    let mut curAcc := acc
+    for (k, val) in entries do
+      match k with
+      | "publish_intent" =>
+        if !isEmptyOptionalYaml val then
+          out := upsertMapEntry out k val
+      | "enabled" | "threshold" | "slack_days" | "disabled_readers" =>
+        curAcc := curAcc.addRetired ("intent." ++ k)
+          s!"retired transcript-intent key 'intent.{k}' is removed in vandv; only 'intent.publish_intent' is supported"
+      | other =>
+        return ← .error (.unsupportedConfigKey ("intent." ++ other)
+          "unknown intent key refused fail-closed; supported key is publish_intent")
+    .ok (if out.isEmpty then none else some (.map out), curAcc)
+  | _ => .error (.configError "expected YAML mapping for 'intent'")
+
+def translateGlobalHeavyWorkSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    let mut curAcc := acc
+    for (k, val) in entries do
+      match k with
+      | "memory_reserve" =>
+        if !isEmptyOptionalStringYaml val then
+          out := upsertMapEntry out k val
+      | "default_timeout" =>
+        match val with
+        | .null => pure ()
+        | .str rawDur =>
+          let trimmed := trimStr rawDur
+          if !trimmed.isEmpty then
+            match parseDurationSec "heavy_work.default_timeout" trimmed with
+            | .ok _ => out := upsertMapEntry out "default_timeout" (.str trimmed)
+            | .error _ =>
+              let sec ← parseGoDurationToSec "heavy_work.default_timeout" trimmed
+              out := upsertMapEntry out "default_timeout" (.str s!"{sec}s")
+              curAcc := curAcc.addRename "heavy_work.default_timeout" "heavy_work.default_timeout"
+                s!"normalized compound Go duration '{trimmed}' to canonical '{sec}s'"
+        | other =>
+          out := upsertMapEntry out "default_timeout" other
+      | other =>
+        return ← .error (.unsupportedConfigKey ("heavy_work." ++ other)
+          "unknown heavy_work key refused fail-closed; supported keys are memory_reserve and default_timeout")
+    let ordered := ["memory_reserve", "default_timeout"].filterMap fun key =>
+      (out.find? (fun p => p.1 == key)).map fun p => (key, p.2)
+    .ok (if ordered.isEmpty then none else some (.map ordered), curAcc)
+  | _ => .error (.configError "expected YAML mapping for 'heavy_work'")
+
+def translateGlobalProvidersSection (v : YamlValue) (acc : ConfigTranslateAcc) :
+    Except MigrateError (Option YamlValue × ConfigTranslateAcc) := do
+  match v with
+  | .null => .ok (none, acc)
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    for (k, val) in entries do
+      match k with
+      | "github" =>
+        match val with
+        | .null => pure ()
+        | .map ghEntries =>
+          let mut ghOut : List (String × YamlValue) := []
+          for (gk, gv) in ghEntries do
+            match gk with
+            | "draft_pull_requests" =>
+              if !isEmptyOptionalYaml gv then
+                ghOut := upsertMapEntry ghOut gk gv
+            | other =>
+              return ← .error (.unsupportedConfigKey ("providers.github." ++ other)
+                "unknown providers.github key refused fail-closed; supported key is draft_pull_requests")
+          if !ghOut.isEmpty then
+            out := upsertMapEntry out "github" (.map ghOut)
+        | _ =>
+          return ← .error (.configError "expected YAML mapping for 'providers.github'")
+      | other =>
+        return ← .error (.unsupportedConfigKey ("providers." ++ other)
+          "unknown providers key refused fail-closed; supported key is github")
+    .ok (if out.isEmpty then none else some (.map out), acc)
+  | _ => .error (.configError "expected YAML mapping for 'providers'")
+
+def translateGlobalTopLevelEntry
+    (k : String)
+    (val : YamlValue)
+    (out : List (String × YamlValue))
+    (acc : ConfigTranslateAcc) : Except MigrateError (List (String × YamlValue) × ConfigTranslateAcc) := do
+  match k with
+  | "agent" =>
+    if isEmptyOptionalStringYaml val then .ok (out, acc)
+    else .ok (upsertMapEntry out k val, acc)
+  | "agent_config" =>
+    let (v?, acc') ← translateGlobalAgentConfigSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "agent_config" tv | none => out, acc')
+  | "agent_path_override" =>
+    let (v?, acc') ← translateGlobalPathOverrideSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "agent_path_override" tv | none => out, acc')
+  | "agent_args_override" =>
+    let (v?, acc') ← translateGlobalArgsOverrideSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "agent_args_override" tv | none => out, acc')
+  | "intent" =>
+    let (v?, acc') ← translateGlobalIntentSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "intent" tv | none => out, acc')
+  | "heavy_work" =>
+    let (v?, acc') ← translateGlobalHeavyWorkSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "heavy_work" tv | none => out, acc')
+  | "providers" =>
+    let (v?, acc') ← translateGlobalProvidersSection val acc
+    .ok (match v? with | some tv => upsertMapEntry out "providers" tv | none => out, acc')
+  | other =>
+    match retiredGlobalTopLevelGuidance? other val with
+    | some guidance => .ok (out, acc.addRetired other guidance)
+    | none =>
+      .error (.unsupportedConfigKey other
+        s!"unknown global config key '{other}' refused fail-closed")
+
+def translateGlobalConfigAst (doc : YamlValue) :
+    Except MigrateError (List (String × YamlValue) × ConfigTranslateAcc) := do
+  match doc with
+  | .null => .ok ([], {})
+  | .map entries =>
+    let mut out : List (String × YamlValue) := []
+    let mut acc : ConfigTranslateAcc := {}
+    for (k, val) in entries do
+      let (out', acc') ← translateGlobalTopLevelEntry k val out acc
+      out := out'
+      acc := acc'
+    let ordered := globalConfigAllowedTopKeys.filterMap fun key =>
+      (out.find? (fun p => p.1 == key)).map fun p => (key, p.2)
+    .ok (ordered, acc)
+  | _ => .error (.configError "top-level global config document must be a YAML mapping")
 
 def yamlEscapeChar (c : Char) : String :=
   match c with
@@ -1350,6 +1602,20 @@ def validateCanonicalConfigYaml (baseDir : String) (canonicalYaml : String) :
   | .error err =>
     return .error (.configError s!"generated .vandv.yaml rejected by VandVCore.decodeRepoConfigYaml: {reprStr err}")
 
+def validateCanonicalGlobalConfigYaml (canonicalYaml : String) :
+    IO (Except MigrateError PolicyDigest) := do
+  match parseYaml canonicalYaml with
+  | .error err =>
+    return .error (.configError s!"generated config.yaml failed VandVCore.parseYaml: {err.format}")
+  | .ok _ =>
+    let digest ← match PolicyDigest.parse (Locks.sha256Hex canonicalYaml) with
+      | .ok d => pure d
+      | .error e => return .error (.configError (reprStr e))
+    match decodeGlobalConfigYaml (.content canonicalYaml) with
+    | .ok _ => return .ok digest
+    | .error err =>
+      return .error (.configError s!"generated config.yaml rejected by VandVCore.decodeGlobalConfigYaml: {reprStr err}")
+
 def validateSafeConfigInputPath (rawPath : String) : Except MigrateError String :=
   let t := trimStr rawPath
   if t.isEmpty || t.toList.contains (Char.ofNat 0) || hasForbiddenControl t false then
@@ -1360,8 +1626,14 @@ def validateSafeConfigInputPath (rawPath : String) : Except MigrateError String 
     let stripped := Git.stripTrailingSlashes t
     if stripped.isEmpty then .ok "/" else .ok stripped
 
+def pathBaseName (p : String) : String :=
+  let clean := Git.stripTrailingSlashes p
+  match (clean.splitOn "/").reverse with
+  | b :: _ => b
+  | [] => clean
+
 def resolveConfigSourceAndTarget (rawFrom : String) :
-    IO (Except MigrateError (String × String × String × Bool)) := do
+    IO (Except MigrateError (ConfigMigrationKind × String × String × String × Bool)) := do
   let cleanFrom ← match validateSafeConfigInputPath rawFrom with
     | .ok p => pure p
     | .error e => return .error e
@@ -1377,6 +1649,7 @@ def resolveConfigSourceAndTarget (rawFrom : String) :
         | .error e => return .error (.posix e)
       let legacyPath := joinPath resolvedDir ".no-mistakes.yaml"
       let canonPath := joinPath resolvedDir repoConfigFileName
+      let globalPath := joinPath resolvedDir globalConfigFileName
       match ← lstatPath legacyPath with
       | .ok lst =>
         if lst.kind == .symlink then return .error (.posix .symlinkRefused)
@@ -1385,7 +1658,7 @@ def resolveConfigSourceAndTarget (rawFrom : String) :
           let confinedLegacy ← match ← resolveConfined resolvedDir legacyPath with
             | .ok p => pure p
             | .error e => return .error (.posix e)
-          return .ok (confinedLegacy, resolvedDir, canonPath, false)
+          return .ok (.repoConfig, confinedLegacy, resolvedDir, canonPath, false)
       | .error .notFound =>
         match ← lstatPath canonPath with
         | .ok cst =>
@@ -1395,9 +1668,20 @@ def resolveConfigSourceAndTarget (rawFrom : String) :
             let confinedCanon ← match ← resolveConfined resolvedDir canonPath with
               | .ok p => pure p
               | .error e => return .error (.posix e)
-            return .ok (confinedCanon, resolvedDir, canonPath, true)
+            return .ok (.repoConfig, confinedCanon, resolvedDir, canonPath, true)
         | .error .notFound =>
-          return .error (.invalidPath s!"neither .no-mistakes.yaml nor .vandv.yaml found in '{resolvedDir}'")
+          match ← lstatPath globalPath with
+          | .ok gst =>
+            if gst.kind == .symlink then return .error (.posix .symlinkRefused)
+            else if gst.kind != .file then return .error (.posix .modeMismatch)
+            else
+              let confinedGlobal ← match ← resolveConfined resolvedDir globalPath with
+                | .ok p => pure p
+                | .error e => return .error (.posix e)
+              return .ok (.globalConfig, confinedGlobal, resolvedDir, globalPath, true)
+          | .error .notFound =>
+            return .error (.invalidPath s!"neither .no-mistakes.yaml, .vandv.yaml, nor config.yaml found in '{resolvedDir}'")
+          | .error e => return .error (.posix e)
         | .error e => return .error (.posix e)
       | .error e => return .error (.posix e)
     else if st.kind == .file then
@@ -1414,11 +1698,52 @@ def resolveConfigSourceAndTarget (rawFrom : String) :
           let confinedSrc ← match ← resolveConfined resolvedParent cleanFrom with
             | .ok p => pure p
             | .error e => return .error (.posix e)
-          let targetPath := joinPath resolvedParent repoConfigFileName
-          let wasCanonical := confinedSrc == targetPath
-          return .ok (confinedSrc, resolvedParent, targetPath, wasCanonical)
+          if pathBaseName confinedSrc == globalConfigFileName then
+            let targetPath := joinPath resolvedParent globalConfigFileName
+            return .ok (.globalConfig, confinedSrc, resolvedParent, targetPath, confinedSrc == targetPath)
+          else
+            let targetPath := joinPath resolvedParent repoConfigFileName
+            let wasCanonical := confinedSrc == targetPath
+            return .ok (.repoConfig, confinedSrc, resolvedParent, targetPath, wasCanonical)
     else
       return .error (.posix .modeMismatch)
+
+def writeConfigAtomic0600 (baseDir targetPath content : String) :
+    IO (Except MigrateError (Bool × Bool)) := do
+  match ← lstatPath targetPath with
+  | .error .notFound => pure ()
+  | .error e => return .error (.posix e)
+  | .ok st =>
+    if st.kind == .symlink then
+      return .error (.posix .symlinkRefused)
+    else if st.kind != .file then
+      return .error (.posix .modeMismatch)
+    else
+      match ← Git.readUtf8FileNoFollowBounded targetPath maxConfigFileBytes with
+      | .error e => return .error (.ioError s!"cannot read existing target '{targetPath}': {reprStr e}")
+      | .ok existing =>
+        if existing == content && (st.mode &&& 0o777) == 0o600 then
+          return .ok (false, true)
+  let pid ← getPid
+  let rnd ← IO.rand 0 0xFFFFFF
+  let tmpPath := joinPath baseDir s!".config.yaml.migrate.{pid}.{rnd}.tmp"
+  match ← writeTempFile0600Verified MigrateError.ioError tmpPath content.toUTF8 with
+  | .error e => return .error e
+  | .ok () =>
+    let renRes : Except MigrateError Unit ←
+      try
+        IO.FS.rename (System.FilePath.mk tmpPath) (System.FilePath.mk targetPath)
+        pure (.ok ())
+      catch e =>
+        pure (.error (.ioError s!"atomic rename to '{targetPath}' failed: {e}"))
+    match renRes with
+    | .error err =>
+      removeFileBestEffort tmpPath
+      return .error err
+    | .ok () =>
+      match ← fsyncDir baseDir with
+      | .error e => return .error (.posix e)
+      | .ok () => return .ok (true, false)
 
 def writeConfigAtomic0644 (baseDir targetPath content : String) :
     IO (Except MigrateError (Bool × Bool)) := do
@@ -1491,9 +1816,9 @@ structure MigrateConfigReceipt where
 
 def runMigrateConfig (req : MigrateConfigRequest) :
     IO (Except MigrateError MigrateConfigReceipt) := do
-  let (sourcePath, baseDir, targetPath, sourceWasCanonical) ←
+  let (kind, sourcePath, baseDir, targetPath, sourceWasCanonical) ←
     match ← resolveConfigSourceAndTarget req.fromPath with
-    | .ok quad => pure quad
+    | .ok quint => pure quint
     | .error e => return .error e
   let rawContent ← match ← Git.readUtf8FileNoFollowBounded sourcePath maxConfigFileBytes with
     | .ok txt => pure txt
@@ -1501,18 +1826,38 @@ def runMigrateConfig (req : MigrateConfigRequest) :
   let parsed ← match parseYaml rawContent with
     | .ok doc => pure doc
     | .error err => return .error (.configError s!"YAML parse error in '{sourcePath}': {err.format}")
-  let (canonEntries, acc) ← match translateRepoConfigAst parsed with
-    | .ok pair => pure pair
-    | .error e => return .error e
-  let canonicalYaml := renderCanonicalYaml canonEntries
-  let digest ← match ← validateCanonicalConfigYaml baseDir canonicalYaml with
-    | .ok d => pure d
-    | .error e => return .error e
-  let (written, alreadyCanonical) ←
-    if req.write then
-      match ← writeConfigAtomic0644 baseDir targetPath canonicalYaml with
+  let (canonEntries, acc) ←
+    match kind with
+    | .repoConfig =>
+      match translateRepoConfigAst parsed with
       | .ok pair => pure pair
       | .error e => return .error e
+    | .globalConfig =>
+      match translateGlobalConfigAst parsed with
+      | .ok pair => pure pair
+      | .error e => return .error e
+  let canonicalYaml := renderCanonicalYaml canonEntries
+  let digest ←
+    match kind with
+    | .repoConfig =>
+      match ← validateCanonicalConfigYaml baseDir canonicalYaml with
+      | .ok d => pure d
+      | .error e => return .error e
+    | .globalConfig =>
+      match ← validateCanonicalGlobalConfigYaml canonicalYaml with
+      | .ok d => pure d
+      | .error e => return .error e
+  let (written, alreadyCanonical) ←
+    if req.write then
+      match kind with
+      | .repoConfig =>
+        match ← writeConfigAtomic0644 baseDir targetPath canonicalYaml with
+        | .ok pair => pure pair
+        | .error e => return .error e
+      | .globalConfig =>
+        match ← writeConfigAtomic0600 baseDir targetPath canonicalYaml with
+        | .ok pair => pure pair
+        | .error e => return .error e
     else
       pure (false, sourceWasCanonical && rawContent == canonicalYaml)
   return .ok
