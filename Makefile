@@ -1,4 +1,4 @@
-.PHONY: build build-tests lint audit smoke install uninstall test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene check
+.PHONY: build build-tests lint audit smoke install uninstall bench-nfr test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene check
 
 build:
 	lake build --wfail
@@ -83,6 +83,10 @@ uninstall:
 
 test-install:
 	./scripts/test-install.sh
+
+bench-nfr:
+	lake build --wfail vandv vandv-audit
+	./scripts/bench-nfr.sh --require-audit
 
 check-sqlite-pin:
 	./scripts/check-hygiene.sh --check-sqlite-pin
@@ -206,6 +210,7 @@ check-spec:
 check-hygiene:
 	./scripts/check-hygiene.sh --self-test
 	./scripts/ci-hostile-tmpdir --self-test
+	./scripts/bench-nfr.sh --self-test
 	./scripts/check-hygiene.sh
 
 check: build lint build-tests audit smoke test-supervisor test-install
