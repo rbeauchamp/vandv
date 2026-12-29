@@ -4,28 +4,81 @@
 
 `vandv` is a local, correct-by-construction **Verification** (*built correctly*) and **Validation** (*the right software is built*) gate for individual software owners directing one or many coding agents. Catching mistakes before a change is shared is the temporary job; driving every confirmed defect back to first principles so its root cause is eliminated permanently upstream is the real one.
 
-> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development (M2 machine-checked core proofs & isolated specifications and M3/M4 thin imperative shell, CLI driver, and compiled-binary E2E suite complete; M5 self-hosting active via [`.vandv.yaml`](.vandv.yaml) and `vandv run`, with burn-in ahead). Signed cross-platform release binaries (`darwin-arm64` and `linux-x86_64`) and the public `v0.1.0` launch are tracked on the repository roadmap.
+> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development. The pure Lean 4 core (`O1`–`O16` + `17` reachability witnesses), isolated `lean-intent` specification gate, TLA+/TLC shell models, zero-daemon SQLite WAL shell, unified CLI, migration tooling, M5 self-hosting via [`.vandv.yaml`](.vandv.yaml) and `vandv run`, and signed-tag release pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml) + `make check-release-contract`) are implemented; public `v0.1.0` launch awaits explicit human Owner Go/No-Go sign-off.
 
 ## Why `vandv`
 
-- **Pure Lean 4 core, logic-free shell:** Every gate decision, state machine, custody rule, and authority boundary lives inside `VandVCore` — an immutable, zero-I/O, `Init`/`Std`-only Lean 4 library proved without `sorry` or custom axioms (`VandVCore/Obligations.lean` and `VandVCore/Proofs/` covering `O1`–`O16` plus `17` reachability witnesses, audited alongside isolated `specification/`) — wrapped in a minimal imperative shell (`VandVShell` / `VandVCLI`) with zero resident daemon (`<= 10 MiB` binary, `< 20 ms` warm start).
-- **Mandatory Two-Part Closure & Clean-Set Immunity:** Every confirmed defect (including pass-1 factual documentation and lint auto-repairs, excluding deterministic mechanical formatting) requires both **Instance Closure** (`Fixed Before Landing` or Owner-approved `Scoped Shipped Exception`) and scoped **Systemic Closure** (`Eliminated Upstream`, `Deferred Within Bounds`, or `Owner-Accepted Risk`). Clean ChangeSets pay zero ceremony tax.
-- **Owner authority & local custody:** Six reserved Owner triggers fail closed to an explicit, non-automated authorized Owner decision; operational and defect history stays strictly local (`0o700`/`0o600` owner-only vendored SQLite `3.55.0` WAL store in `csrc/sqlite3/`, `csrc/vandv_sqlite.{h,c}`, and `VandVShell/{Store,Store/Codec}.lean`, coordinated by zero-daemon `FailFast` leases, cold `O_RDONLY` probes, and terminal-only GC in `VandVShell/{Locks,GC}.lean`).
-- **Standalone multi-harness CLI:** Forge-neutral and editor-neutral by design (repository-root [AGENTS.md](AGENTS.md) and portable [skills/vandv/SKILL.md](skills/vandv/SKILL.md), no root `plugin.json`; pluggable `Harness` and `Host` ports, hostile-repo `Git`/`Custody` and GitHub `gh` adapters, SQLite WAL storage/locking, zero-logic effect-interpreter Driver, and deterministic one-shot v1 custody/config migration in `VandVShell/{Admit,Auth,Agent,Git,Custody,Host,GitHub,Store,Store/Codec,Locks,GC,Driver,Driver/*,Migrate}.lean`, and unified headless CLI with typed JSON and TOON views, stage-and-prompt `pre-receive` hook, `doctor`, and `migrate` in `VandVCLI/` guarded by `scripts/check-shell-boundaries.sh` and `scripts/check-skill-drift.sh`).
+- **Verification + Validation + Upstream Elimination:** Every gated ChangeSet carries an explicit, non-vacuous owner intent and is checked unconditionally for both correctness (**Verification**) and intent fidelity (**Validation**). Every confirmed defect — including pass-1 factual documentation and lint auto-repairs, excluding deterministic mechanical formatting — requires **Two-Part Closure**: both **Instance Closure** (`Fixed Before Landing` or Owner-approved `Scoped Shipped Exception`) and scoped **Systemic Closure** (`Eliminated Upstream`, `Deferred Within Bounds`, or `Owner-Accepted Risk`).
+- **Zero Ceremony Tax for Clean Work:** Clean ChangeSets pass with zero extra essays, approval hoops, or repository-debt penalties (**Clean-Set Immunity**).
+- **Correct-by-Construction Lean 4 Core (`Init`/`Std` Only):** Every gate decision, state machine, custody rule, and authority boundary lives inside `VandVCore` — an immutable, zero-I/O Lean 4 library proved without `sorry` or custom axioms (`O1`–`O16` + `17` reachability witnesses, independently audited by `vandv-audit` and isolated `specification/`) — wrapped in a minimal, logic-free imperative shell (`VandVShell` / `VandVCLI`, `<= 10 MiB` binary, `< 20 ms` warm start, `< 50 ms` `status --json`).
+- **Owner Authority, Hostile-Repo Isolation & Local Custody:** Six reserved Owner triggers fail closed to interactive TTY + non-agent ancestry authentication (Fork 4), and no role — not even a solo authoring human owner — self-certifies `Eliminated Upstream` (Fork 5a). Policy loads strictly from trusted default-branch regular blobs, read-only agent checking neutralizes workspace steering in an isolated `0700` empty directory, and operational/defect history stays strictly local (`0700`/`0600` vendored SQLite `3.55.0` WAL store, zero resident daemon, sole `FailFast` same-branch concurrency).
+- **Standalone Multi-Harness, Forge-Neutral CLI:** Works with humans at a terminal, any coding agent via [skills/vandv/SKILL.md](skills/vandv/SKILL.md) (no root `plugin.json`), and external supervisors via typed `--json` schemas and deterministic TOON output.
 
-## Local Install, Zero-Drain Upgrade & Agent Skill
+## Install & Verify
 
-Install or upgrade `vandv` locally into `${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv` from a source checkout (with pre-swap and post-swap cold read-only `--version`, `--help`, `capabilities --json`, and `doctor --json` verification against an absent `VANDV_HOME`, plus automatic rollback on failure):
+### Signed Release Archive (`darwin-arm64` / `linux-x86_64`)
+
+Once signed SemVer releases (`vX.Y.Z`) are published on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases) by [`.github/workflows/release.yml`](.github/workflows/release.yml), download the platform archive (`vandv-vX.Y.Z-<os>-<arch>.tar.gz`) and `SHA256SUMS.txt`, verify both the SHA-256 digest and GitHub SLSA build provenance attestation before extracting, and install `vandv` onto your `PATH`:
+
+```sh
+# 1. Verify downloaded archive SHA-256 checksum (Linux)
+sha256sum --check --strict --ignore-missing SHA256SUMS.txt
+
+# 1. Verify downloaded archive SHA-256 checksum (macOS)
+shasum -a 256 -c --strict --ignore-missing SHA256SUMS.txt
+
+# 2. Verify GitHub SLSA build provenance attestation
+gh attestation verify vandv-vX.Y.Z-<os>-<arch>.tar.gz \
+  --repo rbeauchamp/vandv \
+  --signer-workflow "rbeauchamp/vandv/.github/workflows/release.yml" \
+  --source-ref "refs/tags/vX.Y.Z" \
+  --deny-self-hosted-runners
+
+# 3. Extract the binary only (archive contains strictly LICENSE, README.md, vandv) and install
+tar -xzf vandv-vX.Y.Z-<os>-<arch>.tar.gz vandv
+install -m 0755 vandv "$HOME/.local/bin/vandv"
+vandv doctor --json
+```
+
+### Build & Install from Source (Zero-Drain Atomic Upgrade)
+
+With Lean `v4.37.1`, a C11 compiler, `git`, `make`, and `jq` installed, build and atomically install into `${DESTDIR}${PREFIX:-$HOME/.local}/bin/vandv` (verified cold read-only before and after swap, with automatic rollback on failure and zero drain window for active foreground runs):
 
 ```sh
 make install
 make uninstall
 ```
 
-Because `vandv` runs strictly in the foreground with zero resident background process and `make install` (`scripts/install.sh`) rejects symlink/traversal paths and stages a sibling temporary file (`0755`) before atomically replacing the binary via `mv`, active foreground runs finish cleanly on their open binary inode while every new invocation picks up the upgraded binary immediately with **zero drain window**.
+See [docs/start-here/installation.md](docs/start-here/installation.md) for Linux/macOS prerequisites, `PREFIX`/`DESTDIR` staging, annotated tag verification (`git tag -v`), and full source build instructions.
 
-- **Portable coding-agent workflow:** Point any agent harness at [skills/vandv/SKILL.md](skills/vandv/SKILL.md) (continuously verified against the live compiled binary by `make check-skill-drift`).
-- **Canonical `.vandv.yaml` onboarding templates:** Copy [examples/vandv-lean-proved.yaml](examples/vandv-lean-proved.yaml) (`verify.tests_as_evidence.policy: forbid`) for proved Lean 4 repositories or [examples/vandv-test-backed.yaml](examples/vandv-test-backed.yaml) (`verify.tests_as_evidence.policy: allow`) for test-backed repositories onto your trusted default branch, or translate an existing `.no-mistakes.yaml` with `vandv migrate config --from <repo> --write`.
+## Quick Start
+
+1. **Add trusted `.vandv.yaml` on your default branch** (copy [examples/vandv-lean-proved.yaml](examples/vandv-lean-proved.yaml) for proved Lean 4 repos, [examples/vandv-test-backed.yaml](examples/vandv-test-backed.yaml) for test-backed repos, or translate an existing `.no-mistakes.yaml` with `vandv migrate config --from . --write`).
+2. **Initialize local gate storage and verify environment health:**
+
+```sh
+vandv init --repo . --remote gate --upstream origin --default-branch main --json
+vandv doctor --repo . --json
+```
+
+3. **Run the gate synchronously on a feature branch with an explicit owner intent:**
+
+```sh
+vandv run \
+  --intent "Validate boundary headers and return typed parse errors on malformed input" \
+  --branch current \
+  --repo . \
+  --json
+```
+
+`vandv run` executes in the foreground and exits `0` immediately at `checks-passed`, `10` if parked for explicit Owner resolution (`vandv respond`), or `11` on `FailFast` same-branch contention (`vandv status --json`). See [docs/start-here/quick-start.md](docs/start-here/quick-start.md) for the full walkthrough.
+
+## Core Guarantees
+
+- **Zero silent band-aids (`O13`):** No ChangeSet can publish or pass with an unclosed confirmed defect or unresolved reserved Owner trigger.
+- **Irreversible deferral expiry & falsified elimination (`O4`, `O5`):** Expired deferrals and falsified upstream eliminations can never downgrade back into active deferral; landing blocks until structural elimination merges and is pinned upstream, or an authorized Owner records `Owner-Accepted Risk`.
+- **Never lose work (`O14`):** Commits are archived under `refs/vandv/archive/...` before ref updates, existing PRs require verified pre-push attestation before guarded `--force-with-lease` push, and interrupted runs recover cleanly via write-ahead SQLite WAL journaling (`O1`, `O9`).
+- **Explicit Trusted Computing Base:** Machine-checked guarantees cover `VandVCore`; the Lean 4 kernel/standard axioms, minimal POSIX C shim, vendored SQLite `3.55.0`, external `git`/`gh`/harness binaries, and Fork 4 same-UID residual TCB are explicitly disclosed in [SPEC.md](SPEC.md#11-trusted-computing-base-tcb) and [SECURITY.md](SECURITY.md#out-of-scope-and-trusted-computing-base).
 
 ## Local Development & Verification
 
@@ -39,14 +92,32 @@ See [AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md#local-verificat
 
 ## Documentation & Governance
 
-- Owner Contract, Core Invariants, Non-Functional Requirements, and Radical Simplicity: [INTENT.md](INTENT.md)
-- Formal Halpin ORM 2 conceptual schema and SM1/SM2 state machines: [docs/concepts/domain-model.md](docs/concepts/domain-model.md)
-- Hostile-repo thin imperative shell contract and TLA+/TLC specifications: [spec/shell-contract.md](spec/shell-contract.md)
-- Isolated `lean-intent` formal specification and `O1`–`O16` proof links: [specification/README.md](specification/README.md)
-- Coding-agent repository instructions and portable agent skill: [AGENTS.md](AGENTS.md) · [skills/vandv/SKILL.md](skills/vandv/SKILL.md)
-- External supervisor integration guide (JSON schemas, exit codes, cold-RO & `< 50 ms` probes): [docs/guides/supervisor-integration.md](docs/guides/supervisor-integration.md)
-- Contributing, AI-assisted contribution disclosure, and SSOT documentation map: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Security policy and Trusted Computing Base: [SECURITY.md](SECURITY.md)
-- Governance, peer review, and escalation boundaries: [GOVERNANCE.md](GOVERNANCE.md)
-- Code of conduct, support, and changelog: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SUPPORT.md](SUPPORT.md) · [CHANGELOG.md](CHANGELOG.md)
-- Licensed under the [MIT License](LICENSE).
+### Start Here & User Guides
+
+- Introduction & mental model: [docs/start-here/introduction.md](docs/start-here/introduction.md)
+- Installation, SLSA provenance verification & zero-drain upgrades: [docs/start-here/installation.md](docs/start-here/installation.md)
+- 5-minute quick start: [docs/start-here/quick-start.md](docs/start-here/quick-start.md)
+- Configuring `.vandv.yaml` and `~/.vandv/config.yaml`: [docs/guides/configuration.md](docs/guides/configuration.md)
+- Agent harnesses, neutralization & community adapters: [docs/guides/harnesses.md](docs/guides/harnesses.md)
+- Migrating from legacy `no-mistakes`: [docs/guides/migration-from-no-mistakes.md](docs/guides/migration-from-no-mistakes.md)
+- External supervisor integration (JSON schemas, exit codes, `< 50 ms` probes): [docs/guides/supervisor-integration.md](docs/guides/supervisor-integration.md)
+- Troubleshooting & recovery playbooks: [docs/guides/troubleshooting.md](docs/guides/troubleshooting.md)
+
+### Reference & Formal Specifications
+
+- Normative technical specification & TCB: [SPEC.md](SPEC.md)
+- CLI commands, flags, JSON/TOON schemas & exit codes: [docs/reference/cli.md](docs/reference/cli.md)
+- Configuration schema & YAML subset reference: [docs/reference/config.md](docs/reference/config.md)
+- Environment variables (read, set, allowlisted & scrubbed): [docs/reference/environment.md](docs/reference/environment.md)
+- Owner Contract, Core Invariants & Non-Functional Requirements: [INTENT.md](INTENT.md)
+- Formal Halpin ORM 2 domain schema & SM1/SM2 state machines: [docs/concepts/domain-model.md](docs/concepts/domain-model.md)
+- Hostile-repo thin imperative shell contract & TLA+/TLC suite: [spec/shell-contract.md](spec/shell-contract.md)
+- Isolated `lean-intent` specification gate & `O1`–`O16` links: [specification/README.md](specification/README.md)
+- Portable multi-harness coding-agent skill & repo instructions: [skills/vandv/SKILL.md](skills/vandv/SKILL.md) · [AGENTS.md](AGENTS.md)
+
+### Community, Security & Governance
+
+- Contributing, AI disclosure policy & SSOT documentation map: [CONTRIBUTING.md](CONTRIBUTING.md)
+- Security policy, private reporting & TCB disclosure: [SECURITY.md](SECURITY.md)
+- Governance, peer review & human-owner escalation boundaries: [GOVERNANCE.md](GOVERNANCE.md)
+- Code of conduct, support, changelog & license: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SUPPORT.md](SUPPORT.md) · [CHANGELOG.md](CHANGELOG.md) · [LICENSE](LICENSE)

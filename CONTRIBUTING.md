@@ -98,8 +98,18 @@ To prevent prose duplication and drift, each document owns one authoritative sco
 | [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) | Contributor Covenant v2.1 community standards, conduct reporting, and enforcement guidelines |
 | [SUPPORT.md](SUPPORT.md) | Documentation pointers, issue-filing guidance, upstream boundaries, and best-effort support expectations |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog chronological release history and `[Unreleased]` changes |
-| `SPEC.md` *(planned)* | Normative CLI/config schema (`.vandv.yaml`), execution mechanics, storage/locking protocol, and detailed TCB |
+| [SPEC.md](SPEC.md) | Normative technical specification: pure Lean 4 `Init`/`Std` architecture, `O1`–`O16` obligations and `17` witnesses, isolated `lean-intent` and TLA+/TLC gates, hostile-repo isolation, WAL store/locking protocol, pluggable `Harness`/`Host` contracts, and explicit TCB |
 | [spec/shell-contract.md](spec/shell-contract.md) & `spec/` | Hostile-repo thin imperative shell contract and TLA+/TLC shell-protocol models (`bash spec/check.sh`) |
 | [specification/README.md](specification/README.md) & `specification/` | Isolated `lean-intent` formal specification package, blind-case verdicts, and `spec-check` audit |
 | [skills/vandv/SKILL.md](skills/vandv/SKILL.md) | Portable multi-harness coding-agent skill workflow (drift-checked against the live binary via `make check-skill-drift`) |
 | [docs/guides/supervisor-integration.md](docs/guides/supervisor-integration.md) | Machine-readable JSON schemas, exit codes, cold-RO and `< 50 ms` probe guarantees, `VANDV_HOME`/`VANDV_BIN` env vars, and v1-to-`vandv` migration guide for external supervisors |
+| [docs/start-here/introduction.md](docs/start-here/introduction.md) | Plain-English newcomer introduction to Verification, Validation, Two-Part Closure, Clean-Set Immunity, and the local gate lifecycle |
+| [docs/start-here/installation.md](docs/start-here/installation.md) | Signed release binary installation, SHA-256 and GitHub SLSA provenance verification, source builds, `make install`/`uninstall`, and zero-drain upgrades |
+| [docs/start-here/quick-start.md](docs/start-here/quick-start.md) | End-to-end 5-minute walkthrough: onboarding `.vandv.yaml`, `vandv init`/`doctor`, clean gate run, parked Two-Part Closure response, and FV stats |
+| [docs/guides/configuration.md](docs/guides/configuration.md) | Practical guide to configuring trusted `.vandv.yaml` policies and global `~/.vandv/config.yaml` operator settings |
+| [docs/guides/harnesses.md](docs/guides/harnesses.md) | Configuring agent harnesses, `disable_project_settings` neutralization, portable skill usage, and implementing community `Harness`/`Host` adapters |
+| [docs/guides/migration-from-no-mistakes.md](docs/guides/migration-from-no-mistakes.md) | Step-by-step migration from v1 `no-mistakes`: `.no-mistakes.yaml` translation, 10-table SQLite custody import with backup/parity, and CLI/hook cutover |
+| [docs/guides/troubleshooting.md](docs/guides/troubleshooting.md) | Symptom-driven troubleshooting and recovery playbooks for exit codes, Fork 4/5a refusals, contention, custody conflicts, and `doctor`/`admit` errors |
+| [docs/reference/cli.md](docs/reference/cli.md) | Exhaustive CLI subcommand, flag, TOON/JSON schema, `--two-part-proposal`/`--owner-resolution` payload, and exit-code reference |
+| [docs/reference/config.md](docs/reference/config.md) | Exhaustive `.vandv.yaml` and `~/.vandv/config.yaml` schema, defaults, validation bounds, zero-anchor YAML subset rules, and closed domain enums |
+| [docs/reference/environment.md](docs/reference/environment.md) | Complete inventory of environment variables read, set, allowlisted, or scrubbed by `vandv` and its build/verification scripts |
