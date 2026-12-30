@@ -6,7 +6,7 @@ namespace VandVCore
 
 def toolName : String := "vandv"
 
-def toolVersion : String := "0.1.0"
+def toolVersion : String := "0.1.1"
 
 def schemaVersion : Nat := 1
 

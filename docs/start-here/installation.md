@@ -14,7 +14,7 @@ To operate `vandv` on repositories:
 
 ## Option 1: Signed Release Archive (Recommended)
 
-Signed binary archives for `v0.1.0` and subsequent signed SemVer tags (`vX.Y.Z`) are built and published by [`.github/workflows/release.yml`](../../.github/workflows/release.yml). Each release publishes three assets on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases):
+Signed binary archives for every signed SemVer release (`vX.Y.Z`) are built and published by [`.github/workflows/release.yml`](../../.github/workflows/release.yml). Each release publishes three assets on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases):
 
 - `vandv-vX.Y.Z-darwin-arm64.tar.gz`
 - `vandv-vX.Y.Z-linux-x86_64.tar.gz`
@@ -24,7 +24,7 @@ Every deterministic POSIX `ustar` archive contains strictly three regular files:
 
 ### 1. Download Archive and Checksum Manifest
 
-Set `VERSION` (for example `v0.1.0`) and `TARGET` (`darwin-arm64` or `linux-x86_64`):
+Set `VERSION` (for example via `gh release view --repo rbeauchamp/vandv --json tagName --jq .tagName`) and `TARGET` (`darwin-arm64` or `linux-x86_64`):
 
 ```sh
 VERSION="vX.Y.Z"

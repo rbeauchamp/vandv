@@ -4,7 +4,7 @@
 
 Need help understanding `vandv`'s Owner Contract, running local Lean 4 verification checks, or clarifying Trusted Computing Base boundaries? Start with the documentation and checks below before opening an issue.
 
-> **Release `v0.1.0`:** See [SPEC.md](SPEC.md) for the runtime architecture and Trusted Computing Base specification, [spec/shell-contract.md](spec/shell-contract.md) for the imperative shell contract, and [docs/verification/pre-public-audit.md](docs/verification/pre-public-audit.md) for the pre-public clean-room and adversarial security audit report.
+> **Architecture & Verification:** See [SPEC.md](SPEC.md) for the runtime architecture and Trusted Computing Base specification, [spec/shell-contract.md](spec/shell-contract.md) for the imperative shell contract, [CHANGELOG.md](CHANGELOG.md) for release notes, and [docs/verification/pre-public-audit.md](docs/verification/pre-public-audit.md) for the pre-public clean-room and adversarial security audit report.
 
 ## 1. Check Existing Documentation First
 

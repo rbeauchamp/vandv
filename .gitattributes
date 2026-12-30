@@ -7,3 +7,4 @@
 *.yaml text eol=lf
 Makefile text eol=lf
 scripts/ci-hostile-tmpdir text eol=lf
+csrc/sqlite3/** linguist-vendored
