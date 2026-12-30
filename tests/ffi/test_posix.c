@@ -189,7 +189,9 @@ static void test_modes_and_umask(const char *base) {
   /* Pre-existing weak permissions are tightened to 0700/0600. */
   umask(0022);
   join2(weakd, sizeof(weakd), base, "weak_dir");
-  CHECK(mkdir(weakd, 0755) == 0 && chmod(weakd, 0755) == 0);
+  CHECK(mkdir(weakd, 0755) == 0);
+  int wdfd = open(weakd, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  CHECK(wdfd >= 0 && fchmod(wdfd, 0755) == 0 && close(wdfd) == 0);
   CHECK(vv_mkdir_0700(weakd, 1, &e) == VV_OK);
   CHECK(lstat(weakd, &st) == 0 && (st.st_mode & 07777) == 0700);
 
@@ -714,14 +716,97 @@ static void test_rlimit_and_ancestry(const char *self_exe, const char *base) {
     CHECK(vv_open_nofollow(script_p, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &sfd, &e) == VV_OK);
     const char *body = "#!/bin/sh\nprintf R\nread _done || true\n";
     CHECK(write(sfd, body, strlen(body)) == (ssize_t)strlen(body));
+    CHECK(fchmod(sfd, 0700) == 0);
     CHECK(vv_close_fd(sfd, &e) == VV_OK);
-    CHECK(chmod(script_p, 0700) == 0);
 
     char *av_sh_norm[] = { "/bin/sh", script_p, "arg with spaces", NULL };
     check_live_child_argv("/bin/sh", av_sh_norm, 3u, pid, 0u);
 
     char *av_sh_emp0[] = { "", "-o", "errexit", script_p, "arg with spaces", NULL };
     check_live_child_argv("/bin/sh", av_sh_emp0, 5u, pid, 0u);
+  }
+}
+
+static void test_zombie_and_exiting_proc_info(void) {
+  uint32_t self_pid = (uint32_t)getpid();
+
+  /* 1. Deterministic unwaited zombie child (SZOMB on macOS, 'Z' on Linux) via waitid(WNOWAIT). */
+  {
+    pid_t cp = fork();
+    CHECK(cp >= 0);
+    if (cp == 0) _exit(0);
+
+    siginfo_t si;
+    memset(&si, 0, sizeof(si));
+    int wrc;
+    do { wrc = waitid(P_PID, (id_t)cp, &si, WEXITED | WNOWAIT); } while (wrc < 0 && errno == EINTR);
+    CHECK(wrc == 0);
+
+    uint32_t obs_ppid = 99u;
+    char comm[PATH_MAX] = "stale";
+    char *argv_buf = NULL;
+    size_t argv_len = 99u;
+    int e = 0;
+    CHECK(vv_proc_info((uint32_t)cp, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_ERR_NOT_FOUND);
+    CHECK(e == ESRCH && obs_ppid == 0u && comm[0] == '\0' && argv_buf == NULL && argv_len == 0u);
+
+    obs_ppid = 99u;
+    snprintf(comm, sizeof(comm), "stale");
+    e = 0;
+    CHECK(vv_proc_info((uint32_t)cp, &obs_ppid, comm, sizeof(comm), NULL, NULL, &e) == VV_ERR_NOT_FOUND);
+    CHECK(e == ESRCH && obs_ppid == 0u && comm[0] == '\0');
+
+    obs_ppid = 99u;
+    snprintf(comm, sizeof(comm), "stale");
+    argv_buf = NULL;
+    argv_len = 99u;
+    e = 0;
+    CHECK(vv_proc_info_bounded((uint32_t)cp, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, 4u, &e) == VV_ERR_NOT_FOUND);
+    CHECK(e == ESRCH && obs_ppid == 0u && comm[0] == '\0' && argv_buf == NULL && argv_len == 0u);
+
+    int wst = 0;
+    while (waitpid(cp, &wst, 0) < 0 && errno == EINTR) {}
+    CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
+
+    obs_ppid = 99u;
+    snprintf(comm, sizeof(comm), "stale");
+    argv_buf = NULL;
+    argv_len = 99u;
+    e = 0;
+    CHECK(vv_proc_info((uint32_t)cp, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e) == VV_ERR_NOT_FOUND);
+    CHECK(obs_ppid == 0u && comm[0] == '\0' && argv_buf == NULL && argv_len == 0u);
+  }
+
+  /* 2. Rapidly exiting child transition race must never surface VV_ERR_OS (e.g. EINVAL). */
+  for (int iter = 0; iter < 24; iter++) {
+    pid_t cp = fork();
+    CHECK(cp >= 0);
+    if (cp == 0) _exit(0);
+
+    int saw_not_found = 0;
+    uint64_t t0 = mono_ms_now();
+    while (mono_ms_now() - t0 < 2000u) {
+      uint32_t obs_ppid = 0u;
+      char comm[PATH_MAX] = "";
+      char *argv_buf = NULL;
+      size_t argv_len = 0u;
+      int e = 0;
+      int rc = vv_proc_info((uint32_t)cp, &obs_ppid, comm, sizeof(comm), &argv_buf, &argv_len, &e);
+      if (rc == VV_OK) {
+        CHECK(obs_ppid == self_pid);
+        vv_free_buf(argv_buf, argv_len);
+      } else {
+        CHECK(rc == VV_ERR_NOT_FOUND);
+        CHECK((e == ESRCH || e == ENOENT) && obs_ppid == 0u && comm[0] == '\0' && argv_buf == NULL && argv_len == 0u);
+        saw_not_found = 1;
+        break;
+      }
+    }
+    CHECK(saw_not_found == 1);
+
+    int wst = 0;
+    while (waitpid(cp, &wst, 0) < 0 && errno == EINTR) {}
+    CHECK(WIFEXITED(wst) && WEXITSTATUS(wst) == 0);
   }
 }
 
@@ -744,6 +829,7 @@ int main(int argc, char **argv) {
   test_pgid_multithreaded(argv[1]);
   test_ambient_env();
   test_rlimit_and_ancestry(argv[0], argv[1]);
+  test_zombie_and_exiting_proc_info();
   printf("test_posix (C/ASan+UBSan): all POSIX FFI checks passed\n");
   return 0;
 }
