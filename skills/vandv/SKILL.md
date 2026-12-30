@@ -77,11 +77,12 @@ vandv doctor --repo . --remote origin --default-branch main --json
 
 ## 2. Gate Entry (`vandv run`)
 
-Run the gate synchronously on a non-default branch with an explicit, non-vacuous owner intent (`--intent` or `--intent-file`, mutually exclusive):
+Run the gate synchronously on a non-default branch with an explicit, non-vacuous owner intent (`--intent` or `--intent-file`, mutually exclusive) and optional single-line PR title override (`--title`, validated fail-closed against multiline, control characters, and outbound leak hygiene):
 
 ```sh
 vandv run \
   --intent "Enforce atomic binary replacement and verify cold read-only doctor probes" \
+  --title "feat(install): enforce atomic binary replacement and cold-RO doctor probes" \
   --branch current \
   --closes "#22" \
   --repo . \

@@ -445,6 +445,7 @@ def decodeRcaProposalsJson
 
 structure PRNarrativeDraft where
   headSha : CommitSha
+  title : Option String := none
   summary : String
   authorNarrative : String
   verificationSummary : String
@@ -505,7 +506,9 @@ def buildPRNarrativePrompt
     (settledDefects : List ChangeDefect)
     (closingRefs : List String)
     (trustedTemplate? : Option String)
-    (requiredHeadings : List String) : String :=
+    (requiredHeadings : List String)
+    (headCommitSubject? : Option String := none)
+    (titleOverride? : Option String := none) : String :=
   let closingBlock :=
     if closingRefs.isEmpty then "(none)"
     else String.intercalate ", " closingRefs
@@ -516,11 +519,19 @@ def buildPRNarrativePrompt
     match trustedTemplate? with
     | some tpl => tpl
     | none => "(none; write a concise, grounded single-line GFM PR narrative without fabricating template sections)"
+  let headSubjectLine :=
+    s!"head_commit_subject: {headCommitSubject?.getD "(none)"}\n"
+  let overrideLine :=
+    match titleOverride? with
+    | some ov => s!"explicit_title_override: {ov}\n"
+    | none => ""
   "Draft a read-only pull request narrative strictly grounded in validated gate artifacts.\n" ++
   s!"head_sha: {headSha.value}\n" ++
   s!"base_sha: {baseSha.value}\n" ++
   s!"branch: {branchName}\n" ++
   s!"base_branch: {baseBranchName}\n" ++
+  headSubjectLine ++
+  overrideLine ++
   "Owner intents:\n" ++ formatIntentsBlock changeIntents ++ "\n" ++
   "Changed paths:\n" ++ formatPathListBlock changedPaths ++ "\n" ++
   "Diff stat:\n" ++ diffStat ++ "\n" ++
@@ -536,8 +547,9 @@ def buildPRNarrativePrompt
   "- Write pure GitHub Flavored Markdown with every paragraph and every list item on a single line (no hard-wrapped prose lines, no raw HTML tags, and no HTML comments outside fenced code blocks).\n" ++
   "- Include a brief, factual AI-assistance disclosure noting the scope of AI assistance and the primary verification performed, with ZERO AI co-author trailers.\n" ++
   "- NEVER include machine-local home paths, ULIDs, internal run IDs, local custody ledger terms, credentials, or reserved vandv-appendix/vandv-attestation markers.\n" ++
+  "- Synthesize a concise single-line \"title\" (<= 72 characters, never starting with a Markdown '#' heading marker or ending in an unclosed delimiter/clause); when head_commit_subject, intents, or the repository use Conventional Commits (type(scope): summary or type: summary), emit a valid Conventional Commit PR title.\n" ++
   "- When required template H1 headings are listed above, include every heading verbatim in exact order, populate substantive sections from the primary evidence (never leave all sections as blank 'None.' stubs), and for genuinely inapplicable sections write one factual line stating so and why.\n" ++
-  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"summary\": \"<non-empty single-line summary>\", \"author_narrative\": \"<non-empty GFM markdown>\", \"verification_summary\": \"<non-empty grounded verification summary>\", \"risk_summary\": \"<non-empty grounded risk summary>\"}.\n"
+  "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"title\": \"<non-empty single-line PR title <= 72 chars>\", \"summary\": \"<non-empty single-line summary>\", \"author_narrative\": \"<non-empty GFM markdown>\", \"verification_summary\": \"<non-empty grounded verification summary>\", \"risk_summary\": \"<non-empty grounded risk summary>\"}.\n"
 
 private def requireNonEmptyNarrativeField
     (entries : List (String × JsonValue))
@@ -558,17 +570,25 @@ def decodePRNarrativeDraftJson
     (payload : BoundaryPayload) : Except DecodeError PRNarrativeDraft := do
   let val ← parseBoundaryJson "pr_narrative_output" payload
   let es ← jsonObjectStrict "pr_narrative_output" val
-    ["head_sha", "summary", "author_narrative", "verification_summary", "risk_summary"]
+    ["head_sha", "title", "summary", "author_narrative", "verification_summary", "risk_summary"]
   let sha ← CommitSha.parse (← jsonReqString es "head_sha" "pr_narrative_output.head_sha")
   if sha != expectedHead then
     throw (.schemaViolation "pr_narrative_output.head_sha"
       s!"head_sha mismatch: expected {expectedHead.value}, got {sha.value}")
+  let rawTitle? ← jsonOptString es "title" "pr_narrative_output.title"
+  let title? ←
+    match rawTitle? with
+    | none => .ok none
+    | some rawTitle =>
+      let validated ← decodePRNarrativeDraftTitle "pr_narrative_output.title" rawTitle
+      .ok (some validated)
   let summary ← requireNonEmptyNarrativeField es "summary" "pr_narrative_output.summary" false
   let authorNarrative ← requireNonEmptyNarrativeField es "author_narrative" "pr_narrative_output.author_narrative" true
   let verificationSummary ← requireNonEmptyNarrativeField es "verification_summary" "pr_narrative_output.verification_summary" true
   let riskSummary ← requireNonEmptyNarrativeField es "risk_summary" "pr_narrative_output.risk_summary" true
   .ok
     { headSha := sha
+      title := title?
       summary := summary
       authorNarrative := authorNarrative
       verificationSummary := verificationSummary

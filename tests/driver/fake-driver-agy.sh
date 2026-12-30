@@ -942,6 +942,69 @@ case "$turn" in
         verification_summary: "Recorded verify command exited 0.",
         risk_summary: "Low risk."
       }')"
+    elif [ "$scenario" = "pr-narrative-with-title" ]; then
+      plain_body="Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step."
+      payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" --arg cp "$changed_summary" '{
+        head_sha: $sha,
+        title: "feat(driver): synthesized title from PRNarrativeDraft",
+        summary: ("Validated updates across " + $cp + "."),
+        author_narrative: $body,
+        verification_summary: ("Recorded verify step passed on " + $sha + "."),
+        risk_summary: ("Low risk; scoped to " + $cp + ".")
+      }')"
+    elif [ "$scenario" = "pr-narrative-bad-title-then-fix" ]; then
+      plain_body="Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step."
+      if [ "$turn_n" -eq 1 ]; then
+        payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" --arg cp "$changed_summary" '{
+          head_sha: $sha,
+          title: "# Heading Title Rejected",
+          summary: ("Validated updates across " + $cp + "."),
+          author_narrative: $body,
+          verification_summary: ("Recorded verify step passed on " + $sha + "."),
+          risk_summary: ("Low risk; scoped to " + $cp + ".")
+        }')"
+      elif grep -Fq "Markdown heading marker" "$prompt_file"; then
+        payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" --arg cp "$changed_summary" '{
+          head_sha: $sha,
+          title: "fix(driver): corrected synthesized PR title",
+          summary: ("Validated updates across " + $cp + "."),
+          author_narrative: $body,
+          verification_summary: ("Recorded verify step passed on " + $sha + "."),
+          risk_summary: ("Low risk; scoped to " + $cp + ".")
+        }')"
+      else
+        payload="$(jq -cn --arg sha "$head_sha" --arg body "$plain_body" '{
+          head_sha: $sha,
+          title: "# Missing correction feedback",
+          summary: "Missing correction feedback.",
+          author_narrative: $body,
+          verification_summary: "Recorded verify command exited 0.",
+          risk_summary: "Low risk."
+        }')"
+      fi
+    elif [ "$scenario" = "pr-narrative-always-leaky-title" ]; then
+      p_u="Users"
+      leak_title="fix(driver): leaked /${p_u}/alice/private/repo path"
+      plain_body="Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step."
+      payload="$(jq -cn --arg sha "$head_sha" --arg title "$leak_title" --arg body "$plain_body" '{
+        head_sha: $sha,
+        title: $title,
+        summary: "Leaky title draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk."
+      }')"
+    elif [ "$scenario" = "pr-narrative-always-multiline-title" ]; then
+      multi_title="$(printf 'fix(driver): first line\nsecond line')"
+      plain_body="Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step."
+      payload="$(jq -cn --arg sha "$head_sha" --arg title "$multi_title" --arg body "$plain_body" '{
+        head_sha: $sha,
+        title: $title,
+        summary: "Multiline title draft.",
+        author_narrative: $body,
+        verification_summary: "Recorded verify command exited 0.",
+        risk_summary: "Low risk."
+      }')"
     elif [ "$has_template_headings" -eq 1 ]; then
       tpl_body="$(printf '%s\n\n%s\n\n%s\n%s\n%s\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
         "Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting grounded strictly in validated gate artifacts and verified by the recorded verify step." \

@@ -3218,6 +3218,220 @@ theorem decodeDocumentOutputJson_accepts_unclassified_repoFile
   simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hCf]
   exact ⟨_, cf, rfl, rfl, hCfSrc⟩
 
+theorem decodeExplicitPRTitle_rejects_lineBreak
+    (field raw : String)
+    (hLb : hasTitleLineBreak raw = true) :
+    decodeExplicitPRTitle field raw =
+      .error (.schemaViolation field s!"'{field}' must be single-line") := by
+  unfold decodeExplicitPRTitle
+  simp [hLb]
+
+theorem decodeExplicitPRTitle_rejects_controlChars
+    (field raw : String)
+    (hNoLb : hasTitleLineBreak raw = false)
+    (hCtrl : hasForbiddenControl raw false = true) :
+    decodeExplicitPRTitle field raw = .error (.controlCharacters field) := by
+  unfold decodeExplicitPRTitle
+  simp [hNoLb, hCtrl]
+
+theorem decodeExplicitPRTitle_rejects_empty
+    (field raw : String)
+    (hNoLb : hasTitleLineBreak raw = false)
+    (hNoCtrl : hasForbiddenControl raw false = false)
+    (hEmpty : (trimStr raw).isEmpty = true) :
+    decodeExplicitPRTitle field raw = .error (.emptyValue field) := by
+  unfold decodeExplicitPRTitle
+  simp [hNoLb, hNoCtrl, hEmpty]
+
+theorem decodeExplicitPRTitle_rejects_tooLong
+    (field raw : String)
+    (hNoLb : hasTitleLineBreak raw = false)
+    (hNoCtrl : hasForbiddenControl raw false = false)
+    (hNonEmpty : (trimStr raw).isEmpty = false)
+    (hTooLong : (trimStr raw).length > maxExplicitPRTitleChars) :
+    decodeExplicitPRTitle field raw =
+      .error (.tooLong field (trimStr raw).length maxExplicitPRTitleChars) := by
+  unfold decodeExplicitPRTitle
+  simp [hNoLb, hNoCtrl, hNonEmpty, hTooLong]
+
+theorem decodeExplicitPRTitle_ok_properties
+    (field raw t : String)
+    (hOk : decodeExplicitPRTitle field raw = .ok t) :
+    t = trimStr raw ∧
+    t.isEmpty = false ∧
+    t.length ≤ maxExplicitPRTitleChars ∧
+    hasTitleLineBreak raw = false ∧
+    hasForbiddenControl raw false = false := by
+  unfold decodeExplicitPRTitle at hOk
+  split at hOk
+  · cases hOk
+  · rename_i hLb
+    split at hOk
+    · cases hOk
+    · rename_i hCtrl
+      dsimp only at hOk
+      split at hOk
+      · cases hOk
+      · rename_i hEmpty
+        split at hOk
+        · cases hOk
+        · rename_i hLen
+          injection hOk with hEq
+          subst hEq
+          refine ⟨rfl, ?_, ?_, ?_, ?_⟩
+          · cases h : (trimStr raw).isEmpty
+            · rfl
+            · exact False.elim (hEmpty h)
+          · exact Nat.le_of_not_lt hLen
+          · cases h : hasTitleLineBreak raw
+            · rfl
+            · exact False.elim (hLb h)
+          · cases h : hasForbiddenControl raw false
+            · rfl
+            · exact False.elim (hCtrl h)
+
+theorem decodePRNarrativeDraftTitle_rejects_markdownHeading
+    (field raw t : String)
+    (hBase : decodeExplicitPRTitle field raw = .ok t)
+    (hHeading : isMarkdownHeadingPrefix t = true) :
+    decodePRNarrativeDraftTitle field raw =
+      .error (.schemaViolation field s!"'{field}' must not start with a Markdown heading marker ('#')") := by
+  unfold decodePRNarrativeDraftTitle
+  rw [hBase]
+  simp [hHeading]
+
+theorem decodePRNarrativeDraftTitle_ok_nonHeading
+    (field raw t : String)
+    (hOk : decodePRNarrativeDraftTitle field raw = .ok t) :
+    isMarkdownHeadingPrefix t = false ∧
+    decodeExplicitPRTitle field raw = .ok t := by
+  unfold decodePRNarrativeDraftTitle at hOk
+  cases hBase : decodeExplicitPRTitle field raw with
+  | error e =>
+    rw [hBase] at hOk
+    cases hOk
+  | ok v =>
+    rw [hBase] at hOk
+    dsimp only at hOk
+    split at hOk
+    · cases hOk
+    · rename_i hNotHead
+      injection hOk with hEq
+      subst hEq
+      refine ⟨?_, rfl⟩
+      cases h : isMarkdownHeadingPrefix v
+      · rfl
+      · exact False.elim (hNotHead h)
+
+theorem isConventionalPrefixToken_standard_examples :
+    isConventionalPrefixToken "feat:" = true ∧
+    isConventionalPrefixToken "fix(driver,cli):" = true ∧
+    isConventionalPrefixToken "ci(parity)!:" = true ∧
+    isConventionalPrefixToken "Intent:" = false ∧
+    isConventionalPrefixToken "Summary:" = false ∧
+    isConventionalPrefixToken "Note:" = false ∧
+    isConventionalPrefixToken "FIX:" = false := by
+  decide
+
+theorem hasConventionalCommitSubject_examples :
+    hasConventionalCommitSubject "fix(driver,cli): synthesize PR titles" = true ∧
+    hasConventionalCommitSubject "feat:" = false ∧
+    hasConventionalCommitSubject "feat: -" = false ∧
+    hasConventionalCommitSubject "Intent: add --title flag" = false ∧
+    hasConventionalCommitSubject "# Fix PR Title Synthesis" = false := by
+  decide
+
+theorem stripMarkdownHeadingPrefix_examples :
+    stripMarkdownHeadingPrefix "# Fix PR Title Synthesis" = "Fix PR Title Synthesis" ∧
+    stripMarkdownHeadingPrefix "### Sub Heading ###" = "Sub Heading" ∧
+    stripMarkdownHeadingPrefix "# Fix C#" = "Fix C#" ∧
+    stripMarkdownHeadingPrefix "#77 keep issue ref" = "#77 keep issue ref" ∧
+    stripMarkdownHeadingPrefix "#" = "" := by
+  decide
+
+theorem isInternalGateCommitSubject_examples :
+    isInternalGateCommitSubject "fix(vandv): repair review defect" = true ∧
+    isInternalGateCommitSubject "fix(vandv): pass-1 lint repair" = true ∧
+    isInternalGateCommitSubject "style(vandv): mechanical format normalization" = true ∧
+    isInternalGateCommitSubject "fix(driver,cli): synthesize PR titles" = false := by
+  decide
+
+theorem resolvePRTitlePure_priority1_override
+    (ov : String) (draft? head? : Option String) (intent fb : String) (n : Nat) :
+    resolvePRTitlePure (some ov) draft? head? intent fb n = ov := rfl
+
+theorem resolvePRTitlePure_priority2a_draftTitle
+    (dt : String) (head? : Option String) (intent fb : String) (n : Nat) :
+    resolvePRTitlePure none (some dt) head? intent fb n =
+      sanitizeSingleLineTitle dt fb n := rfl
+
+theorem resolvePRTitlePure_priority2b_headConventional
+    (rawSubj intent fb : String) (n : Nat)
+    (hIntentNoCC : hasConventionalCommitSubjectChars (firstCleanTitleChars intent.toList) = false)
+    (hNoLb : hasTitleLineBreak rawSubj = false)
+    (hNoHead : isMarkdownHeadingPrefix rawSubj = false)
+    (hHeadCC : hasConventionalCommitSubjectChars
+      (joinWithSpaceChars (splitWordsChars (trimWhitespaceChars rawSubj.toList))) = true) :
+    resolvePRTitlePure none none (some rawSubj) intent fb n =
+      sanitizeSingleLineTitle
+        (String.ofList (joinWithSpaceChars (splitWordsChars (trimWhitespaceChars rawSubj.toList)))) fb n := by
+  unfold resolvePRTitlePure
+  simp [hIntentNoCC, hNoLb, hNoHead, hHeadCC]
+
+theorem resolvePRTitlePure_preserves_conventionalIntent
+    (head? : Option String) (intent fb : String) (n : Nat)
+    (hIntentCC : hasConventionalCommitSubjectChars (firstCleanTitleChars intent.toList) = true) :
+    resolvePRTitlePure none none head? intent fb n =
+      sanitizeSingleLineTitle intent fb n := by
+  unfold resolvePRTitlePure
+  simp [hIntentCC]
+
+theorem resolvePRTitlePure_fallback_when_noHead
+    (intent fb : String) (n : Nat) :
+    resolvePRTitlePure none none none intent fb n =
+      sanitizeSingleLineTitle intent fb n := by
+  unfold resolvePRTitlePure
+  cases h : hasConventionalCommitSubjectChars (firstCleanTitleChars intent.toList) <;> simp
+
+theorem resolvePRTitlePure_fallback_when_nonConventionalHead
+    (rawSubj intent fb : String) (n : Nat)
+    (hHeadNoCC : hasConventionalCommitSubjectChars
+      (joinWithSpaceChars (splitWordsChars (trimWhitespaceChars rawSubj.toList))) = false) :
+    resolvePRTitlePure none none (some rawSubj) intent fb n =
+      sanitizeSingleLineTitle intent fb n := by
+  unfold resolvePRTitlePure
+  cases h : hasConventionalCommitSubjectChars (firstCleanTitleChars intent.toList) <;> simp [hHeadNoCC]
+
+theorem stripUnclosedDelimitersChars_length_le (cs : List Char) :
+    (stripUnclosedDelimitersChars cs).length ≤ cs.length := by
+  unfold stripUnclosedDelimitersChars
+  dsimp only
+  split
+  · exact Nat.le_refl _
+  · simp [List.length_take, Nat.min_le_right]
+
+private theorem list_length_dropWhile_le {α : Type} (p : α → Bool) :
+    ∀ (xs : List α), (xs.dropWhile p).length ≤ xs.length
+  | [] => Nat.le_refl 0
+  | x :: xs => by
+    unfold List.dropWhile
+    cases h : p x
+    · exact Nat.le_refl _
+    · exact Nat.le_trans (list_length_dropWhile_le p xs) (Nat.le_succ _)
+
+theorem trimTrailingTitleSeparatorsChars_length_le (cs : List Char) :
+    (trimTrailingTitleSeparatorsChars cs).length ≤ cs.length := by
+  unfold trimTrailingTitleSeparatorsChars
+  rw [List.length_reverse]
+  have h := list_length_dropWhile_le isTrailingTitleSeparator cs.reverse
+  simpa [List.length_reverse] using h
+
+theorem sanitizeSingleLineTitle_strips_heading_and_unclosed_refs :
+    sanitizeSingleLineTitle "# Fix PR Title (Refs #77)" "feat: fb" 20 = "Fix PR Title" ∧
+    sanitizeSingleLineTitle "fix(cli): add title instead of cut" "feat: fb" 27 = "fix(cli): add title" ∧
+    sanitizeSingleLineTitle "#\n\nFix PR title" "feat: fb" 20 = "Fix PR title" := by
+  decide
+
 end
 
 end VandVCore

@@ -4394,6 +4394,210 @@ def scenarioN_AuthorResweepAndReservedFailClosed (env : TestHarnessEnv) : IO Uni
     | other => failTest s!"scen-m expected awaitingEffect afterResweepWorktree, got {reprStr other}"
   | .idempotentNoOp _ => failTest "scen-m expected appended disposition for boundedEffortExhausted resweep"
 
+def scenarioO_PRTitleSynthesisAndOverride (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 2\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo VERIFY_O_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDir, srcDir, mainSha) ← initBareAndWorkRepo env.workDir "scen-o-title" yaml
+
+  let draftBaseObj (titleField? : Option JsonValue) : String :=
+    let baseFields : List (String × JsonValue) :=
+      [ ("head_sha", .str mainSha.value)
+      , ("summary", .str "Grounded summary.")
+      , ("author_narrative", .str "Grounded PR narrative body.")
+      , ("verification_summary", .str "Recorded verify passed.")
+      , ("risk_summary", .str "Low risk.") ]
+    let fields :=
+      match titleField? with
+      | none => baseFields
+      | some tv => ("title", tv) :: baseFields
+    renderJson (.obj fields)
+
+  let draftOmitted ← expectOk "scen-o decodePRNarrativeDraftJson omits title"
+    (decodePRNarrativeDraftJson mainSha (.content (draftBaseObj none)))
+  requireTrue "scen-o omitted title decodes to none" draftOmitted.title.isNone
+
+  let draftNull ← expectOk "scen-o decodePRNarrativeDraftJson null title"
+    (decodePRNarrativeDraftJson mainSha (.content (draftBaseObj (some .null))))
+  requireTrue "scen-o null title decodes to none" draftNull.title.isNone
+
+  let draftValid ← expectOk "scen-o decodePRNarrativeDraftJson valid title"
+    (decodePRNarrativeDraftJson mainSha (.content (draftBaseObj (some (.str "  fix(driver): clean title  ")))))
+  requireTrue "scen-o valid title trimmed cleanly" (draftValid.title == some "fix(driver): clean title")
+
+  for (label, badVal) in
+      [ ("empty", JsonValue.str "")
+      , ("whitespace", JsonValue.str "   ")
+      , ("multiline", JsonValue.str "line1\nline2")
+      , ("tab-control", JsonValue.str "fix:\tbad")
+      , ("markdown-heading", JsonValue.str "# Heading Title")
+      , ("non-string", JsonValue.ofNat 42) ] do
+    let _ ← expectErr s!"scen-o decodePRNarrativeDraftJson rejects {label}"
+      (decodePRNarrativeDraftJson mainSha (.content (draftBaseObj (some badVal))))
+
+  let headingIntent := "# PR Title Synthesis for Long Intent Files\n\nDetailed multi-line intent body."
+  let refsIntent := "# Fix PR Title Synthesis for Long Prose Lines Across Gate Runs (Refs #77 and details)"
+  let prosePrefixIntent := "Intent: add --title override and synthesize PR titles from HEAD"
+
+  let homeO1 ← mkSubDir env.workDir "scen-o1-home"
+  let shaO1 ← checkoutNewBranchAndCommit srcDir "feat/o1-override-wins"
+    [("src/app.txt", "o1_override=true\n")] "fix(driver): head commit subject"
+  let ghO1 ← mkSubDir env.workDir "scen-o1-gh"
+  resetFakeAgyDir env.fakeAgyDir "pr-narrative-with-title"
+  let baseCfgO1 ← mkTestDriverConfig env homeO1 srcDir remoteDir ghO1
+  let cfgO1 : DriverConfig := { baseCfgO1 with prTitleOverride := some "  feat(cli): explicit override title  " }
+  let resO1 ← expectOk "scen-o1 explicit prTitleOverride passes"
+    (← runGate cfgO1 (mkSimpleReq "o1-ov" "feat/o1-override-wins" shaO1 headingIntent))
+  requireTrue "scen-o1 passed cleanly" (resO1.status.liveness == .terminal && resO1.receipt.passed)
+  let prO1Val ← expectOk "scen-o1 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO1 ++ "/pr_77.json")))
+  let prO1Title := ((prO1Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o1 priority-1 override beats draft.title and HEAD (got {reprStr prO1Title})"
+    (prO1Title == "feat(cli): explicit override title")
+
+  let homeO2 ← mkSubDir env.workDir "scen-o2-home"
+  let shaO2 ← checkoutNewBranchAndCommit srcDir "feat/o2-invalid-override"
+    [("src/app.txt", "o2_bad_override=true\n")] "feat(cli): invalid override fixture"
+  let ghO2 ← mkSubDir env.workDir "scen-o2-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let baseCfgO2 ← mkTestDriverConfig env homeO2 srcDir remoteDir ghO2
+  let leakPathTitle := "fix(cli): leaked /" ++ "Users" ++ "/alice/work path"
+  let leakTokenTitle := "fix(cli): leaked " ++ "gh" ++ "p_1234567890abcdef1234567890abcdef1234"
+  for (label, badOv) in
+      [ ("whitespace", "   ")
+      , ("multiline", "feat: first\nsecond")
+      , ("tab", "feat:\ttab") ] do
+    let errOv ← expectErr s!"scen-o2 invalid prTitleOverride ({label}) fails closed before run"
+      (← runGate { baseCfgO2 with prTitleOverride := some badOv }
+        (mkSimpleReq ("o2-" ++ label) "feat/o2-invalid-override" shaO2 headingIntent))
+    match errOv with
+    | .decodeError _ => pure ()
+    | other => failTest s!"scen-o2 {label} expected decodeError, got {other.describe}"
+  for (label, badLeak) in
+      [ ("home-path", leakPathTitle)
+      , ("token", leakTokenTitle) ] do
+    let errLeak ← expectErr s!"scen-o2 leaky prTitleOverride ({label}) fails closed before run"
+      (← runGate { baseCfgO2 with prTitleOverride := some badLeak }
+        (mkSimpleReq ("o2-" ++ label) "feat/o2-invalid-override" shaO2 headingIntent))
+    match errLeak with
+    | .hostError (.hygieneViolation _) => pure ()
+    | other => failTest s!"scen-o2 {label} expected hostError hygieneViolation, got {other.describe}"
+  requireTrue "scen-o2 refused invalid/leaky overrides before launching any agent turns"
+    ((← readCounterFile env.fakeAgyDir "review") == 0 && (← readCounterFile ghO2 "pr_create") == 0)
+
+  let homeO3 ← mkSubDir env.workDir "scen-o3-home"
+  let shaO3 ← checkoutNewBranchAndCommit srcDir "feat/o3-draft-title"
+    [("src/app.txt", "o3_draft=true\n")] "WIP non-conventional commit"
+  let ghO3 ← mkSubDir env.workDir "scen-o3-gh"
+  resetFakeAgyDir env.fakeAgyDir "pr-narrative-with-title"
+  let cfgO3 ← mkTestDriverConfig env homeO3 srcDir remoteDir ghO3
+  let resO3 ← expectOk "scen-o3 PRNarrativeDraft.title wins over heading intent and non-CC HEAD"
+    (← runGate cfgO3 (mkSimpleReq "o3-draft" "feat/o3-draft-title" shaO3 headingIntent))
+  requireTrue "scen-o3 passed cleanly" (resO3.status.liveness == .terminal && resO3.receipt.passed)
+  let prO3Val ← expectOk "scen-o3 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO3 ++ "/pr_77.json")))
+  let prO3Title := ((prO3Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o3 priority-2a PRNarrativeDraft.title used (got {reprStr prO3Title})"
+    (prO3Title == "feat(driver): synthesized title from PRNarrativeDraft")
+  let prPromptO3 ← readTextOrEmpty (env.fakeAgyDir ++ "/prompt_pr_narrative_1.txt")
+  requireTrue "scen-o3 PR narrative prompt exposes head_commit_subject and title schema"
+    (Host.containsSubstr prPromptO3 "head_commit_subject: WIP non-conventional commit" &&
+     Host.containsSubstr prPromptO3 "\"title\":")
+
+  let homeO4 ← mkSubDir env.workDir "scen-o4-home"
+  let shaO4 ← checkoutNewBranchAndCommit srcDir "feat/o4-draft-retry"
+    [("src/app.txt", "o4_retry=true\n")] "WIP non-conventional retry"
+  let ghO4 ← mkSubDir env.workDir "scen-o4-gh"
+  resetFakeAgyDir env.fakeAgyDir "pr-narrative-bad-title-then-fix"
+  let cfgO4 ← mkTestDriverConfig env homeO4 srcDir remoteDir ghO4
+  let resO4 ← expectOk "scen-o4 bad heading draft.title triggers correction retry and passes"
+    (← runGate cfgO4 (mkSimpleReq "o4-retry" "feat/o4-draft-retry" shaO4 headingIntent))
+  requireTrue "scen-o4 passed cleanly after correction" (resO4.status.liveness == .terminal && resO4.receipt.passed)
+  requireTrue "scen-o4 pr_narrative invoked twice" ((← readCounterFile env.fakeAgyDir "pr_narrative") == 2)
+  let prO4Val ← expectOk "scen-o4 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO4 ++ "/pr_77.json")))
+  let prO4Title := ((prO4Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o4 corrected draft.title published (got {reprStr prO4Title})"
+    (prO4Title == "fix(driver): corrected synthesized PR title")
+
+  for (tag, badScen, expectSub) in
+      [ ("leaky-title", "pr-narrative-always-leaky-title", "machine-local home directory path")
+      , ("multiline-title", "pr-narrative-always-multiline-title", "must be single-line") ] do
+    let homeBad ← mkSubDir env.workDir ("scen-o5-" ++ tag ++ "-home")
+    let shaBad ← checkoutNewBranchAndCommit srcDir ("feat/o5-" ++ tag)
+      [("src/app.txt", tag ++ "=true\n")] ("feat(driver): " ++ tag)
+    let ghBad ← mkSubDir env.workDir ("scen-o5-" ++ tag ++ "-gh")
+    resetFakeAgyDir env.fakeAgyDir badScen
+    let cfgBad ← mkTestDriverConfig env homeBad srcDir remoteDir ghBad
+    let resBad ← expectOk s!"scen-o5 {tag} parks fail-closed"
+      (← runGate cfgBad (mkSimpleReq ("o5-" ++ tag) ("feat/o5-" ++ tag) shaBad headingIntent))
+    requireTrue s!"scen-o5 {tag} parked with 0 PRs created"
+      (resBad.status.liveness == .parked && !resBad.receipt.passed && (← readCounterFile ghBad "pr_create") == 0)
+    let reasonsTxt := String.intercalate " | " (resBad.status.parkingReasons.map reprStr)
+    requireTrue s!"scen-o5 {tag} parkingReasons carry '{expectSub}' (got {reasonsTxt})"
+      (Host.containsSubstr reasonsTxt expectSub)
+
+  let homeO6 ← mkSubDir env.workDir "scen-o6-home"
+  let shaO6 ← checkoutNewBranchAndCommit srcDir "feat/o6-head-cc-fallback"
+    [("src/app.txt", "o6_head_cc=true\n")] "fix(driver,cli): synthesize PR titles from HEAD subject"
+  let ghO6 ← mkSubDir env.workDir "scen-o6-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgO6 ← mkTestDriverConfig env homeO6 srcDir remoteDir ghO6
+  let resO6 ← expectOk "scen-o6 Markdown heading intent falls back to HEAD Conventional Commit subject"
+    (← runGate cfgO6 (mkSimpleReq "o6-head" "feat/o6-head-cc-fallback" shaO6 headingIntent))
+  requireTrue "scen-o6 passed cleanly" (resO6.status.liveness == .terminal && resO6.receipt.passed)
+  let prO6Val ← expectOk "scen-o6 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO6 ++ "/pr_77.json")))
+  let prO6Title := ((prO6Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o6 priority-2b HEAD CC subject chosen (got {reprStr prO6Title})"
+    (prO6Title == "fix(driver,cli): synthesize PR titles from HEAD subject")
+
+  let homeO6b ← mkSubDir env.workDir "scen-o6b-home"
+  let shaO6b ← checkoutNewBranchAndCommit srcDir "feat/o6b-intent-colon-prose"
+    [("src/app.txt", "o6b_intent_colon=true\n")] "feat(cli): avoid misclassifying Intent: prose as CC"
+  let ghO6b ← mkSubDir env.workDir "scen-o6b-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgO6b ← mkTestDriverConfig env homeO6b srcDir remoteDir ghO6b
+  let resO6b ← expectOk "scen-o6b Intent: prose falls back to HEAD CC subject"
+    (← runGate cfgO6b (mkSimpleReq "o6b-prose" "feat/o6b-intent-colon-prose" shaO6b prosePrefixIntent))
+  requireTrue "scen-o6b passed cleanly" (resO6b.status.liveness == .terminal && resO6b.receipt.passed)
+  let prO6bVal ← expectOk "scen-o6b parse pr_77.json" (parseJson (← readTextOrEmpty (ghO6b ++ "/pr_77.json")))
+  let prO6bTitle := ((prO6bVal.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o6b Intent: prose uses HEAD CC subject (got {reprStr prO6bTitle})"
+    (prO6bTitle == "feat(cli): avoid misclassifying Intent: prose as CC")
+
+  let homeO7 ← mkSubDir env.workDir "scen-o7-home"
+  let shaO7 ← checkoutNewBranchAndCommit srcDir "feat/o7-skip-internal-repair-commit"
+    [("src/app.txt", "o7_repair=true\n")] "feat(driver): keep author CC subject across in-gate repair"
+  let ghO7 ← mkSubDir env.workDir "scen-o7-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-grounded-review-auto-repair"
+  let cfgO7 ← mkTestDriverConfig env homeO7 srcDir remoteDir ghO7
+  let resO7 ← expectOk "scen-o7 skips internal gate repair commit when reading HEAD CC subject"
+    (← runGate cfgO7 (mkSimpleReq "o7-rep" "feat/o7-skip-internal-repair-commit" shaO7 headingIntent))
+  requireTrue "scen-o7 repaired and passed cleanly"
+    (resO7.status.liveness == .terminal && resO7.receipt.passed && resO7.status.repairRounds == 1)
+  let prO7Val ← expectOk "scen-o7 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO7 ++ "/pr_77.json")))
+  let prO7Title := ((prO7Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o7 skips fix(vandv): repair commit and uses author CC subject (got {reprStr prO7Title})"
+    (prO7Title == "feat(driver): keep author CC subject across in-gate repair")
+
+  let homeO8 ← mkSubDir env.workDir "scen-o8-home"
+  let shaO8 ← checkoutNewBranchAndCommit srcDir "feat/o8-sanitized-fallback"
+    [("src/app.txt", "o8_fallback=true\n")] "WIP non-conventional fallback commit"
+  let ghO8 ← mkSubDir env.workDir "scen-o8-gh"
+  resetFakeAgyDir env.fakeAgyDir "clean-pass"
+  let cfgO8 ← mkTestDriverConfig env homeO8 srcDir remoteDir ghO8
+  let resO8 ← expectOk "scen-o8 sanitized fallback strips # heading and dangling (Refs clause"
+    (← runGate cfgO8 (mkSimpleReq "o8-fb" "feat/o8-sanitized-fallback" shaO8 refsIntent))
+  requireTrue "scen-o8 passed cleanly" (resO8.status.liveness == .terminal && resO8.receipt.passed)
+  let prO8Val ← expectOk "scen-o8 parse pr_77.json" (parseJson (← readTextOrEmpty (ghO8 ++ "/pr_77.json")))
+  let prO8Title := ((prO8Val.getField? "title").bind JsonValue.asString?).getD ""
+  requireTrue s!"scen-o8 priority-3 fallback stripped # and (Refs (got {reprStr prO8Title})"
+    (prO8Title == "Fix PR Title Synthesis for Long Prose Lines Across Gate Runs")
+  IO.println "DriverTest Scenario O (PR title override, PRNarrativeDraft.title, HEAD CC fallback, and sanitized Markdown/Refs fallback): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -4420,8 +4624,9 @@ public def main (args : List String) : IO UInt32 := do
     scenarioL_BareMirrorBaseRefsAndPrBaseOverride env
     scenarioM_HeavyStepsTimeoutAndLimitWiring env
     scenarioN_DocScopeContractAndSM1Isolation env
+    scenarioO_PRTitleSynthesisAndOverride env
     scenarioN_AuthorResweepAndReservedFailClosed env
-    IO.println "DriverTest: ALL 15 SCENARIO GROUPS PASSED"
+    IO.println "DriverTest: ALL 16 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

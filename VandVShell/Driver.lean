@@ -162,6 +162,16 @@ def runGate
   let req ← match decodeGateEntryRequest rawReq with
     | .ok r => pure r
     | .error e => return .error (.decodeError e)
+  let cfg ←
+    match cfg.prTitleOverride with
+    | none => pure cfg
+    | some rawTitle =>
+      let validated ← match decodeExplicitPRTitle "pr_title_override" rawTitle with
+        | .ok t => pure t
+        | .error e => return .error (.decodeError e)
+      match GitHub.checkPRTitleOutboundHygiene validated (some req.runId.value) with
+      | .ok cleanTitle => pure { cfg with prTitleOverride := some cleanTitle }
+      | .error hostErr => return .error (.hostError hostErr)
   let paths ← match resolveDriverPaths cfg.vandvHome req.repo with
     | .ok p => pure p
     | .error e => return .error e
