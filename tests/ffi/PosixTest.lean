@@ -51,6 +51,20 @@ def waitForGrandchildReaped (pid : UInt32) (maxSleeps : Nat := 20) (sleepMs : UI
         IO.sleep sleepMs
   throw (IO.userError s!"PosixTest FAILED (grandchild reaped in procInfo): expected .notFound, got {reprStr lastRes}")
 
+def waitForZombieNotFound (pid : UInt32) (maxSleeps : Nat := 200) (sleepMs : UInt32 := 5) : IO Unit := do
+  let mut lastRes : Except PosixError ProcInfo := .error .notFound
+  for attempt in List.range (maxSleeps + 1) do
+    let res ← procInfo pid
+    match res with
+    | .error .notFound => return ()
+    | .ok _ =>
+      lastRes := res
+      if attempt < maxSleeps then
+        IO.sleep sleepMs
+    | .error err =>
+      throw (IO.userError s!"PosixTest FAILED (zombie procInfo): unexpected error {reprStr err}")
+  throw (IO.userError s!"PosixTest FAILED (zombie procInfo): expected .notFound before wait, got {reprStr lastRes}")
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -190,6 +204,35 @@ public def main (args : List String) : IO UInt32 := do
   | first :: second :: _ =>
     requireTrue "ancestry head matches pid->ppid" (first.pid == pid && first.ppid == ppid && second.pid == ppid)
   | _ => throw (IO.userError s!"PosixTest FAILED: expected ancestry depth >= 2, got {chain.length}")
+
+  let zombieHolder ← IO.Process.spawn
+    { cmd := "/bin/sh"
+      args := #["-c", "exec 3<&0; (read _go <&3 || true; exit 0) >/dev/null 2>&1 & printf '%s\\n' \"$!\"; exec sleep 30 </dev/null >/dev/null 2>&1 3<&-"]
+      stdin := .piped
+      stdout := .piped
+      stderr := .null }
+  try
+    let zRaw ← zombieHolder.stdout.readToEnd
+    match parseTrimmedNat zRaw with
+    | none => throw (IO.userError s!"PosixTest FAILED: could not parse zombie pid '{zRaw}'")
+    | some zNat =>
+      requireTrue "zombie pid > 1" (zNat > 1)
+      let zPid := zNat.toUInt32
+      let holderInfo ← expectOk "zombieHolder still alive" (← procInfo zombieHolder.pid)
+      requireTrue "zombieHolder pid matches" (holderInfo.pid == zombieHolder.pid)
+      let liveZombieChild ← expectOk "zombie child alive before release" (← procInfo zPid)
+      requireTrue "zombie child parent is zombieHolder" (liveZombieChild.ppid == zombieHolder.pid)
+      zombieHolder.stdin.putStr "\n"
+      zombieHolder.stdin.flush
+      waitForZombieNotFound zPid
+      let holderStillAlive ← expectOk "zombieHolder alive after zombie notFound" (← procInfo zombieHolder.pid)
+      requireTrue "zombieHolder still same pid" (holderStillAlive.pid == zombieHolder.pid)
+  catch err =>
+    zombieHolder.kill
+    let _ ← zombieHolder.wait
+    throw err
+  zombieHolder.kill
+  let _ ← zombieHolder.wait
 
   IO.println "vandv-posix-test (Lean FFI): all POSIX FFI integration checks passed"
   return 0
