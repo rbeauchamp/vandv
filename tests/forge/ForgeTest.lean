@@ -1259,8 +1259,41 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
   match updateLeakErr with
   | .hygieneViolation _ => pure ()
   | other => failTest s!"s6g expected hygieneViolation on update, got {reprStr other}"
-  requireTrue "s6g zero gh invocations on blocked leaks"
+  let oversizedTitle := String.ofList (List.replicate 257 'a')
+  let unicodeSepTitle := "fix: line1" ++ String.singleton (Char.ofNat 0x2028) ++ "line2"
+  for (label, badTitle) in
+      [ ("multiline", "fix: line1\nline2"),
+        ("cr-multiline", "fix: line1\rline2"),
+        ("unicode-sep", unicodeSepTitle),
+        ("tab-control", "fix:\tbad"),
+        ("whitespace-only", "   "),
+        ("oversized-257", oversizedTitle) ] do
+    let updErr ← expectErr s!"s6g updatePullRequest blocks invalid title ({label}) before spawning gh"
+      (← hostLeak.updatePullRequest prRef { title := badTitle, body := "Clean." })
+    match updErr with
+    | .hygieneViolation reasons =>
+      requireTrue s!"s6g update {label} has non-empty reasons" (!reasons.isEmpty)
+    | other => failTest s!"s6g update {label} expected hygieneViolation, got {reprStr other}"
+  requireTrue "s6g zero gh invocations on blocked leaks and invalid update titles"
     ((← readCounter stateLeak "pr_create") == 0 && (← readCounter stateLeak "api_patch") == 0)
+
+  let stateBodyOnly ← mkStateDir base "s6g-update-body-only"
+  writeText (stateBodyOnly ++ "/default_head_oid") sha.value
+  let hostBodyOnly := mkHost (mkCfg fakeGh stateBodyOnly) noSleep
+  let createdPr ← expectOk "s6g create PR for body-only update check"
+    (← hostBodyOnly.createPullRequest branch "main" { title := "feat: initial title", body := "Initial body." })
+  let _ ← expectOk "s6g updatePullRequest permits exact empty title for body-only update"
+    (← hostBodyOnly.updatePullRequest createdPr.prRef { title := "", body := "Updated body only." })
+  let liveAfterBodyOnly ← expectOk "s6g read PR after body-only update"
+    (← hostBodyOnly.getLivePullRequest createdPr.prRef)
+  requireTrue s!"s6g body-only update preserves title and updates body (title={reprStr liveAfterBodyOnly.title}, body={reprStr liveAfterBodyOnly.body})"
+    (liveAfterBodyOnly.title == "feat: initial title" && liveAfterBodyOnly.body == "Updated body only.")
+  let _ ← expectOk "s6g updatePullRequest trims valid non-empty title"
+    (← hostBodyOnly.updatePullRequest createdPr.prRef { title := "  feat: trimmed updated title  ", body := "Body v2." })
+  let liveAfterTrim ← expectOk "s6g read PR after trimmed title update"
+    (← hostBodyOnly.getLivePullRequest createdPr.prRef)
+  requireTrue s!"s6g trimmed title persisted cleanly (title={reprStr liveAfterTrim.title})"
+    (liveAfterTrim.title == "feat: trimmed updated title" && liveAfterTrim.body == "Body v2.")
 
   requireTrue "s6h empty App never review bot" (!isKnownReviewBotApp "" && !isKnownReviewBotApp "   ")
   requireTrue "s6h github-actions not review bot" (!isKnownReviewBotApp "github-actions")

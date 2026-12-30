@@ -492,7 +492,8 @@ def admitConfigFromGlobal (vandvHome : String) (gcfg : GlobalConfig) : Admit.Adm
 def buildDriverConfig
     (vandvHome : String)
     (ctx : RepoContext)
-    (gcfg : GlobalConfig) : IO (Except String Driver.DriverConfig) := do
+    (gcfg : GlobalConfig)
+    (prTitleOverride : Option String := none) : IO (Except String Driver.DriverConfig) := do
   let ⟨harnessKind, antigravityCfg, publishIntent, heavyWork, githubDraftPullRequests⟩ := gcfg
   let admitCfg := admitConfigFromHeavyWork vandvHome heavyWork
   if admitCfg.defaultTimeoutMs == 0 || admitCfg.defaultTimeoutMs > Admit.maxDurationMs then
@@ -533,7 +534,7 @@ def buildDriverConfig
       lintEditorActor := lintEd
       formatterActor := fmtEd
       callerPublishIntent := publishIntent
-      prTitleOverride := none
+      prTitleOverride := prTitleOverride
       prSummaryOverride := none
       ciPollIntervalMs := 15000
       repoCommandTimeoutMs := admitCfg.defaultTimeoutMs

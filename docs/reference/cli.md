@@ -97,7 +97,7 @@ vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] 
 Execute the gate synchronously in the foreground on a non-default feature branch and exit immediately at `checks-passed` (`0`), `parked` (`10`), or `FailFast` contention (`11`). When no active or non-terminal run already exists on the branch (preserving `FailFast` exit `11` precedence), `vandv run` runs a read-only pre-entry remote containment preflight before writing SQLite state: if `<remote>/<branch>` already exists and satisfies none of `remote_head == submitted_head`, `isAncestor(remote_head, submitted_head)`, `isAncestor(remote_head, target_default_base)`, or `identicalTree(remote_head, submitted_head)`, it fails fast (exit `1`) reporting `branch`, `submitted_head`, `remote_head`, and recovery options (`merge <remote>/<branch>`, use a fresh branch name, or reconcile with `vandv sync`).
 
 ```sh
-vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]... \
+vandv run (--intent <text> | --intent-file <path>) [--title <text>] [--change <spec>]... [--closes <ref>]... \
           [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>] \
           [--author <actor>]... [--owner <actor>]... [--human-only] [--json]
 ```
@@ -106,6 +106,7 @@ vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--close
 | :--- | :--- | :--- |
 | `--intent <text>` | *(required unless `--intent-file` or all `--change` have `=<intent>`)* | Non-vacuous owner intent (`<= 65,536` bytes). Mutually exclusive with `--intent-file`. |
 | `--intent-file <path>` | none | Regular non-symlink file (`<= 64 KiB`) containing owner intent. Mutually exclusive with `--intent`. |
+| `--title <text>` | synthesized (`PRNarrativeDraft.title` -> Conventional Commit `HEAD` subject -> sanitized intent line 1) | Optional explicit single-line PR title override (`<= 256` chars), validated fail-closed at entry against empty/whitespace-only, multiline, control characters, and outbound leak hygiene (exit `2` on violation). |
 | `--change <spec>` | single auto-generated `chg-...` | Repeatable stable Change entry (`<change-id>=<intent>` or `<change-id>` falling back to `--intent`/`--intent-file`) for multi-Change batches. |
 | `--closes <ref>` | `[]` | Repeatable issue reference (`#123`, `123`, or `owner/repo#123`) verified as standalone `Closes ...` lines in the published PR body. |
 | `--branch <b\|current>` | current checked-out branch | Non-default branch to gate (`current` resolves `HEAD`; detached `HEAD` requires explicit `--branch`). |
