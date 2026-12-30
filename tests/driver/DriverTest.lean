@@ -2750,7 +2750,7 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
 
   let tplContent :=
     "<!-- PR template comment -->\n\n" ++
-    "# Mission accounting\n\n<!-- five parts -->\n\n" ++
+    "# Intent accounting\n\n<!-- five parts -->\n\n" ++
     "# Decisions\n\n<!-- decisions -->\n\n" ++
     "# Accepted risk\n\n<!-- risk -->\n\n" ++
     "# Root cause\n\n<!-- root cause -->\n"
@@ -2801,7 +2801,7 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
     (Host.containsSubstr prPrompt shaTpl.value &&
      Host.containsSubstr prPrompt "- src/app.txt" &&
      Host.containsSubstr prPrompt "TPL_VERIFY_OK" &&
-     Host.containsSubstr prPrompt "# Mission accounting")
+     Host.containsSubstr prPrompt "# Intent accounting")
   requireTrue "scen-j pr_narrative prompt omits internal run_id"
     (!Host.containsSubstr prPrompt "run-j-tpl-internal")
   let prJsonRaw ← readTextOrEmpty (ghTpl ++ "/pr_77.json")
@@ -2812,9 +2812,9 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
     (prTitle == "ci(parity): pin gitleaks and shellcheck, reclaim ELF headroom, tighten")
   requireTrue "scen-j live PR body preserves all 4 template headings in order"
     (GitHub.extractTemplateH1Headings prBody ==
-      ["# Mission accounting", "# Decisions", "# Accepted risk", "# Root cause"])
-  requireTrue "scen-j live PR body has populated mission accounting and AI disclosure"
-    (Host.containsSubstr prBody "- Mission properties:" &&
+      ["# Intent accounting", "# Decisions", "# Accepted risk", "# Root cause"])
+  requireTrue "scen-j live PR body has populated intent accounting and AI disclosure"
+    (Host.containsSubstr prBody "- Intent properties:" &&
      Host.containsSubstr prBody "AI-assisted" &&
      Host.containsSubstr prBody "Closes #53." &&
      Host.containsSubstr prBody Host.appendixStartMarker &&
@@ -2889,7 +2889,7 @@ def scenarioK_PRNarrativeTemplateSynthesisAndTitles (env : TestHarnessEnv) : IO 
      Host.containsSubstr noTplBody "## Verification" &&
      Host.containsSubstr noTplBody "## Risk Assessment" &&
      Host.containsSubstr noTplBody Host.attestationPrefix &&
-     !Host.containsSubstr noTplBody "# Mission accounting")
+     !Host.containsSubstr noTplBody "# Intent accounting")
 
 def scenarioL_BareMirrorBaseRefsAndPrBaseOverride (env : TestHarnessEnv) : IO Unit := do
   let yamlDefault :=

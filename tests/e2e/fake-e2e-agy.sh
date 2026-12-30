@@ -685,8 +685,8 @@ case "$turn" in
     if [ "$has_template_headings" -eq 1 ]; then
       tpl_body="$(printf '%s\n\n%s\n\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
         "Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting verified by the recorded verify step." \
-        '# Mission accounting' \
-        "- Mission properties: Validated updates across ${changed_summary}." \
+        '# Intent accounting' \
+        "- Intent properties: Validated updates across ${changed_summary}." \
         "- Formal claims: Recorded verify step succeeded on ${head_sha}." \
         '# Decisions' \
         'Populated template sections from validated gate artifacts.' \

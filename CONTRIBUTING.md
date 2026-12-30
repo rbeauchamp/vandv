@@ -13,7 +13,7 @@ This file is the contributor guide for `rbeauchamp/vandv`. Read [README.md](READ
 AI coding tools and agents are welcome when used responsibly under strict human accountability:
 
 - **Full contributor accountability:** You are responsible for every line in your pull request. You must understand the change, verify it locally with `make check`, and be able to explain every proof, design decision, edge case, and security boundary during review.
-- **Mandatory disclosure (zero AI co-author trailers):** If AI tools materially assisted with drafting code, proofs, tests, workflows, or documentation, briefly disclose the scope of AI assistance and the verification performed in your pull request summary or `# Mission accounting` section. Do **not** add AI co-author trailers to commits or pull request bodies.
+- **Mandatory disclosure (zero AI co-author trailers):** If AI tools materially assisted with drafting code, proofs, tests, workflows, or documentation, briefly disclose the scope of AI assistance and the verification performed in your pull request summary or `# Intent accounting` section. Do **not** add AI co-author trailers to commits or pull request bodies.
 - **Anti-slop quality bar:** Unverified, drive-by, hallucinated, or bulk automated pull requests — as well as fabricated verification claims or unrequested broad refactors — will be closed without review.
 
 ## Core Invariants to Preserve

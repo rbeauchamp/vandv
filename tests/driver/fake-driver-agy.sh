@@ -706,7 +706,7 @@ case "$turn" in
     fi
     if [ "$scenario" = "pr-narrative-always-stub" ] || { [ "$scenario" = "pr-narrative-stub-then-fix" ] && [ "$turn_n" -eq 1 ]; }; then
       stub_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
-        '# Mission accounting' 'None.' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+        '# Intent accounting' 'None.' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
       payload="$(jq -cn --arg sha "$head_sha" --arg body "$stub_body" '{
         head_sha: $sha,
         summary: "Stub template draft.",
@@ -718,7 +718,7 @@ case "$turn" in
       p_u="Users"
       leak_path="/${p_u}/alice/private/repo"
       leak_body="$(printf '%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
-        '# Mission accounting' "Verified locally under ${leak_path}." '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+        '# Intent accounting' "Verified locally under ${leak_path}." '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
       payload="$(jq -cn --arg sha "$head_sha" --arg body "$leak_body" '{
         head_sha: $sha,
         summary: "Leaky draft.",
@@ -728,7 +728,7 @@ case "$turn" in
       }')"
     elif [ "$scenario" = "pr-narrative-always-reordered" ]; then
       bad_order="$(printf '%s\n\n%s\n\n%s\n\n%s' \
-        '# Decisions' 'Swapped ordering.' '# Mission accounting' 'Mission content out of order.')"
+        '# Decisions' 'Swapped ordering.' '# Intent accounting' 'Intent content out of order.')"
       payload="$(jq -cn --arg sha "$head_sha" --arg body "$bad_order" '{
         head_sha: $sha,
         summary: "Reordered headings draft.",
@@ -738,7 +738,7 @@ case "$turn" in
       }')"
     elif [ "$scenario" = "pr-narrative-always-checkbox" ]; then
       chk_body="$(printf '%s\n\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
-        '# Mission accounting' '- Mission properties: Updated validated paths.' '- [x] Manually self-reviewed and approved' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
+        '# Intent accounting' '- Intent properties: Updated validated paths.' '- [x] Manually self-reviewed and approved' '# Decisions' 'None.' '# Accepted risk' 'None known.' '# Root cause' 'None; this change repairs no defect.')"
       payload="$(jq -cn --arg sha "$head_sha" --arg body "$chk_body" '{
         head_sha: $sha,
         summary: "Checked self-review box draft.",
@@ -749,8 +749,8 @@ case "$turn" in
     elif [ "$has_template_headings" -eq 1 ]; then
       tpl_body="$(printf '%s\n\n%s\n\n%s\n%s\n%s\n%s\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s\n\n%s' \
         "Updates ${changed_summary} at validated commit ${head_sha}. AI-assisted drafting grounded strictly in validated gate artifacts and verified by the recorded verify step." \
-        '# Mission accounting' \
-        "- Mission properties: Validated updates across ${changed_summary} preserve fail-closed gate boundaries." \
+        '# Intent accounting' \
+        "- Intent properties: Validated updates across ${changed_summary} preserve fail-closed gate boundaries." \
         "- Formal claims: Recorded verify step returned go with primary evidence on ${head_sha}." \
         '- Trusted base: Host git/gh binaries and configured local verify command.' \
         '- Where proof would shrink it: Shell integration behavior rests on live tests outside VandVCore.' \
