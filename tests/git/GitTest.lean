@@ -99,6 +99,18 @@ def runLnS (target : String) (linkPath : String) : IO Unit := do
 def pathExists (p : String) : IO Bool :=
   (System.FilePath.mk p).pathExists
 
+def waitForGrandchildReaped (pid : UInt32) (maxSleeps : Nat := 20) (sleepMs : UInt32 := 25) : IO Unit := do
+  let mut lastRes : Except PosixError ProcInfo := .error .notFound
+  for attempt in List.range (maxSleeps + 1) do
+    let res ← procInfo pid
+    match res with
+    | .error .notFound => return ()
+    | other =>
+      lastRes := other
+      if attempt < maxSleeps then
+        IO.sleep sleepMs
+  throw (IO.userError s!"GitTest FAILED: grandchild not reaped: {reprStr lastRes}")
+
 def testNeutralizationAndEnv (base : String) : IO Unit := do
   let defaultArgs := neutralizationConfigArgs []
   for required in
@@ -321,20 +333,21 @@ def testNeutralizationAndEnv (base : String) : IO Unit := do
 
   let slowScript := base ++ "/slow-git.sh"
   let gcPidFile := base ++ "/slow-gc.pid"
+  let gcPidTmp := gcPidFile ++ ".tmp"
   IO.FS.writeFile (System.FilePath.mk slowScript)
-    s!"#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &\necho $! > \"{gcPidFile}\"\nwait\n"
+    s!"#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 &\necho $! > \"{gcPidTmp}\" && mv -- \"{gcPidTmp}\" \"{gcPidFile}\"\nwait\n"
   let _ ← runSetupCmd "chmod" #["0755", slowScript]
-  let slowCfg : GitExecConfig := { gitExeOverride := some slowScript, timeoutMs := 250, graceMs := 100 }
+  let slowCfg : GitExecConfig := { gitExeOverride := some slowScript, timeoutMs := 500, graceMs := 150 }
   expectErr "PGID timeout reaps hung git subprocess"
     (fun | .timedOut _ => true | _ => false)
     (← revParseCommit slowCfg repo "HEAD")
-  if ← pathExists gcPidFile then
-    let gcRaw ← IO.FS.readFile (System.FilePath.mk gcPidFile)
-    if let some gcNat := (VandVCore.trimStr gcRaw).toNat? then
-      requireTrue "reaped grandchild pid > 1" (gcNat > 1)
-      match ← procInfo gcNat.toUInt32 with
-      | .error .notFound => pure ()
-      | other => throw (IO.userError s!"GitTest FAILED: grandchild not reaped: {reprStr other}")
+  requireTrue "slow-git wrote gcPidFile" (← pathExists gcPidFile)
+  let gcRaw ← IO.FS.readFile (System.FilePath.mk gcPidFile)
+  match (VandVCore.trimStr gcRaw).toNat? with
+  | none => throw (IO.userError s!"GitTest FAILED: could not parse grandchild pid from '{gcRaw}'")
+  | some gcNat =>
+    requireTrue "reaped grandchild pid > 1" (gcNat > 1)
+    waitForGrandchildReaped gcNat.toUInt32
 
 def testAll27DangerousConfigKeys (base : String) : IO Unit := do
   let allCases : List (String × String) :=

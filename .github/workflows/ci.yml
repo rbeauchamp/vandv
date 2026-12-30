@@ -17,7 +17,7 @@ jobs:
   verify:
     name: verify (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       contents: read
     strategy:
@@ -98,7 +98,7 @@ jobs:
         run: ./scripts/ci-hostile-tmpdir prepare
 
       - name: Build, lint, audit, smoke-test, shell/CLI/E2E/migrate/supervisor/install tests, pin, boundary, skill-drift, and release-contract checks
-        timeout-minutes: 25
+        timeout-minutes: 45
         shell: bash
         env:
           TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}

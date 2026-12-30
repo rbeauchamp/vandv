@@ -120,7 +120,7 @@ case "$mode" in
     ) </dev/null >/dev/null 2>&1 &
     gc_pid=$!
     if [ -n "${VANDV_FAKE_AGY_GC_PID_FILE:-}" ]; then
-      printf '%s\n' "$gc_pid" > "$VANDV_FAKE_AGY_GC_PID_FILE"
+      printf '%s\n' "$gc_pid" > "${VANDV_FAKE_AGY_GC_PID_FILE}.tmp" && mv -- "${VANDV_FAKE_AGY_GC_PID_FILE}.tmp" "$VANDV_FAKE_AGY_GC_PID_FILE"
     fi
     wait
     ;;
