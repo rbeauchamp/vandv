@@ -22,7 +22,7 @@ Loaded exclusively from a verified regular blob (`100644`/`100755`) on the trust
 | `disable_project_settings` | `bool` | `false` | When `true`, read-only agent checks run in an isolated `0700` empty temp `cwd` with ancestor-marker verification, and in-gate fixer turns park as `externalFixRequired`. |
 | `no_ci` | `bool` | `false` | Set `true` only on repositories with zero CI workflows; otherwise an empty forge CI check list fails closed. |
 | `ignore_patterns` | `list<string>` | `[]` | Valid POSIX globs excluded from required review file coverage. |
-| `protected_paths` | `list<string>` | `[]` | Valid POSIX globs; modifications during rebase/merge, pass-1 auto-edit, in-gate repair, or external fix park for Owner `approve-protected-path`. |
+| `protected_paths` | `list<string>` | `[]` | Valid POSIX globs; modifications during rebase/merge, pass-1 auto-edit, in-gate repair, external fix, or author re-sweep (`vandv run` on a non-reserved `autoFixBudgetExhausted` / `boundedEffortExhausted` park, inspecting diffed paths from `parkedHead` to the new `HEAD` against `protected_paths`) park on `protectedPathModified` for Owner `approve-protected-path`. |
 | `commands.prepare` | `string?` | `null` | Setup command executed before checks (requires `allow_repo_commands: true`). |
 | `commands.verify` | `string?` | `null` | Verification command executed in the `verify` step (requires `allow_repo_commands: true`). |
 | `commands.lint` | `string?` | `null` | Lint command executed in the `lint` step (requires `allow_repo_commands: true`). |

@@ -18,6 +18,9 @@ def parkOnReconcileLimit
       (ParkingReason.boundedEffortExhausted .rebase, ParkedResumeTarget.resumeWorktreePrepare br.submittedHead)
     | .afterWorktreePrepare =>
       (ParkingReason.boundedEffortExhausted .rebase, ParkedResumeTarget.resumeWorktreePrepare br.submittedHead)
+    | .afterResweepWorktree parkedHead targetHead rem repairStep =>
+      (ParkingReason.pushSafetyBlocked "author re-sweep worktree reconciliation retry limit exceeded",
+        ParkedResumeTarget.resumeResweepPrepare parkedHead targetHead (normalizeCheckSteps rem) repairStep)
     | .afterRebase baseHead rem =>
       (ParkingReason.boundedEffortExhausted .rebase, ParkedResumeTarget.resumeSweepStep .rebase baseHead (normalizeCheckSteps rem))
     | .afterRepairCommit baseHead rem _ =>
@@ -74,6 +77,37 @@ def retryOrParkPendingEffect
     else
       let brRetry := { br with reconcileAttempts := br.reconcileAttempts + 1, lastActivityAtMs := nowMs }
       finalizeTransition s s.ledger brRetry nowMs [pending.command]
+
+def reconcileResweepObserved
+    (s : KernelState)
+    (nowMs : Nat)
+    (br : BranchRunState)
+    (key : IdempotencyKey)
+    (pending : PendingEffect)
+    (target : EffectResumeTarget)
+    (parkedHead targetHead : CommitSha)
+    (observedHead : CommitSha)
+    (cleanliness : WorktreeCleanliness)
+    (modifiedPaths : List String) : Except DomainRejection StepJournalDisposition :=
+  if cleanliness != .clean then
+    applyEffectCompleted s nowMs key (.resweepWorktreePrepared observedHead cleanliness false modifiedPaths)
+  else if observedHead == targetHead then
+    match br.policy.bind (·.commands.prepare) with
+    | none =>
+      applyEffectCompleted s nowMs key (.resweepWorktreePrepared observedHead .clean true modifiedPaths)
+    | some _ =>
+      let brObs :=
+        { br with
+          custody := updateCustodyHead br.custody br.submittedHead observedHead cleanliness
+          verifiedUpstreamCommits := [] }
+      .ok (retryOrParkPendingEffect s brObs key pending target nowMs)
+  else if observedHead == parkedHead then
+    let brObs :=
+      { br with
+        custody := updateCustodyHead br.custody br.submittedHead observedHead cleanliness }
+    .ok (retryOrParkPendingEffect s brObs key pending target nowMs)
+  else
+    applyEffectCompleted s nowMs key (.resweepWorktreePrepared observedHead .clean false modifiedPaths)
 
 def reconcileRebaseObserved
     (s : KernelState)
@@ -197,6 +231,21 @@ def handleReconcilePendingEffect
                 applyEffectCompleted s nowMs key (.worktreePrepared cleanWtId headSha cleanliness)
           | .afterWorktreePrepare, .worktreeMissing =>
             .ok (retryOrParkPendingEffect s br key pending target nowMs)
+          | .afterResweepWorktree parkedHead targetHead _ _,
+            .resweepWorktreeObserved observedHead cleanliness modifiedPaths =>
+            reconcileResweepObserved s nowMs br key pending target parkedHead targetHead observedHead cleanliness modifiedPaths
+          | .afterResweepWorktree parkedHead targetHead pendingRecheck repairStep, .worktreeMissing =>
+            let reason := ParkingReason.pushSafetyBlocked "worktree missing during author re-sweep reconciliation"
+            .ok (finalizeTransition s s.ledger
+              { br with
+                settledEffects := br.settledEffects ++ [key]
+                stagedClosures := []
+                verifiedUpstreamCommits := []
+                reconcileAttempts := 0
+                custody := degradeCustodyCleanliness br.custody br.submittedHead
+                phase := .parkedForOwner (NonEmptyList.singleton reason)
+                  (.resumeResweepPrepare parkedHead targetHead (normalizeCheckSteps pendingRecheck) repairStep)
+                stepStartedAtMs := nowMs } nowMs [])
           | .afterRebase baseHead pendingRecheck, .rebaseObserved observedHead cleanliness targetBaseAnc custodyPres modifiedPaths =>
             reconcileRebaseObserved s nowMs br key pending target baseHead pendingRecheck observedHead cleanliness targetBaseAnc custodyPres modifiedPaths
           | .afterRebase baseHead pendingRecheck, .worktreeMissing =>
@@ -205,7 +254,9 @@ def handleReconcilePendingEffect
               { br with
                 settledEffects := br.settledEffects ++ [key]
                 stagedClosures := []
+                verifiedUpstreamCommits := []
                 reconcileAttempts := 0
+                custody := degradeCustodyCleanliness br.custody br.submittedHead
                 phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeSweepStep .rebase baseHead (normalizeCheckSteps pendingRecheck))
                 stepStartedAtMs := nowMs } nowMs [])
           | .afterRepairCommit baseHead _ dispatchedFixer, .repairCommitObserved observedHead cleanliness actualFixer? modifiedPaths =>
@@ -227,7 +278,9 @@ def handleReconcilePendingEffect
               { br with
                 settledEffects := br.settledEffects ++ [key]
                 stagedClosures := []
+                verifiedUpstreamCommits := []
                 reconcileAttempts := 0
+                custody := degradeCustodyCleanliness br.custody br.submittedHead
                 phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeSweepStep firstStep baseHead normRecheck)
                 stepStartedAtMs := nowMs } nowMs [])
           | .afterVerifyUpstreamCommit _ _ _ _ _ _ _, .upstreamCommitObserved sha existsOk ancOk =>
@@ -636,6 +689,59 @@ def handleRecordGateEscape
     | .ok () =>
       let led' := { s.ledger with gateEscapes := s.ledger.gateEscapes ++ [esc] }
       .ok (.appended { s with ledger := led', seqNo := nextSeq, lastTimestampMs := nowMs } [])
+
+def resweepRepairStep (reasons : NonEmptyList ParkingReason) (pendingRecheck : List CheckStep) : CheckStep :=
+  let fromReason? := reasons.toList.findSome? fun
+    | .autoFixBudgetExhausted st => some st
+    | .boundedEffortExhausted st => some st
+    | _ => none
+  fromReason?.getD (inferRepairStep pendingRecheck)
+
+def handleAuthorResweep
+    (s : KernelState)
+    (nowMs nextSeq : Nat)
+    (runId : RunId)
+    (newHead : CommitSha)
+    (authorActors : NonEmptyList ActorId) : Except DomainRejection StepJournalDisposition :=
+  match requireBranchRun s runId with
+  | .error err => .error err
+  | .ok br =>
+    match br.policy with
+    | none => .error .policyNotLoaded
+    | some _ =>
+      match br.phase with
+      | .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) =>
+        if !reasons.toList.all ParkingReason.isAuthorResweepable then
+          .error (.ownerAuthorityRequired "non-resweepable or reserved Owner pause requires explicit Owner resolution")
+        else if newHead == parkedHead || br.allSubmittedHeads.contains newHead then
+          .error (.incompatibleEffectOutcome "author re-sweep requires a new commit head")
+        else if hasReservedSM1Defect s.ledger.sm1 br.defects then
+          .error (.ownerAuthorityRequired "reserved or recurring SM1 defect requires explicit Owner resolution")
+        else if !br.stagedClosures.all isNonWaivingStagedProposal then
+          .error (.ownerAuthorityRequired "waiving staged closure requires explicit Owner resolution")
+        else if hasUnfixedStagedAtHead br.defects br.stagedClosures newHead then
+          .error (.incompatibleEffectOutcome "author re-sweep head matches defect detectedAtHead")
+        else
+          match requireCleanPipelineCustody br with
+          | .error err => .error err
+          | .ok _ =>
+            let actors := authorActors.toList.eraseDups
+            let newActors := actors.filter fun a => !isActorRecordedOnAllChanges br a
+            match validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) newActors none with
+            | .error err => .error err
+            | .ok () =>
+              let (ledFix, br1) :=
+                actors.foldl (fun (accLed, accBr) a => recordFixerOnRun accLed accBr a) (s.ledger, br)
+              let repairStep := resweepRepairStep reasons rem
+              let normRem := normalizeCheckSteps rem
+              let cmd := EffectCommand.prepareResweepWorktree br1.runId ledFix.repo br1.branch parkedHead newHead
+              let pend := mkPendingEffectAtSeq ledFix.repo br1.runId nextSeq .prepareResweep cmd
+              .ok (finalizeTransition s ledFix
+                { br1 with
+                  phase := .awaitingEffect pend (.afterResweepWorktree parkedHead newHead normRem repairStep)
+                  reconcileAttempts := 0
+                  stepStartedAtMs := nowMs } nowMs [pend.command])
+      | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
 end
 

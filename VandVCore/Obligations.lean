@@ -27,12 +27,14 @@ inductive NonOwnerReachable (ownership : RepoOwnership) : KernelState → Prop w
       NonOwnerReachable ownership s'
 
 def phasePendingRecheck : SM2Phase → List CheckStep
+  | .awaitingEffect _ (.afterResweepWorktree _ _ rem _) => rem
   | .awaitingEffect _ (.afterRebase _ rem) => rem
   | .awaitingEffect _ (.afterRepairCommit _ rem _) => rem
   | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ _ rem) => rem
   | .sweeping _ rem _ => rem
   | .firstPrinciplesRCA _ rem _ => rem
   | .parkedForOwner _ (.clearVerifyNoSurface _ rem) => rem
+  | .parkedForOwner _ (.resumeResweepPrepare _ _ rem _) => rem
   | .parkedForOwner _ (.resumeSweepStep _ _ rem) => rem
   | .parkedForOwner _ (.resumeTwoPartClosure _ rem) => rem
   | _ => []
@@ -506,6 +508,158 @@ def MultiChangeBatchRecurrence : Prop :=
       d.source != src || (d.attributedChanges != f1.attributedChanges && d.attributedChanges != f2.attributedChanges)) = true ∧
     report.findings = [.confirmedDefect f1, .confirmedDefect f2] ∧
     step s nowMs (.reviewStepReported runId report) = .ok (.appended s' cmds))
+
+def AuthorResweepFailClosed : Prop :=
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    (∃ r ∈ reasons.toList, r.isAuthorResweepable = false) →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    (newHead = parkedHead ∨ newHead = br.submittedHead ∨ newHead ∈ br.resweepSubmittedHeads) →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    hasReservedSM1Defect s.ledger.sm1 br.defects = true →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    (∃ p ∈ br.stagedClosures, isNonWaivingStagedProposal p = false) →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    hasUnfixedStagedAtHead br.defects br.stagedClosures newHead = true →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (runId : RunId) (br : BranchRunState)
+    (reasons : NonEmptyList ParkingReason) (parkedHead newHead : CommitSha)
+    (rem : List CheckStep) (actors : NonEmptyList ActorId),
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+    isCleanPipelineCustody br.custody = false →
+    ∃ rej, step s nowMs (.authorResweep runId newHead actors) = .error rej) ∧
+  (∀ (ownership : RepoOwnership) (s : KernelState) (nowMs : Nat) (runId : RunId)
+    (br : BranchRunState) (newHead : CommitSha) (actors : NonEmptyList ActorId)
+    (disp : StepJournalDisposition),
+    Reachable ownership s →
+    findBranchRunByRunId? s runId = some br →
+    step s nowMs (.authorResweep runId newHead actors) = .ok disp →
+    ∃ s' cmds, disp = .appended s' cmds ∧
+      (∃ reasons parkedHead rem,
+        br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) ∧
+        reasons.toList.all ParkingReason.isAuthorResweepable = true ∧
+        newHead ≠ parkedHead ∧
+        newHead ≠ br.submittedHead ∧
+        newHead ∉ br.resweepSubmittedHeads ∧
+        hasReservedSM1Defect s.ledger.sm1 br.defects = false ∧
+        br.stagedClosures.all isNonWaivingStagedProposal = true ∧
+        hasUnfixedStagedAtHead br.defects br.stagedClosures newHead = false ∧
+        isCleanPipelineCustody br.custody = true ∧
+        s'.ledger.sm1 = s.ledger.sm1 ∧
+        s'.ledger.changeAuthors.map (·.1) = s.ledger.changeAuthors.map (·.1) ∧
+        ∃ br' pend rem' repairStep,
+          findBranchRunByRunId? s' runId = some br' ∧
+          br'.changes.map (·.changeId) = br.changes.map (·.changeId) ∧
+          br'.resweepSubmittedHeads = br.resweepSubmittedHeads ∧
+          (∀ a ∈ actors.toList, ∀ c ∈ br'.changes, c.authorsAndFixers.contains a = true) ∧
+          br'.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead newHead rem' repairStep) ∧
+          cmds = [pend.command] ∧
+          pend.command = .prepareResweepWorktree runId s.ledger.repo br.branch parkedHead newHead)) ∧
+  (∀ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (key : IdempotencyKey)
+    (br : BranchRunState) (pend : PendingEffect) (parkedHead targetHead obsHead : CommitSha)
+    (rem : List CheckStep) (repairStep : CheckStep)
+    (cl : WorktreeCleanliness) (prepOk : Bool) (mods : List String) (cmds : List EffectCommand),
+    Reachable ownership s →
+    findBranchRunByRunId? s key.runId = some br →
+    br.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead rem repairStep) →
+    br.settledEffects.contains key = false →
+    step s nowMs (.effectCompleted key (.resweepWorktreePrepared obsHead cl prepOk mods)) = .ok (.appended s' cmds) →
+    ((cl ≠ .clean ∨ prepOk = false) →
+      s'.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds ∧
+      cmds = [] ∧
+      ∃ br' rs rem', findBranchRunByRunId? s' key.runId = some br' ∧
+        br'.resweepSubmittedHeads = br.resweepSubmittedHeads ∧
+        br'.phase = .parkedForOwner rs (.resumeResweepPrepare parkedHead targetHead rem' repairStep)) ∧
+    ((cl = .clean ∧ prepOk = true) →
+      obsHead = targetHead ∧
+      s'.ledger.sm1 = s.ledger.sm1 ∧
+      s'.ledger.changeAuthors = s.ledger.changeAuthors ∧
+      s'.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds + 1 ∧
+      ∃ br', findBranchRunByRunId? s' key.runId = some br' ∧
+        br'.changes = br.changes ∧
+        br'.allSubmittedHeads.contains targetHead = true ∧
+        phasePendingRecheck br'.phase = CheckStep.allCore ∧
+        (∀ pol protNel,
+          br.policy = some pol →
+          NonEmptyList.ofList? (matchProtectedPaths pol mods) = some protNel →
+          br'.phase = .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+            (.resumeSweepStep .rebase targetHead CheckStep.allCore)))) ∧
+  (∀ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (runId : RunId)
+    (br : BranchRunState) (rs : NonEmptyList ParkingReason)
+    (parkedHead targetHead : CommitSha) (rem : List CheckStep) (repairStep : CheckStep)
+    (owner : OwnerAuthorityProof) (reason : String) (cmds : List EffectCommand),
+    Reachable ownership s →
+    findBranchRunByRunId? s runId = some br →
+    br.phase = .parkedForOwner rs (.resumeResweepPrepare parkedHead targetHead rem repairStep) →
+    step s nowMs (.ownerDecided (some runId) (.abortRun owner reason)) = .ok (.appended s' cmds) →
+    cmds = [] ∧
+      (∀ rid wtId, cmds.contains (.cleanupWorktree rid wtId) = false) ∧
+      ∃ br', findBranchRunByRunId? s' runId = some br' ∧
+        br'.phase = .aborted reason parkedHead ∧
+        br'.custody = br.custody) ∧
+  (∀ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (key : IdempotencyKey)
+    (br : BranchRunState) (pend : PendingEffect) (parkedHead targetHead : CommitSha)
+    (rem : List CheckStep) (repairStep : CheckStep) (detail : String) (cmds : List EffectCommand),
+    Reachable ownership s →
+    findBranchRunByRunId? s key.runId = some br →
+    br.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead rem repairStep) →
+    br.settledEffects.contains key = false →
+    step s nowMs (.effectCompleted key (.effectFailed detail)) = .ok (.appended s' cmds) →
+    cmds = [] ∧
+      ∃ br' rs rem', findBranchRunByRunId? s' key.runId = some br' ∧
+        br'.resweepSubmittedHeads = br.resweepSubmittedHeads ∧
+        br'.phase = .parkedForOwner rs (.resumeResweepPrepare parkedHead targetHead rem' repairStep) ∧
+        isCleanPipelineCustody br'.custody = false) ∧
+  (∀ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (key : IdempotencyKey)
+    (br : BranchRunState) (pend : PendingEffect) (parkedHead targetHead obsHead : CommitSha)
+    (rem : List CheckStep) (repairStep : CheckStep)
+    (cl : WorktreeCleanliness) (mods : List String) (cmds : List EffectCommand),
+    Reachable ownership s →
+    findBranchRunByRunId? s key.runId = some br →
+    br.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead rem repairStep) →
+    br.settledEffects.contains key = false →
+    step s nowMs (.reconcilePendingEffect key (.resweepWorktreeObserved obsHead cl mods)) = .ok (.appended s' cmds) →
+    ∃ br', findBranchRunByRunId? s' key.runId = some br' ∧
+      ∀ wtId sub cur cl', br'.custody = some (.pipelineOwned wtId sub cur cl') →
+        cur = obsHead ∧ cl' = cl) ∧
+  (∃ (ownership : RepoOwnership) (s s1 s2 : KernelState) (t1 t2 : Nat) (runId : RunId)
+    (br br1 : BranchRunState) (parkedHead newHead : CommitSha) (rem rem' : List CheckStep)
+    (repairStep : CheckStep) (actors : NonEmptyList ActorId) (pend : PendingEffect)
+    (cmds1 cmds2 : List EffectCommand),
+    NonOwnerReachable ownership s ∧
+    findBranchRunByRunId? s runId = some br ∧
+    br.phase = .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted .review))
+      (.resumeTwoPartClosure parkedHead rem) ∧
+    newHead ≠ parkedHead ∧
+    step s t1 (.authorResweep runId newHead actors) = .ok (.appended s1 cmds1) ∧
+    findBranchRunByRunId? s1 runId = some br1 ∧
+    br1.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead newHead rem' repairStep) ∧
+    step s1 t2 (.effectCompleted pend.idempotencyKey (.resweepWorktreePrepared newHead .clean true [])) = .ok (.appended s2 cmds2) ∧
+    s2.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds + 1)
 
 end
 

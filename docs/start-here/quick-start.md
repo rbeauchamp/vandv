@@ -47,7 +47,7 @@ vandv run \
 `vandv run` runs synchronously in the foreground in an isolated disposable worktree under `VANDV_HOME/worktrees/` and exits immediately when complete:
 
 - **Exit `0` (`outcome: "checks-passed"`):** Verification, Validation, guarded push, PR publication/attestation, and foreground CI checks succeeded cleanly.
-- **Exit `10` (`outcome: "parked"`):** The run parked fail-closed awaiting explicit authorized Owner resolution via `vandv respond`.
+- **Exit `10` (`outcome: "parked"`):** The run parked fail-closed. When parked on `ParkedResumeTarget.resumeTwoPartClosure` strictly on non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (zero reserved Owner triggers, zero reserved/recurring SM1 defects, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody), commit your local fix advancing `HEAD` past `parkedHead`, initial `submittedHead`, and prior `resweepSubmittedHeads` on the same branch and re-run `vandv run` to re-sweep in place (preserving `ChangeId`s); for non-`resumeTwoPartClosure` parks (such as worktree/rebase/repair reconcile-limit or interrupted-sweep-step pauses), reserved triggers, or non-resweepable pauses, resolve explicitly via `vandv respond`.
 - **Exit `11`:** `FailFast` contention — another writer holds the branch lease or a non-terminal run already exists on the branch.
 
 ## 4. Inspect Status and Resolve a Parked Run

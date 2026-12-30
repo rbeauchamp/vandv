@@ -23,6 +23,8 @@ def stepPersisted (s : KernelState) (nowMs : Nat) (ev : PersistedEvent) :
         handleEnterChangeSet s nowMs nextSeq req
       | .resumeInterruptedStep runId observedHead cleanliness =>
         handleResumeInterruptedStep s nowMs runId observedHead cleanliness
+      | .authorResweep runId newHead authorActors =>
+        handleAuthorResweep s nowMs nextSeq runId newHead authorActors
       | .cleanStepCompleted runId step headSha =>
         handleCleanStepCompleted s nowMs nextSeq runId step headSha
       | .pass1AutoEditReported runId step kind headSha modifiedPaths editorActor? defectIfFactual =>

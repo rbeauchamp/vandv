@@ -96,7 +96,7 @@ review:
 ```
 
 - **`ignore_patterns`:** Excludes matching files from required review coverage.
-- **`protected_paths`:** Parks fail-closed if a rebase/merge, pass-1 auto-edit, in-gate repair, or external fix modifies a matching path, requiring explicit Owner `approve-protected-path` resolution.
+- **`protected_paths`:** Parks fail-closed on `protectedPathModified` if a rebase/merge, pass-1 auto-edit, in-gate repair, external fix, or author re-sweep (`vandv run` on a non-reserved `autoFixBudgetExhausted` / `boundedEffortExhausted` park, inspecting diffed paths from `parkedHead` to the new `HEAD` against `protected_paths`) modifies a matching path, requiring explicit Owner `approve-protected-path` resolution.
 - **`review.path_instructions`:** Matches changed paths via portable POSIX globs (`**` as full segment, `*`, `?`, `[...]`) and injects targeted reviewer guidance.
 
 ## 6. Auto-Fix Budgets, Heavy Steps, CI & Chronic Churn

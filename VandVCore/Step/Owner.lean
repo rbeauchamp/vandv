@@ -189,7 +189,7 @@ def prePublishParkedHead? : ParkedResumeTarget → Option CommitSha
   | .clearVerifyNoSurface h _ => some h
   | .resumeTwoPartClosure h _ => some h
   | .resumeSweepStep _ h _ => some h
-  | .resumeWorktreePrepare _ | .resumePublish _ | .resumeCI _ _ | .resumeCleanup _ => none
+  | .resumeWorktreePrepare _ | .resumeResweepPrepare _ _ _ _ | .resumePublish _ | .resumeCI _ _ | .resumeCleanup _ => none
 
 def handleDirectRepair
     (s : KernelState)
@@ -319,6 +319,14 @@ def handleRetryParkedStep
       .ok (finalizeTransition s s.ledger
         { br with
           phase := .awaitingEffect pend .afterWorktreePrepare
+          reconcileAttempts := 0
+          stepStartedAtMs := nowMs } nowMs [pend.command])
+    | .parkedForOwner _ (.resumeResweepPrepare parkedHead targetHead rem repairStep) =>
+      let cmd := EffectCommand.prepareResweepWorktree br.runId s.ledger.repo br.branch parkedHead targetHead
+      let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .prepareResweep cmd
+      .ok (finalizeTransition s s.ledger
+        { br with
+          phase := .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead (normalizeCheckSteps rem) repairStep)
           reconcileAttempts := 0
           stepStartedAtMs := nowMs } nowMs [pend.command])
     | .parkedForOwner reasons (.resumeSweepStep step headSha rem) =>
@@ -460,6 +468,15 @@ def handleAbortRun
             stagedClosures := []
             phase := .aborted reason out.headSha
             stepStartedAtMs := nowMs } nowMs [])
+  | .parkedForOwner _ (.resumeResweepPrepare parkedHead _ _ _) =>
+    match validatePersistedAuthorityRecord s.ledger.ownership ownerRec true allAuthors false with
+    | .error err => .error err
+    | .ok () =>
+      .ok (finalizeTransition s s.ledger
+        { br with
+          stagedClosures := []
+          phase := .aborted reason parkedHead
+          stepStartedAtMs := nowMs } nowMs [])
   | .sweeping _ _ _ | .firstPrinciplesRCA _ _ _ | .awaitingCI _ _ | .parkedForOwner _ _ =>
     match validatePersistedAuthorityRecord s.ledger.ownership ownerRec true allAuthors false with
     | .error err => .error err

@@ -1181,6 +1181,15 @@ structure RawPrePushSafetyFacts where
   gitStatus : RawGitStatusPayload
   deriving @[expose] Repr, @[expose] DecidableEq
 
+def isAcceptedSubmittedOrLastPushedHead
+    (proposedHead : CommitSha)
+    (expectedRemoteHead : Option CommitSha)
+    (acceptedSubmittedHeads : List CommitSha)
+    (lastPushedHead : Option CommitSha) : Bool :=
+  match expectedRemoteHead with
+  | none => acceptedSubmittedHeads.contains proposedHead || lastPushedHead == some proposedHead
+  | some remoteHead => acceptedSubmittedHeads.contains remoteHead || lastPushedHead == some remoteHead
+
 def decodePrePushSafetyPlan (raw : RawPrePushSafetyFacts) : Except DecodeError PrePushSafetyPlan :=
   match CommitSha.parse raw.proposedHeadSha with
   | .error err => .error err
@@ -1239,6 +1248,31 @@ def decodePreEntryContainment (raw : RawPreEntryContainmentFacts) :
           .ok (.contained .identicalTree)
         else
           .ok (.diverged submitted remote)
+
+def decodePrePushSafetyPlanForRun
+    (proposedHead : CommitSha)
+    (expectedRemoteHead : Option CommitSha)
+    (acceptedSubmittedHeads : List CommitSha)
+    (lastPushedHead : Option CommitSha)
+    (isAncestorOfTarget : Bool)
+    (hasIdenticalTreePreserved : Bool)
+    (archiveRef : String)
+    (gitStatus : RawGitStatusPayload) : Except DecodeError PrePushSafetyPlan :=
+  match decodeGitCleanliness gitStatus with
+  | .error err => .error err
+  | .ok cleanliness =>
+    let containment : Option ContainmentEvidence :=
+      if isAncestorOfTarget then some .ancestorOfTarget
+      else if hasIdenticalTreePreserved then some .identicalTreePreserved
+      else if isAcceptedSubmittedOrLastPushedHead proposedHead expectedRemoteHead acceptedSubmittedHeads lastPushedHead then
+        some .exactSubmittedOrLastPushedHead
+      else none
+    PrePushSafetyPlan.construct
+      proposedHead
+      expectedRemoteHead
+      containment
+      archiveRef
+      cleanliness
 
 structure RawNeutralizationEnvProbe where
   disableProjectSettings : Bool
@@ -2330,6 +2364,7 @@ def requiresClosedDefectsForPhase : SM2Phase → Bool
   | _ => false
 
 def allowStagedClosuresInPhase : SM2Phase → Bool
+  | .awaitingEffect _ (.afterResweepWorktree _ _ _ _)
   | .awaitingEffect _ (.afterRepairCommit _ _ _)
   | .awaitingEffect _ (.afterRebase _ _)
   | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ _ _)
@@ -2337,6 +2372,7 @@ def allowStagedClosuresInPhase : SM2Phase → Bool
   | .firstPrinciplesRCA _ _ _
   | .parkedForOwner _ (.clearVerifyNoSurface _ _)
   | .parkedForOwner _ (.resumeWorktreePrepare _)
+  | .parkedForOwner _ (.resumeResweepPrepare _ _ _ _)
   | .parkedForOwner _ (.resumeTwoPartClosure _ _)
   | .parkedForOwner _ (.resumeSweepStep _ _ _) => true
   | _ => false
@@ -2581,7 +2617,8 @@ def validatePendingEffectCommand (ledger : RepoLedger) (br : BranchRunState) :
     EffectCommand → Except RehydrationError Unit
   | .loadTrustedPolicy r _ =>
     if r != ledger.repo then .error (.crossRepoEntry ledger.repo r) else .ok ()
-  | .prepareWorktree rid r _ _ =>
+  | .prepareWorktree rid r _ _
+  | .prepareResweepWorktree rid r _ _ _ =>
     if r != ledger.repo then .error (.crossRepoEntry ledger.repo r)
     else if rid != br.runId then .error (.invalidSnapshotState "pendingEffect command runId mismatch in snapshot")
     else .ok ()
@@ -2615,6 +2652,7 @@ def validatePendingEffectCompatibility
   match tag, cmd, tgt with
   | .loadPolicy, .loadTrustedPolicy _ _, .afterPolicyLoad => .ok ()
   | .prepareWorktree, .prepareWorktree _ _ _ _, .afterWorktreePrepare => .ok ()
+  | .prepareResweep, .prepareResweepWorktree _ _ _ _ _, .afterResweepWorktree _ _ _ _ => .ok ()
   | .sweepRebase, .runTrustedCommand _ .rebase _, .afterRebase _ _ => .ok ()
   | .repairCommit, .invokeNeutralizedAgent spec, .afterRepairCommit _ _ _ =>
     match spec.turnKind with

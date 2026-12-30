@@ -476,6 +476,132 @@ def testReviewReportGlobMetacharFallback : IO Unit := do
   let entryRt ← expectOk "meta-entry-fallback-rt" (decodeJournalEntryJson entryJson)
   requireTrue "meta journal entry fallback roundtrip exact equality" (entryRt == entry)
 
+def testAuthorResweepCodecRoundtrip : IO Unit := do
+  let repo ← expectOk "resweep-codec-repo" (RepoId.parse "owner/vandv-resweep")
+  let rid ← expectOk "resweep-codec-rid" (RunId.parse "run-resweep-1")
+  let branch ← expectOk "resweep-codec-branch" (BranchRef.parse "feat/resweep-codec" "main")
+  let headA ← expectOk "resweep-codec-head-a" (CommitSha.parse shaA)
+  let headC ← expectOk "resweep-codec-head-c" (CommitSha.parse shaC)
+  let author1 ← expectOk "resweep-codec-a1" (ActorId.parse "author-1")
+  let author2 ← expectOk "resweep-codec-a2" (ActorId.parse "author-2")
+  let actors : NonEmptyList ActorId := ⟨author1, [author2]⟩
+  let ev : PersistedEvent := .authorResweep rid headC actors
+  requireTrue "author-resweep event kind" (persistedEventKind ev == "author-resweep")
+  requireTrue "author-resweep eventRunId?" (eventRunId? ev == some rid)
+  let evJson := encodePersistedEventJson ev
+  let evRt ← expectOk "author-resweep event roundtrip" (decodePersistedEventJson evJson)
+  requireTrue "author-resweep event roundtrip exact equality" (evRt == ev)
+  let entry : JournalEntry := { seqNo := 7, repo, timestampMs := 2000, event := ev }
+  let entryJson := encodeJournalEntryJson entry
+  let entryRt ← expectOk "author-resweep journal entry roundtrip" (decodeJournalEntryJson entryJson)
+  requireTrue "author-resweep journal entry roundtrip exact equality" (entryRt == entry)
+  let cmd : EffectCommand := .prepareResweepWorktree rid repo branch headA headC
+  let cmdJson := encodeEffectCommandJson cmd
+  let cmdRt ← expectOk "prepare-resweep-worktree cmd roundtrip" (decodeEffectCommandJson cmdJson)
+  requireTrue "prepare-resweep-worktree cmd roundtrip exact equality" (cmdRt == cmd)
+  let key : IdempotencyKey := IdempotencyKey.derive repo rid 7 .prepareResweep
+  let keyRt ← expectOk "prepare-resweep idempotency key roundtrip"
+    (IdempotencyKey.decode repo.value rid.value 7 key.tag.wireName)
+  requireTrue "prepare-resweep idempotency key exact equality" (keyRt == key)
+  let pend : PendingEffect := { idempotencyKey := key, command := cmd }
+  let target : EffectResumeTarget := .afterResweepWorktree headA headC CheckStep.allCore .review
+  let phase : SM2Phase := .awaitingEffect pend target
+  let phaseRt ← expectOk "after-resweep-worktree phase roundtrip" (decSM2Phase (encSM2Phase phase))
+  requireTrue "after-resweep-worktree phase roundtrip exact equality" (phaseRt == phase)
+  let parkResweep : SM2Phase :=
+    .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked "resweep prepare failed"))
+      (.resumeResweepPrepare headA headC CheckStep.allCore .review)
+  let parkResweepRt ← expectOk "resume-resweep-prepare phase roundtrip" (decSM2Phase (encSM2Phase parkResweep))
+  requireTrue "resume-resweep-prepare phase roundtrip exact equality" (parkResweepRt == parkResweep)
+  let effEv : PersistedEvent :=
+    .effectCompleted key (.resweepWorktreePrepared headC .clean true ["src/app.lean", "tests/app.lean"])
+  let effRt ← expectOk "resweep-worktree-prepared event roundtrip"
+    (decodePersistedEventJson (encodePersistedEventJson effEv))
+  requireTrue "resweep-worktree-prepared event roundtrip exact equality" (effRt == effEv)
+  let recEv : PersistedEvent :=
+    .reconcilePendingEffect key (.resweepWorktreeObserved headC .dirtyUncommitted ["src/app.lean"])
+  let recRt ← expectOk "resweep-worktree-observed event roundtrip"
+    (decodePersistedEventJson (encodePersistedEventJson recEv))
+  requireTrue "resweep-worktree-observed event roundtrip exact equality" (recRt == recEv)
+  let emptyActorsJson := renderJson (.obj
+    [ ("kind", .str "author-resweep")
+    , ("run_id", .str rid.value)
+    , ("new_head", .str headC.value)
+    , ("author_actors", .arr []) ])
+  let _ ← expectErr "author-resweep empty author_actors rejected" (decodePersistedEventJson emptyActorsJson)
+  let extraFieldJson := renderJson (.obj
+    [ ("kind", .str "author-resweep")
+    , ("run_id", .str rid.value)
+    , ("new_head", .str headC.value)
+    , ("author_actors", .arr [.str author1.value])
+    , ("unexpected", .bool true) ])
+  let _ ← expectErr "author-resweep unknown field rejected" (decodePersistedEventJson extraFieldJson)
+  let badCmdJson := renderJson (.obj
+    [ ("kind", .str "prepare-resweep-worktree")
+    , ("run_id", .str rid.value)
+    , ("repo", .str repo.value)
+    , ("branch", encBranchRef branch)
+    , ("parked_head", .str headA.value)
+    , ("new_head", .str headC.value)
+    , ("extra_key", .bool true) ])
+  let _ ← expectErr "prepare-resweep-worktree unknown field rejected" (decodeEffectCommandJson badCmdJson)
+  let csId ← expectOk "resweep-codec-cs" (ChangeSetId.parse "cs-resweep-codec-1")
+  let chId ← expectOk "resweep-codec-chg" (ChangeId.parse "chg-resweep-codec-1")
+  let chInt ← expectOk "resweep-codec-intent" (NonVacuousIntent.parse "Verify resweep_submitted_heads codec compatibility")
+  let chRec : ChangeRecord :=
+    { changeId := chId, repo := repo, intent := chInt, authorsAndFixers := NonEmptyList.singleton author1 }
+  let brWithResweep : BranchRunState :=
+    { branch := branch
+      runId := rid
+      changeSetId := csId
+      submittedHead := headA
+      resweepSubmittedHeads := [headC]
+      closingRefs := []
+      policy := none
+      changes := [chRec]
+      ejectedChanges := []
+      sweptChanges := [chId]
+      lastObservedChangedPaths := []
+      custody := some (.userOwned headA)
+      phase := parkResweep
+      defects := []
+      stagedClosures := []
+      verifiedUpstreamCommits := []
+      settledEffects := []
+      reviewRepairRounds := 0
+      verifyRepairRounds := 0
+      autoFixUsed := { review := 0, verify := 0, lint := 0, document := 0 }
+      reconcileAttempts := 0
+      stepResumeAttempts := 0
+      ciPollAttempts := 0
+      sweepsCompleted := 0
+      passedWithOverride := false
+      ciOverrideRationale := none
+      stepStartedAtMs := 100
+      roundStartedAtMs := 100
+      lastActivityAtMs := 100 }
+  let brEnc := encBranchRunState brWithResweep
+  let brRt ← expectOk "branch_run_state resweep_submitted_heads roundtrip" (decBranchRunState brEnc)
+  requireTrue "branch_run_state resweep_submitted_heads exact equality"
+    (brRt == brWithResweep && brRt.resweepSubmittedHeads == [headC])
+  let legacyBrJson : JsonValue :=
+    match brEnc with
+    | .obj entries => .obj (entries.filter fun p => p.1 != "resweep_submitted_heads")
+    | other => other
+  let legacyBrRt ← expectOk "branch_run_state legacy missing resweep_submitted_heads decodes cleanly"
+    (decBranchRunState legacyBrJson)
+  requireTrue "branch_run_state legacy missing resweep_submitted_heads defaults to []"
+    (legacyBrRt == { brWithResweep with resweepSubmittedHeads := [] })
+  let badResweepHeadsJson : JsonValue :=
+    match brEnc with
+    | .obj entries =>
+      .obj (entries.map fun p =>
+        if p.1 == "resweep_submitted_heads" then ("resweep_submitted_heads", .arr [.str "not-a-sha"])
+        else p)
+    | other => other
+  let _ ← expectErr "branch_run_state invalid resweep_submitted_heads element rejected"
+    (decBranchRunState badResweepHeadsJson)
+
 def medianNat (xs : List Nat) : Nat :=
   let sorted := xs.mergeSort (· <= ·)
   match sorted[sorted.length / 2]? with
@@ -714,6 +840,7 @@ public def main (args : List String) : IO UInt32 := do
   testReviewReportGlobMetacharFallback
   testAutoFixBudgetsCodecCompat
   testLegacyDocFactualAccuracyReplay base
+  testAuthorResweepCodecRoundtrip
   testMeasuredLatencies base
   IO.println "vandv-store-test (Lean FFI + SQLite WAL): all store integration checks passed"
   return 0

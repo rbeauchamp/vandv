@@ -58,7 +58,7 @@ theorem kernelStep_o3 : O3 kernelStepRecord := by
   rw [o3_correct]
   intro p hp
   simp only [kernelStepRecord, List.mem_cons, List.not_mem_nil, or_false] at hp
-  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hp with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · refine ⟨rejectAllStep, fun h => ?_⟩
     obtain ⟨_, _, _, _, _, _, _, _, _, _, hstep⟩ := h
     cases hstep
@@ -108,6 +108,9 @@ theorem kernelStep_o3 : O3 kernelStepRecord := by
   · refine ⟨rejectAllStep, fun h => ?_⟩
     obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hstep⟩ := h
     cases hstep
+  · refine ⟨rejectAllStep, fun h => ?_⟩
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, hstep1, _⟩ := h.2.2.2.2.2.2.2.2.2.2.2
+    cases hstep1
 
 theorem kernelStep_o4 : O4 kernelStepRecord :=
   o4_function kernelStepRecord rfl
@@ -200,7 +203,7 @@ private theorem altKernelStep_meets : kernelStepRecord.Meets altKernelStep := by
   intro c hc
   have hS := hM c hc
   simp only [kernelStepRecord, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · obtain ⟨h1, o, s, s', t, rid?, dec, cs, hR, hOrig, hSt⟩ := hS
     refine ⟨h1, o, s, s', t, rid?, dec, cs, altKernelStep_reachable_iff.mpr hR, hOrig, ?_⟩
     rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hR)]
@@ -322,6 +325,71 @@ private theorem altKernelStep_meets : kernelStepRecord.Meets altKernelStep := by
       exact h1 o s s' t rid br rep f1 f2 src c1 c2 cs hRv hF' hNe' hS1' hS2' hA1' hA2' hR1' hR2' hCov' hAll' hRep' hStep'
     · rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hR)]
       exact hStep
+  · obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, o, s, s1, s2, t1, t2, rid, br, br1,
+        ph, nh, rem, rem', rst, ac, pend, c1, c2, hR, hF, hPh, hNe, hStep1, hF1, hPh1, hStep2, hRew⟩ := hS
+    have hNonOwnToReach : ∀ {f o s}, StepNonOwnerReachable f o s → StepReachable f o s := by
+      intro f o s h
+      induction h with
+      | init => exact StepReachable.init
+      | step _ _ hst ih => exact StepReachable.step ih hst
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, o, s, s1, s2, t1, t2, rid, br, br1,
+      ph, nh, rem, rem', rst, ac, pend, c1, c2,
+      altKernelStep_nonOwner_reachable_iff.mpr hR, hF, hPh, hNe, ?_, hF1, hPh1, ?_, hRew⟩
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hBad
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h1 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hBad
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hSame
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h2 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hSame
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hRes
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h3 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hRes
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hWaiv
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h4 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hWaiv
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hUnf
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h5 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hUnf
+    · intro s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hCust
+      unfold altKernelStep
+      split
+      · exact ⟨_, rfl⟩
+      · exact h6 s0 t0 rid0 br0 rs0 ph0 nh0 rem0 ac0 hF0 hPh0 hCust
+    · intro o0 s0 t0 rid0 br0 nh0 ac0 disp0 hR' hF' hStep'
+      have hRv := altKernelStep_reachable_iff.mp hR'
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hRv)] at hStep'
+      exact h7 o0 s0 t0 rid0 br0 nh0 ac0 disp0 hRv hF' hStep'
+    · intro o0 s0 s1' t0 k0 br0 pend0 ph0 th0 oh0 rem0 rst0 cl0 pok0 md0 cs0 hR' hF' hPh' hNs' hStep'
+      have hRv := altKernelStep_reachable_iff.mp hR'
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hRv)] at hStep'
+      exact h8 o0 s0 s1' t0 k0 br0 pend0 ph0 th0 oh0 rem0 rst0 cl0 pok0 md0 cs0 hRv hF' hPh' hNs' hStep'
+    · intro o0 s0 s1' t0 rid0 br0 rs0 ph0 th0 rem0 rst0 ow0 rsn0 cs0 hR' hF' hPh' hStep'
+      have hRv := altKernelStep_reachable_iff.mp hR'
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hRv)] at hStep'
+      exact h9 o0 s0 s1' t0 rid0 br0 rs0 ph0 th0 rem0 rst0 ow0 rsn0 cs0 hRv hF' hPh' hStep'
+    · intro o0 s0 s1' t0 k0 br0 pend0 ph0 th0 rem0 rst0 det0 cs0 hR' hF' hPh' hNs' hStep'
+      have hRv := altKernelStep_reachable_iff.mp hR'
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hRv)] at hStep'
+      exact h10 o0 s0 s1' t0 k0 br0 pend0 ph0 th0 rem0 rst0 det0 cs0 hRv hF' hPh' hNs' hStep'
+    · intro o0 s0 s1' t0 k0 br0 pend0 ph0 th0 oh0 rem0 rst0 cl0 md0 cs0 hR' hF' hPh' hNs' hStep'
+      have hRv := altKernelStep_reachable_iff.mp hR'
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hRv)] at hStep'
+      exact h11 o0 s0 s1' t0 k0 br0 pend0 ph0 th0 oh0 rem0 rst0 cl0 md0 cs0 hRv hF' hPh' hNs' hStep'
+    · rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil (hNonOwnToReach hR))]
+      exact hStep1
+    · have hR1 : StepReachable VandVCore.step o s1 := StepReachable.step (hNonOwnToReach hR) hStep1
+      rw [altKernelStep_eq_of_seq_zero_nil (step_reachable_seq_zero_branchRuns_nil hR1)]
+      exact hStep2
 
 theorem kernelStep_not_o5_eq : ¬ O5 kernelStepRecord .eq := by
   refine LeanIntent.not_o5_eq kernelStep_meets altKernelStep_meets ?_

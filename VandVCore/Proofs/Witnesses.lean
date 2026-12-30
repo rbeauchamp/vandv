@@ -569,6 +569,40 @@ theorem brEmptyExhausted_ok : (findBranchRunByRunId? sEmptyExhausted wRun1).isSo
 noncomputable def brEmptyExhausted : BranchRunState :=
   (findBranchRunByRunId? sEmptyExhausted wRun1).get brEmptyExhausted_ok
 
+noncomputable def wPolicyZeroReviewAutoFix : TrustedPolicySnapshot :=
+  { wPolicyAllow with autoFixBudgets := { wPolicyAllow.autoFixBudgets with review := 0 } }
+
+noncomputable def trToAutoFixExhausted : List (Nat × InputEvent) :=
+  enterToReviewEvents wEntry1 wPolicyZeroReviewAutoFix 0 1 ++
+  [ (5, .reviewStepReported wRun1 (wRevWith wShaA
+      [.confirmedDefect (wFinding wFind1 wRun1 wChg1 "k1")]))
+  , (6, .submitClosureProposals wRun1 (NonEmptyList.singleton defProposalDefer)) ]
+
+theorem sAutoFixParked_ok : (applyTrace (init wOwnership) trToAutoFixExhausted).isSome = true := by decide
+noncomputable def sAutoFixParked : KernelState :=
+  (applyTrace (init wOwnership) trToAutoFixExhausted).get sAutoFixParked_ok
+theorem brAutoFixParked_ok : (findBranchRunByRunId? sAutoFixParked wRun1).isSome = true := by decide
+noncomputable def brAutoFixParked : BranchRunState :=
+  (findBranchRunByRunId? sAutoFixParked wRun1).get brAutoFixParked_ok
+theorem resweepStep_ok :
+    (nextStateOf (step sAutoFixParked 7 (.authorResweep wRun1 wShaB (NonEmptyList.singleton wAuthor)))).isSome = true := by
+  decide
+noncomputable def resweepPair :=
+  (nextStateOf (step sAutoFixParked 7 (.authorResweep wRun1 wShaB (NonEmptyList.singleton wAuthor)))).get resweepStep_ok
+theorem brAutoFixResweepWait_ok : (findBranchRunByRunId? resweepPair.1 wRun1).isSome = true := by decide
+noncomputable def brAutoFixResweepWait : BranchRunState :=
+  (findBranchRunByRunId? resweepPair.1 wRun1).get brAutoFixResweepWait_ok
+noncomputable def resweepPend : PendingEffect :=
+  mkPendingEffectAtSeq wRepo wRun1 (sAutoFixParked.seqNo + 1) .prepareResweep
+    (.prepareResweepWorktree wRun1 wRepo wBranch1 wShaA wShaB)
+theorem resweepSettle_ok :
+    (nextStateOf (step resweepPair.1 8
+      (.effectCompleted resweepPend.idempotencyKey (.resweepWorktreePrepared wShaB .clean true [])))).isSome = true := by
+  decide
+noncomputable def resweepSettlePair :=
+  (nextStateOf (step resweepPair.1 8
+    (.effectCompleted resweepPend.idempotencyKey (.resweepWorktreePrepared wShaB .clean true [])))).get resweepSettle_ok
+
 public section
 
 theorem witness_o1 :
@@ -861,6 +895,42 @@ theorem witness_emptyChecksRefused_exhausted :
   ⟨wOwnership, sEmptyExhausted, 15, wRun1, brEmptyExhausted, wShaA, wPrRef,
     reachable_of_applyTrace trToEmptyExhausted .init (option_get_eq_some sEmptyExhausted_ok),
     by decide, option_get_eq_some brEmptyExhausted_ok, by decide, by decide⟩
+
+theorem witness_authorResweep :
+    ∃ (ownership : RepoOwnership) (s s1 s2 : KernelState) (t1 t2 : Nat) (runId : RunId)
+      (br br1 : BranchRunState) (parkedHead newHead : CommitSha) (rem rem' : List CheckStep)
+      (repairStep : CheckStep) (actors : NonEmptyList ActorId) (pend : PendingEffect)
+      (cmds1 cmds2 : List EffectCommand),
+      NonOwnerReachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase = .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted .review))
+        (.resumeTwoPartClosure parkedHead rem) ∧
+      newHead ≠ parkedHead ∧
+      step s t1 (.authorResweep runId newHead actors) = .ok (.appended s1 cmds1) ∧
+      findBranchRunByRunId? s1 runId = some br1 ∧
+      br1.phase = .awaitingEffect pend (.afterResweepWorktree parkedHead newHead rem' repairStep) ∧
+      step s1 t2 (.effectCompleted pend.idempotencyKey (.resweepWorktreePrepared newHead .clean true [])) = .ok (.appended s2 cmds2) ∧
+      s2.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds + 1 :=
+  ⟨wOwnership, sAutoFixParked, resweepPair.1, resweepSettlePair.1, 7, 8, wRun1,
+    brAutoFixParked, brAutoFixResweepWait, wShaA, wShaB,
+    [.review, .document, .verify, .lint], [.review, .document, .verify, .lint], .review,
+    NonEmptyList.singleton wAuthor, resweepPend, resweepPair.2, resweepSettlePair.2,
+    nonOwnerReachable_of_applyTrace trToAutoFixExhausted .init (by
+      intro p hp
+      simp only [trToAutoFixExhausted, enterToReviewEvents, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with h1 | h2
+      · rcases h1 with rfl | rfl | rfl | rfl <;> exact trivial
+      · rcases h2 with rfl | rfl
+        · exact trivial
+        · unfold isNonOwnerEvent; decide) (option_get_eq_some sAutoFixParked_ok),
+    option_get_eq_some brAutoFixParked_ok,
+    by decide,
+    by decide,
+    step_eq_of_nextStateOf_isSome resweepStep_ok,
+    option_get_eq_some brAutoFixResweepWait_ok,
+    by decide,
+    step_eq_of_nextStateOf_isSome resweepSettle_ok,
+    by decide⟩
 
 end
 

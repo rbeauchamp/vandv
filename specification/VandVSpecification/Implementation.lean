@@ -88,11 +88,14 @@ theorem impl_o15_noPrematureSM1Mutation : NoPrematureSM1Mutation :=
 theorem impl_o16_multiChangeBatchRecurrence : MultiChangeBatchRecurrence :=
   o16_multiChangeBatchRecurrence
 
+theorem impl_o17_authorResweepFailClosed : AuthorResweepFailClosed :=
+  o17_authorResweepFailClosed
+
 theorem kernelStep_meets : kernelStepRecord.Meets VandVCore.step := by
   refine ⟨IntentRecord.dom_of_nil rfl _, ?_⟩
   intro c hc
   simp only [kernelStepRecord, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · obtain ⟨h1, _, _, ownership, s, s', nowMs, rid?, dec, cmds, hR, hOrig, hSt⟩ :=
       o2_noUnattendedOwnerAuthority
     exact ⟨h1, ownership, s, s', nowMs, rid?, dec, cmds, stepReachable_iff_reachable.mpr hR, hOrig, hSt⟩
@@ -163,6 +166,28 @@ theorem kernelStep_meets : kernelStepRecord.Meets VandVCore.step := by
         h3 o s s' t rid br rep f1 f2 src c1 c2 cs (stepReachable_iff_reachable.mp hR'),
       ownership, s, s', nowMs, runId, br, report, f1, f2, src, c1, c2, cmds,
       stepReachable_iff_reachable.mpr hR, hF, hNe, hS1, hS2, hA1, hA2, hR1, hR2, hAll, hRep, hStep⟩
+  · obtain ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, ownership, s, s1, s2, t1, t2, runId, br, br1,
+        parkedHead, newHead, rem, rem', repairStep, actors, pend, cmds1, cmds2,
+        hR, hF, hPh, hNe, hStep1, hF1, hPh1, hStep2, hRew⟩ :=
+      o17_authorResweepFailClosed
+    refine ⟨h1, h2, h3, h4, h5, h6,
+      fun o s t rid br nh ac disp hR' =>
+        h7 o s t rid br nh ac disp (stepReachable_iff_reachable.mp hR'),
+      fun o s s' t k br pend ph th oh rem rs cl pok md cs hR' hF' hPh' hUn' hSt' => ?_,
+      fun o s s' t rid br rs ph th rem rstep ow rsn cs hR' =>
+        h9 o s s' t rid br rs ph th rem rstep ow rsn cs (stepReachable_iff_reachable.mp hR'),
+      fun o s s' t k br pend ph th rem rstep det cs hR' =>
+        h10 o s s' t k br pend ph th rem rstep det cs (stepReachable_iff_reachable.mp hR'),
+      fun o s s' t k br pend ph th oh rem rstep cl md cs hR' =>
+        h11 o s s' t k br pend ph th oh rem rstep cl md cs (stepReachable_iff_reachable.mp hR'),
+      ownership, s, s1, s2, t1, t2, runId, br, br1, parkedHead, newHead, rem, rem',
+      repairStep, actors, pend, cmds1, cmds2,
+      stepNonOwnerReachable_iff_nonOwnerReachable.mpr hR, hF, hPh, hNe, hStep1, hF1, hPh1, hStep2, hRew⟩
+    obtain ⟨hBad, hGood⟩ := h8 o s s' t k br pend ph th oh rem rs cl pok md cs
+      (stepReachable_iff_reachable.mp hR') hF' hPh' hUn' hSt'
+    refine ⟨hBad, fun hOk => ?_⟩
+    obtain ⟨hOh, hSm1, hCA, hRew', br', hF2, hCh, hSub, hRec, _⟩ := hGood hOk
+    exact ⟨hOh, hSm1, hCA, hRew', br', hF2, hCh, hSub, hRec⟩
 
 theorem kernelStep_fulfilled : kernelStepRecord.Fulfilled VandVCore.step :=
   fun _ => kernelStep_meets.2

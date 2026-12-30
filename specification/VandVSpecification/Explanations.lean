@@ -76,6 +76,18 @@ theorem kernelStep_clean_set_bypasses_reserved_debt :
     (by simp [kernelStepRecord])
   exact hc.1
 
+theorem kernelStep_author_resweep_rejects_non_resweepable :
+    ∀ f : KernelStepFn, kernelStepRecord.Meets f →
+      ∀ s nowMs runId br reasons parkedHead newHead rem actors,
+        specFindBranchRunByRunId? s runId = some br →
+        br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+        (∃ r ∈ reasons.toList, r.isAuthorResweepable = false) →
+        ∃ rej, f s nowMs (.authorResweep runId newHead actors) = .error rej := by
+  intro f hf
+  have hc := hf.2 ⟨"o17_author_resweep_fail_closed", SpecAuthorResweepFailClosed⟩
+    (by simp [kernelStepRecord])
+  exact hc.1
+
 def kernelStepExplained : Explanation kernelStepRecord where
   shape :=
     { requires := "kernelStep is a total pure transition function KernelState -> Nat -> InputEvent -> Except DomainRejection StepJournalDisposition."
@@ -143,7 +155,11 @@ def kernelStepExplained : Explanation kernelStepRecord where
     , { requires := "O16: A two-Change review batch hitting one DefectSource records two distinct defects, totalDistinctOccurrences >= 2, and expires active deferrals on the second Change, with a reachable witness."
         rulesOut := "Deduplicating distinct Changes inside a batch to hide recurrence."
         allows := "Honest per-Change occurrence tracking across batched ChangeSets."
-        freedom := "Fresh defect ID suffix format." } ]
+        freedom := "Fresh defect ID suffix format." }
+    , { requires := "O17: Author re-sweep strictly rejects non-resweepable or reserved Owner reasons, unchanged headSha, reserved SM1 defects, waiving staged closures, unfixed staged heads, and unclean custody, emits write-ahead prepareResweepWorktree before disk checkout, parks cleanly without bumping rework on unsafe checkout, never emits cleanupWorktree on abortRun from resumeResweepPrepare, degrades custody cleanliness off clean on effectFailed for afterResweepWorktree, preserves observed head/cleanliness on resweepWorktreeObserved reconciliation, and on clean settlement preserves ChangeIds and SM1 while incrementing totalFixReworkRounds and forcing CheckStep.allCore re-sweep, with a 2-step non-owner reachable witness."
+        rulesOut := "Bypassing reserved Owner pauses, pre-journal worktree mutation, re-sweeping unchanged HEAD, waiving closures or reserved SM1 without Owner authority, automatic force-cleanup over ambiguous or head-mismatched resweep worktrees, stale clean custody after failed or reconciled resweep preparation, or fabricating new Changes and SM1 recurrences on local author rework."
+        allows := "Write-ahead durable local author rework on non-reserved autoFixBudgetExhausted or boundedEffortExhausted parks."
+        freedom := "Diagnostic rejection constructors and auxiliary metadata." } ]
   vocab :=
     [ { requires := "IsInitState relates RepoOwnership to its canonical empty initial KernelState."
         rulesOut := "Non-empty initial ledgers or non-zero initial seqNo."
@@ -232,6 +248,19 @@ def kernelStepExplained : Explanation kernelStepRecord where
             rulesOut := "Blocking clean ChangeSets on prior repository SM1 debt."
             allows := "Zero-ceremony landing for clean branches."
             freedom := "Fixes transition to afterPublishFacts." }
+        settled := .unsettled }
+    , { consequence := ⟨"author re-sweep rejects non-resweepable and reserved Owner parking reasons", .entailment,
+          fun f => ∀ s nowMs runId br reasons parkedHead newHead rem actors,
+            specFindBranchRunByRunId? s runId = some br →
+            br.phase = .parkedForOwner reasons (.resumeTwoPartClosure parkedHead rem) →
+            (∃ r ∈ reasons.toList, r.isAuthorResweepable = false) →
+            ∃ rej, f s nowMs (.authorResweep runId newHead actors) = .error rej⟩
+        holds := kernelStep_author_resweep_rejects_non_resweepable
+        gloss :=
+          { requires := "authorResweep fails closed whenever any parking reason is outside the closed isAuthorResweepable allowlist."
+            rulesOut := "Bypassing reserved Owner pauses or non-resweepable parks via authorResweep."
+            allows := "Typed DomainRejection refusal."
+            freedom := "Any DomainRejection constructor." }
         settled := .unsettled } ]
 
 theorem replaySnapshot_init_roundtrip :

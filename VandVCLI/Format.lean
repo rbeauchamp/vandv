@@ -400,6 +400,8 @@ def journalEventDetail (ev : PersistedEvent) : Option String :=
     | .effectCompleted key outcome =>
       match outcome with
       | .effectFailed detail => some s!"{key.tag.wireName} failed: {redactSecretsForLog detail}"
+      | .resweepWorktreePrepared head cl prepOk mods =>
+        some s!"{key.tag.wireName} head={head.value} clean={cl == .clean} prepare_ok={prepOk} modified={mods.length}"
       | .pushCasConflict obs => some s!"{key.tag.wireName} CAS conflict (remote={obs.value})"
       | .pullRequestPublished prRef _ _ _ _ => some s!"{key.tag.wireName} published {prRef.value}"
       | _ => some s!"{key.tag.wireName} completed"
@@ -407,6 +409,9 @@ def journalEventDetail (ev : PersistedEvent) : Option String :=
       some s!"reconciled {key.tag.wireName}"
     | .resumeInterruptedStep _ head _ =>
       some s!"resumed at {head.value}"
+    | .authorResweep _ head actors =>
+      let actorStr := String.intercalate ", " (actors.toList.map (·.value))
+      some s!"author re-sweep requested at {head.value} (actors={actorStr})"
     | .forgeCIReported _ ci =>
       match ci with
       | .checksPassed _ => some "CI checks passed"

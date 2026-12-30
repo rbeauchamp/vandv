@@ -630,6 +630,7 @@ instance : DecidableEq TrackingRef := fun a b =>
 inductive EffectTag where
   | loadPolicy
   | prepareWorktree
+  | prepareResweep
   | sweepRebase
   | repairCommit
   | verifyUpstreamCommit
@@ -645,6 +646,7 @@ namespace EffectTag
 def wireName : EffectTag → String
   | .loadPolicy => "load-policy"
   | .prepareWorktree => "prepare-worktree"
+  | .prepareResweep => "prepare-resweep"
   | .sweepRebase => "sweep-rebase"
   | .repairCommit => "repair-commit"
   | .verifyUpstreamCommit => "verify-upstream-commit"
@@ -657,6 +659,7 @@ def wireName : EffectTag → String
 def parse : String → Except DecodeError EffectTag
   | "load-policy" => .ok .loadPolicy
   | "prepare-worktree" => .ok .prepareWorktree
+  | "prepare-resweep" => .ok .prepareResweep
   | "sweep-rebase" => .ok .sweepRebase
   | "repair-commit" => .ok .repairCommit
   | "verify-upstream-commit" => .ok .verifyUpstreamCommit

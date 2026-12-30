@@ -241,6 +241,8 @@ end GateEntryRequest
 inductive EffectCommand where
   | loadTrustedPolicy (repo : RepoId) (defaultBranch : String)
   | prepareWorktree (runId : RunId) (repo : RepoId) (branch : BranchRef) (submittedHead : CommitSha)
+  | prepareResweepWorktree (runId : RunId) (repo : RepoId) (branch : BranchRef)
+      (parkedHead : CommitSha) (newHead : CommitSha)
   | invokeNeutralizedAgent (spec : AgentInvocationSpec)
   | runTrustedCommand (runId : RunId) (step : CheckStep) (command : String)
   | verifyUpstreamCommit (runId : RunId) (repo : RepoId) (source : DefectSource)
@@ -260,6 +262,8 @@ instance : Repr EffectCommand where
   reprPrec
     | .loadTrustedPolicy r d, _ => s!"EffectCommand.loadTrustedPolicy({repr r}, {repr d})"
     | .prepareWorktree id r b h, _ => s!"EffectCommand.prepareWorktree({repr id}, {repr r}, {repr b}, {repr h})"
+    | .prepareResweepWorktree id r b ph nh, _ =>
+      s!"EffectCommand.prepareResweepWorktree({repr id}, {repr r}, {repr b}, parked={repr ph}, new={repr nh})"
     | .invokeNeutralizedAgent s, _ => s!"EffectCommand.invokeNeutralizedAgent({repr s})"
     | .runTrustedCommand id st cmd, _ => s!"EffectCommand.runTrustedCommand({repr id}, {repr st}, {repr cmd})"
     | .verifyUpstreamCommit id r s sha h, _ => s!"EffectCommand.verifyUpstreamCommit({repr id}, {repr r}, {s.render}, {repr sha}, {repr h})"
@@ -287,6 +291,8 @@ end PendingEffect
 inductive EffectResumeTarget where
   | afterPolicyLoad
   | afterWorktreePrepare
+  | afterResweepWorktree (parkedHead : CommitSha) (newHead : CommitSha)
+      (pendingRecheck : List CheckStep) (repairStep : CheckStep)
   | afterRebase (baseHead : CommitSha) (pendingRecheck : List CheckStep)
   | afterRepairCommit (baseHead : CommitSha) (nextRecheck : List CheckStep) (fixerActor : ActorId)
   | afterVerifyUpstreamCommit (source : DefectSource) (forms : NonEmptyList EliminationForm)
@@ -306,6 +312,8 @@ instance : Repr EffectResumeTarget where
   reprPrec
     | .afterPolicyLoad, _ => "EffectResumeTarget.afterPolicyLoad"
     | .afterWorktreePrepare, _ => "EffectResumeTarget.afterWorktreePrepare"
+    | .afterResweepWorktree ph nh rem st, _ =>
+      s!"EffectResumeTarget.afterResweepWorktree(parked={repr ph}, new={repr nh}, recheck={repr rem}, step={repr st})"
     | .afterRebase base rem, _ => s!"EffectResumeTarget.afterRebase(base={repr base}, recheck={repr rem})"
     | .afterRepairCommit base rem fx, _ => s!"EffectResumeTarget.afterRepairCommit(base={repr base}, recheck={repr rem}, fixer={repr fx})"
     | .afterVerifyUpstreamCommit src _ sha _ _ h rem, _ => s!"EffectResumeTarget.afterVerifyUpstreamCommit({src.render}, sha={repr sha}, head={repr h}, recheck={repr rem})"
@@ -399,6 +407,8 @@ inductive OwnerDecision where
 inductive EffectOutcome where
   | policyLoaded (policy : TrustedPolicySnapshot)
   | worktreePrepared (worktreeId : String) (headSha : CommitSha) (cleanliness : WorktreeCleanliness)
+  | resweepWorktreePrepared (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
+      (prepareOk : Bool) (modifiedPaths : List String)
   | rebaseCompleted (newHead : CommitSha) (cleanliness : WorktreeCleanliness)
       (targetBaseAncestor : Bool) (custodyPreserved : Bool) (modifiedPaths : List String)
   | repairCommitLanded (newHead : CommitSha) (cleanliness : WorktreeCleanliness)
@@ -417,6 +427,8 @@ inductive EffectOutcome where
 inductive ObservedExternalFact where
   | policyObserved (policy : TrustedPolicySnapshot)
   | worktreeObserved (worktreeId : String) (headSha : CommitSha) (cleanliness : WorktreeCleanliness)
+  | resweepWorktreeObserved (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
+      (modifiedPaths : List String)
   | worktreeMissing
   | rebaseObserved (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
       (targetBaseAncestor : Bool) (custodyPreserved : Bool) (modifiedPaths : List String)
@@ -446,6 +458,7 @@ inductive InputEvent where
   | effectCompleted (key : IdempotencyKey) (outcome : EffectOutcome)
   | reconcilePendingEffect (key : IdempotencyKey) (observed : ObservedExternalFact)
   | resumeInterruptedStep (runId : RunId) (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
+  | authorResweep (runId : RunId) (newHead : CommitSha) (authorActors : NonEmptyList ActorId)
   | forgeCIReported (runId : RunId) (ci : ForgeCIOutcome)
   | recordGateEscape (escape : GateEscape)
   deriving DecidableEq
@@ -589,6 +602,7 @@ structure BranchRunState where
   runId : RunId
   changeSetId : ChangeSetId
   submittedHead : CommitSha
+  resweepSubmittedHeads : List CommitSha := []
   closingRefs : List String
   policy : Option TrustedPolicySnapshot
   changes : List ChangeRecord
@@ -614,6 +628,9 @@ structure BranchRunState where
   roundStartedAtMs : Nat
   lastActivityAtMs : Nat
   deriving DecidableEq
+
+def BranchRunState.allSubmittedHeads (br : BranchRunState) : List CommitSha :=
+  br.submittedHead :: br.resweepSubmittedHeads
 
 structure KernelState where
   ledger : RepoLedger
@@ -698,6 +715,7 @@ inductive PersistedEvent where
   | effectCompleted (key : IdempotencyKey) (outcome : EffectOutcome)
   | reconcilePendingEffect (key : IdempotencyKey) (observed : ObservedExternalFact)
   | resumeInterruptedStep (runId : RunId) (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
+  | authorResweep (runId : RunId) (newHead : CommitSha) (authorActors : NonEmptyList ActorId)
   | forgeCIReported (runId : RunId) (ci : ForgeCIOutcome)
   | recordGateEscape (escape : GateEscape)
   deriving DecidableEq
@@ -736,6 +754,7 @@ def eraseToPersistedEvent : InputEvent → PersistedEvent
   | .effectCompleted k out => .effectCompleted k out
   | .reconcilePendingEffect k obs => .reconcilePendingEffect k obs
   | .resumeInterruptedStep rid h cl => .resumeInterruptedStep rid h cl
+  | .authorResweep rid h actors => .authorResweep rid h actors
   | .forgeCIReported rid ci => .forgeCIReported rid ci
   | .recordGateEscape e => .recordGateEscape e
 

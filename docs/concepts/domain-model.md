@@ -354,6 +354,7 @@ stateDiagram-v2
 
     ParkedForOwner --> TwoPartClosure : Explicit non-automated authorized Owner approves Scoped Shipped Exception or records Owner-Accepted Risk (advancing Churn Watermark on chronic churn)
     ParkedForOwner --> Sweeping : Explicit non-automated authorized Owner directs repair / Eliminated Upstream (incl. post-expiry cross-repo merge and pin; advancing Churn Watermark on chronic churn) or caller externally splits parked Change(s) (stable identity transfers history)
+    ParkedForOwner --> Sweeping : Non-owner author re-sweep on non-reserved autoFixBudgetExhausted / boundedEffortExhausted resumeTwoPartClosure park with clean advanced HEAD (via write-ahead prepareResweepWorktree; unsafe/unprepared prepares park on resumeResweepPrepare, protected_paths modifications park on protectedPathModified, and clean settlement preserves incumbent ChangeIds and increments rework without fabricating SM1 recurrence)
     ParkedForOwner --> Aborted : Explicit non-automated authorized Owner aborts or bounded effort expires unresolved (fail closed)
 
     PassedWithClosure --> [*] : Landed (each Change monitored for Gate Escapes)

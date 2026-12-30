@@ -306,6 +306,73 @@ def execPrepareWorktree
         | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
       return .ok (.effectCompleted key (.worktreePrepared wtName headSha cleanliness))
 
+def execPrepareResweepWorktree
+    (cfg : DriverConfig)
+    (rt : DriverRuntime)
+    (state : KernelState)
+    (key : IdempotencyKey)
+    (runId : RunId)
+    (branch : BranchRef)
+    (parkedHead newHead : CommitSha) : IO (Except DriverError InputEvent) := do
+  let (br, pol) ← match requireRunAndPolicy state runId with
+    | .ok v => pure v
+    | .error e => return .error e
+  match ← ensureBareGateRepo cfg rt.paths with
+  | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+  | .ok () => pure ()
+  let (wtId, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
+    | .ok v => pure v
+    | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+  let (curWtHead, curCl) ← match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+    | .ok v => pure v
+    | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+  if curCl != .clean then
+    return .ok (.effectCompleted key (.resweepWorktreePrepared curWtHead curCl false []))
+  let archiveRef ← match Custody.mkArchiveRef branch "pre-resweep" curWtHead with
+    | .ok r => pure r
+    | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
+  match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef curWtHead with
+  | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
+  | .ok () => pure ()
+  let stageRef := s!"refs/vandv/probe/resweep-{wtId}"
+  match ← Custody.fetchCommitBetweenLocalRepos cfg.gitConfig rt.paths.bareGateDir cfg.sourceRepoDir newHead stageRef with
+  | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
+  | .ok () => pure ()
+  match ← Git.runGitOnRepoChecked cfg.gitConfig wtDir #["checkout", "--detach", newHead.value] with
+  | .error e =>
+    match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+    | .ok (failHead, failCl) =>
+      return .ok (.effectCompleted key (.resweepWorktreePrepared failHead failCl false []))
+    | .error _ =>
+      return .ok (.effectCompleted key (.effectFailed (reprStr e)))
+  | .ok _ => pure ()
+  let mut prepOk := true
+  match ← syncBareMirrorBaseRefsLocked cfg rt pol.repo pol.trustedDefaultBranch pol.trustedCommitSha true with
+  | .error _ => prepOk := false
+  | .ok () => pure ()
+  if prepOk then
+    match pol.commands.prepare with
+    | some prepCmd =>
+      match ← ensurePolicyMeta cfg rt pol with
+      | .error _ => prepOk := false
+      | .ok metaVal =>
+        match ← runTrustedRepoCommand cfg metaVal.resourceHints wtDir .rebase "prepare" prepCmd with
+        | .error _ => prepOk := false
+        | .ok rec =>
+          if rec.timedOut || rec.exitCode != 0 then
+            prepOk := false
+    | none => pure ()
+  let (afterHead, afterCl) ← match ← probeWorktreeHeadAndCleanliness cfg wtDir with
+    | .ok v => pure v
+    | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+  let prepOkFinal := prepOk && (afterHead == newHead)
+  if afterCl != .clean || !prepOkFinal then
+    return .ok (.effectCompleted key (.resweepWorktreePrepared afterHead afterCl prepOkFinal []))
+  let mods ← match ← diffNamesBetween cfg.gitConfig wtDir parkedHead afterHead with
+    | .ok ms => pure ms
+    | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
+  return .ok (.effectCompleted key (.resweepWorktreePrepared afterHead afterCl true mods))
+
 def execSweepRebase
     (cfg : DriverConfig)
     (rt : DriverRuntime)
@@ -413,7 +480,7 @@ def execPreparePublishFacts
   match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef headSha with
   | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
   | .ok () =>
-    match ← Custody.probeAndDecodePrePushSafetyPlanWithRemote cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
+    match ← Custody.probeAndDecodePrePushSafetyPlanWithRemote cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports br.resweepSubmittedHeads with
     | .error (e, remoteHead?) =>
       return .ok (.effectCompleted key (.effectFailed (formatPublishFactsFailure headSha remoteHead? e)))
     | .ok probeRes =>
@@ -858,6 +925,10 @@ def executeSingleCommand
         match requirePendingKey state rid with
         | .error e => pure (.error e)
         | .ok key => execPrepareWorktree cfg rt state key rid repo branch submittedHead
+      | .prepareResweepWorktree rid _ branch parkedHead newHead =>
+        match requirePendingKey state rid with
+        | .error e => pure (.error e)
+        | .ok key => execPrepareResweepWorktree cfg rt state key rid branch parkedHead newHead
       | .runTrustedCommand rid .rebase cmdStr =>
         match requirePendingKey state rid with
         | .error e => pure (.error e)
@@ -1057,7 +1128,7 @@ private def probePublishFactsForRecovery
   match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef headSha with
   | .error e => return .error (.custodyError e)
   | .ok () =>
-    let probeRes ← match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
+    let probeRes ← match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports br.resweepSubmittedHeads with
       | .ok p => pure p
       | .error e => return .error (.custodyError e)
     let livePr ← match ← cfg.host.findPullRequestByBranch branch with
@@ -1101,6 +1172,32 @@ def probePendingEffectForRecovery
         | .ok c => pure c
         | .error e => return .error (.gitError e)
       return .ok (.worktreeObserved wtName headSha cl)
+  | .prepareResweepWorktree rid _ _ parkedHead _ =>
+    let br ← match findBranchRunByRunId? state rid with
+      | some b => pure b
+      | none => return .error (.missingRunState rid)
+    match activeWorktreeId? br with
+    | none => return .ok .worktreeMissing
+    | some wtId =>
+      let rawWtDir := worktreeDirForId rt.paths wtId
+      match ← verifyConfinedWorktreeDir cfg rt.paths rawWtDir false with
+      | .error e => return .error e
+      | .ok none => return .ok .worktreeMissing
+      | .ok (some wtDir) =>
+        let curHead ← match ← Git.revParseCommit cfg.gitConfig wtDir "HEAD" with
+          | .ok h => pure h
+          | .error e => return .error (.gitError e)
+        let cl ← match ← Git.probeWorktreeCleanliness cfg.gitConfig wtDir with
+          | .ok c => pure c
+          | .error e => return .error (.gitError e)
+        let mods ←
+          if cl != .clean then
+            pure []
+          else
+            match ← diffNamesBetween cfg.gitConfig wtDir parkedHead curHead with
+            | .ok ms => pure ms
+            | .error e => return .error e
+        return .ok (.resweepWorktreeObserved curHead cl mods)
   | .runTrustedCommand rid .rebase _ => probeRebaseForRecovery cfg rt state rid
   | .invokeNeutralizedAgent spec => probeRepairForRecovery cfg rt state spec
   | .verifyUpstreamCommit rid _ _ landedCommit targetHead =>

@@ -572,7 +572,7 @@ theorem parkOnReconcileLimit_extra
   | afterPolicyLoad | afterWorktreePrepare | afterPublishFacts _ | afterPrePushAttestation _ _ _
   | afterPush _ _ _ | afterPublishPR _ | afterCleanup _ =>
     exact ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩
-  | afterRebase _ rem | afterRepairCommit _ rem _ | afterVerifyUpstreamCommit _ _ _ _ _ _ rem =>
+  | afterResweepWorktree _ _ rem _ | afterRebase _ rem | afterRepairCommit _ rem _ | afterVerifyUpstreamCommit _ _ _ _ _ _ rem =>
     exact ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
       (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩
 
@@ -698,6 +698,41 @@ theorem extraInv_stepPersisted_effectCompleted
                 cases h
                 exact ⟨extraInv_of_upsert hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
                   fun _ _ _ hp => (by cases hp)⟩, publishStagedEmpty_nil _⟩
+              | _ => cases h
+            | afterResweepWorktree parkedHead targetHead rem repairStep =>
+              cases out with
+              | resweepWorktreePrepared obsHead cln prepOk mods =>
+                unfold applyResweepWorktreePrepared at h; dsimp only at h
+                cases hpol : br.policy with
+                | none => rw [hpol] at h; cases h
+                | some pol =>
+                  rw [hpol] at h; dsimp +zetaHave only at h
+                  split at h
+                  · exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _
+                      (normalizeCheckSteps_contains_review_lint rem hRemBr)
+                      (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+                  · split at h
+                    · cases h
+                    · cases hMP : NonEmptyList.ofList? (matchProtectedPaths pol mods) with
+                      | some _ =>
+                        rw [hMP] at h
+                        exact finalize_extra h hE ⟨reviewRecheckWF_allCore_rem _ rfl
+                          (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+                      | none =>
+                        rw [hMP] at h; dsimp +zetaHave only at h
+                        cases repairStep <;> dsimp +zetaHave only at h <;>
+                        (split at h
+                         · exact finalize_extra h hE ⟨reviewRecheckWF_allCore_rem _ rfl
+                             (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+                         · split at h
+                           · cases h
+                           · rename_i l' b' cs he
+                             obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
+                             exact finalize_extra h hE hEb hPub)
+              | effectFailed detail =>
+                cases h
+                exact ⟨extraInv_of_upsert hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRemBr)
+                  (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩, publishStagedEmpty_nil _⟩
               | _ => cases h
             | afterRebase baseHead rem =>
               cases out with
@@ -992,6 +1027,27 @@ theorem extraInv_stepPersisted_reconcile
                       fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
                   · exact extraInv_stepPersisted_effectCompleted hE h
               | worktreeMissing => exact extraInv_stepPersisted_aux_retryOrPark hE hBrE hPh (Except.ok.inj h)
+              | _ => cases h
+            | afterResweepWorktree parkedHead targetHead rem _ =>
+              cases obs with
+              | resweepWorktreeObserved obsHead cln mods =>
+                unfold reconcileResweepObserved at h; dsimp +zetaHave only at h
+                split at h
+                · exact extraInv_stepPersisted_effectCompleted hE h
+                · split at h
+                  · split at h
+                    · exact extraInv_stepPersisted_effectCompleted hE h
+                    · exact extraInv_stepPersisted_aux_retryOrPark
+                        (br := { br with custody := updateCustodyHead br.custody br.submittedHead obsHead cln, verifiedUpstreamCommits := [] })
+                        hE hBrE hPh (Except.ok.inj h)
+                  · split at h
+                    · exact extraInv_stepPersisted_aux_retryOrPark
+                        (br := { br with custody := updateCustodyHead br.custody br.submittedHead obsHead cln })
+                        hE hBrE hPh (Except.ok.inj h)
+                    · exact extraInv_stepPersisted_effectCompleted hE h
+              | worktreeMissing =>
+                exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRemBr)
+                  (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
               | _ => cases h
             | afterRebase baseHead rem =>
               cases obs with
@@ -1339,6 +1395,14 @@ theorem extraInv_stepPersisted_owner
               · refine ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)), fun p t rid hp hm => ?_⟩
                 injection hp with hp' _; subst hp'; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
               · intro rid hm; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
+            | resumeResweepPrepare _ _ rem _ =>
+              have hRem : rem.contains .review = true → rem.contains .lint = true := by
+                have := hBrE.1.1; rw [hPh] at this; exact this
+              refine finalize_extra h hE ?_ ?_
+              · refine ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
+                  (fun _ _ _ hp => (by cases hp)), fun p t rid hp hm => ?_⟩
+                injection hp with hp' _; subst hp'; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
+              · intro rid hm; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
             | resumeSweepStep st hSha rem =>
               have hRem : rem.contains .review = true → rem.contains .lint = true := by
                 have := hBrE.1.1; rw [hPh] at this; exact this
@@ -1495,6 +1559,12 @@ theorem extraInv_stepPersisted_owner
               · cases h
               · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
                   fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+          | resumeResweepPrepare _ _ _ _ =>
+            dsimp only at h
+            split at h
+            · cases h
+            · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
+                fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
           | _ =>
             dsimp only at h
             split at h
@@ -1684,6 +1754,49 @@ theorem extraInv_stepPersisted
             · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
                 fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => by simp [isPublishCmdFor] at hm)
         | _ => rw [hPh] at h; dsimp only at h; cases h
+  | authorResweep rid newHead actors =>
+    dsimp only at h
+    split at h
+    · cases h
+    · unfold handleAuthorResweep at h
+      cases hReq : requireBranchRun s rid with
+      | error _ => rw [hReq] at h; cases h
+      | ok br =>
+        have hBrE := hE br (requireBranchRun_mem hReq)
+        rw [hReq] at h; dsimp only at h
+        cases hpol : br.policy with
+        | none => rw [hpol] at h; cases h
+        | some pol =>
+          rw [hpol] at h; dsimp only at h
+          cases hPh : br.phase with
+          | parkedForOwner reasons tgt =>
+            rw [hPh] at h
+            cases tgt with
+            | resumeTwoPartClosure parkedHead rem =>
+              dsimp only at h
+              have hRem : rem.contains .review = true → rem.contains .lint = true := by
+                have := hBrE.1.1; rw [hPh] at this; exact this
+              split at h
+              · cases h
+              · split at h
+                · cases h
+                · split at h
+                  · cases h
+                  · split at h
+                    · cases h
+                    · split at h
+                      · cases h
+                      · split at h
+                        · cases h
+                        · split at h
+                          · cases h
+                          · refine finalize_extra h hE ?_ ?_
+                            · refine ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
+                                (fun _ _ _ hp => (by cases hp)), fun p t rid' hp hm => ?_⟩
+                              injection hp with hp' _; subst hp'; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
+                            · intro rid' hm; simp [mkPendingEffectAtSeq, isPublishCmdFor] at hm
+            | _ => cases h
+          | _ => rw [hPh] at h; cases h
   | cleanStepCompleted rid st hSha =>
     dsimp only at h
     split at h
@@ -2138,30 +2251,23 @@ theorem extraInv_stepPersisted
                         | some pol =>
                           rw [hpol] at h; dsimp +zetaHave only at h
                           split at h
-                          · exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
-                              (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
-                          · split at h <;>
-                            (split at h
-                             · exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
-                                 (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
-                             · split at h
-                               · split at h
-                                 · cases h
-                                 · exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
-                                     (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
-                               · cases hfx : acc.firstFixer? with
-                                 | none => rw [hfx] at h; cases h
-                                 | some fx =>
-                                   rw [hfx] at h; dsimp only at h
-                                   split at h
-                                   · cases h
-                                   · split at h
-                                     · cases h
-                                     · split at h
-                                       · cases h
-                                       · rename_i l' b' cs hem
-                                         obtain ⟨hEb, hPub⟩ := emitRepairCommitEffect_extra (fun _ => by decide) hem
-                                         exact finalize_extra h hE hEb hPub)
+                          · split at h
+                            · cases h
+                            · exact finalize_extra h hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRem)
+                                (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
+                          · cases hfx : acc.firstFixer? with
+                            | none => rw [hfx] at h; cases h
+                            | some fx =>
+                              rw [hfx] at h; dsimp only at h
+                              split at h
+                              · cases h
+                              · split at h
+                                · cases h
+                                · split at h
+                                  · cases h
+                                  · rename_i l' b' cs hem
+                                    obtain ⟨hEb, hPub⟩ := emitRepairCommitEffect_extra (fun _ => by decide) hem
+                                    exact finalize_extra h hE hEb hPub
                       · split at h
                         · cases h
                         · split at h
@@ -2299,7 +2405,7 @@ theorem extraInv_stepPersisted
                     have h1 := hBrE.1; rw [hPh] at h1; exact h1
                   exact finalize_extra h hE ⟨hRwf, fun _ _ _ hp => (by cases hp)⟩
                     (fun _ hm => (by cases hm))
-          | resumePublish _ | resumeCI _ _ | resumeCleanup _ => cases h
+          | resumeResweepPrepare _ _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ => cases h
         | _ => rw [hPh] at h; cases h
   | ownerDecided rid? dec =>
     dsimp only at h

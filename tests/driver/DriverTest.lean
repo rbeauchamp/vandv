@@ -3324,6 +3324,1076 @@ def scenarioN_DocScopeContractAndSM1Isolation (env : TestHarnessEnv) : IO Unit :
   requireTrue "scen-n4 rejected review catch-all finding never enters SM1" stN4.ledger.sm1.isEmpty
   IO.println "DriverTest Scenario N (doc scope contract, correction recovery, fail-closed catch-all rejection, and SM1 file isolation): OK"
 
+def commitOnCurrentBranch
+    (srcDir branchName : String)
+    (files : List (String × String))
+    (msg : String) : IO CommitSha := do
+  let _ ← runGitSetup srcDir #["checkout", "-q", branchName]
+  for (rel, content) in files do
+    writeText (srcDir ++ "/" ++ rel) content
+  let _ ← runGitSetup srcDir #["add", "-A"]
+  let _ ← runGitSetup srcDir #["commit", "-q", "-m", msg]
+  let shaRaw ← runGitSetup srcDir #["rev-parse", "HEAD"]
+  expectOk s!"commit on {branchName} sha" (CommitSha.parse shaRaw)
+
+def scenarioN_PrepCrashAndDiffFailClosed (env : TestHarnessEnv) (ownership : RepoOwnership) : IO Unit := do
+  let afterResweepFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .prepareResweepWorktree _ _ _ _ _ => pure (.error (.faultInjected "crash-after-resweep-wt"))
+      | _ => pure (.ok ())
+  let yamlPrepCrash :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "commands:\n" ++
+    "  prepare: \"true\"\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo PREP_CRASH_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remPrepC, srcPrepC, _) ← initBareAndWorkRepo env.workDir "scen-n-prep-crash" yamlPrepCrash
+  let homePrepC ← mkSubDir env.workDir "scen-n-prep-crash-home"
+  let ghPrepC ← mkSubDir env.workDir "scen-n-prep-crash-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgPrepC ← mkTestDriverConfig env homePrepC srcPrepC remPrepC ghPrepC
+  let shaPrepC1 ← checkoutNewBranchAndCommit srcPrepC "feat/n-prep-crash"
+    [("src/app.txt", "prep_crash=true\n")] "feat: crash-after resweep with commands.prepare"
+  let resPrepC1 ← expectOk "scen-n prep-crash run 1 parks"
+    (← runGate cfgPrepC (mkSimpleReq "n-prep-c1" "feat/n-prep-crash" shaPrepC1
+      "Verify commands.prepare crash recovery does not double-count rolling rework"))
+  let shaPrepC2 ← commitOnCurrentBranch srcPrepC "feat/n-prep-crash"
+    [("src/app.txt", "prep_crash=false\n")] "fix: local fix before commands.prepare crash"
+  let cfgPrepCFault ← mkTestDriverConfig env homePrepC srcPrepC remPrepC ghPrepC
+    (afterHook := some afterResweepFault)
+  let errPrepC ← expectErr "scen-n prep-crash injected fault"
+    (← runGate cfgPrepCFault (mkSimpleReq "n-prep-c2" "feat/n-prep-crash" shaPrepC2
+      "Inject crash after checkout with commands.prepare configured"))
+  match errPrepC with
+  | .faultInjected "crash-after-resweep-wt" => pure ()
+  | other => failTest s!"scen-n prep-crash expected faultInjected, got {other.describe}"
+  let branchPrepC ← expectOk "scen-n prep-crash branch" (BranchRef.parse "feat/n-prep-crash" "main")
+  let resPrepCRec ← expectOk "scen-n prep-crash recoverAndDrive retries and passes"
+    (← recoverAndDrive cfgPrepC ownership branchPrepC resPrepC1.runId)
+  requireTrue "scen-n prep-crash recovered cleanly to terminal pass"
+    (resPrepCRec.status.liveness == .terminal && resPrepCRec.receipt.passed &&
+     resPrepCRec.receipt.validatedHead == some shaPrepC2)
+  let (stPrepCFin, entriesPrepCFin) ← loadRehydratedState homePrepC ownership
+  let fvPrepC := projectFVMetrics stPrepCFin
+  let rollPrepC := projectRollingFVMetrics stPrepCFin entriesPrepCFin (stPrepCFin.lastTimestampMs + 1000)
+  requireTrue s!"scen-n prep-crash rolling FV avoids double-counting (life={fvPrepC.totalFixReworkRounds}, w7={rollPrepC.window7d.fixReworkRounds}, w30={rollPrepC.window30d.fixReworkRounds})"
+    (fvPrepC.totalChangesObserved == 1 && fvPrepC.totalFixReworkRounds == 1 &&
+     rollPrepC.window7d.fixReworkRounds == 1 && rollPrepC.window30d.fixReworkRounds == 1)
+
+  let yamlPrepFailProt :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "protected_paths:\n" ++
+    "  - \"protected/**\"\n" ++
+    "commands:\n" ++
+    "  prepare: \"sh -c 'test ! -f protected/secret.txt'\"\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo PF_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remPf, srcPf, _) ← initBareAndWorkRepo env.workDir "scen-n-prepfail-prot" yamlPrepFailProt
+  let homePf ← mkSubDir env.workDir "scen-n-prepfail-home"
+  let ghPf ← mkSubDir env.workDir "scen-n-prepfail-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgPf ← mkTestDriverConfig env homePf srcPf remPf ghPf
+  let shaPf1 ← checkoutNewBranchAndCommit srcPf "feat/n-prepfail-prot"
+    [("src/app.txt", "pf_bug=true\n")] "feat: trigger review park before protected prepare failure"
+  let resPf1 ← expectOk "scen-n prepfail-prot run 1 parks"
+    (← runGate cfgPf (mkSimpleReq "n-pf-1" "feat/n-prepfail-prot" shaPf1
+      "Verify protected_paths cannot be bypassed when commands.prepare fails after checkout"))
+  let shaPf2 ← commitOnCurrentBranch srcPf "feat/n-prepfail-prot"
+    [("protected/secret.txt", "pf_protected=true\n")] "fix: touch protected path causing prepare failure"
+  let resPf2 ← expectOk "scen-n prepfail-prot run 2 parks on resumeResweepPrepare"
+    (← runGate cfgPf (mkSimpleReq "n-pf-2" "feat/n-prepfail-prot" shaPf2
+      "Protected path edit with failing commands.prepare must park on resumeResweepPrepare"))
+  let hasPfSafety := resPf2.status.parkingReasons.any fun | .pushSafetyBlocked _ => true | _ => false
+  requireTrue s!"scen-n prepfail-prot parked with pushSafetyBlocked (reasons={reprStr resPf2.status.parkingReasons})"
+    (resPf2.runId == resPf1.runId && resPf2.status.parked && !resPf2.receipt.passed && hasPfSafety)
+  let (stPf2, _) ← loadRehydratedState homePf ownership
+  let brPf2 ← match findBranchRunByRunId? stPf2 resPf1.runId with
+    | some b => pure b
+    | none => failTest "scen-n missing brPf2 after prepare failure"
+  match brPf2.phase with
+  | .parkedForOwner _ (.resumeResweepPrepare phPf thPf _ .review) =>
+    requireTrue "scen-n prepfail-prot parked strictly on resumeResweepPrepare with 0 rework"
+      (phPf == shaPf1 && thPf == shaPf2 && stPf2.ledger.totalFixReworkRounds == 0)
+  | other => failTest s!"scen-n expected parkedForOwner(resumeResweepPrepare) after prepare failure, got {reprStr other}"
+  let aliceActor ← expectOk "scen-n alice" (ActorId.parse "owner-alice")
+  let aliceOwner ← expectOk "scen-n alice owner proof"
+    (AuthorityProof.mintOwner ownership aliceActor .humanOwner .explicitInteractive [])
+  let protRat ← expectOk "scen-n prot rat" (NonVacuousRationale.parse "Owner approval cannot bypass failed prepare")
+  let errPfApproveProt ← expectErr "scen-n approveProtectedPathModification refused on resumeResweepPrepare"
+    (step stPf2 (stPf2.lastTimestampMs + 1)
+      (.ownerDecided (some resPf1.runId) (.approveProtectedPathModification aliceOwner protRat)))
+  match errPfApproveProt with
+  | .invalidPhase _ _ => pure ()
+  | other => failTest s!"scen-n expected invalidPhase on approveProtectedPathModification over resumeResweepPrepare, got {reprStr other}"
+  let pfFixer ← expectOk "scen-n fixer" (ActorId.parse "external-fixer-pf")
+  let errPfExtFix ← expectErr "scen-n resumeAfterExternalFix refused on resumeResweepPrepare"
+    (step stPf2 (stPf2.lastTimestampMs + 1)
+      (.ownerDecided (some resPf1.runId)
+        (.resumeAfterExternalFix aliceOwner shaPf2 .clean pfFixer ["protected/secret.txt"] none)))
+  match errPfExtFix with
+  | .invalidPhase _ _ => pure ()
+  | other => failTest s!"scen-n expected invalidPhase on resumeAfterExternalFix over resumeResweepPrepare, got {reprStr other}"
+  let dispPfRetry ← expectOk "scen-n retryParkedStep on resumeResweepPrepare re-emits prepareResweepWorktree"
+    (step stPf2 (stPf2.lastTimestampMs + 1)
+      (.ownerDecided (some resPf1.runId) (.retryParkedStep aliceOwner)))
+  match dispPfRetry with
+  | .appended stPfRetry cmdsPfRetry =>
+    requireTrue "scen-n retryParkedStep re-emitted prepareResweepWorktree with original parkedHead"
+      (cmdsPfRetry == [.prepareResweepWorktree resPf1.runId ownership.repo brPf2.branch shaPf1 shaPf2])
+    let brPfRetry ← match findBranchRunByRunId? stPfRetry resPf1.runId with
+      | some b => pure b
+      | none => failTest "scen-n missing brPfRetry"
+    match brPfRetry.phase with
+    | .awaitingEffect pendPfRetry (.afterResweepWorktree phR thR _ .review) =>
+      requireTrue "scen-n retry parkedHead/targetHead preserved" (phR == shaPf1 && thR == shaPf2)
+      let dispPfClean ← expectOk "scen-n clean prepare retry surfaces protectedPathModified"
+        (step stPfRetry (stPfRetry.lastTimestampMs + 1)
+          (.effectCompleted pendPfRetry.idempotencyKey
+            (.resweepWorktreePrepared shaPf2 .clean true ["protected/secret.txt"])))
+      match dispPfClean with
+      | .appended stPfClean _ =>
+        let brPfClean ← match findBranchRunByRunId? stPfClean resPf1.runId with
+          | some b => pure b
+          | none => failTest "scen-n missing brPfClean"
+        match brPfClean.phase with
+        | .parkedForOwner rsC (.resumeSweepStep .rebase hC remC) =>
+          let hasProtC := rsC.toList.any fun | .protectedPathModified _ => true | _ => false
+          requireTrue "scen-n clean prepare retry enforces protectedPathModified and increments rework"
+            (hC == shaPf2 && remC == CheckStep.allCore && hasProtC &&
+             stPfClean.ledger.totalFixReworkRounds == 1)
+        | other => failTest s!"scen-n expected parkedForOwner(resumeSweepStep) after clean prepare retry, got {reprStr other}"
+      | .idempotentNoOp _ => failTest "scen-n expected appended for clean prepare retry"
+      let brPfStaleCust : BranchRunState :=
+        { brPfRetry with custody := some (.pipelineOwned "wt-pf-stale" shaPf1 shaPf1 .clean) }
+      let stPfStaleCust : KernelState :=
+        { stPfRetry with branchRuns := upsertBranchRun stPfRetry.branchRuns brPfStaleCust }
+      let dispPfFailed ← expectOk "scen-n effectFailed on afterResweepWorktree degrades custody"
+        (step stPfStaleCust (stPfStaleCust.lastTimestampMs + 1)
+          (.effectCompleted pendPfRetry.idempotencyKey (.effectFailed "simulated mid-resweep failure")))
+      match dispPfFailed with
+      | .appended stPfFail cmdsPfFail =>
+        requireTrue "scen-n effectFailed afterResweepWorktree emits zero commands" cmdsPfFail.isEmpty
+        let brPfFail ← match findBranchRunByRunId? stPfFail resPf1.runId with
+          | some b => pure b
+          | none => failTest "scen-n missing brPfFail"
+        requireTrue "scen-n effectFailed afterResweepWorktree degrades custody off clean"
+          (!isCleanPipelineCustody brPfFail.custody && brPfFail.resweepSubmittedHeads.isEmpty)
+        match brPfFail.custody with
+        | some (.pipelineOwned _ _ _ .unreadableStatus) => pure ()
+        | other => failTest s!"scen-n expected unreadableStatus after effectFailed, got {reprStr other}"
+        let dispAbFail ← expectOk "scen-n abortRun from effectFailed resumeResweepPrepare preserves custody"
+          (step stPfFail (stPfFail.lastTimestampMs + 1)
+            (.ownerDecided (some resPf1.runId) (.abortRun aliceOwner "owner abort after resweep failure")))
+        match dispAbFail with
+        | .appended stAbFail cmdsAbFail =>
+          requireTrue "scen-n abortRun after effectFailed emits zero cleanupWorktree commands" cmdsAbFail.isEmpty
+          let brAbFail ← match findBranchRunByRunId? stAbFail resPf1.runId with
+            | some b => pure b
+            | none => failTest "scen-n missing brAbFail"
+          requireTrue "scen-n abortRun transitioned to aborted without mutating custody"
+            (brAbFail.phase == .aborted "owner abort after resweep failure" shaPf1 &&
+             brAbFail.custody == brPfFail.custody)
+        | .idempotentNoOp _ => failTest "scen-n expected appended for abortRun after effectFailed"
+      | .idempotentNoOp _ => failTest "scen-n expected appended for effectFailed afterResweepWorktree"
+      let mut stRec := stPfStaleCust
+      for _ in List.range defaultMaxReconcileAttempts do
+        let dispRec ← expectOk "scen-n reconcile resweep observed targetHead under commands.prepare"
+          (step stRec (stRec.lastTimestampMs + 1)
+            (.reconcilePendingEffect pendPfRetry.idempotencyKey (.resweepWorktreeObserved shaPf2 .clean ["protected/secret.txt"])))
+        match dispRec with
+        | .appended stNext _ => stRec := stNext
+        | .idempotentNoOp _ => failTest "scen-n unexpected idempotentNoOp during reconcile exhaustion"
+      let brRecLim ← match findBranchRunByRunId? stRec resPf1.runId with
+        | some b => pure b
+        | none => failTest "scen-n missing brRecLim"
+      match brRecLim.phase, brRecLim.custody with
+      | .parkedForOwner _ (.resumeResweepPrepare phL thL _ .review), some (.pipelineOwned _ _ curL .clean) =>
+        requireTrue s!"scen-n reconcile-limit exhaustion recorded targetHead custody (cur={curL.value}, target={shaPf2.value})"
+          (phL == shaPf1 && thL == shaPf2 && curL == shaPf2)
+      | otherPh, otherCust =>
+        failTest s!"scen-n expected resumeResweepPrepare with targetHead custody, got ({reprStr otherPh}, {reprStr otherCust})"
+      let dispAbRecLim ← expectOk "scen-n abortRun after targetHead reconcile-limit preserves custody"
+        (step stRec (stRec.lastTimestampMs + 1)
+          (.ownerDecided (some resPf1.runId) (.abortRun aliceOwner "owner abort after targetHead reconcile limit")))
+      match dispAbRecLim with
+      | .appended _ cmdsAbRecLim =>
+        requireTrue "scen-n abortRun after targetHead reconcile-limit emits zero cleanupWorktree commands"
+          cmdsAbRecLim.isEmpty
+      | .idempotentNoOp _ => failTest "scen-n expected appended for abortRun after targetHead reconcile-limit"
+      let mut stRecParked := stPfStaleCust
+      for _ in List.range defaultMaxReconcileAttempts do
+        let dispRecP ← expectOk "scen-n reconcile resweep observed parkedHead"
+          (step stRecParked (stRecParked.lastTimestampMs + 1)
+            (.reconcilePendingEffect pendPfRetry.idempotencyKey (.resweepWorktreeObserved shaPf1 .clean [])))
+        match dispRecP with
+        | .appended stNext _ => stRecParked := stNext
+        | .idempotentNoOp _ => failTest "scen-n unexpected idempotentNoOp during parkedHead reconcile exhaustion"
+      let brRecParked ← match findBranchRunByRunId? stRecParked resPf1.runId with
+        | some b => pure b
+        | none => failTest "scen-n missing brRecParked"
+      match brRecParked.phase, brRecParked.custody with
+      | .parkedForOwner _ (.resumeResweepPrepare _ _ _ .review), some (.pipelineOwned _ _ curP .clean) =>
+        requireTrue "scen-n parkedHead reconcile-limit preserved observed parkedHead custody" (curP == shaPf1)
+      | otherPh, otherCust =>
+        failTest s!"scen-n expected parkedHead resumeResweepPrepare, got ({reprStr otherPh}, {reprStr otherCust})"
+      let dispAbRecParked ← expectOk "scen-n abortRun on clean parkedHead resumeResweepPrepare still refuses cleanupWorktree"
+        (step stRecParked (stRecParked.lastTimestampMs + 1)
+          (.ownerDecided (some resPf1.runId) (.abortRun aliceOwner "owner abort on parkedHead resumeResweepPrepare")))
+      match dispAbRecParked with
+      | .appended _ cmdsAbRecP =>
+        requireTrue "scen-n abortRun on clean parkedHead resumeResweepPrepare emits zero commands" cmdsAbRecP.isEmpty
+      | .idempotentNoOp _ => failTest "scen-n expected appended for abortRun on parkedHead resumeResweepPrepare"
+      let dispRecMiss ← expectOk "scen-n worktreeMissing on afterResweepWorktree degrades custody"
+        (step stPfStaleCust (stPfStaleCust.lastTimestampMs + 1)
+          (.reconcilePendingEffect pendPfRetry.idempotencyKey .worktreeMissing))
+      match dispRecMiss with
+      | .appended stMiss cmdsMiss =>
+        let brMiss ← match findBranchRunByRunId? stMiss resPf1.runId with
+          | some b => pure b
+          | none => failTest "scen-n missing brMiss"
+        requireTrue "scen-n worktreeMissing on afterResweepWorktree degrades custody off clean"
+          (cmdsMiss.isEmpty && !isCleanPipelineCustody brMiss.custody)
+      | .idempotentNoOp _ => failTest "scen-n expected appended for worktreeMissing afterResweepWorktree"
+      let keyReb := IdempotencyKey.derive ownership.repo resPf1.runId (stPfStaleCust.seqNo + 10) .sweepRebase
+      let pendReb : PendingEffect :=
+        { idempotencyKey := keyReb, command := .runTrustedCommand resPf1.runId .rebase "git rebase" }
+      let brWaitReb : BranchRunState :=
+        { brPfStaleCust with phase := .awaitingEffect pendReb (.afterRebase shaPf1 CheckStep.allCore) }
+      let stWaitReb : KernelState :=
+        { stPfStaleCust with branchRuns := upsertBranchRun stPfStaleCust.branchRuns brWaitReb }
+      let dispRebFail ← expectOk "scen-n effectFailed on afterRebase degrades custody"
+        (step stWaitReb (stWaitReb.lastTimestampMs + 1) (.effectCompleted keyReb (.effectFailed "rebase crashed")))
+      match dispRebFail with
+      | .appended stRebFail _ =>
+        let brRebFail ← match findBranchRunByRunId? stRebFail resPf1.runId with
+          | some b => pure b
+          | none => failTest "scen-n missing brRebFail"
+        requireTrue "scen-n effectFailed afterRebase degrades custody off clean" (!isCleanPipelineCustody brRebFail.custody)
+        let dispAbReb ← expectOk "scen-n abortRun after effectFailed rebase preserves custody"
+          (step stRebFail (stRebFail.lastTimestampMs + 1)
+            (.ownerDecided (some resPf1.runId) (.abortRun aliceOwner "owner abort after failed rebase")))
+        match dispAbReb with
+        | .appended _ cmdsAbReb =>
+          requireTrue "scen-n abortRun after effectFailed rebase emits zero cleanupWorktree commands" cmdsAbReb.isEmpty
+        | .idempotentNoOp _ => failTest "scen-n expected appended for abortRun after failed rebase"
+      | .idempotentNoOp _ => failTest "scen-n expected appended for effectFailed afterRebase"
+    | other => failTest s!"scen-n expected awaitingEffect(afterResweepWorktree) after retryParkedStep, got {reprStr other}"
+  | .idempotentNoOp _ => failTest "scen-n expected appended for retryParkedStep on resumeResweepPrepare"
+
+  let pathsPf ← expectOk "scen-n resolveDriverPaths" (resolveDriverPaths homePf ownership.repo)
+  let rtPf ← mkDriverRuntime pathsPf
+  let missingParkedSha ← expectOk "scen-n missing sha" (CommitSha.parse "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
+  let pfWtDir ← match resPf2.worktreeDir with
+    | some d => pure d
+    | none => failTest "scen-n missing pfWtDir"
+  let pfSentinel := pfWtDir ++ "/abort_preserve_sentinel.txt"
+  writeText pfSentinel "must-survive-resweep-abort\n"
+  let dirtyNoDiffKey := IdempotencyKey.derive ownership.repo resPf1.runId (stPf2.seqNo + 1) .prepareResweep
+  let dirtyNoDiffEv ← expectOk "scen-n execPrepareResweepWorktree dirty path skips diffNamesBetween"
+    (← execPrepareResweepWorktree cfgPf rtPf stPf2 dirtyNoDiffKey resPf1.runId brPf2.branch missingParkedSha shaPf2)
+  match dirtyNoDiffEv with
+  | .effectCompleted k (.resweepWorktreePrepared obsH obsCl prepOk mods) =>
+    requireTrue "scen-n dirty worktree with un-diffable parkedHead returns resweepWorktreePrepared directly"
+      (k == dirtyNoDiffKey && obsH == shaPf2 && obsCl != .clean && !prepOk && mods.isEmpty)
+  | other =>
+    failTest s!"scen-n expected resweepWorktreePrepared on dirty worktree without diff error, got {Store.Codec.persistedEventKind (eraseToPersistedEvent other)}"
+  let branchPf ← expectOk "scen-n pf branch" (BranchRef.parse "feat/n-prepfail-prot" "main")
+  let resPfAborted ← expectOk "scen-n Driver.abortOwner from resumeResweepPrepare preserves worktree on disk"
+    (← abortOwner cfgPf ownership branchPf resPf1.runId aliceActor .humanOwner "owner aborting failed resweep prepare")
+  requireTrue "scen-n Driver.abortOwner from resumeResweepPrepare terminated cleanly while preserving worktree"
+    (resPfAborted.status.liveness == .terminal && !resPfAborted.receipt.passed &&
+     (← readTextOrEmpty pfSentinel) == "must-survive-resweep-abort\n")
+  IO.FS.removeFile pfSentinel
+  let prepFailNoDiffKey := IdempotencyKey.derive ownership.repo resPf1.runId (stPf2.seqNo + 2) .prepareResweep
+  let prepFailNoDiffEv ← expectOk "scen-n execPrepareResweepWorktree failing prepare skips diffNamesBetween"
+    (← execPrepareResweepWorktree cfgPf rtPf stPf2 prepFailNoDiffKey resPf1.runId brPf2.branch missingParkedSha shaPf2)
+  match prepFailNoDiffEv with
+  | .effectCompleted k (.resweepWorktreePrepared obsH obsCl prepOk mods) =>
+    requireTrue "scen-n failing commands.prepare with un-diffable parkedHead returns resweepWorktreePrepared directly"
+      (k == prepFailNoDiffKey && obsH == shaPf2 && obsCl == .clean && !prepOk && mods.isEmpty)
+  | other =>
+    failTest s!"scen-n expected resweepWorktreePrepared on failing prepare without diff error, got {Store.Codec.persistedEventKind (eraseToPersistedEvent other)}"
+  let diffFailKey := IdempotencyKey.derive ownership.repo resPf1.runId (stPf2.seqNo + 3) .prepareResweep
+  let diffFailEv ← expectOk "scen-n execPrepareResweepWorktree clean prepare diff error returns effectFailed"
+    (← execPrepareResweepWorktree cfgPf rtPf stPf2 diffFailKey resPf1.runId brPf2.branch missingParkedSha shaPf1)
+  match diffFailEv with
+  | .effectCompleted k (.effectFailed _) =>
+    requireTrue "scen-n diff failure effectFailed key matches" (k == diffFailKey)
+  | other =>
+    failTest s!"scen-n expected effectCompleted(effectFailed) when diffNamesBetween fails on clean prepare, got {Store.Codec.persistedEventKind (eraseToPersistedEvent other)}"
+
+def scenarioN_SettlementRaces
+    (ownership : RepoOwnership)
+    (stBounded : KernelState)
+    (brBase : BranchRunState)
+    (defSrcL : DefectSource)
+    (sm1Expired : List SM1Record)
+    (shaL2 : CommitSha)
+    (ratWaiv : NonVacuousRationale)
+    (stB1 : KernelState)
+    (pendB : PendingEffect) : IO Unit := do
+  let aliceActor ← expectOk "scen-n race alice" (ActorId.parse "owner-alice")
+  let aliceOwner ← expectOk "scen-n race alice owner proof"
+    (AuthorityProof.mintOwner ownership aliceActor .humanOwner .explicitInteractive [])
+  let stB1Sm1Race : KernelState :=
+    { stB1 with ledger := { stB1.ledger with sm1 := sm1Expired } }
+  let dispSm1Prot ← expectOk "scen-n concurrent reserved SM1 with protected path parks on protectedPathModified"
+    (step stB1Sm1Race (stB1Sm1Race.lastTimestampMs + 1)
+      (.effectCompleted pendB.idempotencyKey (.resweepWorktreePrepared shaL2 .clean true ["protected/secret.txt"])))
+  match dispSm1Prot with
+  | .appended stSp cmdsSp =>
+    let brSp ← match findBranchRunByRunId? stSp brBase.runId with
+      | some b => pure b
+      | none => failTest "scen-n missing brSp"
+    match brSp.phase with
+    | .parkedForOwner rsSp (.resumeSweepStep .rebase hSp remSp) =>
+      let hasProtSp := rsSp.toList.any fun | .protectedPathModified _ => true | _ => false
+      requireTrue "scen-n concurrent SM1 + protected path enforces protectedPathModified and counts rework"
+        (cmdsSp.isEmpty && hSp == shaL2 && remSp == CheckStep.allCore && hasProtSp &&
+         stSp.ledger.totalFixReworkRounds == stB1Sm1Race.ledger.totalFixReworkRounds + 1)
+      let errAcceptSp ← expectErr "scen-n acceptSystemicRisk cannot bypass protectedPathModified"
+        (step stSp (stSp.lastTimestampMs + 1)
+          (.ownerDecided (some brBase.runId) (.acceptSystemicRisk aliceOwner defSrcL ratWaiv)))
+      match errAcceptSp with
+      | .invalidPhase _ _ => pure ()
+      | other => failTest s!"scen-n expected invalidPhase on acceptSystemicRisk over protectedPathModified, got {reprStr other}"
+    | other => failTest s!"scen-n expected parkedForOwner(resumeSweepStep) on SM1 + protected path, got {reprStr other}"
+  | .idempotentNoOp _ => failTest "scen-n expected appended for SM1 + protected path"
+
+  let dispSm1Clean ← expectOk "scen-n concurrent reserved SM1 without protected path counts rework cleanly"
+    (step stB1Sm1Race (stB1Sm1Race.lastTimestampMs + 1)
+      (.effectCompleted pendB.idempotencyKey (.resweepWorktreePrepared shaL2 .clean true ["src/app.txt"])))
+  match dispSm1Clean with
+  | .appended stSc cmdsSc =>
+    let brSc ← match findBranchRunByRunId? stSc brBase.runId with
+      | some b => pure b
+      | none => failTest "scen-n missing brSc"
+    match brSc.phase with
+    | .parkedForOwner rsSc (.resumeTwoPartClosure hSc remSc) =>
+      let hasExpSc := rsSc.toList.any fun | .deferredExpired _ => true | _ => false
+      requireTrue "scen-n concurrent SM1 drift adopts targetHead with 1:1 lifetime rework count"
+        (cmdsSc.isEmpty && hSc == shaL2 && remSc == CheckStep.allCore && hasExpSc &&
+         brSc.stagedClosures.isEmpty &&
+         stSc.ledger.totalFixReworkRounds == stB1Sm1Race.ledger.totalFixReworkRounds + 1)
+      let winEntries : List JournalEntry :=
+        [ { seqNo := 1, timestampMs := 1000, repo := ownership.repo,
+            event := .authorResweep brBase.runId shaL2 (NonEmptyList.singleton aliceActor) }
+        , { seqNo := 2, timestampMs := 2000, repo := ownership.repo,
+            event := .effectCompleted pendB.idempotencyKey (.resweepWorktreePrepared shaL2 .clean true ["src/app.txt"]) } ]
+      let w7 := projectWindowFVMetrics winEntries 3000 7
+      requireTrue s!"scen-n rolling window rework matches lifetime rework=1 on SM1 drift (got {w7.fixReworkRounds})"
+        (w7.fixReworkRounds == 1)
+    | other => failTest s!"scen-n expected parkedForOwner(resumeTwoPartClosure) on SM1 drift, got {reprStr other}"
+  | .idempotentNoOp _ => failTest "scen-n expected appended for SM1 drift"
+
+  let raceActor ← expectOk "scen-n race actor" (ActorId.parse "author-race-cert")
+  let dispRaceEntry ← expectOk "scen-n authorResweep atomically records new actor before prepareResweepWorktree"
+    (step stBounded (stBounded.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton raceActor)))
+  match dispRaceEntry with
+  | .appended stR1 _ =>
+    let brR1 ← match findBranchRunByRunId? stR1 brBase.runId with
+      | some b => pure b
+      | none => failTest "scen-n missing brR1"
+    match brR1.phase with
+    | .awaitingEffect _ (.afterResweepWorktree _ _ _ _) =>
+      requireTrue "scen-n authorResweep recorded raceActor in br.changes immediately at entry"
+        (brR1.changes.all fun c => c.authorsAndFixers.contains raceActor)
+      let srcAuthors := activeAuthorsForSourceAcrossRuns stR1.branchRuns stR1.ledger brR1 brR1.defects defSrcL
+      requireTrue "scen-n raceActor appears in cross-branch activeAuthorsForSourceAcrossRuns while awaiting prepare"
+        (srcAuthors.contains raceActor)
+      let errSelfCert ← expectErr "scen-n raceActor blocked from minting independentChecker while resweep awaits"
+        (AuthorityProof.mintIndependentChecker ownership.repo raceActor .independentChecker .unattendedAutomation srcAuthors)
+      match errSelfCert with
+      | .authorFixerConflict _ => pure ()
+      | other => failTest s!"scen-n expected authorFixerConflict for raceActor during resweep, got {reprStr other}"
+    | other => failTest s!"scen-n expected awaitingEffect afterResweepWorktree for actor-recording test, got {reprStr other}"
+  | .idempotentNoOp _ => failTest "scen-n expected appended for actor-recording entry"
+
+def scenarioN_RebaseDivergenceAndPublishContainment
+    (env : TestHarnessEnv) (ownership : RepoOwnership) : IO Unit := do
+  let yamlDiv :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo DIV_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remDiv, srcDiv, _) ← initBareAndWorkRepo env.workDir "scen-n-diverge" yamlDiv
+  let homeDiv ← mkSubDir env.workDir "scen-n-div-home"
+  let ghDiv ← mkSubDir env.workDir "scen-n-div-gh"
+  let shaDiv1 ← checkoutNewBranchAndCommit srcDiv "feat/n-diverge"
+    [("src/app.txt", "div_bug=true\n")] "feat: initial change before origin/main advances"
+  let _ ← runGitSetup srcDiv #["checkout", "-q", "main"]
+  writeText (srcDiv ++ "/upstream_m2.txt") "upstream_m2=true\n"
+  let _ ← runGitSetup srcDiv #["add", "-A"]
+  let _ ← runGitSetup srcDiv #["commit", "-q", "-m", "chore: advance main to M2"]
+  let _ ← runGitSetup srcDiv #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcDiv #["checkout", "-q", "feat/n-diverge"]
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgDiv ← mkTestDriverConfig env homeDiv srcDiv remDiv ghDiv
+  let resDiv1 ← expectOk "scen-n diverge run 1 rebases onto M2 and parks"
+    (← runGate cfgDiv (mkSimpleReq "n-div-1" "feat/n-diverge" shaDiv1
+      "Verify unchanged local HEAD after sweepRebase divergence fails closed"))
+  let divWtDir ← match resDiv1.worktreeDir with
+    | some d => pure d
+    | none => failTest "scen-n diverge run 1 missing worktreeDir"
+  let parkedRebHead ← runGitSetup divWtDir #["rev-parse", "HEAD"]
+  requireTrue s!"scen-n diverge run 1 rebased parkedHead away from local shaDiv1 (parked={parkedRebHead}, local={shaDiv1.value})"
+    (resDiv1.status.parked && parkedRebHead != shaDiv1.value)
+  let errDivSame ← expectErr "scen-n unchanged local HEAD after rebase fails closed"
+    (← runGate cfgDiv (mkSimpleReq "n-div-same" "feat/n-diverge" shaDiv1
+      "Re-running with untouched local HEAD after rebase must fail closed"))
+  match errDivSame with
+  | .domainRejection (.branchHasNonTerminalRun b rid) =>
+    requireTrue "scen-n diverge unchanged HEAD rejected with branchHasNonTerminalRun"
+      (b == "feat/n-diverge" && rid == resDiv1.runId)
+  | other => failTest s!"scen-n diverge unchanged HEAD expected branchHasNonTerminalRun, got {other.describe}"
+  let wtAfterSame ← runGitSetup divWtDir #["rev-parse", "HEAD"]
+  requireTrue "scen-n diverge unchanged HEAD left worktree untouched at parkedRebHead"
+    (wtAfterSame == parkedRebHead)
+  let (stDivAfterSame, _) ← loadRehydratedState homeDiv ownership
+  requireTrue "scen-n diverge unchanged HEAD kept totalFixReworkRounds == 0"
+    (stDivAfterSame.ledger.totalFixReworkRounds == 0)
+
+  let shaDiv2 ← commitOnCurrentBranch srcDiv "feat/n-diverge"
+    [("src/app.txt", "div_bug=false\n")] "fix: commit resweep H2 and push to origin"
+  let _ ← runGitSetup srcDiv #["push", "-q", "origin", "feat/n-diverge"]
+  let _ ← runGitSetup srcDiv #["checkout", "-q", "main"]
+  writeText (srcDiv ++ "/upstream_m3.txt") "upstream_m3=true\n"
+  let _ ← runGitSetup srcDiv #["add", "-A"]
+  let _ ← runGitSetup srcDiv #["commit", "-q", "-m", "chore: advance main to M3 before resweep rebase"]
+  let _ ← runGitSetup srcDiv #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcDiv #["checkout", "-q", "feat/n-diverge"]
+  let resDiv2 ← expectOk "scen-n pushed resweep H2 rebased onto M3 publishes cleanly"
+    (← runGate cfgDiv (mkSimpleReq "n-div-2" "feat/n-diverge" shaDiv2
+      "Pushed resweep commit H2 rebased onto advanced origin/main must publish cleanly"))
+  let div2ValHead ← match resDiv2.receipt.validatedHead with
+    | some h => pure h
+    | none => failTest "scen-n diverge run 2 missing validatedHead"
+  requireTrue s!"scen-n diverge run 2 passed cleanly after rebasing H2 onto M3 (h2={shaDiv2.value}, val={div2ValHead.value})"
+    (resDiv2.runId == resDiv1.runId && resDiv2.status.liveness == .terminal &&
+     resDiv2.receipt.passed && !resDiv2.receipt.passedWithOverride && div2ValHead != shaDiv2)
+  let (stDiv2, _) ← loadRehydratedState homeDiv ownership
+  let brDiv2 ← match findBranchRunByRunId? stDiv2 resDiv1.runId with
+    | some b => pure b
+    | none => failTest "scen-n missing brDiv2"
+  requireTrue "scen-n brDiv2 recorded shaDiv2 in resweepSubmittedHeads"
+    (brDiv2.submittedHead == shaDiv1 && brDiv2.resweepSubmittedHeads == [shaDiv2])
+  let actorDiv ← expectOk "scen-n div actor" (ActorId.parse "author-div-check")
+  let brDivSecondPark : BranchRunState :=
+    { brDiv2 with
+      phase := .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted .review))
+        (.resumeTwoPartClosure div2ValHead CheckStep.allCore)
+      custody := some (.pipelineOwned "wt-div-check" shaDiv1 div2ValHead .clean) }
+  let stDivSecondPark : KernelState :=
+    { stDiv2 with branchRuns := upsertBranchRun stDiv2.branchRuns brDivSecondPark }
+  requireTrue "scen-n projectAuthorResweepCandidate rejects repeated prior resweep H2 after H2->H2_reb"
+    (projectAuthorResweepCandidate stDivSecondPark "feat/n-diverge" shaDiv2 == none)
+  requireTrue "scen-n projectAuthorResweepCandidate rejects original H1 after H2->H2_reb"
+    (projectAuthorResweepCandidate stDivSecondPark "feat/n-diverge" shaDiv1 == none)
+  let errRepeatH2 ← expectErr "scen-n step authorResweep rejects repeated prior resweep H2"
+    (step stDivSecondPark (stDivSecondPark.lastTimestampMs + 1)
+      (.authorResweep brDiv2.runId shaDiv2 (NonEmptyList.singleton actorDiv)))
+  match errRepeatH2 with
+  | .incompatibleEffectOutcome _ => pure ()
+  | other => failTest s!"scen-n expected incompatibleEffectOutcome on repeated H2, got {reprStr other}"
+  let errRepeatH1 ← expectErr "scen-n step authorResweep rejects original submittedHead H1"
+    (step stDivSecondPark (stDivSecondPark.lastTimestampMs + 1)
+      (.authorResweep brDiv2.runId shaDiv1 (NonEmptyList.singleton actorDiv)))
+  match errRepeatH1 with
+  | .incompatibleEffectOutcome _ => pure ()
+  | other => failTest s!"scen-n expected incompatibleEffectOutcome on repeated H1, got {reprStr other}"
+
+  let (remOrig, srcOrig, _) ← initBareAndWorkRepo env.workDir "scen-n-orig-remote" yamlDiv
+  let homeOrig ← mkSubDir env.workDir "scen-n-orig-home"
+  let ghOrig ← mkSubDir env.workDir "scen-n-orig-gh"
+  let shaOrig1 ← checkoutNewBranchAndCommit srcOrig "feat/n-orig-remote"
+    [("src/app.txt", "orig_bug=true\n")] "feat: initial H1 pushed to origin"
+  let _ ← runGitSetup srcOrig #["push", "-q", "origin", "feat/n-orig-remote"]
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgOrig ← mkTestDriverConfig env homeOrig srcOrig remOrig ghOrig
+  let resOrig1 ← expectOk "scen-n orig-remote run 1 parks"
+    (← runGate cfgOrig (mkSimpleReq "n-orig-1" "feat/n-orig-remote" shaOrig1
+      "Verify origin staying at H1 while local H2 rebases onto advanced main still publishes"))
+  requireTrue "scen-n orig-remote run 1 parked" resOrig1.status.parked
+  let shaOrig2 ← commitOnCurrentBranch srcOrig "feat/n-orig-remote"
+    [("src/app.txt", "orig_bug=false\n")] "fix: unpushed local resweep H2"
+  let _ ← runGitSetup srcOrig #["checkout", "-q", "main"]
+  writeText (srcOrig ++ "/upstream_orig_m2.txt") "orig_m2=true\n"
+  let _ ← runGitSetup srcOrig #["add", "-A"]
+  let _ ← runGitSetup srcOrig #["commit", "-q", "-m", "chore: advance main while origin stays at H1"]
+  let _ ← runGitSetup srcOrig #["push", "-q", "origin", "main"]
+  let _ ← runGitSetup srcOrig #["checkout", "-q", "feat/n-orig-remote"]
+  let resOrig2 ← expectOk "scen-n orig-remote H1 on remote with rebased local H2 publishes cleanly"
+    (← runGate cfgOrig (mkSimpleReq "n-orig-2" "feat/n-orig-remote" shaOrig2
+      "Origin at initial H1 must still pass containment after resweep H2 rebase"))
+  requireTrue "scen-n orig-remote run 2 passed cleanly after rebase"
+    (resOrig2.runId == resOrig1.runId && resOrig2.status.liveness == .terminal &&
+     resOrig2.receipt.passed && !resOrig2.receipt.passedWithOverride &&
+     resOrig2.receipt.validatedHead != some shaOrig2)
+
+  let (remUnrel, srcUnrel, _) ← initBareAndWorkRepo env.workDir "scen-n-unrel-remote" yamlDiv
+  let homeUnrel ← mkSubDir env.workDir "scen-n-unrel-home"
+  let ghUnrel ← mkSubDir env.workDir "scen-n-unrel-gh"
+  let shaUnrel1 ← checkoutNewBranchAndCommit srcUnrel "feat/n-unrel"
+    [("src/app.txt", "unrel_bug=true\n")] "feat: initial H1 for unrelated remote push test"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgUnrel ← mkTestDriverConfig env homeUnrel srcUnrel remUnrel ghUnrel
+  let resUnrel1 ← expectOk "scen-n unrel-remote run 1 parks"
+    (← runGate cfgUnrel (mkSimpleReq "n-unrel-1" "feat/n-unrel" shaUnrel1
+      "Verify unrelated remote commit still fails closed on resweep publish"))
+  requireTrue "scen-n unrel-remote run 1 parked" resUnrel1.status.parked
+  let shaUnrel2 ← commitOnCurrentBranch srcUnrel "feat/n-unrel"
+    [("src/app.txt", "unrel_bug=false\n")] "fix: local resweep H2"
+  let _ ← runGitSetup srcUnrel #["checkout", "-q", "main"]
+  let _ ← runGitSetup srcUnrel #["checkout", "-q", "-b", "tmp-unrelated"]
+  writeText (srcUnrel ++ "/unrelated_remote.txt") "unrelated_teammate_push=true\n"
+  let _ ← runGitSetup srcUnrel #["add", "-A"]
+  let _ ← runGitSetup srcUnrel #["commit", "-q", "-m", "chore: unrelated remote commit"]
+  let _ ← runGitSetup srcUnrel #["push", "-q", "--force", "origin", "tmp-unrelated:refs/heads/feat/n-unrel"]
+  let _ ← runGitSetup srcUnrel #["checkout", "-q", "feat/n-unrel"]
+  let resUnrel2 ← expectOk "scen-n unrel-remote run 2 parks fail-closed at publish"
+    (← runGate cfgUnrel (mkSimpleReq "n-unrel-2" "feat/n-unrel" shaUnrel2
+      "Unrelated remote head must fail containment with pushSafetyBlocked"))
+  let hasUnrelBlocked := resUnrel2.status.parkingReasons.any fun
+    | .pushSafetyBlocked detail => Host.containsSubstr detail "missingContainmentEvidence"
+    | _ => false
+  requireTrue s!"scen-n unrel-remote parked with pushSafetyBlocked(missingContainmentEvidence) (reasons={reprStr resUnrel2.status.parkingReasons})"
+    (resUnrel2.runId == resUnrel1.runId && resUnrel2.status.parked && !resUnrel2.receipt.passed && hasUnrelBlocked)
+
+def scenarioN_AuthorResweepAndReservedFailClosed (env : TestHarnessEnv) : IO Unit := do
+  let yamlResweep :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "protected_paths:\n" ++
+    "  - \"protected/**\"\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo RESWEEP_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDir, srcDir, _) ← initBareAndWorkRepo env.workDir "scen-m-resweep" yamlResweep
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+
+  let shaL1 ← checkoutNewBranchAndCommit srcDir "feat/m-resweep"
+    [("src/app.txt", "needs_local_fix=true\n")] "feat: introduce change needing local rework"
+  let homeL1 ← mkSubDir env.workDir "scen-m-home"
+  let ghL1 ← mkSubDir env.workDir "scen-m-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgL1 ← mkTestDriverConfig env homeL1 srcDir remoteDir ghL1
+  let resL1 ← expectOk "scen-m run 1 parks on autoFixBudgetExhausted"
+    (← runGate cfgL1 (mkSimpleReq "m-resweep-1" "feat/m-resweep" shaL1
+      "Verify clean author re-sweep after autoFixBudgetExhausted preserves ChangeId"))
+  let hasAutoFixPark := resL1.status.parkingReasons.any fun
+    | .autoFixBudgetExhausted .review => true
+    | _ => false
+  requireTrue s!"scen-m run 1 parked with autoFixBudgetExhausted(.review) (reasons={reprStr resL1.status.parkingReasons})"
+    (resL1.status.liveness == .parked && resL1.status.parked && !resL1.receipt.passed &&
+     hasAutoFixPark && (← readCounterFile env.fakeAgyDir "fixer") == 0)
+
+  let errSameHead ← expectErr "scen-m unchanged head_sha fails closed"
+    (← runGate cfgL1 (mkSimpleReq "m-resweep-same" "feat/m-resweep" shaL1
+      "Re-running with unchanged head_sha must fail closed"))
+  match errSameHead with
+  | .domainRejection (.branchHasNonTerminalRun b rid) =>
+    requireTrue "scen-m unchanged head rejected with incumbent branch and runId"
+      (b == "feat/m-resweep" && rid == resL1.runId)
+  | other => failTest s!"scen-m expected branchHasNonTerminalRun on unchanged head, got {other.describe}"
+
+  let shaL2 ← commitOnCurrentBranch srcDir "feat/m-resweep"
+    [("src/app.txt", "needs_local_fix=false\nfixed_locally=true\n")] "fix: author applies local fix"
+  requireTrue "scen-m head advanced" (shaL2 != shaL1)
+  let resL2 ← expectOk "scen-m run 2 auto-resweeps cleanly after local fix"
+    (← runGate cfgL1 (mkSimpleReq "m-resweep-2" "feat/m-resweep" shaL2
+      "Re-running after local fix re-sweeps incumbent run cleanly"))
+  requireTrue "scen-m run 2 reused incumbent runId and passed cleanly without override"
+    (resL2.runId == resL1.runId &&
+     resL2.status.liveness == .terminal &&
+     !resL2.status.parked &&
+     resL2.receipt.passed &&
+     !resL2.receipt.passedWithOverride &&
+     resL2.receipt.validatedHead == some shaL2 &&
+     resL2.status.repairRounds == 1)
+  let (stL2, entriesL2) ← loadRehydratedState homeL1 ownership
+  let brL2 ← match findBranchRunByRunId? stL2 resL1.runId with
+    | some b => pure b
+    | none => failTest "scen-m missing rehydrated incumbent branch run"
+  let origCid ← expectOk "scen-m orig cid" (ChangeId.parse "chg-m-resweep-1")
+  requireTrue s!"scen-m preserved exact original ChangeId (got {reprStr (brL2.changes.map (·.changeId))})"
+    (brL2.changes.map (·.changeId) == [origCid])
+  let fvLifetime := projectFVMetrics stL2
+  let fvRolling := projectRollingFVMetrics stL2 entriesL2 (stL2.lastTimestampMs + 1000)
+  requireTrue s!"scen-m lifetime FV kept totalChangesObserved=1 and totalFixReworkRounds=1 (got changes={fvLifetime.totalChangesObserved}, rework={fvLifetime.totalFixReworkRounds})"
+    (fvLifetime.totalChangesObserved == 1 &&
+     fvLifetime.totalFixReworkRounds == 1 &&
+     fvLifetime.standingDeferredActiveCount == 1 &&
+     fvLifetime.standingDeferredExpiredCount == 0)
+  requireTrue s!"scen-m rolling FV kept changesEntered=1 and fixReworkRounds=1 (7d={fvRolling.window7d.changesEntered}/{fvRolling.window7d.fixReworkRounds}, 30d={fvRolling.window30d.changesEntered}/{fvRolling.window30d.fixReworkRounds})"
+    (fvRolling.window7d.changesEntered == 1 &&
+     fvRolling.window7d.fixReworkRounds == 1 &&
+     fvRolling.window30d.changesEntered == 1 &&
+     fvRolling.window30d.fixReworkRounds == 1)
+  requireTrue "scen-m journal recorded author-resweep event"
+    (entriesL2.any fun e => Store.Codec.persistedEventKind e.event == "author-resweep")
+  let defScopeL ← expectOk "scen-m scope" (SpecificScope.parseRepoFile "src/app.txt" true)
+  let defClassL ← expectOk "scen-m class" (DefectClass.parse "unvalidated-boundary-input")
+  let defSrcL ← expectOk "scen-m src" (DefectSource.construct ownership.repo (some defClassL) (some defScopeL))
+  let sm1L ← match findSM1? stL2.ledger.sm1 defSrcL with
+    | some r => pure r
+    | none => failTest "scen-m missing SM1 record"
+  requireTrue s!"scen-m SM1 has zero fabricated recurrence (occs={sm1L.seenOccurrences.length}, state={reprStr sm1L.state})"
+    (sm1L.seenOccurrences.length == 1 && sm1L.totalDistinctOccurrences == 1 && !sm1L.hasRecurred)
+  let pathsL1 ← expectOk "scen-m paths" (resolveDriverPaths homeL1 ownership.repo)
+  let preResweepRefs ← runGitSetup pathsL1.bareGateDir #["for-each-ref", "--format=%(refname) %(objectname)", "refs/vandv/archive/"]
+  requireTrue s!"scen-m pre-resweep archive ref points to parkedHead shaL1 (refs={preResweepRefs})"
+    (Host.containsSubstr preResweepRefs "pre-resweep" &&
+     Host.containsSubstr preResweepRefs shaL1.value)
+
+  let homeDirty ← mkSubDir env.workDir "scen-m-dirty-home"
+  let ghDirty ← mkSubDir env.workDir "scen-m-dirty-gh"
+  let shaDirty1 ← checkoutNewBranchAndCommit srcDir "feat/m-dirty-wt"
+    [("src/app.txt", "dirty_wt_bug=true\n")] "feat: dirty pipeline worktree resweep test"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgDirty ← mkTestDriverConfig env homeDirty srcDir remoteDir ghDirty
+  let resDirty1 ← expectOk "scen-m dirty run 1 parks"
+    (← runGate cfgDirty (mkSimpleReq "m-dirty-1" "feat/m-dirty-wt" shaDirty1
+      "Verify dirty pipeline worktree refuses resweep without clobbering uncommitted work"))
+  let dirtyWtDir ← match resDirty1.worktreeDir with
+    | some d => pure d
+    | none => failTest "scen-m dirty run 1 missing worktreeDir"
+  let sentinelPath := dirtyWtDir ++ "/dirty_sentinel.txt"
+  writeText sentinelPath "uncommitted-work-must-survive\n"
+  let shaDirty2 ← commitOnCurrentBranch srcDir "feat/m-dirty-wt"
+    [("src/app.txt", "dirty_wt_bug=false\n")] "fix: commit local fix while pipeline worktree is dirty"
+  let resDirty2 ← expectOk "scen-m dirty run 2 settles fail-closed without clobbering disk"
+    (← runGate cfgDirty (mkSimpleReq "m-dirty-2" "feat/m-dirty-wt" shaDirty2
+      "Dirty pipeline worktree must park pushSafetyBlocked without clobbering work"))
+  let hasDirtySafetyPark := resDirty2.status.parkingReasons.any fun
+    | .pushSafetyBlocked _ => true
+    | _ => false
+  requireTrue s!"scen-m dirty run 2 parked pushSafetyBlocked without bumping rework (reasons={reprStr resDirty2.status.parkingReasons})"
+    (resDirty2.runId == resDirty1.runId && resDirty2.status.parked && !resDirty2.receipt.passed &&
+     hasDirtySafetyPark && resDirty2.status.repairRounds == 0)
+  requireTrue "scen-m dirty sentinel file survived untouched on disk"
+    ((← readTextOrEmpty sentinelPath) == "uncommitted-work-must-survive\n")
+  let dirtyWtHeadAfter ← runGitSetup dirtyWtDir #["rev-parse", "HEAD"]
+  requireTrue s!"scen-m dirty worktree HEAD stayed at parkedHead shaDirty1 (got {dirtyWtHeadAfter})"
+    (dirtyWtHeadAfter == shaDirty1.value)
+  let (stDirty2, _) ← loadRehydratedState homeDirty ownership
+  requireTrue "scen-m dirty resweep kept totalFixReworkRounds == 0"
+    (stDirty2.ledger.totalFixReworkRounds == 0)
+  let brDirty2 ← match findBranchRunByRunId? stDirty2 resDirty1.runId with
+    | some b => pure b
+    | none => failTest "scen-m missing rehydrated dirty branch run"
+  match brDirty2.custody with
+  | some (.pipelineOwned _ _ curH cl) =>
+    requireTrue s!"scen-m dirty resweep recorded honest custody cleanliness (curH={curH.value}, cl={reprStr cl})"
+      (curH == shaDirty1 && cl != .clean)
+  | other => failTest s!"scen-m dirty resweep expected pipelineOwned custody, got {reprStr other}"
+
+  let homeConf ← mkSubDir env.workDir "scen-m-conf-home"
+  let ghConf ← mkSubDir env.workDir "scen-m-conf-gh"
+  let shaConf1 ← checkoutNewBranchAndCommit srcDir "feat/m-actor-conflict"
+    [("src/app.txt", "actor_conflict_bug=true\n")] "feat: actor conflict resweep test"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgConf ← mkTestDriverConfig env homeConf srcDir remoteDir ghConf
+  let resConf1 ← expectOk "scen-m conflict run 1 parks"
+    (← runGate cfgConf (mkSimpleReq "m-conf-1" "feat/m-actor-conflict" shaConf1
+      "Verify write-ahead authorFixerConflict rejects before touching pipeline worktree"))
+  let confWtDir ← match resConf1.worktreeDir with
+    | some d => pure d
+    | none => failTest "scen-m conflict run 1 missing worktreeDir"
+  let shaConf2 ← commitOnCurrentBranch srcDir "feat/m-actor-conflict"
+    [("src/app.txt", "actor_conflict_bug=false\n")] "fix: commit local fix with conflicting checker author"
+  let reqConf2 : RawGateEntryRequest :=
+    { mkSimpleReq "m-conf-2" "feat/m-actor-conflict" shaConf2
+        "Attempt resweep with author matching independent RCA certifier" with
+      changes :=
+        [ { changeId := "chg-m-conf-2"
+            intent := "Attempt resweep with author matching independent RCA certifier"
+            authorsAndFixers := ["checker-indep"] } ] }
+  let errConf2 ← expectErr "scen-m authorFixerConflict rejected fail-closed before disk mutation"
+    (← runGate cfgConf reqConf2)
+  match errConf2 with
+  | .domainRejection (.authorityRejected (.authorFixerConflict _)) => pure ()
+  | other => failTest s!"scen-m expected authorityRejected(authorFixerConflict), got {other.describe}"
+  let confWtHeadAfter ← runGitSetup confWtDir #["rev-parse", "HEAD"]
+  requireTrue s!"scen-m authorFixerConflict left worktree untouched at shaConf1 (got {confWtHeadAfter})"
+    (confWtHeadAfter == shaConf1.value)
+  let (stConfAfter, _) ← loadRehydratedState homeConf ownership
+  requireTrue "scen-m authorFixerConflict did not advance journal seqNo"
+    (stConfAfter.seqNo == resConf1.finalSeqNo)
+
+  let yamlBounded :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "review:\n" ++
+    "  max_fix_rounds: 1\n" ++
+    "auto_fix:\n" ++
+    "  review: 3\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo BOUNDED_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remBnd, srcBnd, _) ← initBareAndWorkRepo env.workDir "scen-m-bounded" yamlBounded
+  let homeBnd ← mkSubDir env.workDir "scen-m-bnd-home"
+  let ghBnd ← mkSubDir env.workDir "scen-m-bnd-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-bounded-exhaust-then-clean"
+  let cfgBnd ← mkTestDriverConfig env homeBnd srcBnd remBnd ghBnd
+  let shaBnd1 ← checkoutNewBranchAndCommit srcBnd "feat/m-bounded-e2e"
+    [("src/app.txt", "bounded_bug=true\n")] "feat: trigger boundedEffortExhausted after round 1 repair"
+  let resBnd1 ← expectOk "scen-m bounded run 1 parks on boundedEffortExhausted"
+    (← runGate cfgBnd (mkSimpleReq "m-bnd-1" "feat/m-bounded-e2e" shaBnd1
+      "Verify end-to-end runGate resweep after boundedEffortExhausted"))
+  let hasBoundedPark := resBnd1.status.parkingReasons.any fun
+    | .boundedEffortExhausted .review => true
+    | _ => false
+  requireTrue s!"scen-m bounded run 1 parked with boundedEffortExhausted(.review) at repairRounds 1 (reasons={reprStr resBnd1.status.parkingReasons})"
+    (resBnd1.status.parked && !resBnd1.receipt.passed && hasBoundedPark && resBnd1.status.repairRounds == 1)
+  let shaBnd2 ← commitOnCurrentBranch srcBnd "feat/m-bounded-e2e"
+    [("src/app.txt", "bounded_bug=false\n")] "fix: author fixes second review defect locally"
+  let resBnd2 ← expectOk "scen-m bounded run 2 resweeps cleanly to checks-passed"
+    (← runGate cfgBnd (mkSimpleReq "m-bnd-2" "feat/m-bounded-e2e" shaBnd2
+      "Re-running after boundedEffortExhausted resweeps cleanly"))
+  requireTrue "scen-m bounded run 2 passed cleanly preserving runId and capped repairRounds"
+    (resBnd2.runId == resBnd1.runId && resBnd2.status.liveness == .terminal &&
+     resBnd2.receipt.passed && !resBnd2.receipt.passedWithOverride &&
+     resBnd2.receipt.validatedHead == some shaBnd2 && resBnd2.status.repairRounds == 1)
+  let (stBnd2, _) ← loadRehydratedState homeBnd ownership
+  let fvBnd := projectFVMetrics stBnd2
+  requireTrue s!"scen-m bounded FV preserved 1 change and 2 rework rounds (got changes={fvBnd.totalChangesObserved}, rework={fvBnd.totalFixReworkRounds})"
+    (fvBnd.totalChangesObserved == 1 && fvBnd.totalFixReworkRounds == 2)
+
+  let homeCrashB ← mkSubDir env.workDir "scen-m-crash-before-home"
+  let ghCrashB ← mkSubDir env.workDir "scen-m-crash-before-gh"
+  let shaCrashB1 ← checkoutNewBranchAndCommit srcDir "feat/m-crash-before"
+    [("src/app.txt", "crash_before=true\n")] "feat: crash before prepareResweepWorktree"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgCrashB1 ← mkTestDriverConfig env homeCrashB srcDir remoteDir ghCrashB
+  let resCrashB1 ← expectOk "scen-m crash-before run 1 parks"
+    (← runGate cfgCrashB1 (mkSimpleReq "m-crash-b1" "feat/m-crash-before" shaCrashB1
+      "Verify write-ahead crash before prepareResweepWorktree recovers cleanly"))
+  let shaCrashB2 ← commitOnCurrentBranch srcDir "feat/m-crash-before"
+    [("src/app.txt", "crash_before=false\n")] "fix: local fix before crash-before resweep"
+  let beforeResweepFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .prepareResweepWorktree _ _ _ _ _ => pure (.error (.faultInjected "crash-before-resweep-wt"))
+      | _ => pure (.ok ())
+  let cfgCrashBFault ← mkTestDriverConfig env homeCrashB srcDir remoteDir ghCrashB
+    (beforeHook := some beforeResweepFault)
+  let errCrashB ← expectErr "scen-m crash-before injected fault"
+    (← runGate cfgCrashBFault (mkSimpleReq "m-crash-b2" "feat/m-crash-before" shaCrashB2
+      "Inject crash before prepareResweepWorktree executes"))
+  match errCrashB with
+  | .faultInjected "crash-before-resweep-wt" => pure ()
+  | other => failTest s!"scen-m crash-before expected faultInjected, got {other.describe}"
+  let (stCrashBMid, _) ← loadRehydratedState homeCrashB ownership
+  match projectPendingRecovery stCrashBMid resCrashB1.runId with
+  | .probePendingEffect pend =>
+    requireTrue "scen-m crash-before persisted pending prepareResweep effect"
+      (pend.idempotencyKey.tag == .prepareResweep)
+  | other => failTest s!"scen-m crash-before expected probePendingEffect(prepareResweep), got {reprStr other}"
+  let branchCrashB ← expectOk "scen-m crash-before branch" (BranchRef.parse "feat/m-crash-before" "main")
+  let resCrashBRec ← expectOk "scen-m crash-before recoverAndDrive completes resweep"
+    (← recoverAndDrive cfgCrashB1 ownership branchCrashB resCrashB1.runId)
+  requireTrue "scen-m crash-before recovered to terminal pass preserving ChangeId and rework=1"
+    (resCrashBRec.status.liveness == .terminal && resCrashBRec.receipt.passed &&
+     resCrashBRec.receipt.validatedHead == some shaCrashB2)
+  let (stCrashBFin, _) ← loadRehydratedState homeCrashB ownership
+  let fvCrashB := projectFVMetrics stCrashBFin
+  requireTrue s!"scen-m crash-before FV exact (changes={fvCrashB.totalChangesObserved}, rework={fvCrashB.totalFixReworkRounds})"
+    (fvCrashB.totalChangesObserved == 1 && fvCrashB.totalFixReworkRounds == 1)
+
+  let homeCrashA ← mkSubDir env.workDir "scen-m-crash-after-home"
+  let ghCrashA ← mkSubDir env.workDir "scen-m-crash-after-gh"
+  let shaCrashA1 ← checkoutNewBranchAndCommit srcDir "feat/m-crash-after"
+    [("src/app.txt", "crash_after=true\n")] "feat: crash after prepareResweepWorktree"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgCrashA1 ← mkTestDriverConfig env homeCrashA srcDir remoteDir ghCrashA
+  let resCrashA1 ← expectOk "scen-m crash-after run 1 parks"
+    (← runGate cfgCrashA1 (mkSimpleReq "m-crash-a1" "feat/m-crash-after" shaCrashA1
+      "Verify write-ahead crash after prepareResweepWorktree reconciles cleanly"))
+  let shaCrashA2 ← commitOnCurrentBranch srcDir "feat/m-crash-after"
+    [("src/app.txt", "crash_after=false\n")] "fix: local fix before crash-after resweep"
+  let afterResweepFault : KernelState → EffectCommand → IO (Except DriverError Unit) :=
+    fun _ cmd =>
+      match cmd with
+      | .prepareResweepWorktree _ _ _ _ _ => pure (.error (.faultInjected "crash-after-resweep-wt"))
+      | _ => pure (.ok ())
+  let cfgCrashAFault ← mkTestDriverConfig env homeCrashA srcDir remoteDir ghCrashA
+    (afterHook := some afterResweepFault)
+  let errCrashA ← expectErr "scen-m crash-after injected fault"
+    (← runGate cfgCrashAFault (mkSimpleReq "m-crash-a2" "feat/m-crash-after" shaCrashA2
+      "Inject crash after prepareResweepWorktree checkout lands on disk"))
+  match errCrashA with
+  | .faultInjected "crash-after-resweep-wt" => pure ()
+  | other => failTest s!"scen-m crash-after expected faultInjected, got {other.describe}"
+  let crashAWtDir ← match resCrashA1.worktreeDir with
+    | some d => pure d
+    | none => failTest "scen-m crash-after missing worktreeDir"
+  let crashAWtHead ← runGitSetup crashAWtDir #["rev-parse", "HEAD"]
+  requireTrue s!"scen-m crash-after checkout already landed at shaCrashA2 (got {crashAWtHead})"
+    (crashAWtHead == shaCrashA2.value)
+  let branchCrashA ← expectOk "scen-m crash-after branch" (BranchRef.parse "feat/m-crash-after" "main")
+  let resCrashARec ← expectOk "scen-m crash-after recoverAndDrive reconciles checkout and passes"
+    (← recoverAndDrive cfgCrashA1 ownership branchCrashA resCrashA1.runId)
+  requireTrue "scen-m crash-after recovered to terminal pass preserving ChangeId and rework=1"
+    (resCrashARec.status.liveness == .terminal && resCrashARec.receipt.passed &&
+     resCrashARec.receipt.validatedHead == some shaCrashA2)
+  let (stCrashAFin, entriesCrashAFin) ← loadRehydratedState homeCrashA ownership
+  let fvCrashA := projectFVMetrics stCrashAFin
+  let rollCrashA := projectRollingFVMetrics stCrashAFin entriesCrashAFin (stCrashAFin.lastTimestampMs + 1000)
+  requireTrue s!"scen-m crash-after FV exact (changes={fvCrashA.totalChangesObserved}, rework={fvCrashA.totalFixReworkRounds}, w7={rollCrashA.window7d.fixReworkRounds}, w30={rollCrashA.window30d.fixReworkRounds})"
+    (fvCrashA.totalChangesObserved == 1 && fvCrashA.totalFixReworkRounds == 1 &&
+     rollCrashA.window7d.changesEntered == 1 && rollCrashA.window7d.fixReworkRounds == 1 &&
+     rollCrashA.window30d.changesEntered == 1 && rollCrashA.window30d.fixReworkRounds == 1)
+
+  scenarioN_PrepCrashAndDiffFailClosed env ownership
+  scenarioN_RebaseDivergenceAndPublishContainment env ownership
+
+  let homeProt ← mkSubDir env.workDir "scen-m-prot-home"
+  let shaProt1 ← checkoutNewBranchAndCommit srcDir "feat/m-protected"
+    [("src/app.txt", "prot_bug=true\n")] "feat: protected path resweep test"
+  let ghProt ← mkSubDir env.workDir "scen-m-prot-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgProt ← mkTestDriverConfig env homeProt srcDir remoteDir ghProt
+  let resProt1 ← expectOk "scen-m protected run 1 parks"
+    (← runGate cfgProt (mkSimpleReq "m-prot-1" "feat/m-protected" shaProt1
+      "Verify protected paths remain guarded during author re-sweep"))
+  let hasProtAutoFix := resProt1.status.parkingReasons.any fun
+    | .autoFixBudgetExhausted .review => true
+    | _ => false
+  requireTrue s!"scen-m protected run 1 parked with autoFixBudgetExhausted(.review) (reasons={reprStr resProt1.status.parkingReasons})"
+    (resProt1.status.parked && !resProt1.receipt.passed && hasProtAutoFix)
+  let shaProt2 ← commitOnCurrentBranch srcDir "feat/m-protected"
+    [("protected/secret.txt", "touched_protected=true\n")] "fix: touch protected path"
+  let resProt2 ← expectOk "scen-m protected run 2 parks on protectedPathModified"
+    (← runGate cfgProt (mkSimpleReq "m-prot-2" "feat/m-protected" shaProt2
+      "Protected path edit during resweep must park fail-closed"))
+  let hasProtPark := resProt2.status.parkingReasons.any fun
+    | .protectedPathModified _ => true
+    | _ => false
+  requireTrue s!"scen-m protected edit parked with protectedPathModified (reasons={reprStr resProt2.status.parkingReasons})"
+    (resProt2.runId == resProt1.runId && resProt2.status.parked && !resProt2.receipt.passed && hasProtPark)
+
+  let shaExp1 ← checkoutNewBranchAndCommit srcDir "feat/m-deferred-expired"
+    [("src/app.txt", "repeat_bug=true\n")] "feat: distinct change triggering deferredExpired"
+  let ghExp ← mkSubDir env.workDir "scen-m-exp-gh"
+  resetFakeAgyDir env.fakeAgyDir "repeat-defect-expire"
+  let cfgExp ← mkTestDriverConfig env homeL1 srcDir remoteDir ghExp
+  let resExp1 ← expectOk "scen-m deferredExpired run 1 parks"
+    (← runGate cfgExp (mkSimpleReq "m-exp-1" "feat/m-deferred-expired" shaExp1
+      "Verify deferredExpired reserved Owner pause refuses author re-sweep"))
+  let hasDefExp := resExp1.status.parkingReasons.any fun
+    | .deferredExpired _ => true
+    | _ => false
+  requireTrue s!"scen-m deferredExpired run 1 parked with deferredExpired (reasons={reprStr resExp1.status.parkingReasons})"
+    (resExp1.status.parked && !resExp1.receipt.passed && hasDefExp)
+  let shaExp2 ← commitOnCurrentBranch srcDir "feat/m-deferred-expired"
+    [("src/app.txt", "repeat_bug=false\n")] "fix: attempt local resweep on deferredExpired"
+  let errExp2 ← expectErr "scen-m deferredExpired refuses author resweep even after head advance"
+    (← runGate cfgExp (mkSimpleReq "m-exp-2" "feat/m-deferred-expired" shaExp2
+      "Author re-sweep must fail closed on deferredExpired"))
+  match errExp2 with
+  | .domainRejection (.branchHasNonTerminalRun b rid) =>
+    requireTrue "scen-m deferredExpired rejected with branchHasNonTerminalRun"
+      (b == "feat/m-deferred-expired" && rid == resExp1.runId)
+  | other => failTest s!"scen-m expected branchHasNonTerminalRun on deferredExpired, got {other.describe}"
+
+  let yamlDis :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: true\n" ++
+    "no_ci: true\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo DIS_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remDis, srcDis, _) ← initBareAndWorkRepo env.workDir "scen-m-disable" yamlDis
+  let homeDis ← mkSubDir env.workDir "scen-m-dis-home"
+  let ghDis ← mkSubDir env.workDir "scen-m-dis-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-defect-then-clean"
+  let cfgDis ← mkTestDriverConfig env homeDis srcDis remDis ghDis
+  let shaDis1 ← checkoutNewBranchAndCommit srcDis "feat/m-external"
+    [("src/app.txt", "external_fix_only=true\n")] "feat: externalFixRequired pause"
+  let resDis1 ← expectOk "scen-m externalFixRequired run 1 parks"
+    (← runGate cfgDis (mkSimpleReq "m-dis-1" "feat/m-external" shaDis1
+      "Verify externalFixRequired refuses non-owner author re-sweep"))
+  let hasExtFix := resDis1.status.parkingReasons.any fun
+    | .externalFixRequired _ _ => true
+    | _ => false
+  requireTrue "scen-m externalFixRequired parked" (resDis1.status.parked && hasExtFix)
+  let shaDis2 ← commitOnCurrentBranch srcDis "feat/m-external"
+    [("src/app.txt", "external_fix_only=false\n")] "fix: local commit on externalFixRequired"
+  let errDis2 ← expectErr "scen-m externalFixRequired refuses author resweep"
+    (← runGate cfgDis (mkSimpleReq "m-dis-2" "feat/m-external" shaDis2
+      "Author re-sweep must fail closed on externalFixRequired"))
+  match errDis2 with
+  | .domainRejection (.branchHasNonTerminalRun b rid) =>
+    requireTrue "scen-m externalFixRequired rejected with branchHasNonTerminalRun"
+      (b == "feat/m-external" && rid == resDis1.runId)
+  | other => failTest s!"scen-m expected branchHasNonTerminalRun on externalFixRequired, got {other.describe}"
+
+  let (stProt, _) ← loadRehydratedState homeConf ownership
+  let brBase ← match findBranchRunByRunId? stProt resConf1.runId with
+    | some b => pure b
+    | none => failTest "scen-m missing base branch run for exhaustive falsification"
+  let defIdL ← expectOk "scen-m defId" (DefectId.parse "def-f-rev-1")
+  let authorL ← expectOk "scen-m actor" (ActorId.parse "author-m-resweep-1")
+  let nonResweepableReasons : List (String × ParkingReason) :=
+    [ ("deferredExpired", .deferredExpired defSrcL)
+    , ("eliminationFalsified", .eliminationFalsified defSrcL)
+    , ("reopenedByOwner", .reopenedByOwner defSrcL)
+    , ("chronicChurn", .chronicChurn defSrcL)
+    , ("recurrenceOwnerResolution", .recurrenceOwnerResolution defSrcL)
+    , ("scopedShippedExceptionApproval", .scopedShippedExceptionApproval defIdL)
+    , ("ownerAcceptedRiskApproval", .ownerAcceptedRiskApproval defSrcL)
+    , ("missingTwoPartClosure", .missingTwoPartClosure defIdL)
+    , ("externalFixRequired", .externalFixRequired .review "external fix required")
+    , ("protectedPathModified", .protectedPathModified (NonEmptyList.singleton "protected/secret.txt"))
+    , ("cleanVerifyNoSurface", .cleanVerifyNoSurface "no surface")
+    , ("verifyInconclusive", .verifyInconclusive "inconclusive")
+    , ("verifyUntrackedOpenClaim", .verifyUntrackedOpenClaim "untracked")
+    , ("checkerProtocolViolation", .checkerProtocolViolation .verify "protocol violation")
+    , ("unresolvedInfrastructureFlake", .unresolvedInfrastructureFlake .review "flake")
+    , ("forgeCIBlocking", .forgeCIBlocking "ci failed")
+    , ("pushSafetyBlocked", .pushSafetyBlocked "cas conflict") ]
+  for (label, reason) in nonResweepableReasons do
+    requireTrue s!"scen-m {label}.isAuthorResweepable == false" (!reason.isAuthorResweepable)
+    let brMut : BranchRunState :=
+      { brBase with
+        phase := .parkedForOwner (NonEmptyList.singleton reason) (.resumeTwoPartClosure shaConf1 [.review, .document, .verify, .lint]) }
+    let stMut : KernelState := { stProt with branchRuns := upsertBranchRun stProt.branchRuns brMut }
+    requireTrue s!"scen-m projectAuthorResweepCandidate none on {label}"
+      (projectAuthorResweepCandidate stMut brBase.branch.branch shaL2 == none)
+    let errMut ← expectErr s!"scen-m step authorResweep rejects {label}"
+      (step stMut (stMut.lastTimestampMs + 1)
+        (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton authorL)))
+    match errMut with
+    | .ownerAuthorityRequired _ => pure ()
+    | other => failTest s!"scen-m {label} expected ownerAuthorityRequired, got {reprStr other}"
+  let ratWaiv ← expectOk "scen-m waiving rationale" (NonVacuousRationale.parse "Owner waiver requires interactive TTY approval")
+  let baseStaged ← match brBase.stagedClosures.head? with
+    | some p => pure p
+    | none => failTest "scen-m expected non-empty stagedClosures on brBase"
+  let brAutoParked : BranchRunState :=
+    { brBase with
+      phase := .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted .review))
+        (.resumeTwoPartClosure shaConf1 [.review, .document, .verify, .lint]) }
+  let waivingCases : List (String × PersistedClosureProposal) :=
+    [ ("scopedShippedException", { baseStaged with instanceAction := .requestScopedShippedException ratWaiv })
+    , ("ownerAcceptedRisk", { baseStaged with systemicAction := .requestOwnerAcceptedRisk ratWaiv })
+    , ("churnAck", { baseStaged with churnAck := some ratWaiv }) ]
+  for (wLabel, wProp) in waivingCases do
+    let brWaiv : BranchRunState := { brAutoParked with stagedClosures := [wProp] }
+    let stWaiv : KernelState := { stProt with branchRuns := upsertBranchRun stProt.branchRuns brWaiv }
+    requireTrue s!"scen-m projectAuthorResweepCandidate none on waiving {wLabel}"
+      (projectAuthorResweepCandidate stWaiv brBase.branch.branch shaL2 == none)
+    let errWaiv ← expectErr s!"scen-m step authorResweep rejects waiving {wLabel}"
+      (step stWaiv (stWaiv.lastTimestampMs + 1)
+        (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton authorL)))
+    match errWaiv with
+    | .ownerAuthorityRequired _ => pure ()
+    | other => failTest s!"scen-m waiving {wLabel} expected ownerAuthorityRequired, got {reprStr other}"
+  let sm1Expired : List SM1Record :=
+    stProt.ledger.sm1.map fun r =>
+      if r.source == defSrcL then
+        { r with state := (.deferredExpired (NonEmptyList.singleton .proportionality) (.recurrenceOnDistinctChange r.seenOccurrences.head)) }
+      else r
+  let stResSm1 : KernelState :=
+    { stProt with
+      ledger := { stProt.ledger with sm1 := sm1Expired }
+      branchRuns := upsertBranchRun stProt.branchRuns brAutoParked }
+  requireTrue "scen-m projectAuthorResweepCandidate none on reserved SM1 under autoFixBudgetExhausted"
+    (projectAuthorResweepCandidate stResSm1 brBase.branch.branch shaL2 == none)
+  let errResSm1 ← expectErr "scen-m step authorResweep rejects reserved SM1 under autoFixBudgetExhausted"
+    (step stResSm1 (stResSm1.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton authorL)))
+  match errResSm1 with
+  | .ownerAuthorityRequired _ => pure ()
+  | other => failTest s!"scen-m reserved SM1 expected ownerAuthorityRequired, got {reprStr other}"
+  let brUnfixedHead : BranchRunState :=
+    { brAutoParked with
+      phase := .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted .review))
+        (.resumeTwoPartClosure shaL2 [.review, .document, .verify, .lint]) }
+  let stUnfixedHead : KernelState := { stProt with branchRuns := upsertBranchRun stProt.branchRuns brUnfixedHead }
+  requireTrue "scen-m projectAuthorResweepCandidate none when newHead matches unfixed defect detectedAtHead"
+    (projectAuthorResweepCandidate stUnfixedHead brBase.branch.branch shaConf1 == none)
+  let errUnfixedHead ← expectErr "scen-m step authorResweep rejects unfixed staged defect at newHead"
+    (step stUnfixedHead (stUnfixedHead.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaConf1 (NonEmptyList.singleton authorL)))
+  match errUnfixedHead with
+  | .incompatibleEffectOutcome _ => pure ()
+  | other => failTest s!"scen-m unfixed staged head expected incompatibleEffectOutcome, got {reprStr other}"
+  let brDirtyCust : BranchRunState :=
+    { brAutoParked with
+      custody := some (.pipelineOwned "wt-dirty-test" shaConf1 shaConf1 .dirtyUncommitted) }
+  let stDirtyCust : KernelState := { stProt with branchRuns := upsertBranchRun stProt.branchRuns brDirtyCust }
+  requireTrue "scen-m projectAuthorResweepCandidate none on dirty custody"
+    (projectAuthorResweepCandidate stDirtyCust brBase.branch.branch shaL2 == none)
+  let errDirtyCust ← expectErr "scen-m step authorResweep rejects dirty custody"
+    (step stDirtyCust (stDirtyCust.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton authorL)))
+  match errDirtyCust with
+  | .authorityRejected (.worktreeNotClean _) => pure ()
+  | other => failTest s!"scen-m dirty custody expected worktreeNotClean, got {reprStr other}"
+  requireTrue "scen-m brBase has non-empty defects and stagedClosures for non-vacuous bounded witness"
+    (!brBase.defects.isEmpty && !brBase.stagedClosures.isEmpty)
+  let brBounded : BranchRunState :=
+    { brBase with
+      reviewRepairRounds := 3
+      phase := .parkedForOwner (NonEmptyList.singleton (.boundedEffortExhausted .review))
+        (.resumeTwoPartClosure shaConf1 [.review, .document, .verify, .lint]) }
+  let stBounded : KernelState := { stProt with branchRuns := upsertBranchRun stProt.branchRuns brBounded }
+  let errBoundedSame ← expectErr "scen-m boundedEffortExhausted rejects unchanged head"
+    (step stBounded (stBounded.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaConf1 (NonEmptyList.singleton authorL)))
+  match errBoundedSame with
+  | .incompatibleEffectOutcome _ => pure ()
+  | other => failTest s!"scen-m bounded unchanged head expected incompatibleEffectOutcome, got {reprStr other}"
+  let dispBounded1 ← expectOk "scen-m boundedEffortExhausted emits write-ahead prepareResweepWorktree"
+    (step stBounded (stBounded.lastTimestampMs + 1)
+      (.authorResweep brBase.runId shaL2 (NonEmptyList.singleton authorL)))
+  match dispBounded1 with
+  | .appended stB1 cmdsB1 =>
+    let brB1 ← match findBranchRunByRunId? stB1 brBase.runId with
+      | some b => pure b
+      | none => failTest "scen-m missing bounded write-ahead run"
+    match brB1.phase with
+    | .awaitingEffect pendB (.afterResweepWorktree phB nhB _ .review) =>
+      requireTrue "scen-m bounded write-ahead emits prepareResweepWorktree before bumping rework"
+        (phB == shaConf1 && nhB == shaL2 &&
+         cmdsB1 == [.prepareResweepWorktree brBase.runId ownership.repo brBase.branch shaConf1 shaL2] &&
+         stB1.ledger.totalFixReworkRounds == stBounded.ledger.totalFixReworkRounds)
+      let dispBounded2 ← expectOk "scen-m boundedEffortExhausted settles resweepWorktreePrepared"
+        (step stB1 (stB1.lastTimestampMs + 1)
+          (.effectCompleted pendB.idempotencyKey (.resweepWorktreePrepared shaL2 .clean true ["src/app.txt"])))
+      match dispBounded2 with
+      | .appended stB2 _ =>
+        let brB2 ← match findBranchRunByRunId? stB2 brBase.runId with
+          | some b => pure b
+          | none => failTest "scen-m missing bounded settled run"
+        requireTrue "scen-m boundedEffortExhausted caps reviewRepairRounds at maxFixRounds while incrementing totalFixReworkRounds"
+          (brB2.reviewRepairRounds == 3 &&
+           stB2.ledger.totalFixReworkRounds == stBounded.ledger.totalFixReworkRounds + 1 &&
+           (projectRunStatus stB2 brBase.runId).pendingRecheck == CheckStep.allCore)
+      | .idempotentNoOp _ => failTest "scen-m expected appended disposition for bounded settlement"
+      scenarioN_SettlementRaces ownership stBounded brBase defSrcL sm1Expired shaL2 ratWaiv stB1 pendB
+    | other => failTest s!"scen-m expected awaitingEffect afterResweepWorktree, got {reprStr other}"
+  | .idempotentNoOp _ => failTest "scen-m expected appended disposition for boundedEffortExhausted resweep"
+
 def scenarioO_PRTitleSynthesisAndOverride (env : TestHarnessEnv) : IO Unit := do
   let yaml :=
     "allow_repo_commands: true\n" ++
@@ -3555,7 +4625,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioM_HeavyStepsTimeoutAndLimitWiring env
     scenarioN_DocScopeContractAndSM1Isolation env
     scenarioO_PRTitleSynthesisAndOverride env
-    IO.println "DriverTest: ALL 15 SCENARIO GROUPS PASSED"
+    scenarioN_AuthorResweepAndReservedFailClosed env
+    IO.println "DriverTest: ALL 16 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

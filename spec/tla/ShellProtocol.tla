@@ -47,7 +47,7 @@ VARIABLES
     nextInode,              \* 1..2 (monotone inode allocator)
     heldInode,              \* [Runs -> 0..2] (kernel flock held by process on inode)
     resumedOnce,            \* [Runs -> BOOLEAN] (bounded owner-resume retry budget)
-    journalPending,         \* [Runs -> {"None", "PushPlanned", "PushDone"}]
+    journalPending,         \* [Runs -> {"None", "ResweepPlanned", "PushPlanned", "PushDone"}]
     remoteHead,             \* {"base", "r1_head", "r2_head", "external_head"}
     expectedRemote,         \* [Runs -> {"base", "r1_head", "r2_head", "external_head"}]
     remotePushCount,        \* [Runs -> 0..2] (external remote mutations performed by run)
@@ -86,7 +86,7 @@ TypeOK ==
     /\ nextInode \in 1..2
     /\ heldInode \in [Runs -> 0..2]
     /\ resumedOnce \in [Runs -> BOOLEAN]
-    /\ journalPending \in [Runs -> {"None", "PushPlanned", "PushDone"}]
+    /\ journalPending \in [Runs -> {"None", "ResweepPlanned", "PushPlanned", "PushDone"}]
     /\ remoteHead \in {"base", "r1_head", "r2_head", "external_head"}
     /\ expectedRemote \in [Runs -> {"base", "r1_head", "r2_head", "external_head"}]
     /\ remotePushCount \in [Runs -> 0..2]
@@ -293,6 +293,56 @@ PlanPushAfterClosure(r) ==
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
                    timeoutsLeft, externalPushDone>>
 
+\* Write-ahead non-reserved author re-sweep (`vandv run` on a branch parked on a
+\* resweepable pause after advancing local HEAD): re-acquires branch+run flock on
+\* the SAME incumbent run `r`, validates non-reserved SM1, and fsyncs write-ahead
+\* `ResweepPlanned` BEFORE mutating the pipeline worktree on disk.
+PlanAuthorResweep(r) ==
+    /\ pc[r] = "Parked"
+    /\ ~resumedOnce[r]
+    /\ journalPending[r] = "None"
+    /\ sm1Scoped # "DeferredExpired"
+    /\ lockPathInode > 0
+    /\ InodeFree(lockPathInode)
+    /\ heldInode' = [heldInode EXCEPT ![r] = lockPathInode]
+    /\ resumedOnce' = [resumedOnce EXCEPT ![r] = TRUE]
+    /\ journalPending' = [journalPending EXCEPT ![r] = "ResweepPlanned"]
+    /\ pc' = [pc EXCEPT ![r] = "EffectPlanned"]
+    /\ UNCHANGED <<lockPathInode, nextInode, remoteHead, expectedRemote,
+                   remotePushCount, worktreeArchived, dupDelivered, sm1Scoped,
+                   sm1OriginChange, defectsLeft, sm1FromVerdictKey,
+                   crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
+                   timeoutsLeft, externalPushDone>>
+
+\* Execute pre-resweep archive + worktree checkout strictly AFTER `ResweepPlanned`
+\* is fsynced in the journal.
+ExecuteAuthorResweepWorktree(r) ==
+    /\ pc[r] = "EffectPlanned"
+    /\ journalPending[r] = "ResweepPlanned"
+    /\ worktreeArchived' = [worktreeArchived EXCEPT ![r] = TRUE]
+    /\ pc' = [pc EXCEPT ![r] = "EffectExecuting"]
+    /\ UNCHANGED <<lockPathInode, nextInode, heldInode, resumedOnce,
+                   journalPending, remoteHead, expectedRemote, remotePushCount,
+                   dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
+                   sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
+                   crashesLeft, timeoutsLeft, externalPushDone>>
+
+\* Settle `ResweepPlanned` into full Checking re-sweep (or fail-closed Parked on
+\* dirty/unsafe worktree checkout without clobbering disk).
+CommitResweepJournal(r) ==
+    /\ pc[r] = "EffectExecuting"
+    /\ journalPending[r] = "ResweepPlanned"
+    /\ journalPending' = [journalPending EXCEPT ![r] = "None"]
+    /\ \/ /\ pc' = [pc EXCEPT ![r] = "Checking"]
+          /\ UNCHANGED heldInode
+       \/ /\ pc' = [pc EXCEPT ![r] = "Parked"]
+          /\ heldInode' = [heldInode EXCEPT ![r] = 0]
+    /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, remoteHead,
+                   expectedRemote, remotePushCount, worktreeArchived,
+                   dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
+                   sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
+                   crashesLeft, timeoutsLeft, externalPushDone>>
+
 \* Real `vandv respond` resume path: Owner approves/resumes a parked run on
 \* the branch (acquiring branch+run flock in fixed order, planning push once
 \* within bounded retry budget).
@@ -350,6 +400,7 @@ ExecuteExternalPush(r) ==
 
 CommitPushJournal(r) ==
     /\ pc[r] = "EffectExecuting"
+    /\ journalPending[r] = "PushPlanned"
     /\ journalPending' = [journalPending EXCEPT ![r] = "PushDone"]
     /\ pc' = [pc EXCEPT ![r] = "Committed"]
     /\ heldInode' = [heldInode EXCEPT ![r] = 0]
@@ -389,7 +440,7 @@ RecoverCrashedRun(r) ==
     /\ InodeFree(lockPathInode)
     /\ heldInode' = [heldInode EXCEPT ![r] = lockPathInode]
     /\ pc' = [pc EXCEPT ![r] =
-                IF journalPending[r] = "PushPlanned" THEN "Reconciling"
+                IF journalPending[r] \in {"PushPlanned", "ResweepPlanned"} THEN "Reconciling"
                 ELSE "Checking"]
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, journalPending,
                    remoteHead, expectedRemote, remotePushCount, worktreeArchived,
@@ -417,6 +468,24 @@ ReconcilePendingPush(r) ==
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
                    timeoutsLeft, externalPushDone>>
 
+ReconcilePendingResweep(r) ==
+    /\ pc[r] = "Reconciling"
+    /\ journalPending[r] = "ResweepPlanned"
+    /\ \/ /\ journalPending' = [journalPending EXCEPT ![r] = "None"]
+          /\ worktreeArchived' = [worktreeArchived EXCEPT ![r] = TRUE]
+          /\ pc' = [pc EXCEPT ![r] = "Checking"]
+          /\ UNCHANGED heldInode
+       \/ /\ pc' = [pc EXCEPT ![r] = "EffectPlanned"]
+          /\ UNCHANGED <<journalPending, worktreeArchived, heldInode>>
+       \/ /\ journalPending' = [journalPending EXCEPT ![r] = "None"]
+          /\ pc' = [pc EXCEPT ![r] = "Parked"]
+          /\ heldInode' = [heldInode EXCEPT ![r] = 0]
+          /\ UNCHANGED worktreeArchived
+    /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, remoteHead, expectedRemote,
+                   remotePushCount, dupDelivered, sm1Scoped, sm1OriginChange,
+                   defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+
 ExternalRemotePush ==
     /\ ~externalPushDone
     /\ \E r \in Runs : pc[r] \in {"Checking", "ClosingDefects", "EffectPlanned"}
@@ -439,12 +508,16 @@ ProgressActions ==
         \/ FinishChecking(r)
         \/ CloseOneDefect(r)
         \/ PlanPushAfterClosure(r)
+        \/ PlanAuthorResweep(r)
+        \/ ExecuteAuthorResweepWorktree(r)
+        \/ CommitResweepJournal(r)
         \/ OwnerResumeParked(r)
         \/ OwnerResolveParked(r)
         \/ ExecuteExternalPush(r)
         \/ CommitPushJournal(r)
         \/ RecoverCrashedRun(r)
         \/ ReconcilePendingPush(r)
+        \/ ReconcilePendingResweep(r)
 
 Next ==
     \/ ProgressActions
@@ -477,10 +550,10 @@ SingleNonTerminalRunPerBranch ==
     \A r1, r2 \in Runs :
         (r1 # r2) => ~(pc[r1] \in NonTerminalStates /\ pc[r2] \in NonTerminalStates)
 
-\* No sibling run enters active execution over a crashed unreconciled PushPlanned (FaultRT08CrashedPreemption).
+\* No sibling run enters active execution over a crashed unreconciled pending effect (FaultRT08CrashedPreemption).
 NoNewRunOverCrashedPendingEffect ==
     \A r1, r2 \in Runs :
-        (r1 # r2 /\ pc[r1] = "Crashed" /\ journalPending[r1] = "PushPlanned") =>
+        (r1 # r2 /\ pc[r1] = "Crashed" /\ journalPending[r1] \in {"PushPlanned", "ResweepPlanned"}) =>
             pc[r2] \notin ActiveExecStates
 
 \* A run whose push ALREADY succeeded must not be stranded into Parked by a sibling (FaultRT08PushedRunStranded).
@@ -490,7 +563,8 @@ NoPushedRunStrandedBySibling ==
 WriteAheadBeforeExternalEffect ==
     \A r \in Runs :
         (pc[r] \in {"EffectPlanned", "EffectExecuting", "Reconciling"}) =>
-            (journalPending[r] = "PushPlanned" /\ worktreeArchived[r])
+            \/ (journalPending[r] = "PushPlanned" /\ worktreeArchived[r])
+            \/ (journalPending[r] = "ResweepPlanned" /\ (pc[r] = "EffectExecuting" => worktreeArchived[r]))
 
 AtMostOnceExternalPush ==
     \A r \in Runs : remotePushCount[r] <= 1
