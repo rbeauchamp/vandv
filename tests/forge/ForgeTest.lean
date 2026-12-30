@@ -934,7 +934,7 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
   let runId ← expectOk "s6 runId" (VandVCore.RunId.parse "run-internal-998877")
   let sha ← mkSha 'c'
   let trustedTpl :=
-    "<!-- prompt comment -->\n\n# Mission accounting\n\n<!-- details -->\n\n# Decisions\n\n# Accepted risk\n\n# Root cause\n"
+    "<!-- prompt comment -->\n\n# Intent accounting\n\n<!-- details -->\n\n# Decisions\n\n# Accepted risk\n\n# Root cause\n"
 
   let policyNoIntentMin ← mkPolicy
     (prPublishIntent := false)
@@ -945,8 +945,8 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     (!containsSubstr strippedTpl "<!-- prompt comment -->" && !containsSubstr strippedTpl "<!-- details -->")
   let populatedTplNarrative :=
     "Implement forge-neutral Host port and GitHub adapter. AI-assisted drafting verified by make test-forge.\n\n" ++
-    "# Mission accounting\n\n" ++
-    "- Mission properties: Forge-neutral Host port isolates GitHub transport with fail-closed hygiene.\n" ++
+    "# Intent accounting\n\n" ++
+    "- Intent properties: Forge-neutral Host port isolates GitHub transport with fail-closed hygiene.\n" ++
     "- Formal claims: Verified by tests/forge/ForgeTest.lean and make test-forge.\n" ++
     "- Trusted base: Host gh CLI binary and local filesystem.\n" ++
     "- Where proof would shrink it: Shell transport rests on integration tests outside VandVCore.\n" ++
@@ -973,11 +973,11 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         riskSummary := "Low risk; isolated shell adapter." })
   requireTrue "s6a preserves all 4 trusted template H1 headings in order"
     (extractTemplateH1Headings renderedMin ==
-      ["# Mission accounting", "# Decisions", "# Accepted risk", "# Root cause"])
+      ["# Intent accounting", "# Decisions", "# Accepted risk", "# Root cause"])
   requireTrue "s6a strips template HTML prompt comments"
     (!containsSubstr renderedMin "<!-- prompt comment -->")
-  requireTrue "s6a preserves populated mission accounting bullets"
-    (containsSubstr renderedMin "- Mission properties: Forge-neutral Host port")
+  requireTrue "s6a preserves populated intent accounting bullets"
+    (containsSubstr renderedMin "- Intent properties: Forge-neutral Host port")
   requireTrue "s6a honors pr.publish_intent: false even when caller opts in"
     (!containsSubstr renderedMin "SECRET PRIVATE OWNER INTENT")
   requireTrue "s6a pr.appendix: minimal omits verbose Verification heading"
@@ -1020,7 +1020,7 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
     (containsSubstr renderedOptIn "## Risk Assessment" && containsSubstr renderedOptIn "## Verification")
 
   let authorText :=
-    "Custom author overview.\n\n# Mission accounting\n\nCustom mission.\n\n# Decisions\n\nCustom decision.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "Custom author overview.\n\n# Intent accounting\n\nCustom intent.\n\n# Decisions\n\nCustom decision.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let renderedAuthor ← expectOk "s6d author-preserving template body"
     (renderPullRequestBody
       { policy := policyNoIntentMin
@@ -1030,9 +1030,9 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         summary := "Fallback summary."
         trustedTemplate := some trustedTpl
         authorNarrative := some authorText })
-  requireTrue "s6d preserved author narrative verbatim" (containsSubstr renderedAuthor "Custom mission.")
+  requireTrue "s6d preserved author narrative verbatim" (containsSubstr renderedAuthor "Custom intent.")
 
-  let badOrderAuthor := "# Decisions\n\nOut of order.\n\n# Mission accounting\n\nReordered."
+  let badOrderAuthor := "# Decisions\n\nOut of order.\n\n# Intent accounting\n\nReordered."
   let _ ← expectErr "s6d rejects reordered/missing template headings fail-closed"
     (renderPullRequestBody
       { policy := policyNoIntentMin
@@ -1053,39 +1053,39 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         trustedTemplate := none })
 
   let allNoneStub :=
-    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let allNoneWithDisclaimerStub :=
-    "# Mission accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone; this change repairs no defect."
+    "# Intent accounting\n\nNone.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone; this change repairs no defect."
   let allBulletedNoneStub :=
-    "# Mission accounting\n\n- Mission properties: None.\n- Formal claims: N/A.\n\n# Decisions\n\nNone: no design choice.\n\n# Accepted risk\n\nNone known; confined.\n\n# Root cause\n\nNone; this change repairs no defect."
-  let emptyMissionStub :=
-    "# Mission accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: None.\n- Formal claims: N/A.\n\n# Decisions\n\nNone: no design choice.\n\n# Accepted risk\n\nNone known; confined.\n\n# Root cause\n\nNone; this change repairs no defect."
+  let emptyIntentStub :=
+    "# Intent accounting\n\n# Decisions\n\nKept isolated.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedBoxNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n- [x] Self-reviewed manually\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n- [x] Self-reviewed manually\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedOrderedDotNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n1. [x] Ordered self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n1. [x] Ordered self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedOrderedParenNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n2)  [X] Ordered paren multi-space claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n2)  [X] Ordered paren multi-space claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedTabSepNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n-\t[x] Tab-separated self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n-\t[x] Tab-separated self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedBlockquotedNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n> - [x] Blockquoted self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n> - [x] Blockquoted self-review claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let checkedNestedBlockquoteOrderedNarrative :=
-    "# Mission accounting\n\n- Mission properties: Guarded.\n> > 1.  [X] Nested blockquoted ordered claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Intent properties: Guarded.\n> > 1.  [X] Nested blockquoted ordered claim\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let inlineHtmlCommentNarrative :=
-    "# Mission accounting\n\nPopulated text <!-- inline comment --> here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\nPopulated text <!-- inline comment --> here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let strayHtmlCommentCloseNarrative :=
-    "# Mission accounting\n\nPopulated text --> stray close here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\nPopulated text --> stray close here.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let rawHtmlNarrative :=
-    "<details>\n\n# Mission accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "<details>\n\n# Intent accounting\n\nPopulated.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let hardWrappedNarrative :=
-    "# Mission accounting\n\nLine one of paragraph\nwrapped onto line two.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\nLine one of paragraph\nwrapped onto line two.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let hardWrappedListNarrative :=
-    "# Mission accounting\n\n- Bullet line one\n  wrapped continuation line.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n- Bullet line one\n  wrapped continuation line.\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let ghoLeakNarrative :=
-    "# Mission accounting\n\nLeaked token " ++ ("gh" ++ "o_1234567890abcdef") ++ ".\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\nLeaked token " ++ ("gh" ++ "o_1234567890abcdef") ++ ".\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
   let encKeyLeakNarrative :=
-    "# Mission accounting\n\n-----" ++ ("BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY") ++ "-----\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
+    "# Intent accounting\n\n-----" ++ ("BEGIN " ++ "ENCRYPTED " ++ "PRIVATE" ++ " " ++ "KEY") ++ "-----\n\n# Decisions\n\nNone.\n\n# Accepted risk\n\nNone known.\n\n# Root cause\n\nNone."
 
   for (label, badAuth?, expectedReason) in
       [ ("omitted-authorNarrative-all-none-fallback", none, "placeholder/None stubs"),
@@ -1094,7 +1094,7 @@ def testScenario6RendererHygieneAndBots (base fakeGh : String) : IO Unit := do
         ("all-none-template-stub", some allNoneStub, "placeholder/None stubs"),
         ("all-none-with-root-cause-disclaimer-stub", some allNoneWithDisclaimerStub, "placeholder/None stubs"),
         ("all-bulleted-none-stub", some allBulletedNoneStub, "placeholder/None stubs"),
-        ("empty-required-section", some emptyMissionStub, "trusted pr.template section '# Mission accounting' must not be empty"),
+        ("empty-required-section", some emptyIntentStub, "trusted pr.template section '# Intent accounting' must not be empty"),
         ("checked-self-review-box", some checkedBoxNarrative, "checked self-review task boxes"),
         ("checked-self-review-box-ordered-dot", some checkedOrderedDotNarrative, "checked self-review task boxes"),
         ("checked-self-review-box-ordered-paren", some checkedOrderedParenNarrative, "checked self-review task boxes"),
