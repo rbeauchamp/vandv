@@ -700,6 +700,32 @@ theorem validateSnapshotCustody_updateCustodyHead {cust : Option WorktreeCustody
   | some c =>
     cases c <;> exact h
 
+theorem validateSnapshotCustody_degradeCustodyCleanliness {cust : Option WorktreeCustodyState}
+    {sub : CommitSha}
+    (h : validateSnapshotCustody cust = .ok ()) :
+    validateSnapshotCustody (degradeCustodyCleanliness cust sub) = .ok () := by
+  cases cust with
+  | none => rfl
+  | some c =>
+    cases c <;> exact h
+
+theorem isCleanPipelineCustody_degradeCustodyCleanliness
+    (cust : Option WorktreeCustodyState) (sub : CommitSha) :
+    isCleanPipelineCustody (degradeCustodyCleanliness cust sub) = false := by
+  cases cust with
+  | none => rfl
+  | some c => cases c <;> rfl
+
+theorem pendingEffect_afterResweep_command_eq
+    {tag : EffectTag} {cmd : EffectCommand}
+    {parkedHead targetHead : CommitSha} {rem : List CheckStep} {repairStep : CheckStep}
+    (h : validatePendingEffectCompatibility tag cmd (.afterResweepWorktree parkedHead targetHead rem repairStep) = .ok ()) :
+    ∃ rid repo branch ph nh, cmd = .prepareResweepWorktree rid repo branch ph nh := by
+  cases cmd with
+  | prepareResweepWorktree _ _ _ _ _ => exact ⟨_, _, _, _, _, rfl⟩
+  | runTrustedCommand _ st _ => cases tag <;> cases st <;> cases h
+  | _ => cases tag <;> cases h
+
 theorem validateSnapshotCustody_restorePipeline {cust : Option WorktreeCustodyState}
     {sub cur : CommitSha}
     (h : validateSnapshotCustody cust = .ok ()) :

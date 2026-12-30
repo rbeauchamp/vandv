@@ -105,7 +105,7 @@ vandv run \
 
 Omitting `--owner` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository owners and `humanOnlyGovernance` read-only from `VANDV_HOME` without creating files when cold (so migrated or multi-owner repositories do not require repeating `--owner`, while explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`), while `.vandv.yaml` `heavy_steps.<step>.timeout` overrides per-step command timeouts and `heavy_steps.<step>.limit` populates `vandv admit` claim/waiter `limit` records (see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
 
-If exit code is `11`, inspect the incumbent non-terminal run via `vandv status --json` rather than launching overlapping same-branch runs. If exit code is `10`, the run parked fail-closed for explicit authorized Owner resolution via `vandv respond`.
+If exit code is `11`, inspect the incumbent non-terminal run via `vandv status --json` rather than launching overlapping same-branch runs. If exit code is `10`, inspect `parking_reasons`: when parked on `ParkedResumeTarget.resumeTwoPartClosure` strictly on non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (with zero reserved Owner triggers, zero reserved/recurring SM1 states, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody), committing a local fix on the same branch advancing `HEAD` past `parkedHead`, initial `submittedHead`, and every prior `resweepSubmittedHeads` entry and re-running `vandv run` re-sweeps the incumbent run in place while preserving existing `ChangeId`s and avoiding fabricated SM1 recurrence (actor-certifier conflicts fail closed with exit `1`); non-`resumeTwoPartClosure` parks (such as worktree/rebase/repair reconcile-limit or interrupted-sweep-step pauses), unchanged or reused `HEAD`, and all reserved or non-resweepable pauses fail closed (exit `11` on `vandv run`) until resolved via `vandv respond`.
 
 ## 3. Two-Part Closure & Reserved Owner Pauses (`vandv respond`)
 
@@ -270,7 +270,7 @@ vandv sync --keep-local --branch current --repo . --owner owner-id --human-only 
 vandv sync --adopt-published --branch current --repo . --json
 ```
 
-Cancel a non-terminal run explicitly with interactive Owner auth (clean worktrees at `submittedHead` or archived heads clean up automatically; dirty or unarchived worktrees are preserved on disk):
+Cancel a non-terminal run explicitly with interactive Owner auth (clean worktrees at `submittedHead` or archived heads clean up automatically; dirty, head-mismatched, unarchived, or `resumeResweepPrepare` worktrees are preserved on disk):
 
 ```sh
 vandv abort --run run-feature-01 --branch current --reason "Abandoning superseded branch" --actor owner-id --owner owner-id --principal human-owner --human-only --repo . --remote origin --default-branch main --json

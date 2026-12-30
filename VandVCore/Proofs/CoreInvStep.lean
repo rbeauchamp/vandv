@@ -793,29 +793,24 @@ theorem dispatchSubmitRepair_disp_spec
   | some pol =>
     rw [hpol] at h; dsimp +zetaHave only at h
     split at h
-    · exact ok_finalize_disp_spec h noPushCmd_nil
-    · split at h <;>
-      (split at h
-       · exact ok_finalize_disp_spec h noPushCmd_nil
-       · split at h
-         · split at h
-           · cases h
-           · rename_i curLed curBr _
-             exact ok_finalize_disp_spec h noPushCmd_nil
-         · cases hfx : acc.firstFixer? with
-           | none => rw [hfx] at h; cases h
-           | some fixer =>
-             rw [hfx] at h; dsimp only at h
-             split at h
-             · cases h
-             · rename_i curLed curBr _
-               split at h
-               · cases h
-               · rename_i u _
-                 split at h
-                 · cases h
-                 · rename_i lf bw cs hem
-                   exact ok_finalize_disp_spec h (emitRepairCommitEffect_noPush hem))
+    · split at h
+      · cases h
+      · rename_i curLed curBr _
+        exact ok_finalize_disp_spec h noPushCmd_nil
+    · cases hfx : acc.firstFixer? with
+      | none => rw [hfx] at h; cases h
+      | some fixer =>
+        rw [hfx] at h; dsimp only at h
+        split at h
+        · cases h
+        · rename_i curLed curBr _
+          split at h
+          · cases h
+          · rename_i u _
+            split at h
+            · cases h
+            · rename_i lf bw cs hem
+              exact ok_finalize_disp_spec h (emitRepairCommitEffect_noPush hem)
 
 theorem parkSubmitProposals_disp_spec
     {s : KernelState} {br : BranchRunState} {sweptHead : CommitSha}
@@ -1255,6 +1250,9 @@ theorem handleOwnerDecided_disp_spec
             | resumeWorktreePrepare subHead =>
               dsimp only at h
               exact ok_finalize_disp_spec h (fun _ _ hm => by simp [mkPendingEffectAtSeq] at hm)
+            | resumeResweepPrepare _ _ _ _ =>
+              dsimp only at h
+              exact ok_finalize_disp_spec h (fun _ _ hm => by simp [mkPendingEffectAtSeq] at hm)
             | resumeSweepStep st headSha rem =>
               dsimp only at h
               split at h
@@ -1384,6 +1382,11 @@ theorem handleOwnerDecided_disp_spec
             · cases hv : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true (allActiveAuthorsForRun s.ledger br) false with
               | error _ => rw [hv] at h; cases h
               | ok u => rw [hv] at h; dsimp only at h; exact ok_finalize_disp_spec h noPushCmd_nil
+          | resumeResweepPrepare _ _ _ _ =>
+            dsimp only at h
+            cases hv : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true (allActiveAuthorsForRun s.ledger br) false with
+            | error _ => rw [hv] at h; cases h
+            | ok u => rw [hv] at h; dsimp only at h; exact ok_finalize_disp_spec h noPushCmd_nil
           | _ =>
             dsimp only at h
             cases hv : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true (allActiveAuthorsForRun s.ledger br) false with
@@ -1557,6 +1560,39 @@ theorem handleRecordGateEscape_disp_spec
         · cases h
         · cases h; exact ⟨_, _, rfl, rfl, noPushCmd_nil⟩
 
+theorem handleAuthorResweep_disp_spec
+    {s : KernelState} {nowMs : Nat} {runId : RunId} {newHead : CommitSha}
+    {actors : NonEmptyList ActorId} {disp : StepJournalDisposition}
+    (h : handleAuthorResweep s nowMs (s.seqNo + 1) runId newHead actors = .ok disp) :
+    ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
+  unfold handleAuthorResweep at h
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at h; cases h
+  | ok br =>
+    rw [hReq] at h; dsimp only at h
+    cases hPol : br.policy with
+    | none => rw [hPol] at h; cases h
+    | some pol =>
+      rw [hPol] at h; dsimp only at h
+      cases hPh : br.phase with
+      | parkedForOwner reasons tgt =>
+        rw [hPh] at h
+        cases tgt with
+        | resumeTwoPartClosure parkedHead rem =>
+          dsimp only at h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          split at h
+          · cases h
+          · split at h
+            · cases h
+            · exact ok_finalize_disp_spec h (fun _ _ hm => by simp [mkPendingEffectAtSeq] at hm)
+        | _ => cases h
+      | _ => rw [hPh] at h; cases h
+
 theorem stepPersisted_preserves_disp
     {ownership : RepoOwnership} {s : KernelState} {nowMs : Nat}
     {ev : PersistedEvent} {disp : StepJournalDisposition}
@@ -1579,6 +1615,11 @@ theorem stepPersisted_preserves_disp
     · cases hStep
     · obtain ⟨s', cmds, rfl, _, _⟩ := handleResumeInterruptedStep_disp_spec hStep
       exact handleResumeInterruptedStep_preserves hInv hStep
+  | authorResweep runId newHead authorActors =>
+    dsimp only at hStep; split at hStep
+    · cases hStep
+    · obtain ⟨s', cmds, rfl, _, _⟩ := handleAuthorResweep_disp_spec hStep
+      exact handleAuthorResweep_preserves hInv hStep
   | cleanStepCompleted runId step headSha =>
     dsimp only at hStep; split at hStep
     · cases hStep
@@ -1708,6 +1749,30 @@ theorem applyEffectCompleted_seqNo
               | worktreePrepared wtId headSha cl =>
                 dsimp only at h
                 exact (applyWorktreePrepared_seqNo_noPush h).1
+              | effectFailed _ => dsimp only at h; cases h; rfl
+              | _ => dsimp only at h; cases h
+            | afterResweepWorktree parkedHead targetHead rem repairStep =>
+              cases outcome with
+              | resweepWorktreePrepared obsHead cl prepOk mods =>
+                dsimp only at h; unfold applyResweepWorktreePrepared at h; dsimp only at h
+                cases hpol : br.policy with
+                | none => rw [hpol] at h; cases h
+                | some pol =>
+                  rw [hpol] at h; dsimp only at h
+                  split at h
+                  · cases h; rfl
+                  · split at h
+                    · cases h
+                    · cases hMP : NonEmptyList.ofList? (matchProtectedPaths pol mods) with
+                      | some _ => rw [hMP] at h; cases h; rfl
+                      | none =>
+                        rw [hMP] at h; dsimp only at h
+                        cases repairStep <;> dsimp only at h <;>
+                        (split at h
+                         · cases h; rfl
+                         · split at h
+                           · cases h
+                           · cases h; rfl)
               | effectFailed _ => dsimp only at h; cases h; rfl
               | _ => dsimp only at h; cases h
             | afterRebase baseHead rem =>
@@ -1933,6 +1998,21 @@ theorem handleReconcilePendingEffect_seqNo
                   · exact applyEffectCompleted_seqNo h
               | worktreeMissing => dsimp only at h; exact retryOrParkPendingEffect_seqNo (Except.ok.inj h)
               | _ => dsimp only at h; cases h
+            | afterResweepWorktree parkedHead targetHead rem _ =>
+              cases obs with
+              | resweepWorktreeObserved obsHead cl mods =>
+                dsimp only at h; unfold reconcileResweepObserved at h; dsimp only at h
+                split at h
+                · exact applyEffectCompleted_seqNo h
+                · split at h
+                  · split at h
+                    · exact applyEffectCompleted_seqNo h
+                    · exact retryOrParkPendingEffect_seqNo (Except.ok.inj h)
+                  · split at h
+                    · exact retryOrParkPendingEffect_seqNo (Except.ok.inj h)
+                    · exact applyEffectCompleted_seqNo h
+              | worktreeMissing => dsimp only at h; cases h; rfl
+              | _ => dsimp only at h; cases h
             | afterRebase baseHead rem =>
               cases obs with
               | rebaseObserved _ _ _ _ _ =>
@@ -2038,6 +2118,10 @@ theorem stepPersisted_seqNo
     dsimp only at h; split at h
     · cases h
     · obtain ⟨_, _, hEq, hSeq, _⟩ := handleResumeInterruptedStep_disp_spec h; cases hEq; exact hSeq
+  | authorResweep runId newHead actors =>
+    dsimp only at h; split at h
+    · cases h
+    · obtain ⟨_, _, hEq, hSeq, _⟩ := handleAuthorResweep_disp_spec h; cases hEq; exact hSeq
   | cleanStepCompleted runId st head =>
     dsimp only at h; split at h
     · cases h
@@ -2240,6 +2324,31 @@ theorem applyEffectCompleted_pushWithSafety_O14
               | worktreePrepared wtId headSha cl =>
                 dsimp only at hStep
                 exact absurd hMem ((applyWorktreePrepared_seqNo_noPush hStep).2 rid w)
+              | effectFailed _ => dsimp only at hStep; cases hStep; simp at hMem
+              | _ => dsimp only at hStep; cases hStep
+            | afterResweepWorktree parkedHead targetHead rem repairStep =>
+              cases outcome with
+              | resweepWorktreePrepared obsHead cl prepOk mods =>
+                dsimp only at hStep; unfold applyResweepWorktreePrepared at hStep; dsimp only at hStep
+                cases hpol : br.policy with
+                | none => rw [hpol] at hStep; cases hStep
+                | some pol =>
+                  rw [hpol] at hStep; dsimp only at hStep
+                  split at hStep
+                  · cases hStep; simp at hMem
+                  · split at hStep
+                    · cases hStep
+                    · cases hMP : NonEmptyList.ofList? (matchProtectedPaths pol mods) with
+                      | some _ => rw [hMP] at hStep; cases hStep; simp at hMem
+                      | none =>
+                        rw [hMP] at hStep; dsimp only at hStep
+                        cases repairStep <;> dsimp only at hStep <;>
+                        (split at hStep
+                         · cases hStep; simp at hMem
+                         · split at hStep
+                           · cases hStep
+                           · rename_i led' br' cs he
+                             cases hStep; exact absurd hMem (enterSweepStep_noPush he rid w))
               | effectFailed _ => dsimp only at hStep; cases hStep; simp at hMem
               | _ => dsimp only at hStep; cases hStep
             | afterRebase baseHead rem =>
@@ -2581,6 +2690,33 @@ theorem handleReconcilePendingEffect_pushWithSafety_O14
                 dsimp only at hStep
                 exact retryOrParkPendingEffect_pushWithSafety_O14 hInv hPost.inv hPost.pushSafe hBrIn hph (Except.ok.inj hStep) hMem
               | _ => dsimp only at hStep; cases hStep
+            | afterResweepWorktree parkedHead targetHead rem repairStep =>
+              cases obs with
+              | resweepWorktreeObserved obsHead cl mods =>
+                have hNoPushResweep : ∀ {brObs : BranchRunState},
+                    retryOrParkPendingEffect s brObs key pending (.afterResweepWorktree parkedHead targetHead rem repairStep) nowMs =
+                      .appended s' cmds →
+                    pushSafetyO14Post s s' rid w := by
+                  intro brObs hR
+                  obtain ⟨_, _, _, _, _, hCmd⟩ :=
+                    pendingEffect_afterResweep_command_eq (hInv.pendingMetaValid br hBrIn pending _ hph).2.2.2.1
+                  unfold retryOrParkPendingEffect at hR
+                  rw [hCmd] at hR; dsimp only at hR
+                  split at hR
+                  · cases hR; simp at hMem
+                  · cases hR; simp at hMem
+                dsimp only at hStep; unfold reconcileResweepObserved at hStep; dsimp only at hStep
+                split at hStep
+                · exact applyEffectCompleted_pushWithSafety_O14 hInv hStep hMem
+                · split at hStep
+                  · split at hStep
+                    · exact applyEffectCompleted_pushWithSafety_O14 hInv hStep hMem
+                    · exact hNoPushResweep (Except.ok.inj hStep)
+                  · split at hStep
+                    · exact hNoPushResweep (Except.ok.inj hStep)
+                    · exact applyEffectCompleted_pushWithSafety_O14 hInv hStep hMem
+              | worktreeMissing => dsimp only at hStep; cases hStep; simp at hMem
+              | _ => dsimp only at hStep; cases hStep
             | afterRebase baseHead rem =>
               cases obs with
               | rebaseObserved _ _ _ _ _ =>
@@ -2698,6 +2834,10 @@ theorem stepPersisted_pushWithSafety_O14
     dsimp only at hStep; split at hStep
     · cases hStep
     · obtain ⟨_, _, hEq, _, hNo⟩ := handleResumeInterruptedStep_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)
+  | authorResweep runId newHead actors =>
+    dsimp only at hStep; split at hStep
+    · cases hStep
+    · obtain ⟨_, _, hEq, _, hNo⟩ := handleAuthorResweep_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)
   | cleanStepCompleted runId st head =>
     dsimp only at hStep; split at hStep
     · cases hStep

@@ -3707,7 +3707,7 @@ theorem handleSubmitClosureProposals_preserves
             | resumeTwoPartClosure h0 rem0 =>
               rw [hph] at hPh hRwfBr; injection hPh with hp; injection hp with _ h2; injection h2 with h3 _; subst h3
               exact ⟨rfl, hRwfBr.1⟩
-            | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeSweepStep _ _ _
+            | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeResweepPrepare _ _ _ _ | resumeSweepStep _ _ _
             | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hph] at hPh; cases hPh
           | sweeping _ _ _ | awaitingEffect _ _ | awaitingCI _ _ | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
             rw [hph] at hPh; cases hPh
@@ -4022,118 +4022,78 @@ theorem handleSubmitClosureProposals_preserves
                         rw [hpol] at hStep; dsimp only at hStep
                         let repairStep := inferRepairStep pendingRecheck
                         let chargeAutoFix := acc.anyNewNonOwner || nextStaged.any (fun p => !(p.certifierRecord.wasOwnerAuthority && p.certifierRecord.origin == .explicitInteractive))
-                        cases hAuto : (chargeAutoFix && decide (autoFixUsedForStep br.autoFixUsed repairStep ≥ autoFixBudgetForStep pol.autoFixBudgets repairStep)) with
-                        | true =>
-                          change (if (chargeAutoFix && decide (autoFixUsedForStep br.autoFixUsed repairStep ≥ autoFixBudgetForStep pol.autoFixBudgets repairStep)) = true then _ else _) = _ at hStep
-                          rw [hAuto] at hStep; simp only [↓reduceIte] at hStep
-                          injection hStep with hEq; unfold finalizeTransition at hEq
-                          injection hEq with hS hC; subst hS; subst hC
-                          let brP : BranchRunState :=
-                            { br with
-                              phase := .parkedForOwner (NonEmptyList.singleton (.autoFixBudgetExhausted (inferRepairStep pendingRecheck)))
-                                (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
-                              stepStartedAtMs := nowMs }
-                          have hCoreP : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brP } :=
-                            coreInv_of_meta_update hInv hbr (br' := brP) rfl rfl rfl rfl rfl rfl (fun _ => hnt)
-                              hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 (fun _ _ h => by cases h)
-                              (fun hne => ⟨rfl, (hBrVal.2.2.2.2.2.2.2.1 hne).2⟩)
-                              hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
-                              ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
-                              ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
-                              ⟨normalizeCheckSteps_wf pendingRecheck hRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                              (hInv.settledSeqLe br hbr) (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
-                          rw [← hpol]
-                          exact stepPost_finalize hCoreP (sm1StepMono_refl _ hInv.sm1SourcesNodup)
-                            (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
-                        | false =>
-                          change (if (chargeAutoFix && decide (autoFixUsedForStep br.autoFixUsed repairStep ≥ autoFixBudgetForStep pol.autoFixBudgets repairStep)) = true then _ else _) = _ at hStep
-                          rw [hAuto] at hStep; simp only [Bool.false_eq_true, ↓reduceIte] at hStep
-                          let roundPair := match repairStep with | .verify => (br.verifyRepairRounds, pol.verifyMaxFixRounds) | _ => (br.reviewRepairRounds, pol.reviewMaxFixRounds)
-                          by_cases hMax : roundPair.1 + 1 > roundPair.2
-                          · change (if roundPair.1 + 1 > roundPair.2 then _ else _) = _ at hStep
-                            simp only [hMax, ↓reduceIte] at hStep
-                            injection hStep with hEq; unfold finalizeTransition at hEq
+                        let roundPair := match repairStep with | .verify => (br.verifyRepairRounds, pol.verifyMaxFixRounds) | _ => (br.reviewRepairRounds, pol.reviewMaxFixRounds)
+                        let parkReason? : Option ParkingReason :=
+                          if pol.disableProjectSettings then
+                            some (.externalFixRequired repairStep
+                              "in-gate fixer turn disabled under disable_project_settings; apply fix externally and resume")
+                          else if chargeAutoFix && autoFixUsedForStep br.autoFixUsed repairStep >= autoFixBudgetForStep pol.autoFixBudgets repairStep then
+                            some (.autoFixBudgetExhausted repairStep)
+                          else if roundPair.1 + 1 > roundPair.2 then
+                            some (.boundedEffortExhausted repairStep)
+                          else
+                            none
+                        cases hPR : parkReason? with
+                        | some pr =>
+                          change (match parkReason? with | some pr => _ | none => _) = _ at hStep
+                          rw [hPR] at hStep; dsimp only at hStep
+                          cases happ : applyImmediateOwnerProposals s.branchRuns s.ledger br sweptHead acc.immediateOwnerProps with
+                          | error _ => rw [happ] at hStep; cases hStep
+                          | ok pair =>
+                            rcases pair with ⟨curLed, curBr⟩
+                            rw [happ] at hStep; injection hStep with hEq; unfold finalizeTransition at hEq
                             injection hEq with hS hC; subst hS; subst hC
-                            let brP : BranchRunState :=
+                            obtain ⟨hLedC, hBrC, hInvC, hMonoC, hShapeC, _, hSeenC, _, _⟩ := hAppImm curLed curBr happ
+                            let brPh : BranchRunState :=
                               { br with
-                                phase := .parkedForOwner (NonEmptyList.singleton (.boundedEffortExhausted (inferRepairStep pendingRecheck)))
+                                phase := .parkedForOwner (NonEmptyList.singleton pr)
+                                  (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
+                                defects := curBr.defects
+                                stagedClosures := nextStaged
+                                passedWithOverride := hasActiveShippedException curBr.defects || br.ciOverrideRationale.isSome }
+                            have hCorePh : CoreInv ownership { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh } := by
+                              have hLedEq : { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh } =
+                                  { s with seqNo := nextSeq, ledger := { s.ledger with sm1 := curLed.sm1 }, branchRuns := upsertBranchRun s.branchRuns brPh } := by
+                                rw [hLedC]
+                              rw [hLedEq]
+                              exact coreInv_of_stateOfProposalAcc_with_phase (s := { s with seqNo := nextSeq })
+                                (coreInv_of_seq_ts hInvC (Nat.le_of_lt hNextLt)) hbr rfl
+                                (fun _ _ h => by cases h)
+                                (fun _ => ⟨rfl, hNdNext, hStgForCur curLed curBr brPh.phase hInvC hShapeC hSeenC⟩)
+                                (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
+                                ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                                ⟨normalizeCheckSteps_wf pendingRecheck hRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                                (fun _ _ h => by cases h)
+                            let sPh : KernelState := { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh }
+                            have hBrPhIn : brPh ∈ sPh.branchRuns := self_mem_upsertBranchRun _ _
+                            have hPhVal := hCorePh.branchRunsValid brPh hBrPhIn
+                            let brOut : BranchRunState :=
+                              { curBr with
+                                stagedClosures := nextStaged
+                                phase := .parkedForOwner (NonEmptyList.singleton pr)
                                   (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
                                 stepStartedAtMs := nowMs }
-                            have hCoreP : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brP } :=
-                              coreInv_of_meta_update hInv hbr (br' := brP) rfl rfl rfl rfl rfl rfl (fun _ => hnt)
-                                hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 (fun _ _ h => by cases h)
-                                (fun hne => ⟨rfl, (hBrVal.2.2.2.2.2.2.2.1 hne).2⟩)
-                                hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
+                            have hBrOutEq : brOut = { brPh with stepStartedAtMs := nowMs } := by
+                              dsimp only [brOut, brPh]; rw [hBrC]
+                            have hCoreFin : CoreInv ownership { sPh with branchRuns := upsertBranchRun sPh.branchRuns brOut } :=
+                              coreInv_of_meta_update hCorePh hBrPhIn (br' := brOut)
+                                (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq])
+                                (fun _ => rfl) (by rw [hBrOutEq]; exact hPhVal.2.2.1) (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.1)
+                                (fun _ _ h => by cases h) (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.2.2.1)
+                                (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.2.2.2.1) (fun h => by cases h)
                                 ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
                                 ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
                                 ⟨normalizeCheckSteps_wf pendingRecheck hRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                                (hInv.settledSeqLe br hbr) (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
-                            rw [← hpol]
-                            exact stepPost_finalize hCoreP (sm1StepMono_refl _ hInv.sm1SourcesNodup)
-                              (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
-                          · change (if roundPair.1 + 1 > roundPair.2 then _ else _) = _ at hStep
-                            simp only [hMax, ↓reduceIte] at hStep
-                            cases hDis : pol.disableProjectSettings with
-                            | true =>
-                              rw [hDis] at hStep; simp only [↓reduceIte] at hStep
-                              cases happ : applyImmediateOwnerProposals s.branchRuns s.ledger br sweptHead acc.immediateOwnerProps with
-                              | error _ => rw [happ] at hStep; cases hStep
-                              | ok pair =>
-                                rcases pair with ⟨curLed, curBr⟩
-                                rw [happ] at hStep; injection hStep with hEq; unfold finalizeTransition at hEq
-                                injection hEq with hS hC; subst hS; subst hC
-                                obtain ⟨hLedC, hBrC, hInvC, hMonoC, hShapeC, _, hSeenC, _, _⟩ := hAppImm curLed curBr happ
-                                let brPh : BranchRunState :=
-                                  { br with
-                                    phase := .parkedForOwner (NonEmptyList.singleton (.externalFixRequired (inferRepairStep pendingRecheck)
-                                      "in-gate fixer turn disabled under disable_project_settings; apply fix externally and resume"))
-                                      (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
-                                    defects := curBr.defects
-                                    stagedClosures := nextStaged
-                                    passedWithOverride := hasActiveShippedException curBr.defects || br.ciOverrideRationale.isSome }
-                                have hCorePh : CoreInv ownership { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh } := by
-                                  have hLedEq : { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh } =
-                                      { s with seqNo := nextSeq, ledger := { s.ledger with sm1 := curLed.sm1 }, branchRuns := upsertBranchRun s.branchRuns brPh } := by
-                                    rw [hLedC]
-                                  rw [hLedEq]
-                                  exact coreInv_of_stateOfProposalAcc_with_phase (s := { s with seqNo := nextSeq })
-                                    (coreInv_of_seq_ts hInvC (Nat.le_of_lt hNextLt)) hbr rfl
-                                    (fun _ _ h => by cases h)
-                                    (fun _ => ⟨rfl, hNdNext, hStgForCur curLed curBr brPh.phase hInvC hShapeC hSeenC⟩)
-                                    (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
-                                    ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
-                                    ⟨normalizeCheckSteps_wf pendingRecheck hRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                                    (fun _ _ h => by cases h)
-                                let sPh : KernelState := { s with seqNo := nextSeq, ledger := curLed, branchRuns := upsertBranchRun s.branchRuns brPh }
-                                have hBrPhIn : brPh ∈ sPh.branchRuns := self_mem_upsertBranchRun _ _
-                                have hPhVal := hCorePh.branchRunsValid brPh hBrPhIn
-                                let brOut : BranchRunState :=
-                                  { curBr with
-                                    stagedClosures := nextStaged
-                                    phase := .parkedForOwner (NonEmptyList.singleton (.externalFixRequired (inferRepairStep pendingRecheck)
-                                      "in-gate fixer turn disabled under disable_project_settings; apply fix externally and resume"))
-                                      (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
-                                    stepStartedAtMs := nowMs }
-                                have hBrOutEq : brOut = { brPh with stepStartedAtMs := nowMs } := by
-                                  dsimp only [brOut, brPh]; rw [hBrC]
-                                have hCoreFin : CoreInv ownership { sPh with branchRuns := upsertBranchRun sPh.branchRuns brOut } :=
-                                  coreInv_of_meta_update hCorePh hBrPhIn (br' := brOut)
-                                    (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq]) (by rw [hBrOutEq])
-                                    (fun _ => rfl) (by rw [hBrOutEq]; exact hPhVal.2.2.1) (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.1)
-                                    (fun _ _ h => by cases h) (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.2.2.1)
-                                    (by rw [hBrOutEq]; exact hPhVal.2.2.2.2.2.2.2.2.1) (fun h => by cases h)
-                                    ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
-                                    ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
-                                    ⟨normalizeCheckSteps_wf pendingRecheck hRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                                    (by rw [hBrOutEq]; exact hCorePh.settledSeqLe brPh hBrPhIn)
-                                    (fun _ _ h => by cases h)
-                                    (by rw [hBrOutEq]; exact hCorePh.custodyValid brPh hBrPhIn)
-                                dsimp only [sPh] at hCoreFin
-                                rw [upsertBranchRun_idem s.branchRuns brPh brOut (by rw [hBrOutEq])] at hCoreFin
-                                exact stepPost_finalize_seq hNextLe hCoreFin (sm1StepMono_of_pastDeferMono hMonoC) (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
-                            | false =>
-                              rw [hDis] at hStep; simp only [Bool.false_eq_true, ↓reduceIte] at hStep
-                              cases hFix : acc.firstFixer? with
+                                (by rw [hBrOutEq]; exact hCorePh.settledSeqLe brPh hBrPhIn)
+                                (fun _ _ h => by cases h)
+                                (by rw [hBrOutEq]; exact hCorePh.custodyValid brPh hBrPhIn)
+                            dsimp only [sPh] at hCoreFin
+                            rw [upsertBranchRun_idem s.branchRuns brPh brOut (by rw [hBrOutEq])] at hCoreFin
+                            exact stepPost_finalize_seq hNextLe hCoreFin (sm1StepMono_of_pastDeferMono hMonoC) (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
+                        | none =>
+                          change (match parkReason? with | some pr => _ | none => _) = _ at hStep
+                          rw [hPR] at hStep; dsimp only at hStep
+                          cases hFix : acc.firstFixer? with
                               | none => rw [hFix] at hStep; cases hStep
                               | some fixer =>
                                 rw [hFix] at hStep; dsimp only at hStep

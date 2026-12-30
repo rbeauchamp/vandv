@@ -1210,6 +1210,13 @@ def testCustodyContainmentPushAndSync (base : String) : IO Unit := do
   expectErr "recovery anchor NEVER counts as containment"
     (fun | .decodeError .missingContainmentEvidence => true | _ => false)
     (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha none archNoCont [.file])
+  let probeExtraOk ← expectOk "probe accepts extraSubmittedHeads matching remote head after rebase"
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha none archNoCont [.file] [cOther])
+  requireTrue "extraSubmittedHeads containment is exactSubmittedOrLastPushedHead"
+    (probeExtraOk.plan.containment == .exactSubmittedOrLastPushedHead)
+  expectErr "probe still rejects unrelated remote head not in extraSubmittedHeads"
+    (fun | .decodeError .missingContainmentEvidence => true | _ => false)
+    (← probeAndDecodePrePushSafetyPlan cfg work "origin" branch c3 baseSha none archNoCont [.file] [c1])
 
   let _ ← setupGit work #["push", "-q", "--force", "origin", s!"{c2.value}:refs/heads/feat/custody"]
   let archCas ← expectOk "mkArchiveRef cas" (mkArchiveRef branch "run-cas" c3)

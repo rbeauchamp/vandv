@@ -678,6 +678,46 @@ theorem preEntryContainment_rejects_invalid_shas
     unfold decodePreEntryContainment
     simp [hSub, hSome, hRem]
 
+theorem decodePrePushSafetyPlanForRun_accepted_and_fail_closed
+    (proposedHead remoteHead : CommitSha)
+    (acceptedSubmittedHeads : List CommitSha)
+    (lastPushedHead : Option CommitSha)
+    (archiveRef : String)
+    (gitStatus : RawGitStatusPayload)
+    (hClean : decodeGitCleanliness gitStatus = .ok .clean) :
+    (remoteHead ∈ acceptedSubmittedHeads →
+      isValidArchiveRef (trimStr archiveRef) = true →
+      ∃ plan,
+        decodePrePushSafetyPlanForRun proposedHead (some remoteHead) acceptedSubmittedHeads
+          lastPushedHead false false archiveRef gitStatus = .ok plan ∧
+        plan.proposedHead = proposedHead ∧
+        plan.expectedRemoteHead = some remoteHead ∧
+        plan.containment = .exactSubmittedOrLastPushedHead) ∧
+    (remoteHead ∉ acceptedSubmittedHeads →
+      lastPushedHead ≠ some remoteHead →
+      decodePrePushSafetyPlanForRun proposedHead (some remoteHead) acceptedSubmittedHeads
+        lastPushedHead false false archiveRef gitStatus = .error .missingContainmentEvidence) := by
+  constructor
+  · intro hMem hArch
+    have hAcc : isAcceptedSubmittedOrLastPushedHead proposedHead (some remoteHead)
+        acceptedSubmittedHeads lastPushedHead = true := by
+      unfold isAcceptedSubmittedOrLastPushedHead
+      simp [hMem]
+    obtain ⟨p, hOk, hP, hE, hC, _, _⟩ :=
+      PrePushSafetyPlan.construct_ok proposedHead (some remoteHead) .exactSubmittedOrLastPushedHead archiveRef hArch
+    refine ⟨p, ?_, hP, hE, hC⟩
+    unfold decodePrePushSafetyPlanForRun
+    simp only [hClean, hAcc, Bool.false_eq_true, ↓reduceIte]
+    exact hOk
+  · intro hNotMem hNotLast
+    have hAccFalse : isAcceptedSubmittedOrLastPushedHead proposedHead (some remoteHead)
+        acceptedSubmittedHeads lastPushedHead = false := by
+      unfold isAcceptedSubmittedOrLastPushedHead
+      simp [hNotMem, hNotLast]
+    unfold decodePrePushSafetyPlanForRun
+    simp only [hClean, hAccFalse, Bool.false_eq_true, ↓reduceIte]
+    exact PrePushSafetyPlan.construct_missing_containment_rejected proposedHead (some remoteHead) archiveRef .clean
+
 theorem decodePersistedAuthority_rejects_invalid_combinations
     (repoRaw actorRaw : String) (repo : RepoId) (actor : ActorId)
     (hRepo : RepoId.parse repoRaw = .ok repo)

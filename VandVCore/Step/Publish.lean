@@ -49,6 +49,79 @@ def applyWorktreePrepared
       | .error err => .error err
       | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
 
+def applyResweepWorktreePrepared
+    (s : KernelState)
+    (nowMs nextSeq : Nat)
+    (brSettled : BranchRunState)
+    (parkedHead targetHead : CommitSha)
+    (pendingRecheck : List CheckStep)
+    (repairStep : CheckStep)
+    (observedHead : CommitSha)
+    (cleanliness : WorktreeCleanliness)
+    (prepareOk : Bool)
+    (modifiedPaths : List String) : Except DomainRejection StepJournalDisposition :=
+  match brSettled.policy with
+  | none => .error .policyNotLoaded
+  | some pol =>
+    let normRecheck := normalizeCheckSteps pendingRecheck
+    if cleanliness != .clean || !prepareOk then
+      let moved := observedHead != parkedHead
+      let reason := ParkingReason.pushSafetyBlocked
+        s!"author re-sweep worktree prepare unsafe (clean={cleanliness == .clean}, prepareOk={prepareOk})"
+      .ok (finalizeTransition s s.ledger
+        { brSettled with
+          stagedClosures := if moved then [] else brSettled.stagedClosures
+          verifiedUpstreamCommits := if moved then [] else brSettled.verifiedUpstreamCommits
+          custody := updateCustodyHead brSettled.custody brSettled.submittedHead observedHead cleanliness
+          phase := .parkedForOwner (NonEmptyList.singleton reason)
+            (.resumeResweepPrepare parkedHead targetHead normRecheck repairStep)
+          stepStartedAtMs := nowMs } nowMs [])
+    else if observedHead != targetHead then
+      .error (.headMismatch targetHead observedHead)
+    else
+      let led1 := { s.ledger with totalFixReworkRounds := s.ledger.totalFixReworkRounds + 1 }
+      let brRounds :=
+        match repairStep with
+        | .verify =>
+          { brSettled with verifyRepairRounds := min (brSettled.verifyRepairRounds + 1) pol.verifyMaxFixRounds }
+        | _ =>
+          { brSettled with reviewRepairRounds := min (brSettled.reviewRepairRounds + 1) pol.reviewMaxFixRounds }
+      let nextResweepHeads :=
+        if brSettled.allSubmittedHeads.contains targetHead then
+          brSettled.resweepSubmittedHeads
+        else
+          brSettled.resweepSubmittedHeads ++ [targetHead]
+      let brCust :=
+        { brRounds with
+          resweepSubmittedHeads := nextResweepHeads
+          custody := updateCustodyHead brRounds.custody brRounds.submittedHead targetHead .clean
+          verifiedUpstreamCommits := []
+          stepResumeAttempts := 0 }
+      match NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
+      | some protNel =>
+        .ok (finalizeTransition s led1
+          { brCust with
+            stagedClosures := []
+            phase := .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+              (.resumeSweepStep .rebase targetHead CheckStep.allCore)
+            stepStartedAtMs := nowMs } nowMs [])
+      | none =>
+        if hasReservedSM1Defect s.ledger.sm1 brCust.defects ||
+           !brCust.stagedClosures.all isNonWaivingStagedProposal ||
+           hasUnfixedStagedAtHead brCust.defects brCust.stagedClosures targetHead then
+          let unresolved := collectUnresolvedParkingReasons s.ledger.sm1 brCust.defects
+          let rs := (NonEmptyList.ofList? unresolved).getD
+            (NonEmptyList.singleton (.pushSafetyBlocked "author re-sweep preconditions no longer hold at settlement"))
+          .ok (finalizeTransition s led1
+            { brCust with
+              stagedClosures := []
+              phase := .parkedForOwner rs (.resumeTwoPartClosure targetHead CheckStep.allCore)
+              stepStartedAtMs := nowMs } nowMs [])
+        else
+          match enterSweepStep s.branchRuns led1 nextSeq brCust CheckStep.allCore targetHead nowMs with
+          | .error err => .error err
+          | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+
 def applyRebaseCompleted
     (s : KernelState)
     (nowMs nextSeq : Nat)
@@ -598,10 +671,20 @@ def applyEffectFailed
           phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"worktree prepare failed: {detail}"))
             (.resumeWorktreePrepare brSettled.submittedHead)
           stepStartedAtMs := nowMs }
+    | .afterResweepWorktree parkedHead targetHead pendingRecheck repairStep =>
+      .ok
+        { brSettled with
+          verifiedUpstreamCommits := []
+          custody := degradeCustodyCleanliness brSettled.custody brSettled.submittedHead
+          phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"author re-sweep worktree prepare failed: {detail}"))
+            (.resumeResweepPrepare parkedHead targetHead (normalizeCheckSteps pendingRecheck) repairStep)
+          stepStartedAtMs := nowMs }
     | .afterRebase baseHead pendingRecheck =>
       .ok
         { brSettled with
           stagedClosures := []
+          verifiedUpstreamCommits := []
+          custody := degradeCustodyCleanliness brSettled.custody brSettled.submittedHead
           phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"rebase failed: {detail}"))
             (.resumeSweepStep .rebase baseHead (normalizeCheckSteps pendingRecheck))
           stepStartedAtMs := nowMs }
@@ -611,6 +694,8 @@ def applyEffectFailed
       .ok
         { brSettled with
           stagedClosures := []
+          verifiedUpstreamCommits := []
+          custody := degradeCustodyCleanliness brSettled.custody brSettled.submittedHead
           phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked s!"repair commit failed: {detail}"))
             (.resumeSweepStep firstStep baseHead normRecheck)
           stepStartedAtMs := nowMs }
@@ -692,6 +777,10 @@ def applyEffectCompleted
             applyPolicyLoaded s nowMs nextSeq brSettled pol
           | .afterWorktreePrepare, .worktreePrepared wtId headSha cleanliness =>
             applyWorktreePrepared s nowMs nextSeq brSettled wtId headSha cleanliness
+          | .afterResweepWorktree parkedHead targetHead pendingRecheck repairStep,
+            .resweepWorktreePrepared observedHead cleanliness prepareOk modifiedPaths =>
+            applyResweepWorktreePrepared s nowMs nextSeq brSettled parkedHead targetHead
+              pendingRecheck repairStep observedHead cleanliness prepareOk modifiedPaths
           | .afterRebase baseHead pendingRecheck, .rebaseCompleted newHead cleanliness targetBaseAnc custodyPres modifiedPaths =>
             applyRebaseCompleted s nowMs nextSeq brSettled baseHead pendingRecheck newHead cleanliness targetBaseAnc custodyPres modifiedPaths
           | .afterRepairCommit baseHead nextRecheck dispatchedFixer, .repairCommitLanded newHead cleanliness actualFixer modifiedPaths =>

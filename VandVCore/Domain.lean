@@ -626,11 +626,22 @@ def isHardReservedOwnerTrigger : ParkingReason → Bool
   | .ownerAcceptedRiskApproval _ => true
   | _ => false
 
+def isAuthorResweepable : ParkingReason → Bool
+  | .autoFixBudgetExhausted _
+  | .boundedEffortExhausted _ => true
+  | _ => false
+
+theorem isAuthorResweepable_disjoint_hardReserved (r : ParkingReason) :
+    r.isAuthorResweepable = true → r.isHardReservedOwnerTrigger = false := by
+  cases r <;> simp [isAuthorResweepable, isHardReservedOwnerTrigger]
+
 end ParkingReason
 
 inductive ParkedResumeTarget where
   | clearVerifyNoSurface (headSha : CommitSha) (pendingRecheck : List CheckStep)
   | resumeWorktreePrepare (submittedHead : CommitSha)
+  | resumeResweepPrepare (parkedHead : CommitSha) (targetHead : CommitSha)
+      (pendingRecheck : List CheckStep) (repairStep : CheckStep)
   | resumeTwoPartClosure (headSha : CommitSha) (pendingRecheck : List CheckStep)
   | resumeSweepStep (step : CheckStep) (headSha : CommitSha) (pendingRecheck : List CheckStep)
   | resumePublish (headSha : CommitSha)
@@ -644,6 +655,8 @@ instance : Repr ParkedResumeTarget where
   reprPrec
     | .clearVerifyNoSurface sha rem, _ => s!"ParkedResumeTarget.clearVerifyNoSurface({repr sha}, {repr rem})"
     | .resumeWorktreePrepare sha, _ => s!"ParkedResumeTarget.resumeWorktreePrepare({repr sha})"
+    | .resumeResweepPrepare ph th rem st, _ =>
+      s!"ParkedResumeTarget.resumeResweepPrepare(parked={repr ph}, target={repr th}, recheck={repr rem}, step={repr st})"
     | .resumeTwoPartClosure sha rem, _ => s!"ParkedResumeTarget.resumeTwoPartClosure({repr sha}, {repr rem})"
     | .resumeSweepStep st sha rem, _ => s!"ParkedResumeTarget.resumeSweepStep({repr st}, {repr sha}, {repr rem})"
     | .resumePublish sha, _ => s!"ParkedResumeTarget.resumePublish({repr sha})"

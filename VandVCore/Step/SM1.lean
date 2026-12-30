@@ -256,6 +256,41 @@ def collectUnresolvedParkingReasons (sm1s : List SM1Record) (defects : List Chan
         if sm.isChronicChurnActive then acc1 ++ [.chronicChurn d.source] else acc1) []
   reasons.eraseDups
 
+def custodyWorktreeId? (custody : Option WorktreeCustodyState) : Option String :=
+  match custody with
+  | some (.pipelineOwned w _ _ _) => some w
+  | some (.pushInProgress w _ _ _) => some w
+  | some (.strandedRecoverable w _ _ _) => some w
+  | _ => none
+
+def isCleanPipelineCustody (custody : Option WorktreeCustodyState) : Bool :=
+  match custody with
+  | some (.pipelineOwned _ _ _ .clean) => true
+  | _ => false
+
+def isNonWaivingStagedProposal (p : PersistedClosureProposal) : Bool :=
+  p.instanceAction == .fixedBeforeLanding &&
+  p.churnAck.isNone &&
+  match p.systemicAction with
+  | .requestOwnerAcceptedRisk _ => false
+  | .keepStanding | .proposeEliminatedUpstream _ _ | .proposeDeferredWithinBounds _ => true
+
+def hasReservedSM1Defect (sm1s : List SM1Record) (defects : List ChangeDefect) : Bool :=
+  defects.any fun d =>
+    match findSM1? sm1s d.source with
+    | some sm => sm.requiresOwnerResolution
+    | none => false
+
+def hasUnfixedStagedAtHead
+    (defects : List ChangeDefect)
+    (staged : List PersistedClosureProposal)
+    (newHead : CommitSha) : Bool :=
+  staged.any fun p =>
+    p.instanceAction == .fixedBeforeLanding &&
+    match defects.find? (fun d => d.defectId == p.defectId) with
+    | some d => d.detectedAtHead == newHead
+    | none => false
+
 end
 
 end VandVCore

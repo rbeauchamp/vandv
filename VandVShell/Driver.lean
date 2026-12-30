@@ -18,6 +18,30 @@ private def withRepoCommitDriver {α : Type}
   | .error e => return .error (.lockError e)
   | .ok () => resRef.get
 
+private def withBranchDriver {α : Type}
+    (vandvHome : String)
+    (repo : RepoId)
+    (branchName : String)
+    (mode : Locks.BranchAcquireMode)
+    (action : Locks.BranchLease → IO (Except DriverError α)) : IO (Except DriverError α) := do
+  let resRef ← IO.mkRef (Except.error (.ioError "withBranchDriver" "uninitialized") : Except DriverError α)
+  match ← Locks.withBranchLease vandvHome repo branchName mode (fun bLease => do
+    resRef.set (← action bLease)
+    return .ok ()) with
+  | .error e => return .error (.lockError e)
+  | .ok () => resRef.get
+
+private def withRunDriver {α : Type}
+    (branchLease : Locks.BranchLease)
+    (runId : RunId)
+    (action : Locks.RunLease → IO (Except DriverError α)) : IO (Except DriverError α) := do
+  let resRef ← IO.mkRef (Except.error (.ioError "withRunDriver" "uninitialized") : Except DriverError α)
+  match ← Locks.withRunLease branchLease runId (fun runLease => do
+    resRef.set (← action runLease)
+    return .ok ()) with
+  | .error e => return .error (.lockError e)
+  | .ok () => resRef.get
+
 private def withBranchAndRunDriver {α : Type}
     (vandvHome : String)
     (repo : RepoId)
@@ -142,15 +166,30 @@ def runGate
     | .ok p => pure p
     | .error e => return .error e
   let rt ← mkDriverRuntime paths
-  withBranchAndRunDriver cfg.vandvHome req.repo req.branch.branch req.runId .failFastRun fun runLease => do
+  withBranchDriver cfg.vandvHome req.repo req.branch.branch .failFastRun fun bLease => do
     let store ← match ← Store.openReadWrite cfg.vandvHome cfg.dbRelName cfg.storeConfig with
       | .ok s => pure s
       | .error e => return .error (.storeError e)
     try
-      match ← applyEventAtomic cfg store runLease req.ownership (.enterChangeSet req) with
-      | .error e => return .error e
-      | .ok (s1, cmds1) =>
-        driveToQuiescence cfg rt store runLease req.ownership req.runId s1 cmds1 cfg.maxDriverSteps
+      let initState ← match ← Store.rehydrateRepoState store req.ownership with
+        | .ok s => pure s
+        | .error e => return .error (.storeError e)
+      match projectAuthorResweepCandidate initState req.branch.branch req.submittedHead with
+      | some cand =>
+        withRunDriver bLease cand.runId fun runLease => do
+          let allAuthors := (req.changes.toList.flatMap fun c => c.authorsAndFixers.toList).eraseDups
+          let authorActors := (NonEmptyList.ofList? allAuthors).getD req.changes.head.authorsAndFixers
+          match ← applyEventAtomic cfg store runLease req.ownership
+              (.authorResweep cand.runId req.submittedHead authorActors) with
+          | .error e => return .error e
+          | .ok (s1, cmds1) =>
+            driveToQuiescence cfg rt store runLease req.ownership cand.runId s1 cmds1 cfg.maxDriverSteps
+      | none =>
+        withRunDriver bLease req.runId fun runLease => do
+          match ← applyEventAtomic cfg store runLease req.ownership (.enterChangeSet req) with
+          | .error e => return .error e
+          | .ok (s1, cmds1) =>
+            driveToQuiescence cfg rt store runLease req.ownership req.runId s1 cmds1 cfg.maxDriverSteps
     finally
       let _ ← store.close
 

@@ -943,7 +943,7 @@ def testSuite5ParkedRespondAbortEject (ce : CliEnv) : IO Unit := do
 
   let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
   requireTrue s!"suite5 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
-  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "review-defect-then-clean"
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "rca-blind-keep-standing-on-detected"
   let cleanEnv : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
 
   let _ ← checkoutFeatureBranch srcDir "feat/parked-flow" "src/app.txt" "needs_validation=1\n" "feat: parked flow"
@@ -2200,6 +2200,257 @@ def testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics (ce : CliEnv) : IO 
 
   IO.println "CliTest Suite 10 (pre-entry remote containment preflight, FailFast exit 11 precedence & mid-run SHA diagnostics): OK"
 
+def testSuite11AuthorResweepEndToEnd (ce : CliEnv) : IO Unit := do
+  let yamlZeroAutoFix :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo CLI_RESWEEP_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteRes, srcRes, _) ← initTestRepoPair ce.workDir "suite9-resweep-repo" yamlZeroAutoFix
+  let homeRes := ce.workDir ++ "/suite9-resweep-home"
+  let agyRes := ce.workDir ++ "/suite9-resweep-agy"
+  let ghRes := ce.workDir ++ "/suite9-resweep-gh"
+  let binRes := ce.workDir ++ "/suite9-resweep-bin"
+  let initRes ← runVandv ce #["init", "--repo", srcRes, "--json"] homeRes (some ce.cleanDir)
+  requireTrue s!"suite9 init exit 0 (stderr={initRes.stderr})" (initRes.exitCode == 0)
+  let pathRes ← setupFakeHarnessForHome ce homeRes agyRes ghRes remoteRes binRes "review-defect-then-clean"
+  let envRes : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir), ("PATH", some pathRes) ]
+
+  let h1 ← checkoutFeatureBranch srcRes "feat/cli-resweep" "src/app.txt" "buggy=true\n" "feat: trigger review defect"
+  let run1 ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/cli-resweep",
+      "--intent", "Fix boundary handling cleanly without fabricating SM1 recurrence",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 run 1 exits 10 parked (got {run1.exitCode}, stdout={run1.stdout}, stderr={run1.stderr})"
+    (run1.exitCode == 10)
+  let run1Es ← expectObj "suite9 run1" (← expectJson "suite9 run1" run1.stdout)
+  let run1Id ← expectStrField "suite9 run1" run1Es "run_id"
+  requireTrue "suite9 run 1 outcome is parked" ((← expectStrField "suite9 run1" run1Es "outcome") == "parked")
+  let run1StatusEs ← expectObj "suite9 run1.status" (← expectField "suite9 run1" run1Es "status")
+  let run1Reasons ← expectArrField "suite9 run1.status" run1StatusEs "parking_reasons"
+  requireTrue s!"suite9 run 1 parked on autoFixBudgetExhausted (got {renderJson (.arr run1Reasons)})"
+    (hasSubstring (renderJson (.arr run1Reasons)) "autoFixBudgetExhausted")
+
+  let runSame ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/cli-resweep",
+      "--intent", "Fix boundary handling cleanly without fabricating SM1 recurrence",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 unchanged HEAD fails closed with exit 11 (got {runSame.exitCode}, stdout={runSame.stdout})"
+    (runSame.exitCode == 11 && hasSubstring (runSame.stdout ++ runSame.stderr) "branchHasNonTerminalRun")
+
+  writeText (srcRes ++ "/src/app.txt") "buggy=false\nfixed_by_author=true\n"
+  let _ ← runGitChecked srcRes #["add", "-A"]
+  let _ ← runGitChecked srcRes #["commit", "-q", "-m", "fix: author fixes review defect locally"]
+  let h2 ← runGitChecked srcRes #["rev-parse", "HEAD"]
+  requireTrue "suite9 HEAD advanced" (h2 != h1)
+
+  let run2 ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/cli-resweep",
+      "--intent", "Fix boundary handling cleanly without fabricating SM1 recurrence",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 run 2 after local fix exits 0 without PTY (got {run2.exitCode}, stdout={run2.stdout}, stderr={run2.stderr})"
+    (run2.exitCode == 0)
+  let run2Es ← expectObj "suite9 run2" (← expectJson "suite9 run2" run2.stdout)
+  requireTrue "suite9 run 2 reused incumbent run_id" ((← expectStrField "suite9 run2" run2Es "run_id") == run1Id)
+  requireTrue "suite9 run 2 outcome checks-passed" ((← expectStrField "suite9 run2" run2Es "outcome") == "checks-passed")
+  let run2ReceiptEs ← expectObj "suite9 run2.receipt" (← expectField "suite9 run2" run2Es "receipt")
+  requireTrue "suite9 run 2 receipt passed at h2 without override"
+    ((← expectBoolField "suite9 receipt" run2ReceiptEs "passed") &&
+     !(← expectBoolField "suite9 receipt" run2ReceiptEs "passed_with_override") &&
+     (← expectStrField "suite9 receipt" run2ReceiptEs "validated_head") == h2)
+
+  let statsOut ← runVandv ce #["stats", "--fv", "--repo", srcRes, "--json"] homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 stats --fv exits 0 (stderr={statsOut.stderr})" (statsOut.exitCode == 0)
+  let statsEs ← expectObj "suite9 stats" (← expectJson "suite9 stats" statsOut.stdout)
+  let lifeEs ← expectObj "suite9 stats.lifetime" (← expectField "suite9 stats" statsEs "lifetime")
+  let w7Es ← expectObj "suite9 stats.window_7d" (← expectField "suite9 stats" statsEs "window_7d")
+  let w30Es ← expectObj "suite9 stats.window_30d" (← expectField "suite9 stats" statsEs "window_30d")
+  requireTrue "suite9 lifetime FV has 1 change, 1 rework round, 1 active deferral, 0 expired"
+    ((← expectNatField "suite9 life" lifeEs "total_changes_observed") == 1 &&
+     (← expectNatField "suite9 life" lifeEs "total_fix_rework_rounds") == 1 &&
+     (← expectNatField "suite9 life" lifeEs "standing_deferred_active_count") == 1 &&
+     (← expectNatField "suite9 life" lifeEs "standing_deferred_expired_count") == 0)
+  requireTrue "suite9 7d/30d FV windows have 1 change and 1 rework round"
+    ((← expectNatField "suite9 w7" w7Es "changes_entered") == 1 &&
+     (← expectNatField "suite9 w7" w7Es "fix_rework_rounds") == 1 &&
+     (← expectNatField "suite9 w30" w30Es "changes_entered") == 1 &&
+     (← expectNatField "suite9 w30" w30Es "fix_rework_rounds") == 1)
+
+  let logsOut ← runVandv ce #["logs", "--repo", srcRes, "--branch", "feat/cli-resweep", "--json"] homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 logs exits 0 (stderr={logsOut.stderr})" (logsOut.exitCode == 0)
+  requireTrue "suite9 logs records author-resweep journal event"
+    (hasSubstring logsOut.stdout "\"kind\":\"author-resweep\"")
+  let repoStrRes ← expectStrField "suite9 life" lifeEs "repo"
+  let repoObjRes ← match RepoId.parse repoStrRes with
+    | .ok r => pure r
+    | .error e => throw (IO.userError s!"suite9 repoId parse failed: {reprStr e}")
+  let pathsRes ← match VandVShell.Driver.resolveDriverPaths homeRes repoObjRes with
+    | .ok p => pure p
+    | .error e => throw (IO.userError s!"suite9 resolveDriverPaths failed: {e.describe}")
+  let cliArchRefs ← runGitChecked pathsRes.bareGateDir #["for-each-ref", "--format=%(refname) %(objectname)", "refs/vandv/archive/"]
+  requireTrue s!"suite9 pre-resweep archive ref points to h1 (refs={cliArchRefs})"
+    (hasSubstring cliArchRefs "pre-resweep" && hasSubstring cliArchRefs h1)
+
+  let (remDirty, srcDirty, _) ← initTestRepoPair ce.workDir "suite9-dirty-repo" yamlZeroAutoFix
+  let homeDirty := ce.workDir ++ "/suite9-dirty-home"
+  let agyDirty := ce.workDir ++ "/suite9-dirty-agy"
+  let ghDirty := ce.workDir ++ "/suite9-dirty-gh"
+  let binDirty := ce.workDir ++ "/suite9-dirty-bin"
+  let initDirty ← runVandv ce #["init", "--repo", srcDirty, "--json"] homeDirty (some ce.cleanDir)
+  requireTrue s!"suite9 dirty init exit 0 (stderr={initDirty.stderr})" (initDirty.exitCode == 0)
+  let pathDirty ← setupFakeHarnessForHome ce homeDirty agyDirty ghDirty remDirty binDirty "review-defect-then-clean"
+  let envDirty : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir), ("PATH", some pathDirty) ]
+  let hd1 ← checkoutFeatureBranch srcDirty "feat/cli-dirty" "src/app.txt" "cli_dirty=true\n" "feat: trigger dirty wt test"
+  let dr1 ← runVandv ce
+    #["run", "--repo", srcDirty, "--branch", "feat/cli-dirty",
+      "--intent", "Verify CLI author re-sweep refuses dirty pipeline worktree without clobbering",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeDirty (some ce.cleanDir) envDirty
+  requireTrue s!"suite9 dirty run 1 exits 10 (got {dr1.exitCode})" (dr1.exitCode == 10)
+  let dr1Es ← expectObj "suite9 dirty run1" (← expectJson "suite9 dirty run1" dr1.stdout)
+  let dr1WtDir ← expectStrField "suite9 dirty run1" dr1Es "worktree_dir"
+  writeText (dr1WtDir ++ "/cli_uncommitted.txt") "keep-this-file\n"
+  writeText (srcDirty ++ "/src/app.txt") "cli_dirty=false\n"
+  let _ ← runGitChecked srcDirty #["add", "-A"]
+  let _ ← runGitChecked srcDirty #["commit", "-q", "-m", "fix: local commit with dirty pipeline wt"]
+  let drConf ← runVandv ce
+    #["run", "--repo", srcDirty, "--branch", "feat/cli-dirty",
+      "--intent", "Verify CLI authorFixerConflict rejects before touching worktree",
+      "--owner", "owner-alice", "--author", "vandv-checker", "--json"]
+    homeDirty (some ce.cleanDir) envDirty
+  requireTrue s!"suite9 actor conflict fails closed (got {drConf.exitCode}, out={drConf.stdout}, err={drConf.stderr})"
+    (drConf.exitCode != 0 && hasSubstring (drConf.stdout ++ drConf.stderr) "authorFixerConflict")
+  requireTrue "suite9 actor conflict left worktree HEAD untouched at hd1"
+    ((← runGitChecked dr1WtDir #["rev-parse", "HEAD"]) == hd1)
+  let dr2 ← runVandv ce
+    #["run", "--repo", srcDirty, "--branch", "feat/cli-dirty",
+      "--intent", "Verify CLI author re-sweep refuses dirty pipeline worktree without clobbering",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeDirty (some ce.cleanDir) envDirty
+  requireTrue s!"suite9 dirty run 2 exits 10 with pushSafetyBlocked (got {dr2.exitCode}, out={dr2.stdout})"
+    (dr2.exitCode == 10 && hasSubstring dr2.stdout "pushSafetyBlocked")
+  requireTrue "suite9 dirty untracked file survived untouched on disk"
+    ((← IO.FS.readFile (System.FilePath.mk (dr1WtDir ++ "/cli_uncommitted.txt"))) == "keep-this-file\n")
+  requireTrue "suite9 dirty worktree HEAD stayed at hd1"
+    ((← runGitChecked dr1WtDir #["rev-parse", "HEAD"]) == hd1)
+
+  writeText (agyRes ++ "/scenario") "repeat-defect-expire"
+  try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcRes "feat/cli-expired" "src/app.txt" "recur_bug=true\n" "feat: trigger deferredExpired"
+  let exp1 ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/cli-expired",
+      "--intent", "Verify deferredExpired stays fail-closed on author re-sweep",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 deferredExpired run 1 exits 10 with deferredExpired (got {exp1.exitCode}, stdout={exp1.stdout})"
+    (exp1.exitCode == 10 && hasSubstring exp1.stdout "deferredExpired")
+  writeText (srcRes ++ "/src/app.txt") "recur_bug=false\n"
+  let _ ← runGitChecked srcRes #["add", "-A"]
+  let _ ← runGitChecked srcRes #["commit", "-q", "-m", "fix: commit on deferredExpired branch"]
+  let exp2 ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/cli-expired",
+      "--intent", "Verify deferredExpired stays fail-closed on author re-sweep",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite9 deferredExpired refuses author resweep with exit 11 (got {exp2.exitCode}, stdout={exp2.stdout})"
+    (exp2.exitCode == 11 && hasSubstring (exp2.stdout ++ exp2.stderr) "branchHasNonTerminalRun")
+
+  let (remExt, srcExt, _) ← initTestRepoPair ce.workDir "suite9-external-repo" defaultRepoYaml
+  let homeExt := ce.workDir ++ "/suite9-external-home"
+  let agyExt := ce.workDir ++ "/suite9-external-agy"
+  let ghExt := ce.workDir ++ "/suite9-external-gh"
+  let binExt := ce.workDir ++ "/suite9-external-bin"
+  let initExt ← runVandv ce #["init", "--repo", srcExt, "--json"] homeExt (some ce.cleanDir)
+  requireTrue s!"suite9 external init exit 0 (stderr={initExt.stderr})" (initExt.exitCode == 0)
+  let pathExt ← setupFakeHarnessForHome ce homeExt agyExt ghExt remExt binExt "review-defect-then-clean"
+  let envExt : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir), ("PATH", some pathExt) ]
+  let _ ← checkoutFeatureBranch srcExt "feat/cli-ext" "src/app.txt" "ext_bug=true\n" "feat: trigger externalFixRequired"
+  let ext1 ← runVandv ce
+    #["run", "--repo", srcExt, "--branch", "feat/cli-ext",
+      "--intent", "Verify externalFixRequired refuses non-owner author re-sweep",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeExt (some ce.cleanDir) envExt
+  requireTrue s!"suite9 externalFixRequired run 1 exits 10 with externalFixRequired (got {ext1.exitCode}, stdout={ext1.stdout})"
+    (ext1.exitCode == 10 && hasSubstring ext1.stdout "externalFixRequired")
+  writeText (srcExt ++ "/src/app.txt") "ext_bug=false\n"
+  let _ ← runGitChecked srcExt #["add", "-A"]
+  let _ ← runGitChecked srcExt #["commit", "-q", "-m", "fix: commit on externalFixRequired branch"]
+  let ext2 ← runVandv ce
+    #["run", "--repo", srcExt, "--branch", "feat/cli-ext",
+      "--intent", "Verify externalFixRequired refuses non-owner author re-sweep",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeExt (some ce.cleanDir) envExt
+  requireTrue s!"suite9 externalFixRequired refuses author resweep with exit 11 (got {ext2.exitCode}, stdout={ext2.stdout})"
+    (ext2.exitCode == 11 && hasSubstring (ext2.stdout ++ ext2.stderr) "branchHasNonTerminalRun")
+
+  let (remReb, srcReb, _) ← initTestRepoPair ce.workDir "suite10-rebase-resweep-repo" yamlZeroAutoFix
+  let homeReb := ce.workDir ++ "/suite10-rebase-home"
+  let agyReb := ce.workDir ++ "/suite10-rebase-agy"
+  let ghReb := ce.workDir ++ "/suite10-rebase-gh"
+  let binReb := ce.workDir ++ "/suite10-rebase-bin"
+  let initReb ← runVandv ce #["init", "--repo", srcReb, "--json"] homeReb (some ce.cleanDir)
+  requireTrue s!"suite10 rebase init exit 0 (stderr={initReb.stderr})" (initReb.exitCode == 0)
+  let pathReb ← setupFakeHarnessForHome ce homeReb agyReb ghReb remReb binReb "review-defect-then-clean"
+  let envReb : Array (String × Option String) :=
+    #[ ("TMPDIR", some ce.cleanDir), ("PATH", some pathReb) ]
+  let hReb1 ← checkoutFeatureBranch srcReb "feat/cli-reb-resweep" "src/app.txt" "reb_bug=true\n" "feat: initial H1 before main advances"
+  let _ ← runGitChecked srcReb #["checkout", "-q", "main"]
+  writeText (srcReb ++ "/upstream_cli_m2.txt") "cli_m2=true\n"
+  let _ ← runGitChecked srcReb #["add", "-A"]
+  let _ ← runGitChecked srcReb #["commit", "-q", "-m", "chore: advance main M2"]
+  let _ ← runGitChecked srcReb #["push", "-q", "origin", "main"]
+  let _ ← runGitChecked srcReb #["checkout", "-q", "feat/cli-reb-resweep"]
+  let rebRun1 ← runVandv ce
+    #["run", "--repo", srcReb, "--branch", "feat/cli-reb-resweep",
+      "--intent", "Verify unchanged local HEAD fails closed after sweepRebase and pushed H2 publishes after rebase",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeReb (some ce.cleanDir) envReb
+  requireTrue s!"suite10 rebase run 1 exits 10 (got {rebRun1.exitCode}, out={rebRun1.stdout}, err={rebRun1.stderr})"
+    (rebRun1.exitCode == 10)
+  let rebSame ← runVandv ce
+    #["run", "--repo", srcReb, "--branch", "feat/cli-reb-resweep",
+      "--intent", "Verify unchanged local HEAD fails closed after sweepRebase and pushed H2 publishes after rebase",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeReb (some ce.cleanDir) envReb
+  requireTrue s!"suite10 unchanged local HEAD after rebase exits 11 (got {rebSame.exitCode}, out={rebSame.stdout})"
+    (rebSame.exitCode == 11 && hasSubstring (rebSame.stdout ++ rebSame.stderr) "branchHasNonTerminalRun")
+  writeText (srcReb ++ "/src/app.txt") "reb_bug=false\n"
+  let _ ← runGitChecked srcReb #["add", "-A"]
+  let _ ← runGitChecked srcReb #["commit", "-q", "-m", "fix: author resweep H2 pushed before M3"]
+  let hReb2 ← runGitChecked srcReb #["rev-parse", "HEAD"]
+  requireTrue "suite10 rebase hReb2 != hReb1" (hReb2 != hReb1)
+  let _ ← runGitChecked srcReb #["push", "-q", "origin", "feat/cli-reb-resweep"]
+  let _ ← runGitChecked srcReb #["checkout", "-q", "main"]
+  writeText (srcReb ++ "/upstream_cli_m3.txt") "cli_m3=true\n"
+  let _ ← runGitChecked srcReb #["add", "-A"]
+  let _ ← runGitChecked srcReb #["commit", "-q", "-m", "chore: advance main M3"]
+  let _ ← runGitChecked srcReb #["push", "-q", "origin", "main"]
+  let _ ← runGitChecked srcReb #["checkout", "-q", "feat/cli-reb-resweep"]
+  let rebRun2 ← runVandv ce
+    #["run", "--repo", srcReb, "--branch", "feat/cli-reb-resweep",
+      "--intent", "Verify unchanged local HEAD fails closed after sweepRebase and pushed H2 publishes after rebase",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeReb (some ce.cleanDir) envReb
+  requireTrue s!"suite10 pushed resweep H2 rebased onto M3 exits 0 (got {rebRun2.exitCode}, out={rebRun2.stdout}, err={rebRun2.stderr})"
+    (rebRun2.exitCode == 0)
+  let rebRun2Es ← expectObj "suite10 rebRun2" (← expectJson "suite10 rebRun2" rebRun2.stdout)
+  let rebReceiptEs ← expectObj "suite10 rebRun2.receipt" (← expectField "suite10 rebRun2" rebRun2Es "receipt")
+  let rebValHead ← expectStrField "suite10 rebRun2.receipt" rebReceiptEs "validated_head"
+  requireTrue "suite10 rebRun2 passed with rebased validated_head != hReb2"
+    ((← expectBoolField "suite10 rebRun2.receipt" rebReceiptEs "passed") && rebValHead != hReb2)
+
+  IO.println "CliTest Suite 11 (author re-sweep end-to-end, FV metrics & reserved-pause fail-closed): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -2215,7 +2466,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite8RuntimeTimeoutsAndPersistedOwnership ce
     testSuite9ConfigWiringParityAndDeletedKeys ce
     testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics ce
-    IO.println "vandv-cli-test: all 10 black-box CLI suites passed"
+    testSuite11AuthorResweepEndToEnd ce
+    IO.println "vandv-cli-test: all 11 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

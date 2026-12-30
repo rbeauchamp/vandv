@@ -182,6 +182,13 @@ theorem retryOrParkPendingEffect_preserves
             (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
             ⟨normalizeCheckSteps_wf rem hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
             hSetLe (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
+        | afterResweepWorktree parkedHead targetHead rem repairStep =>
+          exact coreInv_of_meta_update hInv hbr rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
+            hBrVal.2.2.1 hSetExt (fun _ _ h => by cases h) (fun hne => absurd rfl hne)
+            hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
+            (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+            ⟨normalizeCheckSteps_wf rem hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+            hSetLe (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
         | afterRepairCommit baseHead rem _ =>
           exact coreInv_of_meta_update hInv hbr rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
             hBrVal.2.2.1 hSetExt (fun _ _ h => by cases h) (fun hne => absurd rfl hne)
@@ -267,6 +274,76 @@ theorem retryOrParkPendingEffect_preserves
         · cases hNil
       exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
 
+theorem retryOrParkPendingEffect_preserves_afterResweep
+    {ownership : RepoOwnership} {s s' : KernelState} {br : BranchRunState}
+    {pending : PendingEffect} {parkedHead targetHead obsHead : CommitSha}
+    {pendingRecheck : List CheckStep} {repairStep : CheckStep}
+    {key : IdempotencyKey} {cl : WorktreeCleanliness}
+    {verifiedUp : List CommitSha} {nowMs : Nat} {cmds : List EffectCommand}
+    (hInv : CoreInv ownership s) (hbr : br ∈ s.branchRuns)
+    (hPh : br.phase = .awaitingEffect pending (.afterResweepWorktree parkedHead targetHead pendingRecheck repairStep))
+    (hKeyEq : pending.idempotencyKey = key)
+    (hStep : retryOrParkPendingEffect s
+      { br with
+        custody := updateCustodyHead br.custody br.submittedHead obsHead cl
+        verifiedUpstreamCommits := verifiedUp }
+      key pending (.afterResweepWorktree parkedHead targetHead pendingRecheck repairStep) nowMs =
+      .appended s' cmds) :
+    StepPost ownership s s' cmds := by
+  have hBrVal := hInv.branchRunsValid br hbr
+  obtain ⟨hSetExt, hSetLe⟩ := settledEffects_append_valid hInv hbr hPh hKeyEq
+  have hRwf0 := (hInv.recheckWF br hbr).1
+  rw [hPh] at hRwf0
+  obtain ⟨ridC, repoC, branchC, phC, nhC, hCmdEq⟩ :=
+    pendingEffect_afterResweep_command_eq (hInv.pendingMetaValid br hbr pending _ hPh).2.2.2.1
+  unfold retryOrParkPendingEffect at hStep
+  rw [hCmdEq] at hStep
+  dsimp only at hStep
+  by_cases hLim : br.reconcileAttempts + 1 >= defaultMaxReconcileAttempts
+  · simp only [hLim, ↓reduceIte] at hStep
+    unfold finalizeTransition at hStep
+    injection hStep with hS hC; subst hS; subst hC
+    let brParked := parkOnReconcileLimit
+      { br with
+        custody := updateCustodyHead br.custody br.submittedHead obsHead cl
+        verifiedUpstreamCommits := verifiedUp }
+      key (.afterResweepWorktree parkedHead targetHead pendingRecheck repairStep) nowMs
+    have hCorePark : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brParked } :=
+      coreInv_of_meta_update hInv hbr (br' := brParked) rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
+        hBrVal.2.2.1 hSetExt (fun _ _ h => by cases h) (fun hne => absurd rfl hne)
+        hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
+        (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+        ⟨normalizeCheckSteps_wf pendingRecheck hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+        hSetLe (fun _ _ h => by cases h)
+        (validateSnapshotCustody_updateCustodyHead (hInv.custodyValid br hbr))
+    exact stepPost_finalize hCorePark (sm1StepMono_refl _ hInv.sm1SourcesNodup)
+      (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
+  · simp only [hLim, ↓reduceIte] at hStep
+    unfold finalizeTransition at hStep
+    injection hStep with hS hC; subst hS; subst hC
+    let brRetry : BranchRunState :=
+      { br with
+        custody := updateCustodyHead br.custody br.submittedHead obsHead cl
+        verifiedUpstreamCommits := verifiedUp
+        reconcileAttempts := br.reconcileAttempts + 1
+        lastActivityAtMs := nowMs }
+    have hCore1 : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brRetry } :=
+      coreInv_of_meta_update hInv hbr (br' := brRetry) rfl rfl rfl rfl rfl rfl (fun h => h)
+        hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.1
+        hBrVal.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.1 hBrVal.2.2.2.2.2.2.2.2.2.2
+        (hInv.pendingAgentSafe br hbr)
+        ⟨(fun _ _ _ _ h => by rw [hPh] at h; cases h), (fun _ _ _ _ h => by rw [hPh] at h; cases h)⟩
+        (hInv.recheckWF br hbr) (hInv.settledSeqLe br hbr)
+        (hInv.pendingMetaValid br hbr)
+        (validateSnapshotCustody_updateCustodyHead (hInv.custodyValid br hbr))
+    have ⟨hAg, hPub, hPush⟩ := cmds_singleton_nonAgent_nonPublish_safe
+      { s with branchRuns := upsertBranchRun s.branchRuns brRetry }
+      (.prepareResweepWorktree ridC repoC branchC phC nhC)
+      (fun _ h => by cases h)
+      (fun _ => by simp [isPublishCmdFor])
+      (fun _ _ h => by cases h)
+    exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
+
 theorem retryOrPark_not_noop {s s0 : KernelState} {br : BranchRunState} {key : IdempotencyKey}
     {pending : PendingEffect} {target : EffectResumeTarget} {nowMs : Nat} {P : Prop}
     (h : (Except.ok (retryOrParkPendingEffect s br key pending target nowMs) : Except DomainRejection StepJournalDisposition) = .ok (.idempotentNoOp s0)) : P := by
@@ -284,6 +361,54 @@ theorem retryOrPark_not_noop {s s0 : KernelState} {br : BranchRunState} {key : I
     by_cases hLim : br.reconcileAttempts + 1 >= defaultMaxReconcileAttempts
     · simp only [hLim, ↓reduceIte] at h; exact not_idempotentNoOp_of_eq_finalize h
     · simp only [hLim, ↓reduceIte] at h; exact not_idempotentNoOp_of_eq_finalize h
+
+theorem reconcileResweepObserved_preserves
+    {ownership : RepoOwnership} {s : KernelState} {br : BranchRunState}
+    {pending : PendingEffect} {key : IdempotencyKey}
+    {parkedHead targetHead obsHead : CommitSha} {pendingRecheck : List CheckStep} {repairStep : CheckStep}
+    {cl : WorktreeCleanliness} {mods : List String} {nowMs : Nat} {disp : StepJournalDisposition}
+    (hInv : CoreInv ownership s) (hbr : br ∈ s.branchRuns)
+    (hPh : br.phase = .awaitingEffect pending (.afterResweepWorktree parkedHead targetHead pendingRecheck repairStep))
+    (hKeyEq : pending.idempotencyKey = key)
+    (hStep : reconcileResweepObserved s nowMs br key pending
+      (.afterResweepWorktree parkedHead targetHead pendingRecheck repairStep)
+      parkedHead targetHead obsHead cl mods = .ok disp) :
+    StepDispPost ownership s disp := by
+  unfold reconcileResweepObserved at hStep
+  cases hCl : (cl != WorktreeCleanliness.clean) with
+  | true =>
+    simp only [hCl, ↓reduceIte] at hStep
+    exact applyEffectCompleted_preserves hInv hStep
+  | false =>
+    simp only [hCl, Bool.false_eq_true, ↓reduceIte] at hStep
+    cases hHT : (obsHead == targetHead) with
+    | true =>
+      simp only [hHT, ↓reduceIte] at hStep
+      cases hPrep : br.policy.bind (·.commands.prepare) with
+      | none =>
+        rw [hPrep] at hStep; dsimp only at hStep
+        exact applyEffectCompleted_preserves hInv hStep
+      | some _ =>
+        rw [hPrep] at hStep; dsimp only at hStep
+        cases disp with
+        | idempotentNoOp _ => exact retryOrPark_not_noop hStep
+        | appended s' cmds =>
+          injection hStep with hEq
+          exact retryOrParkPendingEffect_preserves_afterResweep hInv hbr hPh hKeyEq hEq
+    | false =>
+      simp only [hHT, Bool.false_eq_true, ↓reduceIte] at hStep
+      cases hHP : (obsHead == parkedHead) with
+      | true =>
+        simp only [hHP, ↓reduceIte] at hStep
+        cases disp with
+        | idempotentNoOp _ => exact retryOrPark_not_noop hStep
+        | appended s' cmds =>
+          injection hStep with hEq
+          exact retryOrParkPendingEffect_preserves_afterResweep (verifiedUp := br.verifiedUpstreamCommits)
+            hInv hbr hPh hKeyEq hEq
+      | false =>
+        simp only [hHP, Bool.false_eq_true, ↓reduceIte] at hStep
+        exact applyEffectCompleted_preserves hInv hStep
 
 theorem reconcileRebaseObserved_preserves
     {ownership : RepoOwnership} {s : KernelState} {br : BranchRunState}
@@ -543,6 +668,36 @@ theorem handleReconcilePendingEffect_preserves
                   exact applyEffectCompleted_preserves hInv hStep
             | worktreeMissing => exact hRetryDisp hStep
             | _ => cases hStep
+          | afterResweepWorktree parkedHead targetHead pendingRecheck repairStep =>
+            cases observed with
+            | resweepWorktreeObserved obsHead cl mods =>
+              exact reconcileResweepObserved_preserves hInv hbr hPh hKeyEq hStep
+            | worktreeMissing =>
+              cases disp with
+              | idempotentNoOp _ => exact not_idempotentNoOp_of_eq_finalize hStep
+              | appended s' cmds =>
+                injection hStep with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
+                let brNew : BranchRunState :=
+                  { br with
+                    settledEffects := br.settledEffects ++ [key]
+                    stagedClosures := []
+                    verifiedUpstreamCommits := []
+                    reconcileAttempts := 0
+                    custody := degradeCustodyCleanliness br.custody br.submittedHead
+                    phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked "worktree missing during author re-sweep reconciliation"))
+                      (.resumeResweepPrepare parkedHead targetHead (normalizeCheckSteps pendingRecheck) repairStep)
+                    stepStartedAtMs := nowMs }
+                have hCore1 : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brNew } :=
+                  coreInv_of_meta_update hInv hbr (br' := brNew) rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
+                    hBrVal.2.2.1 hSetExt (fun _ _ h => by cases h) (fun hne => absurd rfl hne)
+                    hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
+                    (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                    ⟨normalizeCheckSteps_wf pendingRecheck hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                    hSetLe (fun _ _ h => by cases h)
+                    (validateSnapshotCustody_degradeCustodyCleanliness (hInv.custodyValid br hbr))
+                exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
+                  (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
+            | _ => cases hStep
           | afterRebase baseHead pendingRecheck =>
             cases observed with
             | rebaseObserved observedHead cleanliness targetBaseAnc custodyPres modifiedPaths =>
@@ -556,7 +711,9 @@ theorem handleReconcilePendingEffect_preserves
                   { br with
                     settledEffects := br.settledEffects ++ [key]
                     stagedClosures := []
+                    verifiedUpstreamCommits := []
                     reconcileAttempts := 0
+                    custody := degradeCustodyCleanliness br.custody br.submittedHead
                     phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked "worktree missing during rebase reconciliation"))
                       (.resumeSweepStep .rebase baseHead (normalizeCheckSteps pendingRecheck))
                     stepStartedAtMs := nowMs }
@@ -566,7 +723,8 @@ theorem handleReconcilePendingEffect_preserves
                     hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
                     (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
                     ⟨normalizeCheckSteps_wf pendingRecheck hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                    hSetLe (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
+                    hSetLe (fun _ _ h => by cases h)
+                    (validateSnapshotCustody_degradeCustodyCleanliness (hInv.custodyValid br hbr))
                 exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
                   (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
             | _ => cases hStep
@@ -599,7 +757,9 @@ theorem handleReconcilePendingEffect_preserves
                   { br with
                     settledEffects := br.settledEffects ++ [key]
                     stagedClosures := []
+                    verifiedUpstreamCommits := []
                     reconcileAttempts := 0
+                    custody := degradeCustodyCleanliness br.custody br.submittedHead
                     phase := .parkedForOwner (NonEmptyList.singleton (.pushSafetyBlocked "worktree missing during repair commit reconciliation"))
                       (.resumeSweepStep firstStep baseHead normRecheck)
                     stepStartedAtMs := nowMs }
@@ -609,7 +769,8 @@ theorem handleReconcilePendingEffect_preserves
                     hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
                     (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
                     ⟨normalizeCheckSteps_wf nextRecheck hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
-                    hSetLe (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
+                    hSetLe (fun _ _ h => by cases h)
+                    (validateSnapshotCustody_degradeCustodyCleanliness (hInv.custodyValid br hbr))
                 exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
                   (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
             | _ => cases hStep
@@ -2076,7 +2237,7 @@ theorem handleEjectChange_preserves
       | parkedForOwner _ tgt =>
         cases tgt with
         | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeTwoPartClosure _ _ | resumeSweepStep _ _ _ => trivial
-        | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hStep; cases hStep
+        | resumeResweepPrepare _ _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hStep; cases hStep
       | awaitingEffect _ _ | awaitingCI _ _ | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
         rw [hPh] at hStep; cases hStep
     have hAllowEject : br.phase.isTerminal = false ∧ requiresClosedDefectsForPhase br.phase = false ∧
@@ -2087,7 +2248,7 @@ theorem handleEjectChange_preserves
         cases tgt with
         | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeTwoPartClosure _ _ | resumeSweepStep _ _ _ =>
           exact ⟨rfl, rfl, rfl⟩
-        | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
+        | resumeResweepPrepare _ _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
       | awaitingEffect _ _ | awaitingCI _ _ | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
         rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
     have hCoreStep :
@@ -2478,7 +2639,7 @@ theorem handleEjectChange_preserves
                   | resumeWorktreePrepare _ =>
                     have hC := hBrVal.2.2.2.2.2.2.2.2.2.2.2; rw [hPh] at hC
                     simp only [br1, keptStaged, hC, List.filter_nil]
-                  | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
+                  | resumeResweepPrepare _ _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
                 | awaitingEffect _ _ | awaitingCI _ _ | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
                   rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
             · obtain ⟨b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11⟩ := hInv.branchRunsValid b hbOld
@@ -2778,7 +2939,7 @@ theorem handleEjectChange_preserves
                     upsertBranchRun_idem s.branchRuns br1 br' hbb'.symm
                   dsimp only [s1] at hCore hAg hPub hPush; rw [hUp] at hCore hAg hPub hPush
                   exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
-              | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeSweepStep _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ =>
+              | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeResweepPrepare _ _ _ _ | resumeSweepStep _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ =>
                 rw [hPh1] at hBody; dsimp only at hBody
                 injection hBody with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
                 simp only [← hPh1]
@@ -2808,7 +2969,7 @@ theorem handleEjectChange_preserves
       | parkedForOwner _ tgt =>
         cases tgt with
         | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeTwoPartClosure _ _ | resumeSweepStep _ _ _ => rfl
-        | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
+        | resumeResweepPrepare _ _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ => rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
       | awaitingEffect _ _ | awaitingCI _ _ | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
         rw [hPh] at hAllowPhase; exact False.elim hAllowPhase
     exact hEjectBody (hOuterEq.symm.trans hStep)
@@ -2886,6 +3047,140 @@ theorem handleRecordGateEscape_preserves
                   · cases hN }
           exact ⟨hCore, rfl, sm1StepMono_refl _ hInv.sm1SourcesNodup,
             cmdsAgentSafe_nil _, cmdsPublishSafe_nil _, cmdsPushSafe_nil _⟩
+
+theorem handleAuthorResweep_preserves
+    {ownership : RepoOwnership} {s s' : KernelState} {nowMs : Nat} {runId : RunId}
+    {newHead : CommitSha} {authorActors : NonEmptyList ActorId}
+    {cmds : List EffectCommand}
+    (hInv : CoreInv ownership s)
+    (hStep : handleAuthorResweep s nowMs (s.seqNo + 1) runId newHead authorActors = .ok (.appended s' cmds)) :
+    StepPost ownership s s' cmds := by
+  unfold handleAuthorResweep at hStep
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at hStep; cases hStep
+  | ok br =>
+    have hbr : br ∈ s.branchRuns := requireBranchRun_mem hReq
+    have hBrVal := hInv.branchRunsValid br hbr
+    rw [hReq] at hStep; dsimp only at hStep
+    split at hStep
+    · cases hStep
+    · rename_i pol _
+      cases hPh : br.phase with
+      | parkedForOwner reasons tgt =>
+        rw [hPh] at hStep
+        cases tgt with
+        | resumeTwoPartClosure parkedHead rem =>
+          dsimp only at hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          cases hCust : requireCleanPipelineCustody br with
+          | error _ => rw [hCust] at hStep; cases hStep
+          | ok _ =>
+            rw [hCust] at hStep; dsimp only at hStep
+            cases hComp : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId))
+                (authorActors.toList.eraseDups.filter fun a => !isActorRecordedOnAllChanges br a) none with
+            | error _ => rw [hComp] at hStep; cases hStep
+            | ok uComp =>
+              cases uComp; rw [hComp] at hStep; dsimp only at hStep
+              let actors := authorActors.toList.eraseDups
+              let newActors := actors.filter fun a => !isActorRecordedOnAllChanges br a
+              let brClean : BranchRunState := { br with phase := .sweeping .review [] br.submittedHead }
+              have hCoreSC : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brClean } :=
+                coreInv_of_meta_update hInv hbr (br' := brClean) rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
+                  hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 (fun _ _ h => by cases h)
+                  (fun hne => ⟨rfl, (hBrVal.2.2.2.2.2.2.2.1 hne).2⟩)
+                  hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h) ⟨(fun _ _ _ h => by cases h), trivial⟩
+                  (fun _ _ h => by cases h) ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                  ⟨(fun h => by cases h), (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                  (hInv.settledSeqLe br hbr) (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
+              have hValSC : validateActorsCompatibleWithExistingCertifiers
+                  { s with branchRuns := upsertBranchRun s.branchRuns brClean }
+                  (brClean.changes.map (·.changeId)) newActors none = .ok () :=
+                validateActorsCompat_replace_br_sweeping hbr hInv.branchNamesNodup
+                  rfl rfl rfl (by rw [hPh]; rfl) rfl trivial hComp
+              have hCompatEach : ∀ a ∈ actors, isActorRecordedOnAllChanges brClean a = true ∨
+                  validateActorsCompatibleWithExistingCertifiers
+                    { s with branchRuns := upsertBranchRun s.branchRuns brClean }
+                    (brClean.changes.map (·.changeId)) [a] none = .ok () := by
+                intro a ha
+                cases hRec : isActorRecordedOnAllChanges br a with
+                | true => left; exact hRec
+                | false =>
+                  right
+                  have haNew : a ∈ newActors := List.mem_filter.mpr ⟨ha, by simp [hRec]⟩
+                  exact validateActorsCompat_subset_actors (fun x hx => by
+                    rcases List.mem_cons.mp hx with rfl | hN; exact haNew; cases hN) hValSC
+              have hFoldClean := fold_recordFixerOnRun_preserves (s := s) (br := brClean)
+                (led := s.ledger) (xs := actors) hCoreSC hCompatEach
+              have hFoldRel := fold_recordFixerOnRun_phase_irrel s.ledger br (.sweeping .review [] br.submittedHead) actors
+              rcases hPair : actors.foldl (fun (accLed, accBr) a => recordFixerOnRun accLed accBr a) (s.ledger, br) with ⟨ledFix, br1⟩
+              rw [hPair] at hStep; dsimp only at hStep
+              injection hStep with hEq; unfold finalizeTransition at hEq
+              injection hEq with hS hC; subst hS; subst hC
+              have hLedFixEq : (actors.foldl (fun (accLed, accBr) a => recordFixerOnRun accLed accBr a) (s.ledger, brClean)).1 = ledFix := by
+                rw [hFoldRel.1, hPair]
+              have hBr1CleanEq : (actors.foldl (fun (accLed, accBr) a => recordFixerOnRun accLed accBr a) (s.ledger, brClean)).2 =
+                  { br1 with phase := .sweeping .review [] br.submittedHead } := by
+                rw [hFoldRel.2, hPair]
+              let br1Clean : BranchRunState := { br1 with phase := .sweeping .review [] br.submittedHead }
+              obtain ⟨hCoreFix', _, _, hSm1Fix', _, _, _, _, _, _, _, _, _, _, _, _, _, _, _⟩ := hFoldClean
+              have hCoreFix : CoreInv ownership { s with ledger := ledFix, branchRuns := upsertBranchRun s.branchRuns br1Clean } := by
+                dsimp only [br1Clean]; rw [← hLedFixEq, ← hBr1CleanEq]; exact hCoreFix'
+              have hLedFixSm1 : ledFix.sm1 = s.ledger.sm1 := by rw [← hLedFixEq]; exact hSm1Fix'
+              have hRwf0 : rem.contains .verify = true → rem.contains .lint = true := by
+                have h := (hInv.recheckWF br hbr).1
+                rw [hPh] at h; exact h
+              let sFix : KernelState := { s with ledger := ledFix, branchRuns := upsertBranchRun s.branchRuns br1Clean }
+              have hBr1In : br1Clean ∈ sFix.branchRuns := self_mem_upsertBranchRun s.branchRuns br1Clean
+              have hBr1Val := hCoreFix.branchRunsValid br1Clean hBr1In
+              let repairStep := resweepRepairStep reasons rem
+              let normRem := normalizeCheckSteps rem
+              let cmd := EffectCommand.prepareResweepWorktree br1.runId ledFix.repo br1.branch parkedHead newHead
+              let pend := mkPendingEffectAtSeq ledFix.repo br1.runId (s.seqNo + 1) .prepareResweep cmd
+              let brNew : BranchRunState :=
+                { br1 with
+                  phase := .awaitingEffect pend (.afterResweepWorktree parkedHead newHead normRem repairStep)
+                  reconcileAttempts := 0
+                  stepStartedAtMs := nowMs }
+              have hCore1 : CoreInv ownership { sFix with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun sFix.branchRuns brNew } :=
+                coreInv_of_meta_update_seq hCoreFix hBr1In (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
+                  rfl rfl rfl rfl rfl rfl (fun _ => rfl)
+                  hBr1Val.2.2.1 hBr1Val.2.2.2.2.2.1
+                  (fun p tgt hp => by
+                    injection hp with hpEq htEq; subst hpEq; subst htEq
+                    exact ⟨rfl, rfl, fun _ _ _ _ _ _ _ h => by cases h⟩)
+                  (fun hne => ⟨rfl, (hBr1Val.2.2.2.2.2.2.2.1 hne).2⟩)
+                  hBr1Val.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
+                  ⟨(fun _ _ _ h => by cases h), trivial⟩
+                  (fun p tgt hp => by
+                    injection hp with hpEq _; subst hpEq
+                    exact ⟨(fun _ h => by cases h),
+                      (fun _ hm => by simp [pend, cmd, mkPendingEffectAtSeq, isPublishCmdFor] at hm),
+                      (fun _ _ h => by cases h)⟩)
+                  ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                  ⟨normalizeCheckSteps_wf rem hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                  (fun k hk => Nat.le_trans (hCoreFix.settledSeqLe br1Clean hBr1In k hk) (Nat.le_succ s.seqNo))
+                  (fun p tgt hp => by
+                    injection hp with hpEq htEq; subst hpEq; subst htEq
+                    exact ⟨Nat.le_refl _, not_mem_settled_of_gt (hCoreFix.settledSeqLe br1Clean hBr1In) (Nat.lt_succ_self s.seqNo),
+                      by simp [sFix, pend, cmd, mkPendingEffectAtSeq, validatePendingEffectCommand, brNew],
+                      by simp [pend, cmd, mkPendingEffectAtSeq, IdempotencyKey.derive, validatePendingEffectCompatibility],
+                      fun _ _ _ _ _ _ _ h => by cases h⟩)
+                  (hCoreFix.custodyValid br1Clean hBr1In)
+              have hUp : upsertBranchRun sFix.branchRuns brNew = upsertBranchRun s.branchRuns brNew :=
+                upsertBranchRun_idem s.branchRuns br1Clean brNew rfl
+              dsimp only [sFix] at hCore1; rw [hUp] at hCore1
+              have ⟨hAg, hPub, hPush⟩ := cmds_singleton_nonAgent_nonPublish_safe
+                { s with ledger := ledFix, seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } pend.command
+                (fun _ h => by cases h) (fun _ => rfl) (fun _ _ h => by cases h)
+              have hMono : sm1StepMono s.ledger.sm1 ledFix.sm1 := by
+                rw [hLedFixSm1]; exact sm1StepMono_refl _ hInv.sm1SourcesNodup
+              exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore1 hMono hAg hPub hPush
+        | _ => cases hStep
+      | _ => rw [hPh] at hStep; cases hStep
 
 end
 

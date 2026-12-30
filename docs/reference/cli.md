@@ -94,7 +94,7 @@ vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] 
 
 ### `vandv run`
 
-Execute the gate synchronously in the foreground on a non-default feature branch and exit immediately at `checks-passed` (`0`), `parked` (`10`), or `FailFast` contention (`11`). When no active or non-terminal run already exists on the branch (preserving `FailFast` exit `11` precedence), `vandv run` runs a read-only pre-entry remote containment preflight before writing SQLite state: if `<remote>/<branch>` already exists and satisfies none of `remote_head == submitted_head`, `isAncestor(remote_head, submitted_head)`, `isAncestor(remote_head, target_default_base)`, or `identicalTree(remote_head, submitted_head)`, it fails fast (exit `1`) reporting `branch`, `submitted_head`, `remote_head`, and recovery options (`merge <remote>/<branch>`, use a fresh branch name, or reconcile with `vandv sync`).
+Execute the gate synchronously in the foreground on a non-default feature branch and exit immediately at `checks-passed` (`0`), `parked` (`10`), or `FailFast` contention (`11`). When no active or non-terminal run already exists on the branch (preserving `FailFast` exit `11` precedence), `vandv run` runs a read-only pre-entry remote containment preflight before writing SQLite state: if `<remote>/<branch>` already exists and satisfies none of `remote_head == submitted_head`, `isAncestor(remote_head, submitted_head)`, `isAncestor(remote_head, target_default_base)`, or `identicalTree(remote_head, submitted_head)`, it fails fast (exit `1`) reporting `branch`, `submitted_head`, `remote_head`, and recovery options (`merge <remote>/<branch>`, use a fresh branch name, or reconcile with `vandv sync`). When the branch has an incumbent run parked on `ParkedResumeTarget.resumeTwoPartClosure` strictly on non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (zero reserved Owner triggers, zero reserved/recurring SM1 defects, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody) and local `HEAD` has advanced cleanly (`newHead != parkedHead` and `!br.allSubmittedHeads.contains newHead`, rejecting `parkedHead`, initial `submittedHead`, and every prior `resweepSubmittedHeads` entry), re-running `vandv run` dispatches `InputEvent.authorResweep` to re-sweep the incumbent run in place (failing closed with exit `1` on actor-certifier conflicts), inspects diffed paths against `protected_paths` (parking on `protectedPathModified` if matched), preserves existing `ChangeId`s, and increments `fix_rework_rounds` honestly without fabricating a new Change or SM1 recurrence.
 
 ```sh
 vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]... \
@@ -232,7 +232,7 @@ vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>]
 
 ### `vandv abort`
 
-Explicitly cancel a non-terminal run under Fork 4 interactive Owner authentication. Clean worktrees at `submittedHead` or archived heads are removed automatically; dirty or unarchived worktrees are preserved on disk.
+Explicitly cancel a non-terminal run under Fork 4 interactive Owner authentication. Clean worktrees at `submittedHead` or archived heads are removed automatically; dirty, head-mismatched, unarchived, or `resumeResweepPrepare` worktrees are preserved on disk.
 
 ```sh
 vandv abort [--run <id>] [--branch <b|current>] --reason <text> [--repo <path>] \

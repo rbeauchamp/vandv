@@ -380,6 +380,7 @@ def eventRunId? : PersistedEvent → Option RunId
   | .effectCompleted key _ => some key.runId
   | .reconcilePendingEffect key _ => some key.runId
   | .resumeInterruptedStep rid _ _ => some rid
+  | .authorResweep rid _ _ => some rid
   | .forgeCIReported rid _ => some rid
   | .recordGateEscape _ => none
 

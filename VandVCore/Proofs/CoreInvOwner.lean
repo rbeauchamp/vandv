@@ -2839,6 +2839,52 @@ theorem handleRetryParkedStep_preserves
           (fun _ => by simp [pend, mkPendingEffectAtSeq, cmd, isPublishCmdFor])
           (fun _ _ h => by dsimp only [pend, mkPendingEffectAtSeq, cmd] at h; cases h)
         exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
+      | resumeResweepPrepare parkedHead targetHead rem repairStep =>
+        rw [hPh] at hStep; injection hStep with hEq; unfold finalizeTransition at hEq
+        injection hEq with hS hC; subst hS; subst hC
+        have hRwf0 : rem.contains .verify = true → rem.contains .lint = true := by
+          have h := (hInv.recheckWF br hbr).1; rw [hPh] at h; exact h
+        let cmd := EffectCommand.prepareResweepWorktree br.runId s.ledger.repo br.branch parkedHead targetHead
+        let pend := mkPendingEffectAtSeq s.ledger.repo br.runId (s.seqNo + 1) .prepareResweep cmd
+        have hNotSett : br.settledEffects.contains pend.idempotencyKey = false := by
+          cases hc : br.settledEffects.contains pend.idempotencyKey with
+          | false => rfl
+          | true =>
+            have hm := (list_contains_eq_true_iff _ _).mp hc
+            exact absurd (hInv.settledSeqLe br hbr _ hm) (Nat.not_le.mpr (Nat.lt_succ_self s.seqNo))
+        let brNew : BranchRunState :=
+          { br with
+            phase := .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead (normalizeCheckSteps rem) repairStep)
+            reconcileAttempts := 0
+            stepStartedAtMs := nowMs }
+        have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
+          coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
+            rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
+            hBrVal.2.2.1 hBrVal.2.2.2.2.2.1
+            (fun p0 t0 hph0 => by injection hph0 with hp ht; subst hp; subst ht; exact ⟨rfl, rfl, fun _ _ _ _ _ _ _ h => by cases h⟩)
+            (fun hne => ⟨rfl, (hBrVal.2.2.2.2.2.2.2.1 hne).2⟩) hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
+            ⟨(fun _ _ _ h => by cases h), trivial⟩
+            (fun p0 _ hph0 => by
+              injection hph0 with hp _; subst hp
+              exact ⟨(fun _ hc => by dsimp only [pend, mkPendingEffectAtSeq, cmd] at hc; cases hc),
+                (fun _ hm => by simp [pend, mkPendingEffectAtSeq, cmd, isPublishCmdFor] at hm),
+                (fun _ _ hc => by dsimp only [pend, mkPendingEffectAtSeq, cmd] at hc; cases hc)⟩)
+            ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+            ⟨normalizeCheckSteps_wf rem hRwf0, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+            (fun k hk => Nat.le_trans (hInv.settledSeqLe br hbr k hk) (Nat.le_succ _))
+            (fun p0 t0 hph0 => by
+              injection hph0 with hp ht; subst hp; subst ht
+              refine ⟨Nat.le_refl _, hNotSett, ?_, rfl, fun _ _ _ _ _ _ _ h => by cases h⟩
+              dsimp only [pend, mkPendingEffectAtSeq, cmd, brNew]
+              unfold validatePendingEffectCommand
+              simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte])
+            (hInv.custodyValid br hbr)
+        have ⟨hAg, hPub, hPush⟩ := cmds_singleton_nonAgent_nonPublish_safe
+          { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } pend.command
+          (fun _ h => by dsimp only [pend, mkPendingEffectAtSeq, cmd] at h; cases h)
+          (fun _ => by simp [pend, mkPendingEffectAtSeq, cmd, isPublishCmdFor])
+          (fun _ _ h => by dsimp only [pend, mkPendingEffectAtSeq, cmd] at h; cases h)
+        exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup) hAg hPub hPush
       | resumeSweepStep step headSha rem =>
         rw [hPh] at hStep; dsimp only at hStep
         replace hStep := ite_error_eq_ok hStep
@@ -3272,6 +3318,12 @@ theorem handleAbortRun_preserves
         have hFin := stepPost_finalize (s := s) (nowMs := nowMs) hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
           (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
         exact hFin
+    | resumeResweepPrepare parkedHead _ _ _ =>
+      rw [hPh] at hStep; dsimp only at hStep
+      cases hAuth : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true allAuthors false with
+      | error _ => rw [hAuth] at hStep; cases hStep
+      | ok _ =>
+        rw [hAuth] at hStep; exact hDirCase parkedHead hStep
     | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeTwoPartClosure _ _ | resumeSweepStep _ _ _ | resumePublish _ | resumeCI _ _ =>
       rw [hPh] at hStep; dsimp only at hStep
       cases hAuth : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true allAuthors false with

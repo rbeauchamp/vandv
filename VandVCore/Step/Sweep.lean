@@ -23,6 +23,7 @@ def currentHeadOfRun (br : BranchRunState) : CommitSha :=
   | .cleanPass h _ => h
   | .passedWithClosure h _ _ => h
   | .aborted _ h => h
+  | .awaitingEffect _ (.afterResweepWorktree h _ _ _) => h
   | .awaitingEffect _ (.afterRebase h _) => h
   | .awaitingEffect _ (.afterRepairCommit h _ _) => h
   | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ h _) => h
@@ -33,6 +34,7 @@ def currentHeadOfRun (br : BranchRunState) : CommitSha :=
   | .awaitingEffect _ (.afterCleanup out) => out.headSha
   | .parkedForOwner _ (.clearVerifyNoSurface h _) => h
   | .parkedForOwner _ (.resumeWorktreePrepare h) => h
+  | .parkedForOwner _ (.resumeResweepPrepare h _ _ _) => h
   | .parkedForOwner _ (.resumeTwoPartClosure h _) => h
   | .parkedForOwner _ (.resumeSweepStep _ h _) => h
   | .parkedForOwner _ (.resumePublish h) => h
@@ -87,6 +89,17 @@ def updateCustodyHead
   | some (.strandedRecoverable w _ _ _) => some (.pipelineOwned w submittedHead newHead cleanliness)
   | some (.userOwned _) => some (.userOwned newHead)
   | some (.custodyReturned _ arch) => some (.custodyReturned newHead arch)
+  | none => none
+
+def degradeCustodyCleanliness
+    (custody : Option WorktreeCustodyState)
+    (submittedHead : CommitSha) : Option WorktreeCustodyState :=
+  match custody with
+  | some (.pipelineOwned w sub cur _) => some (.pipelineOwned w sub cur .unreadableStatus)
+  | some (.pushInProgress w cur _ _) => some (.pipelineOwned w submittedHead cur .unreadableStatus)
+  | some (.strandedRecoverable w cur _ _) => some (.pipelineOwned w submittedHead cur .unreadableStatus)
+  | some (.userOwned h) => some (.userOwned h)
+  | some (.custodyReturned h arch) => some (.custodyReturned h arch)
   | none => none
 
 def restorePipelineCustodyFromPush
@@ -927,30 +940,27 @@ def dispatchSubmitRepair
       match repairStep with
       | .verify => (br.verifyRepairRounds, pol.verifyMaxFixRounds)
       | _ => (br.reviewRepairRounds, pol.reviewMaxFixRounds)
-    if chargeAutoFix && autoFixUsedForStep br.autoFixUsed repairStep >= autoFixBudgetForStep pol.autoFixBudgets repairStep then
-      let pr := ParkingReason.autoFixBudgetExhausted repairStep
-      .ok (finalizeTransition s s.ledger
-        { br with
-          phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
-          stepStartedAtMs := nowMs } nowMs [])
-    else if usedStepRounds + 1 > maxRounds then
-      let pr := ParkingReason.boundedEffortExhausted repairStep
-      .ok (finalizeTransition s s.ledger
-        { br with
-          phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
-          stepStartedAtMs := nowMs } nowMs [])
-    else if pol.disableProjectSettings then
+    let parkReason? : Option ParkingReason :=
+      if pol.disableProjectSettings then
+        some (.externalFixRequired repairStep
+          "in-gate fixer turn disabled under disable_project_settings; apply fix externally and resume")
+      else if chargeAutoFix && autoFixUsedForStep br.autoFixUsed repairStep >= autoFixBudgetForStep pol.autoFixBudgets repairStep then
+        some (.autoFixBudgetExhausted repairStep)
+      else if usedStepRounds + 1 > maxRounds then
+        some (.boundedEffortExhausted repairStep)
+      else
+        none
+    match parkReason? with
+    | some pr =>
       match applyImmediateOwnerProposals s.branchRuns s.ledger br sweptHead acc.immediateOwnerProps with
       | .error err => .error err
       | .ok (curLed, curBr) =>
-        let pr := ParkingReason.externalFixRequired repairStep
-          "in-gate fixer turn disabled under disable_project_settings; apply fix externally and resume"
         .ok (finalizeTransition s curLed
           { curBr with
             stagedClosures := nextStaged
             phase := .parkedForOwner (NonEmptyList.singleton pr) (.resumeTwoPartClosure sweptHead (normalizeCheckSteps pendingRecheck))
             stepStartedAtMs := nowMs } nowMs [])
-    else
+    | none =>
       match acc.firstFixer? with
       | none => .error (.fixerActorRequired "fixedBeforeLanding repair requires explicit fixerActor")
       | some fixer =>

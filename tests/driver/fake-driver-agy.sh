@@ -117,6 +117,65 @@ case "$turn" in
           --argjson paths "$req_paths_json" \
           '{head_sha: $sha, reviewed_paths: $paths, findings: []}')"
       fi
+    elif [ "$scenario" = "review-bounded-exhaust-then-clean" ]; then
+      if [ "$turn_n" -eq 1 ]; then
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --arg rid "$run_id" \
+          --arg cid "$first_cid" \
+          --argjson paths "$req_paths_json" \
+          '{
+            head_sha: $sha,
+            reviewed_paths: $paths,
+            findings: [{
+              finding_id: "f-rev-bnd-1",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "first review defect for bounded effort test",
+              defect_class: "unvalidated-boundary-input",
+              scope: {kind: "repo-file", value: "src/app.txt"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "code", summary: "initial boundary guard omitted"}],
+              content_key: "bounds-check-bnd-1",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }]
+          }')"
+      elif [ "$turn_n" -eq 2 ]; then
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --arg rid "$run_id" \
+          --arg cid "$first_cid" \
+          --argjson paths "$req_paths_json" \
+          '{
+            head_sha: $sha,
+            reviewed_paths: $paths,
+            findings: [{
+              finding_id: "f-rev-bnd-2",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "second distinct review defect exhausting bounded review rounds",
+              defect_class: "missing-exhaustiveness",
+              scope: {kind: "repo-file", value: "src/app.txt"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "code", summary: "second exhaustiveness defect surfaced after round 1"}],
+              content_key: "exhaust-check-bnd-2",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }]
+          }')"
+      else
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --argjson paths "$req_paths_json" \
+          '{head_sha: $sha, reviewed_paths: $paths, findings: []}')"
+      fi
     elif [ "$scenario" = "rca-grounded-elim-then-clean" ] || [ "$scenario" = "rca-falsified-elim-attempt" ]; then
       if [ "$turn_n" -eq 1 ]; then
         payload="$(jq -cn \

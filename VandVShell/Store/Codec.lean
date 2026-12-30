@@ -1064,6 +1064,13 @@ def encParkedResumeTarget : ParkedResumeTarget → JsonValue
     .obj [("kind", .str "clear-verify-no-surface"), ("head_sha", .str h.value), ("pending_recheck", encList encCheckStep rem)]
   | .resumeWorktreePrepare h =>
     .obj [("kind", .str "resume-worktree-prepare"), ("submitted_head", .str h.value)]
+  | .resumeResweepPrepare ph th rem st =>
+    .obj
+      [ ("kind", .str "resume-resweep-prepare")
+      , ("parked_head", .str ph.value)
+      , ("target_head", .str th.value)
+      , ("pending_recheck", encList encCheckStep rem)
+      , ("repair_step", encCheckStep st) ]
   | .resumeTwoPartClosure h rem =>
     .obj [("kind", .str "resume-two-part-closure"), ("head_sha", .str h.value), ("pending_recheck", encList encCheckStep rem)]
   | .resumeSweepStep st h rem =>
@@ -1077,7 +1084,7 @@ def encParkedResumeTarget : ParkedResumeTarget → JsonValue
 
 def decParkedResumeTarget (v : JsonValue) : Except DecodeError ParkedResumeTarget := do
   let es ← jsonObjectStrict "parked_resume_target" v
-    ["kind", "head_sha", "pending_recheck", "submitted_head", "step", "pr_ref", "outcome"]
+    ["kind", "head_sha", "pending_recheck", "submitted_head", "parked_head", "target_head", "repair_step", "step", "pr_ref", "outcome"]
   match ← reqStr "parked_resume_target" es "kind" with
   | "clear-verify-no-surface" =>
     .ok (.clearVerifyNoSurface
@@ -1085,6 +1092,12 @@ def decParkedResumeTarget (v : JsonValue) : Except DecodeError ParkedResumeTarge
       (← reqList "parked_resume_target" es "pending_recheck" decCheckStep))
   | "resume-worktree-prepare" =>
     .ok (.resumeWorktreePrepare (← CommitSha.parse (← reqStr "parked_resume_target" es "submitted_head")))
+  | "resume-resweep-prepare" =>
+    .ok (.resumeResweepPrepare
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "parked_head"))
+      (← CommitSha.parse (← reqStr "parked_resume_target" es "target_head"))
+      (← reqList "parked_resume_target" es "pending_recheck" decCheckStep)
+      (← decCheckStep (← reqField "parked_resume_target" es "repair_step")))
   | "resume-two-part-closure" =>
     .ok (.resumeTwoPartClosure
       (← CommitSha.parse (← reqStr "parked_resume_target" es "head_sha"))
@@ -1329,6 +1342,14 @@ def encodeEffectCommand : EffectCommand → JsonValue
     .obj [("kind", .str "load-trusted-policy"), ("repo", .str repo.value), ("default_branch", .str defBr)]
   | .prepareWorktree rid repo br head =>
     .obj [("kind", .str "prepare-worktree"), ("run_id", .str rid.value), ("repo", .str repo.value), ("branch", encBranchRef br), ("submitted_head", .str head.value)]
+  | .prepareResweepWorktree rid repo br parkedHead newHead =>
+    .obj
+      [ ("kind", .str "prepare-resweep-worktree")
+      , ("run_id", .str rid.value)
+      , ("repo", .str repo.value)
+      , ("branch", encBranchRef br)
+      , ("parked_head", .str parkedHead.value)
+      , ("new_head", .str newHead.value) ]
   | .invokeNeutralizedAgent spec =>
     .obj [("kind", .str "invoke-neutralized-agent"), ("spec", encAgentInvocationSpec spec)]
   | .runTrustedCommand rid st cmd =>
@@ -1362,10 +1383,10 @@ def encodeEffectCommand : EffectCommand → JsonValue
 
 def decodeEffectCommand (v : JsonValue) : Except DecodeError EffectCommand := do
   let es ← jsonObjectStrict "effect_command" v
-    [ "kind", "repo", "default_branch", "run_id", "branch", "submitted_head", "spec",
-      "step", "command", "source", "landed_commit", "target_head", "head_sha",
-      "pr_ref", "proposed_head", "witness", "effective_base_branch", "closing_refs",
-      "worktree_id" ]
+    [ "kind", "repo", "default_branch", "run_id", "branch", "submitted_head",
+      "parked_head", "new_head", "spec", "step", "command", "source",
+      "landed_commit", "target_head", "head_sha", "pr_ref", "proposed_head",
+      "witness", "effective_base_branch", "closing_refs", "worktree_id" ]
   match ← reqStr "effect_command" es "kind" with
   | "load-trusted-policy" =>
     .ok (.loadTrustedPolicy
@@ -1377,6 +1398,13 @@ def decodeEffectCommand (v : JsonValue) : Except DecodeError EffectCommand := do
       (← RepoId.parse (← reqStr "effect_command" es "repo"))
       (← decBranchRef (← reqField "effect_command" es "branch"))
       (← CommitSha.parse (← reqStr "effect_command" es "submitted_head")))
+  | "prepare-resweep-worktree" =>
+    .ok (.prepareResweepWorktree
+      (← RunId.parse (← reqStr "effect_command" es "run_id"))
+      (← RepoId.parse (← reqStr "effect_command" es "repo"))
+      (← decBranchRef (← reqField "effect_command" es "branch"))
+      (← CommitSha.parse (← reqStr "effect_command" es "parked_head"))
+      (← CommitSha.parse (← reqStr "effect_command" es "new_head")))
   | "invoke-neutralized-agent" =>
     .ok (.invokeNeutralizedAgent (← decAgentInvocationSpec (← reqField "effect_command" es "spec")))
   | "run-trusted-command" =>
@@ -1436,6 +1464,13 @@ def decodePendingEffect (v : JsonValue) : Except DecodeError PendingEffect := do
 def encEffectResumeTarget : EffectResumeTarget → JsonValue
   | .afterPolicyLoad => .obj [("kind", .str "after-policy-load")]
   | .afterWorktreePrepare => .obj [("kind", .str "after-worktree-prepare")]
+  | .afterResweepWorktree parkedHead newHead rem repairStep =>
+    .obj
+      [ ("kind", .str "after-resweep-worktree")
+      , ("parked_head", .str parkedHead.value)
+      , ("new_head", .str newHead.value)
+      , ("pending_recheck", encList encCheckStep rem)
+      , ("repair_step", encCheckStep repairStep) ]
   | .afterRebase base rem =>
     .obj [("kind", .str "after-rebase"), ("base_head", .str base.value), ("pending_recheck", encList encCheckStep rem)]
   | .afterRepairCommit base rem fx =>
@@ -1460,13 +1495,20 @@ def encEffectResumeTarget : EffectResumeTarget → JsonValue
 
 def decEffectResumeTarget (v : JsonValue) : Except DecodeError EffectResumeTarget := do
   let es ← jsonObjectStrict "effect_resume_target" v
-    [ "kind", "base_head", "pending_recheck", "next_recheck", "fixer_actor",
+    [ "kind", "base_head", "parked_head", "new_head", "pending_recheck",
+      "next_recheck", "repair_step", "fixer_actor",
       "source", "forms", "landed_commit", "certifier", "churn_ack", "head_sha",
       "plan", "expected_pr", "effective_base_branch", "proposed_head",
       "existing_pr", "outcome" ]
   match ← reqStr "effect_resume_target" es "kind" with
   | "after-policy-load" => .ok .afterPolicyLoad
   | "after-worktree-prepare" => .ok .afterWorktreePrepare
+  | "after-resweep-worktree" =>
+    .ok (.afterResweepWorktree
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "parked_head"))
+      (← CommitSha.parse (← reqStr "effect_resume_target" es "new_head"))
+      (← reqList "effect_resume_target" es "pending_recheck" decCheckStep)
+      (← decCheckStep (← reqField "effect_resume_target" es "repair_step")))
   | "after-rebase" =>
     .ok (.afterRebase
       (← CommitSha.parse (← reqStr "effect_resume_target" es "base_head"))
@@ -1707,6 +1749,13 @@ def encEffectOutcome : EffectOutcome → JsonValue
   | .policyLoaded p => .obj [("kind", .str "policy-loaded"), ("policy", encTrustedPolicySnapshot p)]
   | .worktreePrepared wt h cl =>
     .obj [("kind", .str "worktree-prepared"), ("worktree_id", .str wt), ("head_sha", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .resweepWorktreePrepared h cl prepOk mods =>
+    .obj
+      [ ("kind", .str "resweep-worktree-prepared")
+      , ("observed_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("prepare_ok", .bool prepOk)
+      , ("modified_paths", encList JsonValue.str mods) ]
   | .rebaseCompleted h cl anc cust mods =>
     .obj
       [ ("kind", .str "rebase-completed")
@@ -1743,11 +1792,12 @@ def encEffectOutcome : EffectOutcome → JsonValue
 
 def decEffectOutcome (v : JsonValue) : Except DecodeError EffectOutcome := do
   let es ← jsonObjectStrict "effect_outcome" v
-    [ "kind", "policy", "worktree_id", "head_sha", "cleanliness", "new_head",
-      "target_base_ancestor", "custody_preserved", "modified_paths", "fixer_actor",
-      "landed_commit", "commit_exists", "is_ancestor_or_pinned", "plan", "live_pr",
-      "pr_ref", "attested_head", "pushed_head", "observed_remote_head",
-      "live_base_branch", "published_head_sha", "attestation_matches_head",
+    [ "kind", "policy", "worktree_id", "head_sha", "observed_head", "cleanliness",
+      "prepare_ok", "new_head", "target_base_ancestor", "custody_preserved",
+      "modified_paths", "fixer_actor", "landed_commit", "commit_exists",
+      "is_ancestor_or_pinned", "plan", "live_pr", "pr_ref", "attested_head",
+      "pushed_head", "observed_remote_head", "live_base_branch",
+      "published_head_sha", "attestation_matches_head",
       "closing_refs_verified", "detail" ]
   match ← reqStr "effect_outcome" es "kind" with
   | "policy-loaded" => .ok (.policyLoaded (← decTrustedPolicySnapshot (← reqField "effect_outcome" es "policy")))
@@ -1756,6 +1806,12 @@ def decEffectOutcome (v : JsonValue) : Except DecodeError EffectOutcome := do
       (← reqStr "effect_outcome" es "worktree_id")
       (← CommitSha.parse (← reqStr "effect_outcome" es "head_sha"))
       (← decWorktreeCleanliness (← reqField "effect_outcome" es "cleanliness")))
+  | "resweep-worktree-prepared" =>
+    .ok (.resweepWorktreePrepared
+      (← CommitSha.parse (← reqStr "effect_outcome" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "effect_outcome" es "cleanliness"))
+      (← reqBool "effect_outcome" es "prepare_ok")
+      (← reqStrList "effect_outcome" es "modified_paths"))
   | "rebase-completed" =>
     .ok (.rebaseCompleted
       (← CommitSha.parse (← reqStr "effect_outcome" es "new_head"))
@@ -1802,6 +1858,12 @@ def encObservedFact : ObservedExternalFact → JsonValue
   | .worktreeObserved wt h cl =>
     .obj [("kind", .str "worktree-observed"), ("worktree_id", .str wt), ("head_sha", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
   | .worktreeMissing => .obj [("kind", .str "worktree-missing")]
+  | .resweepWorktreeObserved h cl mods =>
+    .obj
+      [ ("kind", .str "resweep-worktree-observed")
+      , ("observed_head", .str h.value)
+      , ("cleanliness", encWorktreeCleanliness cl)
+      , ("modified_paths", encList JsonValue.str mods) ]
   | .rebaseObserved h cl anc cust mods =>
     .obj
       [ ("kind", .str "rebase-observed")
@@ -1850,6 +1912,11 @@ def decObservedFact (v : JsonValue) : Except DecodeError ObservedExternalFact :=
       (← CommitSha.parse (← reqStr "observed_external_fact" es "head_sha"))
       (← decWorktreeCleanliness (← reqField "observed_external_fact" es "cleanliness")))
   | "worktree-missing" => .ok .worktreeMissing
+  | "resweep-worktree-observed" =>
+    .ok (.resweepWorktreeObserved
+      (← CommitSha.parse (← reqStr "observed_external_fact" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "observed_external_fact" es "cleanliness"))
+      (← reqStrList "observed_external_fact" es "modified_paths"))
   | "rebase-observed" =>
     .ok (.rebaseObserved
       (← CommitSha.parse (← reqStr "observed_external_fact" es "observed_head"))
@@ -1901,6 +1968,7 @@ def persistedEventKind : PersistedEvent → String
   | .effectCompleted _ _ => "effect-completed"
   | .reconcilePendingEffect _ _ => "reconcile-pending-effect"
   | .resumeInterruptedStep _ _ _ => "resume-interrupted-step"
+  | .authorResweep _ _ _ => "author-resweep"
   | .forgeCIReported _ _ => "forge-ci-reported"
   | .recordGateEscape _ => "record-gate-escape"
 
@@ -1935,6 +2003,12 @@ def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String :
     .obj [("kind", .str "reconcile-pending-effect"), ("key", encIdempotencyKey key), ("observed", encObservedFact obs)]
   | .resumeInterruptedStep rid h cl =>
     .obj [("kind", .str "resume-interrupted-step"), ("run_id", .str rid.value), ("observed_head", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .authorResweep rid h actors =>
+    .obj
+      [ ("kind", .str "author-resweep")
+      , ("run_id", .str rid.value)
+      , ("new_head", .str h.value)
+      , ("author_actors", encNel (fun a => .str a.value) actors) ]
   | .forgeCIReported rid ci =>
     .obj [("kind", .str "forge-ci-reported"), ("run_id", .str rid.value), ("ci", encForgeCIOutcome ci)]
   | .recordGateEscape esc =>
@@ -1945,7 +2019,8 @@ def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := 
     [ "kind", "request", "run_id", "report", "step", "edit_kind", "head_sha",
       "modified_paths", "editor_actor", "defect_if_factual", "proposals",
       "decision", "change_id", "destination_changeset_id", "key", "outcome",
-      "observed", "observed_head", "cleanliness", "ci", "escape" ]
+      "observed", "observed_head", "new_head", "cleanliness", "author_actors",
+      "ci", "escape" ]
   match ← reqStr "persisted_event" es "kind" with
   | "enter-changeset" => .ok (.enterChangeSet (← decGateEntryRequest (← reqField "persisted_event" es "request")))
   | "review-step-reported" =>
@@ -1996,6 +2071,11 @@ def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := 
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
       (← CommitSha.parse (← reqStr "persisted_event" es "observed_head"))
       (← decWorktreeCleanliness (← reqField "persisted_event" es "cleanliness")))
+  | "author-resweep" =>
+    .ok (.authorResweep
+      (← RunId.parse (← reqStr "persisted_event" es "run_id"))
+      (← CommitSha.parse (← reqStr "persisted_event" es "new_head"))
+      (← reqNel "persisted_event" es "author_actors" (decodeStringWith "actor_id" ActorId.parse)))
   | "forge-ci-reported" =>
     .ok (.forgeCIReported
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
@@ -2075,6 +2155,7 @@ def encBranchRunState (br : BranchRunState) : JsonValue :=
     , ("run_id", .str br.runId.value)
     , ("changeset_id", .str br.changeSetId.value)
     , ("submitted_head", .str br.submittedHead.value)
+    , ("resweep_submitted_heads", encList (fun s => .str s.value) br.resweepSubmittedHeads)
     , ("closing_refs", encList JsonValue.str br.closingRefs)
     , ("policy", encOpt encTrustedPolicySnapshot br.policy)
     , ("changes", encList encChangeRecord br.changes)
@@ -2102,7 +2183,8 @@ def encBranchRunState (br : BranchRunState) : JsonValue :=
 
 def decBranchRunState (v : JsonValue) : Except DecodeError BranchRunState := do
   let es ← jsonObjectStrict "branch_run_state" v
-    [ "branch", "run_id", "changeset_id", "submitted_head", "closing_refs", "policy",
+    [ "branch", "run_id", "changeset_id", "submitted_head", "resweep_submitted_heads",
+      "closing_refs", "policy",
       "changes", "ejected_changes", "swept_changes", "last_observed_changed_paths",
       "custody", "phase", "defects", "staged_closures", "verified_upstream_commits",
       "settled_effects", "review_repair_rounds", "verify_repair_rounds",
@@ -2110,11 +2192,16 @@ def decBranchRunState (v : JsonValue) : Except DecodeError BranchRunState := do
       "ci_poll_attempts", "sweeps_completed", "passed_with_override",
       "ci_override_rationale", "step_started_at_ms", "round_started_at_ms",
       "last_activity_at_ms" ]
+  let resweepSubmittedHeads ←
+    match optField es "resweep_submitted_heads" with
+    | none => .ok []
+    | some hv => decodeList "branch_run_state.resweep_submitted_heads" (decodeStringWith "commit_sha" CommitSha.parse) hv
   .ok
     { branch := ← decBranchRef (← reqField "branch_run_state" es "branch")
       runId := ← RunId.parse (← reqStr "branch_run_state" es "run_id")
       changeSetId := ← ChangeSetId.parse (← reqStr "branch_run_state" es "changeset_id")
       submittedHead := ← CommitSha.parse (← reqStr "branch_run_state" es "submitted_head")
+      resweepSubmittedHeads := resweepSubmittedHeads
       closingRefs := ← reqStrList "branch_run_state" es "closing_refs"
       policy := ← decOpt decTrustedPolicySnapshot (optField es "policy")
       changes := ← reqList "branch_run_state" es "changes" decChangeRecord

@@ -201,7 +201,8 @@ def probeAndDecodePrePushSafetyPlanWithRemote
     (submittedHead : VandVCore.CommitSha)
     (lastPushedHead : Option VandVCore.CommitSha)
     (archiveRef : String)
-    (transports : List Git.TrustedTransport) :
+    (transports : List Git.TrustedTransport)
+    (extraSubmittedHeads : List VandVCore.CommitSha := []) :
     IO (Except (CustodyError × Option VandVCore.CommitSha) ContainmentProbeResult) := do
   let fullRef := "refs/heads/" ++ branch.branch
   let expectedRemoteHead ← match ← Git.lsRemoteExact cfg worktreeDir remote fullRef transports with
@@ -210,11 +211,9 @@ def probeAndDecodePrePushSafetyPlanWithRemote
   let rawStatus ← match ← Git.probeRawGitStatus cfg worktreeDir with
     | .ok st => pure st
     | .error e => return .error (.gitError e, expectedRemoteHead)
-  let (isAnc, isSameTree, isExactRunHead) ←
+  let (isAnc, isSameTree) ←
     match expectedRemoteHead with
-    | none =>
-      let exact := proposedHead == submittedHead || lastPushedHead == some proposedHead
-      pure (true, false, exact)
+    | none => pure (true, false)
     | some remoteHead =>
       let hasObj ← match ← Git.commitObjectExists cfg worktreeDir remoteHead with
         | .ok b => pure b
@@ -228,8 +227,10 @@ def probeAndDecodePrePushSafetyPlanWithRemote
         match ← Git.revParseTree cfg worktreeDir remoteHead, ← Git.revParseTree cfg worktreeDir proposedHead with
         | .ok rt, .ok pt => pure (rt == pt)
         | _, _ => pure false
-      let exactRunHead := remoteHead == submittedHead || lastPushedHead == some remoteHead
-      pure (anc, sameTree, exactRunHead)
+      pure (anc, sameTree)
+  let acceptedSubmittedHeads := submittedHead :: extraSubmittedHeads
+  let isExactRunHead :=
+    VandVCore.isAcceptedSubmittedOrLastPushedHead proposedHead expectedRemoteHead acceptedSubmittedHeads lastPushedHead
   let rawFacts : VandVCore.RawPrePushSafetyFacts :=
     { proposedHeadSha := proposedHead.value
       expectedRemoteHeadSha := expectedRemoteHead.map (·.value)
@@ -238,7 +239,9 @@ def probeAndDecodePrePushSafetyPlanWithRemote
       isExactSubmittedOrLastPushedHead := isExactRunHead
       archiveRef := archiveRef
       gitStatus := rawStatus }
-  match VandVCore.decodePrePushSafetyPlan rawFacts with
+  match VandVCore.decodePrePushSafetyPlanForRun
+      proposedHead expectedRemoteHead acceptedSubmittedHeads lastPushedHead
+      isAnc isSameTree archiveRef rawStatus with
   | .error err => return .error (.decodeError err, expectedRemoteHead)
   | .ok plan =>
     return .ok
@@ -255,8 +258,9 @@ def probeAndDecodePrePushSafetyPlan
     (submittedHead : VandVCore.CommitSha)
     (lastPushedHead : Option VandVCore.CommitSha)
     (archiveRef : String)
-    (transports : List Git.TrustedTransport) : IO (Except CustodyError ContainmentProbeResult) := do
-  match ← probeAndDecodePrePushSafetyPlanWithRemote cfg worktreeDir remote branch proposedHead submittedHead lastPushedHead archiveRef transports with
+    (transports : List Git.TrustedTransport)
+    (extraSubmittedHeads : List VandVCore.CommitSha := []) : IO (Except CustodyError ContainmentProbeResult) := do
+  match ← probeAndDecodePrePushSafetyPlanWithRemote cfg worktreeDir remote branch proposedHead submittedHead lastPushedHead archiveRef transports extraSubmittedHeads with
   | .ok res => return .ok res
   | .error (err, _) => return .error err
 

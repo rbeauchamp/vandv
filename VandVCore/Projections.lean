@@ -137,6 +137,7 @@ def projectFromBranchRun (repo : RepoId) (br? : Option BranchRunState) : RunStat
     let (liveness, activeStep, pendingRecheck, effectKey, reasons) :
         HonestLiveness × Option CheckStep × List CheckStep × Option IdempotencyKey × List ParkingReason :=
       match br.phase with
+      | .awaitingEffect p (.afterResweepWorktree _ _ rem _) => (.working, none, rem, some p.idempotencyKey, [])
       | .awaitingEffect p (.afterRebase _ rem) => (.working, some .rebase, rem, some p.idempotencyKey, [])
       | .awaitingEffect p (.afterRepairCommit _ rem _) => (.working, none, rem, some p.idempotencyKey, [])
       | .awaitingEffect p (.afterVerifyUpstreamCommit _ _ _ _ _ _ rem) => (.working, some .verify, rem, some p.idempotencyKey, [])
@@ -145,6 +146,7 @@ def projectFromBranchRun (repo : RepoId) (br? : Option BranchRunState) : RunStat
       | .firstPrinciplesRCA _ rem _ => (.working, none, rem, none, [])
       | .awaitingCI _ _ => (.working, none, [], none, [])
       | .parkedForOwner rs (.clearVerifyNoSurface _ rem) => (.parked, some .verify, rem, none, rs.toList)
+      | .parkedForOwner rs (.resumeResweepPrepare _ _ rem _) => (.parked, none, rem, none, rs.toList)
       | .parkedForOwner rs (.resumeSweepStep st _ rem) => (.parked, some st, rem, none, rs.toList)
       | .parkedForOwner rs (.resumeTwoPartClosure _ rem) => (.parked, none, rem, none, rs.toList)
       | .parkedForOwner rs _ => (.parked, none, [], none, rs.toList)
@@ -206,6 +208,40 @@ def projectPendingRecovery (s : KernelState) (runId : RunId) : RecoveryProbePlan
     | .awaitingEffect pending _ => .probePendingEffect pending
     | .sweeping _ _ _ | .firstPrinciplesRCA _ _ _ | .awaitingCI _ _ => .probeWorktreeAndResume
     | .parkedForOwner _ _ | .cleanPass _ _ | .passedWithClosure _ _ _ | .aborted _ _ => .noneRequired
+
+structure AuthorResweepCandidate where
+  runId : RunId
+  parkedHead : CommitSha
+  worktreeId : String
+  deriving DecidableEq
+
+namespace AuthorResweepCandidate
+
+instance : Repr AuthorResweepCandidate where
+  reprPrec c _ :=
+    s!"AuthorResweepCandidate(run={repr c.runId}, parkedHead={repr c.parkedHead}, wt={repr c.worktreeId})"
+
+end AuthorResweepCandidate
+
+def projectAuthorResweepCandidate
+    (s : KernelState)
+    (branchName : String)
+    (newHead : CommitSha) : Option AuthorResweepCandidate :=
+  match findBranchRunByBranch? s branchName with
+  | none => none
+  | some br =>
+    match br.policy, br.phase, br.custody with
+    | some _, .parkedForOwner reasons (.resumeTwoPartClosure parkedHead _), some (.pipelineOwned wtId _ _ .clean) =>
+      if reasons.toList.all ParkingReason.isAuthorResweepable &&
+         newHead != parkedHead &&
+         !br.allSubmittedHeads.contains newHead &&
+         !hasReservedSM1Defect s.ledger.sm1 br.defects &&
+         br.stagedClosures.all isNonWaivingStagedProposal &&
+         !hasUnfixedStagedAtHead br.defects br.stagedClosures newHead then
+        some { runId := br.runId, parkedHead := parkedHead, worktreeId := wtId }
+      else
+        none
+    | _, _, _ => none
 
 inductive PendingObligation where
   | completeCheckStep (step : CheckStep)
@@ -317,6 +353,8 @@ structure WindowAccum where
   seenDefects : List DefectDedupKey
   ejectedDefects : List EjectedDefectKey
   runHeads : List (RunId × CommitSha)
+  runHasPrepareCmd : List (RunId × Bool)
+  pendingResweepTarget : List (RunId × CommitSha)
   defects : Nat
   rework : Nat
   escapes : Nat
@@ -331,6 +369,20 @@ def upsertRunHead (heads : List (RunId × CommitSha)) (rid : RunId) (sha : Commi
     heads.map fun p => if p.1 == rid then (rid, sha) else p
   else
     heads ++ [(rid, sha)]
+
+def lookupRunHasPrepare (xs : List (RunId × Bool)) (rid : RunId) : Bool :=
+  ((xs.find? fun p => p.1 == rid).map (·.2)).getD false
+
+def upsertRunHasPrepare (xs : List (RunId × Bool)) (rid : RunId) (hasPrep : Bool) :
+    List (RunId × Bool) :=
+  if xs.any (fun p => p.1 == rid) then
+    xs.map fun p => if p.1 == rid then (rid, hasPrep) else p
+  else
+    xs ++ [(rid, hasPrep)]
+
+def removePendingResweep (xs : List (RunId × CommitSha)) (rid : RunId) :
+    List (RunId × CommitSha) :=
+  xs.filter fun p => p.1 != rid
 
 def entryConfirmedDefectKeys : PersistedEvent → List DefectDedupKey
   | .reviewStepReported rid rep =>
@@ -388,44 +440,89 @@ def applyWindowTransfer (seen : List DefectDedupKey) (ejected : List EjectedDefe
         | none => remEjAcc
       (seenAcc', remEjAcc')) (seen, [])
 
-def applyWindowHeadAndRework (heads : List (RunId × CommitSha)) (ev : PersistedEvent) :
-    List (RunId × CommitSha) × Nat :=
+def applyWindowHeadAndRework
+    (heads : List (RunId × CommitSha))
+    (hasPreps : List (RunId × Bool))
+    (pendingResweeps : List (RunId × CommitSha))
+    (ev : PersistedEvent) :
+    List (RunId × CommitSha) × List (RunId × Bool) × List (RunId × CommitSha) × Nat :=
   match ev with
-  | .enterChangeSet req => (upsertRunHead heads req.runId req.submittedHead, 0)
-  | .reviewStepReported rid rep => (upsertRunHead heads rid rep.headSha, 0)
-  | .verifyStepReported rid rep => (upsertRunHead heads rid rep.headSha, 0)
-  | .cleanStepCompleted rid _ headSha => (upsertRunHead heads rid headSha, 0)
-  | .effectCompleted key (.worktreePrepared _ headSha _) => (upsertRunHead heads key.runId headSha, 0)
-  | .effectCompleted key (.rebaseCompleted newHead _ _ _ _) => (upsertRunHead heads key.runId newHead, 0)
-  | .reconcilePendingEffect key (.worktreeObserved _ headSha _) => (upsertRunHead heads key.runId headSha, 0)
-  | .reconcilePendingEffect key (.rebaseObserved newHead _ _ _ _) => (upsertRunHead heads key.runId newHead, 0)
-  | .pass1AutoEditReported rid _ _ headSha _ _ _ => (upsertRunHead heads rid headSha, 0)
-  | .resumeInterruptedStep rid observedHead _ => (upsertRunHead heads rid observedHead, 0)
+  | .enterChangeSet req =>
+    (upsertRunHead heads req.runId req.submittedHead, hasPreps, removePendingResweep pendingResweeps req.runId, 0)
+  | .effectCompleted key (.policyLoaded pol) =>
+    (heads, upsertRunHasPrepare hasPreps key.runId pol.commands.prepare.isSome, pendingResweeps, 0)
+  | .reconcilePendingEffect key (.policyObserved pol) =>
+    (heads, upsertRunHasPrepare hasPreps key.runId pol.commands.prepare.isSome, pendingResweeps, 0)
+  | .authorResweep rid newHead _ =>
+    (heads, hasPreps, upsertRunHead pendingResweeps rid newHead, 0)
+  | .reviewStepReported rid rep => (upsertRunHead heads rid rep.headSha, hasPreps, pendingResweeps, 0)
+  | .verifyStepReported rid rep => (upsertRunHead heads rid rep.headSha, hasPreps, pendingResweeps, 0)
+  | .cleanStepCompleted rid _ headSha => (upsertRunHead heads rid headSha, hasPreps, pendingResweeps, 0)
+  | .effectCompleted key (.worktreePrepared _ headSha _) =>
+    (upsertRunHead heads key.runId headSha, hasPreps, pendingResweeps, 0)
+  | .effectCompleted key (.rebaseCompleted newHead _ _ _ _) =>
+    (upsertRunHead heads key.runId newHead, hasPreps, pendingResweeps, 0)
+  | .reconcilePendingEffect key (.worktreeObserved _ headSha _) =>
+    (upsertRunHead heads key.runId headSha, hasPreps, pendingResweeps, 0)
+  | .reconcilePendingEffect key (.rebaseObserved newHead _ _ _ _) =>
+    (upsertRunHead heads key.runId newHead, hasPreps, pendingResweeps, 0)
+  | .pass1AutoEditReported rid _ _ headSha _ _ _ => (upsertRunHead heads rid headSha, hasPreps, pendingResweeps, 0)
+  | .resumeInterruptedStep rid observedHead _ => (upsertRunHead heads rid observedHead, hasPreps, pendingResweeps, 0)
   | .effectCompleted key (.repairCommitLanded newHead cleanliness _ _) =>
     let advanced :=
       match lookupRunHead heads key.runId with
       | some prev => newHead != prev
       | none => true
     let count := if cleanliness == .clean && advanced then 1 else 0
-    (upsertRunHead heads key.runId newHead, count)
+    (upsertRunHead heads key.runId newHead, hasPreps, pendingResweeps, count)
   | .reconcilePendingEffect key (.repairCommitObserved observedHead cleanliness actualFixer? _) =>
     let advanced :=
       match lookupRunHead heads key.runId with
       | some prev => observedHead != prev
       | none => true
     let count := if cleanliness == .clean && actualFixer?.isSome && advanced then 1 else 0
-    (upsertRunHead heads key.runId observedHead, count)
+    (upsertRunHead heads key.runId observedHead, hasPreps, pendingResweeps, count)
   | .ownerDecided (some rid) (.resumeAfterExternalFix _ newHead cleanliness _ _ _) =>
     if cleanliness != .clean then
-      (heads, 0)
+      (heads, hasPreps, pendingResweeps, 0)
     else
       let advanced :=
         match lookupRunHead heads rid with
         | some prev => newHead != prev
         | none => true
       let count := if advanced then 1 else 0
-      (upsertRunHead heads rid newHead, count)
-  | _ => (heads, 0)
+      (upsertRunHead heads rid newHead, hasPreps, pendingResweeps, count)
+  | .effectCompleted key (.resweepWorktreePrepared obsHead cl prepOk _) =>
+    if cl != .clean || !prepOk then
+      (heads, hasPreps, pendingResweeps, 0)
+    else
+      let pending' := removePendingResweep pendingResweeps key.runId
+      let advanced :=
+        match lookupRunHead heads key.runId with
+        | some prev => obsHead != prev
+        | none => true
+      let count := if advanced then 1 else 0
+      (upsertRunHead heads key.runId obsHead, hasPreps, pending', count)
+  | .reconcilePendingEffect key (.resweepWorktreeObserved obsHead cl _) =>
+    if cl != .clean then
+      (heads, hasPreps, pendingResweeps, 0)
+    else
+      match lookupRunHead pendingResweeps key.runId with
+      | none => (heads, hasPreps, pendingResweeps, 0)
+      | some targetHead =>
+        if obsHead == targetHead then
+          if lookupRunHasPrepare hasPreps key.runId then
+            (heads, hasPreps, pendingResweeps, 0)
+          else
+            let advanced :=
+              match lookupRunHead heads key.runId with
+              | some prev => obsHead != prev
+              | none => true
+            let count := if advanced then 1 else 0
+            (upsertRunHead heads key.runId obsHead, hasPreps, removePendingResweep pendingResweeps key.runId, count)
+        else
+          (heads, hasPreps, pendingResweeps, 0)
+  | _ => (heads, hasPreps, pendingResweeps, 0)
 
 def foldWindowEntry (cutoffMs : Nat) (st : WindowAccum) (entry : JournalEntry) : WindowAccum :=
   let inWin := entry.timestampMs >= cutoffMs
@@ -442,7 +539,8 @@ def foldWindowEntry (cutoffMs : Nat) (st : WindowAccum) (entry : JournalEntry) :
         if acc.1.contains k then acc
         else (acc.1 ++ [k], acc.2 + 1))
       (seen1, 0)
-  let (heads2, addedRework) := applyWindowHeadAndRework st.runHeads entry.event
+  let (heads2, hasPreps2, pendingResweeps2, addedRework) :=
+    applyWindowHeadAndRework st.runHeads st.runHasPrepareCmd st.pendingResweepTarget entry.event
   let newChanges : List ChangeId :=
     if inWin then
       match entry.event with
@@ -461,6 +559,8 @@ def foldWindowEntry (cutoffMs : Nat) (st : WindowAccum) (entry : JournalEntry) :
     seenDefects := seen2
     ejectedDefects := ej1
     runHeads := heads2
+    runHasPrepareCmd := hasPreps2
+    pendingResweepTarget := pendingResweeps2
     defects := st.defects + if inWin then addedDefs else 0
     rework := st.rework + if inWin then addedRework else 0
     escapes := st.escapes + newEscapes }
@@ -470,7 +570,7 @@ def projectWindowFVMetrics (entries : List JournalEntry) (nowMs windowDays : Nat
   let cutoffMs := nowMs - windowMs
   let upToNow := entries.filter fun e => e.timestampMs <= nowMs
   let acc : WindowAccum :=
-    upToNow.foldl (foldWindowEntry cutoffMs) ⟨[], [], [], [], 0, 0, 0⟩
+    upToNow.foldl (foldWindowEntry cutoffMs) ⟨[], [], [], [], [], [], 0, 0, 0⟩
   let changesCount := acc.changeIds.length
   { windowDays := windowDays
     changesEntered := changesCount
