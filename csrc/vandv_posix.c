@@ -251,6 +251,45 @@ int vv_ambient_env(char **out_buf, size_t *out_len, size_t *out_count, int *oe) 
   return vv_err(VV_OK, 0, oe);
 }
 #if defined(__APPLE__)
+static int vv_mac_proc_exiting_or_zombie(const struct kinfo_proc *kp) {
+  return kp->kp_proc.p_stat == SZOMB || (kp->kp_proc.p_flag & P_WEXIT) != 0;
+}
+static int vv_mac_proc_kinfo(uint32_t pid, struct kinfo_proc *out_kp, int *oe) {
+  int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+  size_t len = sizeof(*out_kp);
+  if (sysctl(mib, 4, out_kp, &len, NULL, 0) != 0) {
+    int e = errno;
+    return vv_err(e == ESRCH ? VV_ERR_NOT_FOUND : VV_ERR_OS, e, oe);
+  }
+  if (len < sizeof(*out_kp) || vv_mac_proc_exiting_or_zombie(out_kp)) {
+    return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  }
+  return vv_err(VV_OK, 0, oe);
+}
+static int vv_mac_proc_reprobe_gone(uint32_t pid, const struct kinfo_proc *kp) {
+  struct kinfo_proc rkp;
+  int re = 0;
+  int rrc = vv_mac_proc_kinfo(pid, &rkp, &re);
+  if (rrc == VV_ERR_NOT_FOUND) return 1;
+  if (rrc == VV_OK &&
+      (rkp.kp_proc.p_starttime.tv_sec != kp->kp_proc.p_starttime.tv_sec ||
+       rkp.kp_proc.p_starttime.tv_usec != kp->kp_proc.p_starttime.tv_usec)) {
+    return 1;
+  }
+  return 0;
+}
+static int vv_mac_procargs_err(uint32_t pid, const struct kinfo_proc *kp, int e, int *oe) {
+  if (e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  if ((e == EPERM || e == EACCES || e == EINVAL) &&
+      (pid == 1u || kp->kp_eproc.e_ucred.cr_uid != geteuid() ||
+       (kp->kp_proc.p_flag & P_SUGID) != 0)) {
+    return vv_err(VV_OK, 0, oe);
+  }
+  if ((e == EINVAL || e == EIO || e == EFAULT) && vv_mac_proc_reprobe_gone(pid, kp)) {
+    return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  }
+  return vv_err(VV_ERR_OS, e, oe);
+}
 static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
                             char *comm_buf, size_t comm_cap,
                             char **out_argv, size_t *out_argv_len,
@@ -270,14 +309,8 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
     int e = errno;
     if (e == ENOMEM) {
       raw_cap = argmax;
-    } else if (e == ESRCH) {
-      return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
-    } else if ((e == EPERM || e == EACCES || e == EINVAL) &&
-               (pid == 1u || kp->kp_eproc.e_ucred.cr_uid != geteuid() ||
-                (kp->kp_proc.p_flag & P_SUGID) != 0)) {
-      return vv_err(VV_OK, 0, oe);
     } else {
-      return vv_err(VV_ERR_OS, e, oe);
+      return vv_mac_procargs_err(pid, kp, e, oe);
     }
   } else if (raw_cap < sizeof(int)) {
     raw_cap = argmax;
@@ -315,16 +348,13 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
       raw_cap = (attempt == 0 && argmax > next_cap) ? argmax : next_cap;
       continue;
     }
-    if (e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
-    if ((e == EPERM || e == EACCES || e == EINVAL) &&
-        (pid == 1u || kp->kp_eproc.e_ucred.cr_uid != geteuid() ||
-         (kp->kp_proc.p_flag & P_SUGID) != 0)) {
-      return vv_err(VV_OK, 0, oe);
-    }
-    return vv_err(VV_ERR_OS, e, oe);
+    return vv_mac_procargs_err(pid, kp, e, oe);
   }
   if (!raw || got_len < sizeof(int)) {
     vv_free_buf(raw, alloc_len);
+    if (vv_mac_proc_reprobe_gone(pid, kp)) {
+      return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+    }
     return vv_err(VV_ERR_OS, EOVERFLOW, oe);
   }
   int argc = 0;
@@ -390,6 +420,9 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
   return vv_err(VV_OK, 0, oe);
 }
 #elif defined(__linux__)
+static int vv_linux_is_zombie_state(char st) {
+  return st == 'Z' || st == 'X' || st == 'x';
+}
 static int vv_read_proc_stat(uint32_t pid, char *buf, size_t cap, int *oe) {
   char p[64]; int fd, e = 0; size_t total = 0u; ssize_t n = 0;
   if (cap < 2u) return vv_err(VV_ERR_INVALID, EINVAL, oe);
@@ -421,18 +454,67 @@ static int vv_read_proc_stat(uint32_t pid, char *buf, size_t cap, int *oe) {
   buf[total] = '\0';
   return vv_err(VV_OK, 0, oe);
 }
+static int vv_parse_proc_stat(const char *buf, char *out_state, uint32_t *out_ppid,
+                              const char **out_comm, size_t *out_comm_len, int *oe) {
+  const char *lp = strchr(buf, '(');
+  const char *rp = strrchr(buf, ')');
+  const char *p;
+  char state;
+  uint64_t pp = 0u;
+  if (!lp || !rp || rp <= lp) return vv_err(VV_ERR_OS, EINVAL, oe);
+  for (p = rp + 1; *p == ' '; p++) {}
+  if (!*p || *p == '\n' || p[1] != ' ') return vv_err(VV_ERR_OS, EINVAL, oe);
+  state = *p;
+  for (p += 2; *p == ' '; p++) {}
+  if (*p < '0' || *p > '9') return vv_err(VV_ERR_OS, EINVAL, oe);
+  for (; *p >= '0' && *p <= '9'; p++) {
+    pp = pp * 10u + (uint64_t)(*p - '0');
+    if (pp > (uint64_t)INT_MAX) return vv_err(VV_ERR_OS, EINVAL, oe);
+  }
+  if (*p && *p != ' ' && *p != '\n') return vv_err(VV_ERR_OS, EINVAL, oe);
+  if (out_state) { *out_state = state; }
+  if (out_ppid) { *out_ppid = (uint32_t)pp; }
+  if (out_comm) { *out_comm = lp + 1; }
+  if (out_comm_len) { *out_comm_len = (size_t)(rp - lp - 1); }
+  return vv_err(VV_OK, 0, oe);
+}
+static int vv_linux_reprobe_not_live(uint32_t pid, int *oe) {
+  char sbuf[4096];
+  char state = '\0';
+  int se = 0;
+  int src = vv_read_proc_stat(pid, sbuf, sizeof(sbuf), &se);
+  if (src == VV_ERR_NOT_FOUND) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  if (src != VV_OK) return vv_err(src, se, oe);
+  src = vv_parse_proc_stat(sbuf, &state, NULL, NULL, NULL, &se);
+  if (src != VV_OK) return vv_err(src, se, oe);
+  if (vv_linux_is_zombie_state(state)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  return vv_err(VV_OK, 0, oe);
+}
+static int vv_linux_cmdline_read_err(uint32_t pid, int e, int *oe) {
+  if (e == ENOENT || e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  if (e == EIO || e == EFAULT) {
+    int re = 0;
+    if (vv_linux_reprobe_not_live(pid, &re) == VV_ERR_NOT_FOUND) {
+      return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+    }
+  }
+  return vv_err(VV_ERR_OS, e, oe);
+}
 static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_len,
                                 size_t max_argv_bytes, int *oe) {
   char p[64]; int fd, e = 0;
   snprintf(p, sizeof(p), "/proc/%u/cmdline", pid);
   if ((fd = vv_open_r(p, O_RDONLY | O_CLOEXEC, 0)) < 0) {
     e = errno;
-    if (e == ENOENT || e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, e, oe);
+    if (e == ENOENT || e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
     if (e == EACCES || e == EPERM) {
       char dp[64]; struct stat dst;
       snprintf(dp, sizeof(dp), "/proc/%u", pid);
-      if (pid == 1u || (stat(dp, &dst) == 0 && dst.st_uid != geteuid())) {
-        return vv_err(VV_OK, 0, oe);
+      if (pid == 1u) return vv_err(VV_OK, 0, oe);
+      if (stat(dp, &dst) == 0) {
+        if (dst.st_uid != geteuid()) return vv_err(VV_OK, 0, oe);
+      } else if (errno == ENOENT || errno == ESRCH) {
+        return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
       }
     }
     return vv_err(VV_ERR_OS, e, oe);
@@ -448,7 +530,7 @@ static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_
         do { xn = read(fd, &extra, 1u); } while (xn < 0 && errno == EINTR);
         if (xn < 0) {
           e = errno; close(fd); vv_free_buf(buf, total);
-          return vv_err((e == ENOENT || e == ESRCH) ? VV_ERR_NOT_FOUND : VV_ERR_OS, e, oe);
+          return vv_linux_cmdline_read_err(pid, e, oe);
         }
         if (xn > 0) { close(fd); vv_free_buf(buf, total); return vv_err(VV_ERR_OS, EOVERFLOW, oe); }
         break;
@@ -464,13 +546,16 @@ static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_
     do { n = read(fd, buf + total, cap - total); } while (n < 0 && errno == EINTR);
     if (n < 0) {
       e = errno; close(fd); vv_free_buf(buf, total);
-      return vv_err((e == ENOENT || e == ESRCH) ? VV_ERR_NOT_FOUND : VV_ERR_OS, e, oe);
+      return vv_linux_cmdline_read_err(pid, e, oe);
     }
     if (n == 0) break;
     total += (size_t)n;
   }
   close(fd);
-  if (total == 0u) { vv_free_buf(buf, 0u); return vv_err(VV_OK, 0, oe); }
+  if (total == 0u) {
+    vv_free_buf(buf, 0u);
+    return vv_linux_reprobe_not_live(pid, oe);
+  }
   if (buf[total - 1u] != '\0') {
     if (total >= max_argv_bytes) { vv_free_buf(buf, total); return vv_err(VV_ERR_OS, EOVERFLOW, oe); }
     buf[total++] = '\0';
@@ -493,28 +578,40 @@ int vv_proc_info_bounded(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_
   if (out_argv) { *out_argv = NULL; }
   if (out_argv_len) { *out_argv_len = 0u; }
 #if defined(__APPLE__)
-  { int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid}; struct kinfo_proc kp; size_t len = sizeof(kp); char pbuf[PROC_PIDPATHINFO_MAXSIZE];
-    if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0) return vv_err(VV_ERR_OS, errno, oe);
-    if (len < sizeof(kp)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  { struct kinfo_proc kp; char pbuf[PROC_PIDPATHINFO_MAXSIZE]; int rc;
+    if ((rc = vv_mac_proc_kinfo(pid, &kp, oe)) != VV_OK) return rc;
     *out_ppid = (uint32_t)kp.kp_eproc.e_ppid;
     snprintf(comm_buf, comm_cap, "%s", proc_pidpath((int)pid, pbuf, sizeof(pbuf)) > 0 ? pbuf : kp.kp_proc.p_comm);
     if (out_argv && out_argv_len) {
       int arc = vv_mac_proc_argv(pid, &kp, comm_buf, comm_cap, out_argv, out_argv_len, max_argv_bytes, oe);
-      if (arc != VV_OK) return arc;
+      if (arc != VV_OK) {
+        *out_ppid = 0u;
+        comm_buf[0] = '\0';
+        return arc;
+      }
     } }
 #elif defined(__linux__)
-  { char buf[4096], exe_p[64], *lp, *rp, *p; ssize_t en; uint64_t pp = 0; int rc;
+  { char buf[4096], exe_p[64], state = '\0'; const char *comm_ptr = NULL; size_t comm_len = 0u;
+    ssize_t en; uint32_t pp = 0u; int rc;
     if ((rc = vv_read_proc_stat(pid, buf, sizeof(buf), oe)) != VV_OK) return rc;
-    if (!(lp = strchr(buf, '(')) || !(rp = strrchr(buf, ')')) || rp <= lp) return vv_err(VV_ERR_OS, EINVAL, oe);
-    for (p = rp + 1; *p == ' '; p++) {} if (!*p || *p == '\n' || p[1] != ' ') { return vv_err(VV_ERR_OS, EINVAL, oe); }
-    for (p += 2; *p == ' '; p++) {} if (*p < '0' || *p > '9') { return vv_err(VV_ERR_OS, EINVAL, oe); }
-    for (; *p >= '0' && *p <= '9'; p++) { pp = pp * 10u + (uint64_t)(*p - '0'); if (pp > (uint64_t)INT_MAX) { return vv_err(VV_ERR_OS, EINVAL, oe); } }
-    if (*p && *p != ' ' && *p != '\n') { return vv_err(VV_ERR_OS, EINVAL, oe); } *out_ppid = (uint32_t)pp;
+    if ((rc = vv_parse_proc_stat(buf, &state, &pp, &comm_ptr, &comm_len, oe)) != VV_OK) return rc;
+    if (vv_linux_is_zombie_state(state)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+    *out_ppid = pp;
     snprintf(exe_p, sizeof(exe_p), "/proc/%u/exe", pid);
-    if ((en = readlink(exe_p, comm_buf, comm_cap - 1u)) > 0) { comm_buf[(size_t)en] = '\0'; }
-    else { size_t cl = (size_t)(rp - lp - 1); if (cl >= comm_cap) { cl = comm_cap - 1u; } memcpy(comm_buf, lp + 1, cl); comm_buf[cl] = '\0'; }
+    if ((en = readlink(exe_p, comm_buf, comm_cap - 1u)) > 0) {
+      comm_buf[(size_t)en] = '\0';
+    } else {
+      size_t cl = comm_len;
+      if (cl >= comm_cap) { cl = comm_cap - 1u; }
+      memcpy(comm_buf, comm_ptr, cl);
+      comm_buf[cl] = '\0';
+    }
     if (out_argv && out_argv_len) {
-      if ((rc = vv_read_proc_cmdline(pid, out_argv, out_argv_len, max_argv_bytes, oe)) != VV_OK) return rc;
+      if ((rc = vv_read_proc_cmdline(pid, out_argv, out_argv_len, max_argv_bytes, oe)) != VV_OK) {
+        *out_ppid = 0u;
+        comm_buf[0] = '\0';
+        return rc;
+      }
     } }
 #else
   return vv_err(VV_ERR_OS, ENOTSUP, oe);
