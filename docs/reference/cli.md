@@ -94,7 +94,7 @@ vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] 
 
 ### `vandv run`
 
-Execute the gate synchronously in the foreground on a non-default feature branch and exit immediately at `checks-passed` (`0`), `parked` (`10`), or `FailFast` contention (`11`).
+Execute the gate synchronously in the foreground on a non-default feature branch and exit immediately at `checks-passed` (`0`), `parked` (`10`), or `FailFast` contention (`11`). When no active or non-terminal run already exists on the branch (preserving `FailFast` exit `11` precedence), `vandv run` runs a read-only pre-entry remote containment preflight before writing SQLite state: if `<remote>/<branch>` already exists and satisfies none of `remote_head == submitted_head`, `isAncestor(remote_head, submitted_head)`, `isAncestor(remote_head, target_default_base)`, or `identicalTree(remote_head, submitted_head)`, it fails fast (exit `1`) reporting `branch`, `submitted_head`, `remote_head`, and recovery options (`merge <remote>/<branch>`, use a fresh branch name, or reconcile with `vandv sync`).
 
 ```sh
 vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]... \

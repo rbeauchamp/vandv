@@ -704,6 +704,28 @@ def probeRunLiveness
     (dbRelName : String := VandVShell.Store.defaultDbFileName) : IO (Except LockError StatusProbeResult) :=
   probeRunLivenessWithHook vandvHome repo runId dbRelName none
 
+def isBranchLockHeldReadOnly
+    (vandvHome : String)
+    (repo : RepoId)
+    (branchName : String) : IO (Except LockError Bool) := do
+  let normBranch ← match normalizeAndValidateBranch branchName with
+    | .ok b => pure b
+    | .error e => return .error e
+  let branchLockName ← match branchLockFileName repo normBranch with
+    | .ok f => pure f
+    | .error e => return .error e
+  match ← inspectReadOnlyHome vandvHome with
+  | .error e => return .error e
+  | .ok none => return .ok false
+  | .ok (some resolvedHome) =>
+    match ← probeLockFileReadOnly resolvedHome branchLockName with
+    | .error e => return .error e
+    | .ok .wouldBlock => return .ok true
+    | .ok .notFound => return .ok false
+    | .ok (.acquiredSh fd _) =>
+      releaseLockFd fd
+      return .ok false
+
 def probeBranchStatusWithLiveness
     (vandvHome : String)
     (repo : RepoId)
