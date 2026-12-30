@@ -1805,24 +1805,32 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   let verPrompt := buildVerifyPrompt policy (← mkSpec .readOnlyVerify) changed none [] false
   let lintPrompt := buildLintPrompt (← mkSpec .readOnlyLint) changed [] []
 
-  let knownRuleWireNames : List String :=
+  let promptKnownRuleWireNames : List String :=
     [ "rule:go-vet", "rule:staticcheck", "rule:exhaustive", "rule:lean-no-sorry",
       "rule:lean-audit-purity", "rule:lean-no-comments", "rule:regula-standard-logical",
       "rule:shellcheck", "rule:hygiene-boundary", "rule:trusted-config-boundary",
       "rule:protected-path-boundary", "rule:neutralization-boundary",
       "rule:push-safety-boundary", "rule:verify-claim-contract",
-      "rule:review-coverage-contract", "rule:doc-factual-accuracy" ]
+      "rule:review-coverage-contract" ]
+  let knownRuleWireNames : List String :=
+    promptKnownRuleWireNames ++ ["rule:doc-factual-accuracy"]
   let findingKeys : List String :=
     [ "\"finding_id\"", "\"run_id\"", "\"category\"", "\"description\"",
       "\"confirmed-defect\"", "\"refuted-false-positive\"",
       "\"non-blocking-observation\"", "\"infrastructure-flake\"",
       "\"defect_class\"", "\"scope\"", "\"repo-file\"", "\"package-dir\"", "\"known-rule\"",
       "existing in the repo tree at head_sha", "never a synthetic scope",
+      "scope file-specific documentation findings with {\"kind\": \"repo-file\", \"value\": \"<canonical-path>\"}",
+      "never pairing \"defect_class\": null with catch-all rule:doc-factual-accuracy",
       "\"attributed_changes\"", "\"root_causes\"", "\"stage\"", "\"summary\"",
       "\"intent\"", "\"spec\"", "\"design\"", "\"code\"", "\"check\"", "\"instruction\"",
       "\"content_key\"", "\"repair_introduced\"", "\"rule_fix_target_repo\"",
       "\"flake_source\"", "\"carries_risk_accept\"", "\"carries_closure\"" ] ++
-    knownRuleWireNames.map (fun r => "\"" ++ r ++ "\"")
+    promptKnownRuleWireNames.map (fun r => "\"" ++ r ++ "\"")
+  let docScopeGuidance : List String :=
+    [ "{\"kind\": \"repo-file\", \"value\": \"<canonical-path>\"}",
+      "{\"kind\": \"package-dir\", \"value\": \"<canonical-dir>\"}",
+      "never emit an unclassified finding with catch-all rule:doc-factual-accuracy" ]
   let claimKeys : List String :=
     [ "\"status\"", "\"live\"", "\"evidence_or_reason\"", "\"tracked_by\"",
       "\"pass\"", "\"fail\"", "\"machine-checked\"", "\"argued\"", "\"assumed\"", "\"open\"",
@@ -1842,8 +1850,13 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
       "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
       "when \"auto_edit_kind\" is \"lint-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
 
-  requirePromptContainsAll "scen-i review prompt" revPrompt findingKeys
-  requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules)
+  requirePromptContainsAll "scen-i review prompt" revPrompt (findingKeys ++ docScopeGuidance)
+  requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules ++ docScopeGuidance)
+  requireTrue "scen-i prompts do not advertise rule:doc-factual-accuracy in known-rule enum alternatives"
+    (!Host.containsSubstr revPrompt "|\"rule:doc-factual-accuracy\"" &&
+     !Host.containsSubstr docPrompt "|\"rule:doc-factual-accuracy\"" &&
+     !Host.containsSubstr verPrompt "|\"rule:doc-factual-accuracy\"" &&
+     !Host.containsSubstr lintPrompt "|\"rule:doc-factual-accuracy\"")
   requireTrue "scen-i read-only document prompt does not ask for non-empty modified_paths"
     (!Host.containsSubstr docPrompt "when \"auto_edit_kind\" is \"document-factual-defect\", \"modified_paths\" MUST be non-empty")
   requireTrue "scen-i read-only document prompt does not advertise document-factual-defect union"
@@ -1851,7 +1864,7 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
   requirePromptContainsAll "scen-i verify prompt" verPrompt (claimKeys ++ findingKeys)
   requirePromptContainsAll "scen-i lint prompt" lintPrompt (findingKeys ++ lintRules)
 
-  let pathExists : String → Bool := fun p => p == "src/app.txt" || p == "docs/guide.md" || p == "src"
+  let pathExists : String → Bool := fun p => p == "src/app.txt" || p == "docs/guide.md" || p == "src" || p == "docs"
   let mkConfirmed (fid ckey : String) (scopeObj : JsonValue) : JsonValue := .obj
     [ ("finding_id", .str fid)
     , ("run_id", .str runId.value)
@@ -1953,6 +1966,68 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
   let _ ← expectOk "scen-i lint null auto_edit_kind with 1 confirmed-defect decodes"
     (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullOneConfirmedPayload))
+
+  let mkUnclassifiedDoc (fid ckey : String) (defectClsVal : JsonValue) (scopeObj : JsonValue) : JsonValue := .obj
+    [ ("finding_id", .str fid)
+    , ("run_id", .str runId.value)
+    , ("category", .str "confirmed-defect")
+    , ("description", .str "Factual documentation mismatch in guide")
+    , ("defect_class", defectClsVal)
+    , ("scope", scopeObj)
+    , ("attributed_changes", .arr [.str chgId.value])
+    , ("root_causes", .arr [.obj [("stage", .str "spec"), ("summary", .str "Documentation drifted from live contract")]])
+    , ("content_key", .str ckey)
+    , ("repair_introduced", .bool false) ]
+
+  let docUnclassifiedFilePayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [mkUnclassifiedDoc "f-doc-file-1" "doc-file-scope" .null (.obj [("kind", .str "repo-file"), ("value", .str "docs/guide.md")])])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let docUnclassifiedFileDec ← expectOk "scen-i unclassified repo-file doc finding decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docUnclassifiedFilePayload))
+  requireTrue "scen-i unclassified repo-file doc finding keeps file scope"
+    (match docUnclassifiedFileDec.findings with
+     | [.confirmedDefect cf] => cf.source.key.render == "unclassified@file:docs/guide.md"
+     | _ => false)
+
+  let docUnclassifiedDirPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [mkUnclassifiedDoc "f-doc-dir-1" "doc-dir-scope" .null (.obj [("kind", .str "package-dir"), ("value", .str "docs")])])
+    , ("auto_edit_kind", .null)
+    , ("modified_paths", .arr []) ])
+  let docUnclassifiedDirDec ← expectOk "scen-i unclassified package-dir doc finding decodes"
+    (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docUnclassifiedDirPayload))
+  requireTrue "scen-i unclassified package-dir doc finding keeps dir scope"
+    (match docUnclassifiedDirDec.findings with
+     | [.confirmedDefect cf] => cf.source.key.render == "unclassified@dir:docs"
+     | _ => false)
+
+  for (label, clsVal, ruleVal) in
+      [ ("null-lower", JsonValue.null, "rule:doc-factual-accuracy")
+      , ("whitespace-lower", JsonValue.str "   ", "rule:doc-factual-accuracy")
+      , ("null-upper", JsonValue.null, "RULE:DOC-FACTUAL-ACCURACY") ] do
+    let catchAllFinding := mkUnclassifiedDoc "f-doc-catchall" "doc-catchall" clsVal
+      (.obj [("kind", .str "known-rule"), ("value", .str ruleVal)])
+    let badDocPayload := renderJson (.obj
+      [ ("head_sha", .str headSha.value)
+      , ("findings", .arr [catchAllFinding])
+      , ("auto_edit_kind", .null)
+      , ("modified_paths", .arr []) ])
+    let badDocErr ← expectErr s!"scen-i document rejects unclassified rule:doc-factual-accuracy ({label})"
+      (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content badDocPayload))
+    match badDocErr with
+    | .invalidScope _ => pure ()
+    | other => failTest s!"scen-i expected invalidScope for document unclassified catch-all ({label}), got {reprStr other}"
+    let badRevPayload := renderJson (.obj
+      [ ("head_sha", .str headSha.value)
+      , ("reviewed_paths", .arr [.str "src/app.txt", .str "docs/guide.md"])
+      , ("findings", .arr [catchAllFinding]) ])
+    let badRevErr ← expectErr s!"scen-i review rejects unclassified rule:doc-factual-accuracy ({label})"
+      (decodeReviewOutputJson policy changed pathExists (.content badRevPayload))
+    match badRevErr with
+    | .invalidScope _ => pure ()
+    | other => failTest s!"scen-i expected invalidScope for review unclassified catch-all ({label}), got {reprStr other}"
 
   let docNullTwoConfirmedPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -3164,6 +3239,91 @@ def scenarioM_HeavyStepsTimeoutAndLimitWiring (env : TestHarnessEnv) : IO Unit :
     failTest "scen-m3 expected tooLong for 513-byte limit, got ok"
   IO.println "DriverTest Scenario M (heavy_steps timeout, limit admission contention, and auto_fix.ci refusal): OK"
 
+def scenarioN_DocScopeContractAndSM1Isolation (env : TestHarnessEnv) : IO Unit := do
+  let yaml :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 2\n" ++
+    "  document: 2\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo VERIFY_N_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteDir, srcDir, _) ← initBareAndWorkRepo env.workDir "scen-n-docscope" yaml
+  let ownership ← mkOwnership "example-org/example-repo" ["owner-alice"]
+  let homeN ← mkSubDir env.workDir "scen-n-home"
+
+  let shaN1 ← checkoutNewBranchAndCommit srcDir "feat/n1-doc-catchall-corrects"
+    [("docs/guide.md", "# Guide\nneeds file-scoped repair\n")] "docs: update guide with initial catch-all correction"
+  let ghN1 ← mkSubDir env.workDir "scen-n1-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-unclassified-catchall-then-repo-file"
+  let cfgN1 ← mkTestDriverConfig env homeN srcDir remoteDir ghN1
+  let resN1 ← expectOk "scen-n1 catch-all doc finding rejected then corrected to repo-file and auto-repaired"
+    (← runGate cfgN1 (mkSimpleReq "n1-doc" "feat/n1-doc-catchall-corrects" shaN1
+      "Verify unclassified rule:doc-factual-accuracy triggers schema correction to repo-file and auto-repairs cleanly"))
+  requireTrue s!"scen-n1 terminal checks-passed without override (liveness={resN1.status.liveness.wireName}, parked={resN1.status.parked}, reasons={reprStr resN1.status.parkingReasons})"
+    (resN1.status.liveness == .terminal && !resN1.status.parked && resN1.receipt.passed && !resN1.receipt.passedWithOverride)
+  requireTrue s!"scen-n1 repairRounds == 1 and document invoked 3 times (1 rejected + 1 corrected + 1 post-repair clean)"
+    (resN1.status.repairRounds == 1 &&
+     (← readCounterFile env.fakeAgyDir "document") == 3 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1 &&
+     (← readCounterFile env.fakeAgyDir "fixer") == 1)
+  let (stN1, _) ← loadRehydratedState homeN ownership
+  requireTrue "scen-n1 SM1 records only file-scoped docs/guide.md (zero catch-all rule:doc-factual-accuracy)"
+    (stN1.ledger.sm1.length == 1 &&
+     stN1.ledger.sm1.all (fun r => r.source.key.render == "unclassified@file:docs/guide.md" && r.totalDistinctOccurrences == 1))
+
+  let shaN2 ← checkoutNewBranchAndCommit srcDir "feat/n2-second-doc-file"
+    [("docs/other.md", "# Other\nsecond disjoint doc file\n")] "docs: update disjoint docs/other.md"
+  let ghN2 ← mkSubDir env.workDir "scen-n2-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-repo-file-second-doc-autorepair"
+  let cfgN2 ← mkTestDriverConfig env homeN srcDir remoteDir ghN2
+  let resN2 ← expectOk "scen-n2 disjoint repo-file doc finding auto-repairs without SM1 collision"
+    (← runGate cfgN2 (mkSimpleReq "n2-doc" "feat/n2-second-doc-file" shaN2
+      "Verify disjoint docs/other.md finding gets its own SM1 key without colliding with docs/guide.md"))
+  requireTrue s!"scen-n2 terminal checks-passed without chronic-churn collision (liveness={resN2.status.liveness.wireName}, parked={resN2.status.parked}, reasons={reprStr resN2.status.parkingReasons})"
+    (resN2.status.liveness == .terminal && !resN2.status.parked && resN2.receipt.passed && !resN2.receipt.passedWithOverride)
+  let (stN2, _) ← loadRehydratedState homeN ownership
+  let renderedSourcesN2 := stN2.ledger.sm1.map (fun r => r.source.key.render)
+  requireTrue s!"scen-n2 SM1 keeps disjoint file keys (got {reprStr renderedSourcesN2})"
+    (stN2.ledger.sm1.length == 2 &&
+     renderedSourcesN2.contains "unclassified@file:docs/guide.md" &&
+     renderedSourcesN2.contains "unclassified@file:docs/other.md" &&
+     !renderedSourcesN2.contains "unclassified@rule:doc-factual-accuracy" &&
+     stN2.ledger.sm1.all (fun r => r.totalDistinctOccurrences == 1))
+
+  let homeN3 ← mkSubDir env.workDir "scen-n3-home"
+  let shaN3 ← checkoutNewBranchAndCommit srcDir "feat/n3-doc-catchall-always"
+    [("docs/guide.md", "# Guide\npersistent catch-all doc scope\n")] "docs: persistent catch-all doc scope fails closed"
+  let ghN3 ← mkSubDir env.workDir "scen-n3-gh"
+  resetFakeAgyDir env.fakeAgyDir "doc-unclassified-catchall-always"
+  let cfgN3 ← mkTestDriverConfig env homeN3 srcDir remoteDir ghN3
+  let errN3 ← expectErr "scen-n3 persistent document catch-all rule:doc-factual-accuracy fails closed"
+    (← runGate cfgN3 (mkSimpleReq "n3-doc" "feat/n3-doc-catchall-always" shaN3
+      "Verify persistent unclassified rule:doc-factual-accuracy on document turn fails closed without polluting SM1"))
+  match errN3 with
+  | .agentError (.malformedOutputAfterCorrection (.invalidScope _) (.invalidScope _) _) => pure ()
+  | other => failTest s!"scen-n3 expected malformedOutputAfterCorrection invalidScope, got {other.describe}"
+  let (stN3, _) ← loadRehydratedState homeN3 ownership
+  requireTrue "scen-n3 rejected catch-all finding never enters SM1" stN3.ledger.sm1.isEmpty
+
+  let homeN4 ← mkSubDir env.workDir "scen-n4-home"
+  let shaN4 ← checkoutNewBranchAndCommit srcDir "feat/n4-review-catchall-always"
+    [("docs/guide.md", "# Guide\npersistent catch-all review scope\n")] "docs: persistent catch-all review scope fails closed"
+  let ghN4 ← mkSubDir env.workDir "scen-n4-gh"
+  resetFakeAgyDir env.fakeAgyDir "review-unclassified-catchall-always"
+  let cfgN4 ← mkTestDriverConfig env homeN4 srcDir remoteDir ghN4
+  let errN4 ← expectErr "scen-n4 persistent review catch-all rule:doc-factual-accuracy fails closed"
+    (← runGate cfgN4 (mkSimpleReq "n4-rev" "feat/n4-review-catchall-always" shaN4
+      "Verify persistent unclassified rule:doc-factual-accuracy on review turn fails closed without polluting SM1"))
+  match errN4 with
+  | .agentError (.malformedOutputAfterCorrection (.invalidScope _) (.invalidScope _) _) => pure ()
+  | other => failTest s!"scen-n4 expected malformedOutputAfterCorrection invalidScope, got {other.describe}"
+  let (stN4, _) ← loadRehydratedState homeN4 ownership
+  requireTrue "scen-n4 rejected review catch-all finding never enters SM1" stN4.ledger.sm1.isEmpty
+  IO.println "DriverTest Scenario N (doc scope contract, correction recovery, fail-closed catch-all rejection, and SM1 file isolation): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [workDir, cleanDir, fakeAgy, fakeAgyDir, fakeDriverGh, fakeBaseGh] =>
@@ -3189,7 +3349,8 @@ public def main (args : List String) : IO UInt32 := do
     scenarioK_PRNarrativeTemplateSynthesisAndTitles env
     scenarioL_BareMirrorBaseRefsAndPrBaseOverride env
     scenarioM_HeavyStepsTimeoutAndLimitWiring env
-    IO.println "DriverTest: ALL 13 SCENARIO GROUPS PASSED"
+    scenarioN_DocScopeContractAndSM1Isolation env
+    IO.println "DriverTest: ALL 14 SCENARIO GROUPS PASSED"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-driver-test <workDir> <cleanDir> <fakeAgy> <fakeAgyDir> <fakeDriverGh> <fakeBaseGh>"

@@ -1668,7 +1668,8 @@ theorem verifyOutput_rejects_noSurface_unexpectedTests_and_confirmedDefect
       exact hRcOk
     unfold decodeGateFinding
     simp only [confirmedRaw, hFid, hRid, hCid, hRcEntry, mapExcept, DefectClass.parse,
-      DefectSource.construct, NonEmptyList.ofList?, asciiLower, trimStr, hasForbiddenControl]
+      decodeFreshFindingSource, DefectSource.construct, NonEmptyList.ofList?, asciiLower, trimStr,
+      hasForbiddenControl]
     exact ⟨_, rfl⟩
   obtain ⟨cf, hCf⟩ := hFindOk
   refine ⟨?_, ?_, ?_⟩
@@ -2739,6 +2740,358 @@ theorem validateSnapshotStagedProposal_rejects_case108_split_deferral_sibling_au
   simp only [d, bobChecker, ledger, ownership, bne_self_eq_false, Bool.false_eq_true,
     Bool.false_or, Bool.or_false, Option.isSome_none, ↓reduceIte, hBobContains]
   rfl
+
+theorem decodeFreshFindingSource_rejects_unclassified_docFactualAccuracy
+    (repo : RepoId) (cls : DefectClass) (p : RepoPathScope) :
+    decodeFreshFindingSource repo none (some (.knownRule .docFactualAccuracy)) =
+      .error (.invalidScope
+        "unclassified finding cannot use catch-all scope 'rule:doc-factual-accuracy'; use repo-file or package-dir for file-specific documentation findings") ∧
+    DefectSource.construct repo none (some (.knownRule .docFactualAccuracy)) =
+      .ok ⟨repo, .unclassified (.knownRule .docFactualAccuracy)⟩ ∧
+    KnownRuleId.parse "rule:doc-factual-accuracy" = .ok .docFactualAccuracy ∧
+    decodeFreshFindingSource repo (some cls) (some (.knownRule .docFactualAccuracy)) =
+      .ok ⟨repo, .classified cls (.specific (.knownRule .docFactualAccuracy))⟩ ∧
+    decodeFreshFindingSource repo none (some (.repoFile p)) =
+      .ok ⟨repo, .unclassified (.repoFile p)⟩ ∧
+    decodeFreshFindingSource repo none (some (.packageDir p)) =
+      .ok ⟨repo, .unclassified (.packageDir p)⟩ :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem string_toLower_eq (s t : String) (h : s.toList.map Char.toLower = t.toList) :
+    s.toLower = t :=
+  String.toList_inj.mp (by rw [String.toLower, String.toList_map, h])
+
+private theorem parseKnownRule_docFactualAccuracy_lower :
+    SpecificScope.parseKnownRule "rule:doc-factual-accuracy" = .ok (.knownRule .docFactualAccuracy) := by
+  unfold SpecificScope.parseKnownRule
+  have hTrim : trimStr "rule:doc-factual-accuracy" = "rule:doc-factual-accuracy" := by decide
+  have hLow : "rule:doc-factual-accuracy".toLower = "rule:doc-factual-accuracy" :=
+    string_toLower_eq "rule:doc-factual-accuracy" "rule:doc-factual-accuracy" (by decide)
+  rw [hTrim, hLow]
+  rfl
+
+private theorem parseKnownRule_docFactualAccuracy_upper :
+    SpecificScope.parseKnownRule "RULE:DOC-FACTUAL-ACCURACY" = .ok (.knownRule .docFactualAccuracy) := by
+  unfold SpecificScope.parseKnownRule
+  have hTrim : trimStr "RULE:DOC-FACTUAL-ACCURACY" = "RULE:DOC-FACTUAL-ACCURACY" := by decide
+  have hLow : "RULE:DOC-FACTUAL-ACCURACY".toLower = "rule:doc-factual-accuracy" :=
+    string_toLower_eq "RULE:DOC-FACTUAL-ACCURACY" "rule:doc-factual-accuracy" (by decide)
+  rw [hTrim, hLow]
+  rfl
+
+theorem decodeGateFinding_rejects_unclassified_docFactualAccuracy (repo : RepoId) :
+    let base : RawGateFinding :=
+      { findingId := "F1"
+        runId := "run1"
+        category := "confirmed-defect"
+        description := "Documentation mismatch in guide"
+        defectClass := none
+        scope := some ⟨"known-rule", "rule:doc-factual-accuracy", false⟩
+        attributedChanges := ["ch1"]
+        rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+        contentKey := "doc-drift-1"
+        repairIntroduced := false
+        ruleFixTargetRepo := none
+        flakeSource := ""
+        carriesRiskAccept := false
+        carriesClosure := false }
+    let expectedErr : DecodeError :=
+      .invalidScope
+        "unclassified finding cannot use catch-all scope 'rule:doc-factual-accuracy'; use repo-file or package-dir for file-specific documentation findings"
+    decodeGateFinding repo base = .error expectedErr ∧
+    decodeGateFinding repo { base with defectClass := some "   " } = .error expectedErr ∧
+    decodeGateFinding repo { base with scope := some ⟨"known-rule", "RULE:DOC-FACTUAL-ACCURACY", false⟩ } =
+      .error expectedErr := by
+  intro base expectedErr
+  obtain ⟨fid, hFid, _⟩ := FindingId.parse_ok_of_valid "F1" (by decide)
+  obtain ⟨rid, hRid, _⟩ := RunId.parse_ok_of_valid "run1" (by decide)
+  refine ⟨?_, ?_, ?_⟩
+  · unfold decodeGateFinding
+    simp only [base, expectedErr, hFid, hRid, decodeSpecificScope,
+      show asciiLower (trimStr "known-rule") = "known-rule" by decide,
+      parseKnownRule_docFactualAccuracy_lower]
+    rfl
+  · unfold decodeGateFinding
+    simp only [base, expectedErr, hFid, hRid, decodeSpecificScope,
+      show asciiLower (trimStr "known-rule") = "known-rule" by decide,
+      parseKnownRule_docFactualAccuracy_lower]
+    rfl
+  · unfold decodeGateFinding
+    simp only [base, expectedErr, hFid, hRid, decodeSpecificScope,
+      show asciiLower (trimStr "known-rule") = "known-rule" by decide,
+      parseKnownRule_docFactualAccuracy_upper]
+    rfl
+
+theorem decodeDocumentAndReviewOutputJson_reject_unclassified_docFactualAccuracy
+    (policy : TrustedPolicySnapshot) (pathExists trackedExists : String → Bool)
+    (headShaRaw : String) (sha : CommitSha)
+    (hSha : CommitSha.parse headShaRaw = .ok sha) :
+    let badFindingObj : JsonValue :=
+      .obj
+        [ ("finding_id", .str "F1"),
+          ("run_id", .str "run1"),
+          ("category", .str "confirmed-defect"),
+          ("description", .str "Documentation mismatch in guide"),
+          ("defect_class", .null),
+          ("scope", .obj [("kind", .str "known-rule"), ("value", .str "rule:doc-factual-accuracy")]),
+          ("attributed_changes", .arr [.str "ch1"]),
+          ("root_causes", .arr [.obj [("stage", .str "spec"), ("summary", .str "guide drifted from live contract")]]),
+          ("content_key", .str "doc-drift-1"),
+          ("repair_introduced", .bool false) ]
+    let docObj : JsonValue :=
+      .obj
+        [ ("head_sha", .str headShaRaw),
+          ("findings", .arr [badFindingObj]),
+          ("auto_edit_kind", .null),
+          ("modified_paths", .arr []) ]
+    let revObj : JsonValue :=
+      .obj
+        [ ("head_sha", .str headShaRaw),
+          ("reviewed_paths", .arr [.str "docs/guide.md"]),
+          ("findings", .arr [badFindingObj]) ]
+    let verObj : JsonValue :=
+      .obj
+        [ ("head_sha", .str headShaRaw),
+          ("verdict", .str "no-go"),
+          ("inconclusive_reason", .null),
+          ("claims", .arr [.obj [("status", .str "fail"), ("live", .bool true), ("evidence_or_reason", .str "doc check failed"), ("tracked_by", .null)]]),
+          ("findings", .arr [badFindingObj]) ]
+    let expectedErr : DecodeError :=
+      .invalidScope
+        "unclassified finding cannot use catch-all scope 'rule:doc-factual-accuracy'; use repo-file or package-dir for file-specific documentation findings"
+    decodeDocumentOutputJson policy pathExists (.content (renderJson docObj)) = .error expectedErr ∧
+    decodeReviewOutputJson policy ["docs/guide.md"] pathExists (.content (renderJson revObj)) = .error expectedErr ∧
+    decodeVerifyOutputJson policy false pathExists trackedExists (.content (renderJson verObj)) = .error expectedErr := by
+  intro badFindingObj docObj revObj verObj expectedErr
+  have hBadWf : badFindingObj.UniqueKeys := by
+    simp [badFindingObj, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+      JsonValue.UniqueKeysList, List.nodup_cons]
+  have hDocJson : parseJson (renderJson docObj) = .ok docObj := by
+    apply parseJson_renderJson docObj 128
+    · simp [docObj, hBadWf, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+        JsonValue.UniqueKeysList, List.nodup_cons]
+    · simp [docObj, badFindingObj, JsonValue.depth, JsonValue.depthEntries, JsonValue.depthList]
+  have hRevJson : parseJson (renderJson revObj) = .ok revObj := by
+    apply parseJson_renderJson revObj 128
+    · simp [revObj, hBadWf, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+        JsonValue.UniqueKeysList, List.nodup_cons]
+    · simp [revObj, badFindingObj, JsonValue.depth, JsonValue.depthEntries, JsonValue.depthList]
+  have hVerJson : parseJson (renderJson verObj) = .ok verObj := by
+    apply parseJson_renderJson verObj 128
+    · simp [verObj, hBadWf, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+        JsonValue.UniqueKeysList, List.nodup_cons]
+    · simp [verObj, badFindingObj, JsonValue.depth, JsonValue.depthEntries, JsonValue.depthList]
+  obtain ⟨fid, hFid, _⟩ := FindingId.parse_ok_of_valid "F1" (by decide)
+  obtain ⟨rid, hRid, _⟩ := RunId.parse_ok_of_valid "run1" (by decide)
+  have hBadFind :
+      decodeGateFinding policy.repo
+        { findingId := "F1"
+          runId := "run1"
+          category := "confirmed-defect"
+          description := "Documentation mismatch in guide"
+          defectClass := none
+          scope := some ⟨"known-rule", "rule:doc-factual-accuracy", pathExists "rule:doc-factual-accuracy"⟩
+          attributedChanges := ["ch1"]
+          rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+          contentKey := "doc-drift-1"
+          repairIntroduced := false
+          ruleFixTargetRepo := none
+          flakeSource := ""
+          carriesRiskAccept := false
+          carriesClosure := false } = .error expectedErr := by
+    unfold decodeGateFinding
+    simp only [expectedErr, hFid, hRid, decodeSpecificScope,
+      show asciiLower (trimStr "known-rule") = "known-rule" by decide,
+      parseKnownRule_docFactualAccuracy_lower]
+    rfl
+  refine ⟨?_, ?_, ?_⟩
+  · unfold decodeDocumentOutputJson parseBoundaryJson
+    dsimp only
+    rw [hDocJson]
+    change decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings :=
+          [ { findingId := "F1"
+              runId := "run1"
+              category := "confirmed-defect"
+              description := "Documentation mismatch in guide"
+              defectClass := none
+              scope := some ⟨"known-rule", "rule:doc-factual-accuracy", pathExists "rule:doc-factual-accuracy"⟩
+              attributedChanges := ["ch1"]
+              rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+              contentKey := "doc-drift-1"
+              repairIntroduced := false
+              ruleFixTargetRepo := none
+              flakeSource := ""
+              carriesRiskAccept := false
+              carriesClosure := false } ]
+        autoEditKind := none
+        modifiedPaths := [] } = .error expectedErr
+    unfold decodeDocumentOutput
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hBadFind]
+  · unfold decodeReviewOutputJson parseBoundaryJson
+    dsimp only
+    rw [hRevJson]
+    change decodeReviewOutput policy
+      { readable := true
+        headSha := headShaRaw
+        reviewedPaths := ["docs/guide.md"]
+        allChangedPaths := ["docs/guide.md"]
+        findings :=
+          [ { findingId := "F1"
+              runId := "run1"
+              category := "confirmed-defect"
+              description := "Documentation mismatch in guide"
+              defectClass := none
+              scope := some ⟨"known-rule", "rule:doc-factual-accuracy", pathExists "rule:doc-factual-accuracy"⟩
+              attributedChanges := ["ch1"]
+              rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+              contentKey := "doc-drift-1"
+              repairIntroduced := false
+              ruleFixTargetRepo := none
+              flakeSource := ""
+              carriesRiskAccept := false
+              carriesClosure := false } ] } = .error expectedErr
+    unfold decodeReviewOutput
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hBadFind]
+  · unfold decodeVerifyOutputJson parseBoundaryJson
+    dsimp only
+    rw [hVerJson]
+    change decodeVerifyOutput policy
+      { readable := true
+        headSha := headShaRaw
+        verdict := "no-go"
+        inconclusiveReason := none
+        claims :=
+          [ { status := "fail"
+              live := true
+              evidenceOrReason := "doc check failed"
+              trackedBy := none
+              trackedByBlobExistsAtHead := false } ]
+        findings :=
+          [ { findingId := "F1"
+              runId := "run1"
+              category := "confirmed-defect"
+              description := "Documentation mismatch in guide"
+              defectClass := none
+              scope := some ⟨"known-rule", "rule:doc-factual-accuracy", pathExists "rule:doc-factual-accuracy"⟩
+              attributedChanges := ["ch1"]
+              rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+              contentKey := "doc-drift-1"
+              repairIntroduced := false
+              ruleFixTargetRepo := none
+              flakeSource := ""
+              carriesRiskAccept := false
+              carriesClosure := false } ]
+        unexpectedTestsDetected := false } = .error expectedErr
+    unfold decodeVerifyOutput
+    have hClaim :
+        decodeVerifyClaim
+          { status := "fail"
+            live := true
+            evidenceOrReason := "doc check failed"
+            trackedBy := none
+            trackedByBlobExistsAtHead := false } = .ok (.fail "doc check failed") := rfl
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hClaim, hBadFind]
+
+theorem decodeDocumentOutputJson_accepts_unclassified_repoFile
+    (policy : TrustedPolicySnapshot) (pathExists : String → Bool)
+    (headShaRaw docPath : String) (sha : CommitSha) (p : RepoPathScope)
+    (hSha : CommitSha.parse headShaRaw = .ok sha)
+    (hExists : pathExists docPath = true)
+    (hPathOk : SpecificScope.parseRepoFile docPath true = .ok (.repoFile p)) :
+    let goodFindingObj : JsonValue :=
+      .obj
+        [ ("finding_id", .str "F1"),
+          ("run_id", .str "run1"),
+          ("category", .str "confirmed-defect"),
+          ("description", .str "Documentation mismatch in guide"),
+          ("defect_class", .null),
+          ("scope", .obj [("kind", .str "repo-file"), ("value", .str docPath)]),
+          ("attributed_changes", .arr [.str "ch1"]),
+          ("root_causes", .arr [.obj [("stage", .str "spec"), ("summary", .str "guide drifted from live contract")]]),
+          ("content_key", .str "doc-drift-1"),
+          ("repair_introduced", .bool false) ]
+    let docObj : JsonValue :=
+      .obj
+        [ ("head_sha", .str headShaRaw),
+          ("findings", .arr [goodFindingObj]),
+          ("auto_edit_kind", .null),
+          ("modified_paths", .arr []) ]
+    ∃ rep cf,
+      decodeDocumentOutputJson policy pathExists (.content (renderJson docObj)) = .ok rep ∧
+      rep.findings = [.confirmedDefect cf] ∧
+      cf.source = ⟨policy.repo, .unclassified (.repoFile p)⟩ := by
+  intro goodFindingObj docObj
+  have hGoodWf : goodFindingObj.UniqueKeys := by
+    simp [goodFindingObj, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+      JsonValue.UniqueKeysList, List.nodup_cons]
+  have hDocJson : parseJson (renderJson docObj) = .ok docObj := by
+    apply parseJson_renderJson docObj 128
+    · simp [docObj, hGoodWf, JsonValue.UniqueKeys, JsonValue.UniqueKeysEntries,
+        JsonValue.UniqueKeysList, List.nodup_cons]
+    · simp [docObj, goodFindingObj, JsonValue.depth, JsonValue.depthEntries, JsonValue.depthList]
+  obtain ⟨fid, hFid, _⟩ := FindingId.parse_ok_of_valid "F1" (by decide)
+  obtain ⟨rid, hRid, _⟩ := RunId.parse_ok_of_valid "run1" (by decide)
+  obtain ⟨cid, hCid, _⟩ := ChangeId.parse_ok_of_valid "ch1" (by decide)
+  obtain ⟨rc, hRcOk, _, _⟩ := RootCause.construct_ok_of_valid .spec "guide drifted from live contract" (by decide)
+  have hRcEntry : decodeRootCauseEntry { stage := "spec", summary := "guide drifted from live contract" } = .ok rc := by
+    unfold decodeRootCauseEntry
+    exact hRcOk
+  have hFindOk :
+      ∃ cf, decodeGateFinding policy.repo
+        { findingId := "F1"
+          runId := "run1"
+          category := "confirmed-defect"
+          description := "Documentation mismatch in guide"
+          defectClass := none
+          scope := some ⟨"repo-file", docPath, true⟩
+          attributedChanges := ["ch1"]
+          rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+          contentKey := "doc-drift-1"
+          repairIntroduced := false
+          ruleFixTargetRepo := none
+          flakeSource := ""
+          carriesRiskAccept := false
+          carriesClosure := false } = .ok (.confirmedDefect cf) ∧
+        cf.source = ⟨policy.repo, .unclassified (.repoFile p)⟩ := by
+    unfold decodeGateFinding
+    simp only [hFid, hRid, hCid, hRcEntry, mapExcept, decodeSpecificScope,
+      hPathOk, decodeFreshFindingSource, DefectSource.construct, NonEmptyList.ofList?,
+      asciiLower, trimStr, hasForbiddenControl]
+    exact ⟨_, rfl, rfl⟩
+  obtain ⟨cf, hCf, hCfSrc⟩ := hFindOk
+  unfold decodeDocumentOutputJson parseBoundaryJson
+  dsimp only
+  rw [hDocJson]
+  change ∃ rep cf',
+    decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings :=
+          [ { findingId := "F1"
+              runId := "run1"
+              category := "confirmed-defect"
+              description := "Documentation mismatch in guide"
+              defectClass := none
+              scope := some ⟨"repo-file", docPath, pathExists docPath⟩
+              attributedChanges := ["ch1"]
+              rootCauses := [⟨"spec", "guide drifted from live contract"⟩]
+              contentKey := "doc-drift-1"
+              repairIntroduced := false
+              ruleFixTargetRepo := none
+              flakeSource := ""
+              carriesRiskAccept := false
+              carriesClosure := false } ]
+        autoEditKind := none
+        modifiedPaths := [] } = .ok rep ∧
+    rep.findings = [.confirmedDefect cf'] ∧
+    cf'.source = ⟨policy.repo, .unclassified (.repoFile p)⟩
+  rw [hExists]
+  unfold decodeDocumentOutput
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hSha, mapExcept, hCf]
+  exact ⟨_, cf, rfl, rfl, hCfSrc⟩
 
 end
 

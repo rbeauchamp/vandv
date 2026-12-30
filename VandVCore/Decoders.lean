@@ -1496,6 +1496,38 @@ def decodeRootCauseEntry (rc : RawRootCause) : Except DecodeError RootCause :=
   | .error err => .error err
   | .ok st => RootCause.construct st rc.summary
 
+def isCatchAllUnclassifiedRule : KnownRuleId → Bool
+  | .docFactualAccuracy => true
+  | .goVet
+  | .staticcheck
+  | .exhaustive
+  | .leanNoSorry
+  | .leanAuditPurity
+  | .leanNoComments
+  | .regulaStandardLogical
+  | .shellcheck
+  | .hygieneBoundary
+  | .trustedConfigBoundary
+  | .protectedPathBoundary
+  | .neutralizationBoundary
+  | .pushSafetyBoundary
+  | .verifyClaimContract
+  | .reviewCoverageContract => false
+
+def decodeFreshFindingSource (repo : RepoId) (cls? : Option DefectClass) (sc? : Option SpecificScope) :
+    Except DecodeError DefectSource :=
+  match cls?, sc? with
+  | none, some (.knownRule r) =>
+    if isCatchAllUnclassifiedRule r then
+      .error (.invalidScope
+        s!"unclassified finding cannot use catch-all scope '{r.wireName}'; use repo-file or package-dir for file-specific documentation findings")
+    else
+      DefectSource.construct repo none (some (.knownRule r))
+  | none, some (.repoFile p) => DefectSource.construct repo none (some (.repoFile p))
+  | none, some (.packageDir d) => DefectSource.construct repo none (some (.packageDir d))
+  | none, none => DefectSource.construct repo none none
+  | some cls, sc => DefectSource.construct repo (some cls) sc
+
 def decodeGateFinding (repo : RepoId) (raw : RawGateFinding) : Except DecodeError GateFinding :=
   match FindingId.parse raw.findingId with
   | .error err => .error err
@@ -1537,7 +1569,7 @@ def decodeGateFinding (repo : RepoId) (raw : RawGateFinding) : Except DecodeErro
               match scRes with
               | .error err => .error err
               | .ok sc? =>
-                match DefectSource.construct repo cls? sc? with
+                match decodeFreshFindingSource repo cls? sc? with
                 | .error err => .error err
                 | .ok src =>
                   match mapExcept ChangeId.parse raw.attributedChanges with

@@ -581,6 +581,127 @@ def testAutoFixBudgetsCodecCompat : IO Unit := do
        f == "auto_fix_budgets" && (detail.splitOn "unknown_field").length > 1
      | _ => false)
 
+def testLegacyDocFactualAccuracyReplay (base : String) : IO Unit := do
+  let home := base ++ "/legacy-doc-scope-home"
+  let repoStr := "owner/vandv-legacy-doc"
+  let store ← expectOk "legacy-doc open store" (← openReadWrite home defaultDbFileName { snapshotInterval := 2, maxSnapshotsPerRepo := 4 })
+  let pol ← mkPolicy repoStr
+  let headB ← expectOk "legacy-doc hb" (CommitSha.parse shaB)
+  let alice ← expectOk "legacy-doc alice" (ActorId.parse "alice")
+  let docEditor ← expectOk "legacy-doc editor" (ActorId.parse "doc-editor")
+  let legacyRule ← expectOk "legacy-doc KnownRuleId.parse" (KnownRuleId.parse "rule:doc-factual-accuracy")
+  requireTrue "legacy-doc KnownRuleId is docFactualAccuracy" (legacyRule == .docFactualAccuracy)
+  let legacyScope ← expectOk "legacy-doc SpecificScope.parseKnownRule" (SpecificScope.parseKnownRule "rule:doc-factual-accuracy")
+  let legacySource ← expectOk "legacy-doc DefectSource.construct" (DefectSource.construct pol.repo none (some legacyScope))
+  requireTrue "legacy-doc rendered key matches historical format"
+    (legacySource.key.render == "unclassified@rule:doc-factual-accuracy")
+  let scopeRt ← expectOk "legacy-doc codec SpecificScope roundtrip" (decSpecificScope (encSpecificScope legacyScope))
+  requireTrue "legacy-doc codec SpecificScope equality" (scopeRt == legacyScope)
+  let sourceRt ← expectOk "legacy-doc codec DefectSource roundtrip" (decDefectSource (encDefectSource legacySource))
+  requireTrue "legacy-doc codec DefectSource equality" (sourceRt == legacySource)
+
+  let freshErr ← expectErr "legacy-doc fresh decodeGateFinding rejects unclassified rule:doc-factual-accuracy"
+    (decodeGateFinding pol.repo
+      { findingId := "f-fresh-catchall"
+        runId := "run-legacy-1"
+        category := "confirmed-defect"
+        description := "Fresh unclassified catch-all doc finding must fail closed"
+        defectClass := none
+        scope := some ⟨"known-rule", "rule:doc-factual-accuracy", false⟩
+        attributedChanges := ["chg-legacy-1"]
+        rootCauses := [⟨"spec", "catch-all rule scope is rejected on fresh turns"⟩]
+        contentKey := "fresh-catchall"
+        repairIntroduced := false
+        ruleFixTargetRepo := none
+        flakeSource := ""
+        carriesRiskAccept := false
+        carriesClosure := false })
+  match freshErr with
+  | .invalidScope _ => pure ()
+  | other => throw (IO.userError s!"StoreTest FAILED (legacy-doc fresh rejection): expected invalidScope, got {reprStr other}")
+
+  let e1 ← mkEntry repoStr "run-legacy-1" "cs-legacy-1" "feat/legacy-doc" shaB
+    [⟨"chg-legacy-1", "Replay historical SQLite journal and snapshot containing unclassified rule:doc-factual-accuracy", ["author-1"]⟩]
+  let s0 := init e1.ownership
+  let (s1, _) ← stepAndCommit "legacy-enter" store s0 2000 (.enterChangeSet e1)
+  let k1 ← getPendingKey "legacy-k1" s1 e1.runId
+  let (s2, _) ← stepAndCommit "legacy-pol" store s1 2010 (.effectCompleted k1 (.policyLoaded pol))
+  let k2 ← getPendingKey "legacy-k2" s2 e1.runId
+  let (s3, _) ← stepAndCommit "legacy-wt" store s2 2020 (.effectCompleted k2 (.worktreePrepared "wt-legacy-1" headB .clean))
+  let k3 ← getPendingKey "legacy-k3" s3 e1.runId
+  let (s4, _) ← stepAndCommit "legacy-reb" store s3 2030 (.effectCompleted k3 (.rebaseCompleted headB .clean true true []))
+  let revClean ← expectOk "legacy-rev-clean" (ReviewStepReport.construct pol headB ["docs/guide.md"] ["docs/guide.md"] [])
+  let (s5, _) ← stepAndCommit "legacy-rev" store s4 2040 (.reviewStepReported e1.runId revClean)
+
+  let fid ← expectOk "legacy-fid" (FindingId.parse "f-legacy-doc-1")
+  let cid ← expectOk "legacy-cid" (ChangeId.parse "chg-legacy-1")
+  let rc ← expectOk "legacy-rc" (RootCause.construct .spec "Historical document finding stored before #71")
+  let legacyFinding : ConfirmedDefectFinding :=
+    { findingId := fid
+      runId := e1.runId
+      source := legacySource
+      attributedChanges := OccurrenceKey.singleton cid
+      rootCauses := NonEmptyList.singleton rc
+      contentKey := "legacy-doc-drift-1"
+      description := "Historical documentation factual drift stored with rule:doc-factual-accuracy"
+      repairIntroduced := false }
+  let (s6, _) ← stepAndCommit "legacy-doc-defect" store s5 2050
+    (.pass1AutoEditReported e1.runId .document .documentFactualDefect headB ["docs/guide.md"] (some docEditor) (some legacyFinding))
+
+  let br6 ← match findBranchRunByRunId? s6 e1.runId with
+    | some br => pure br
+    | none => throw (IO.userError "StoreTest FAILED (legacy-doc): missing br6")
+  let legDef ← match br6.defects.head? with
+    | some d => pure d
+    | none => throw (IO.userError "StoreTest FAILED (legacy-doc): missing legDef")
+  let riskRat ← expectOk "legacy-risk-rat"
+    (NonVacuousRationale.parse "Owner resolves historical unclassified doc-factual-accuracy record cleanly after upgrade")
+  let checker1 ← expectOk "legacy-checker" (ActorId.parse "checker-1")
+  let author1 ← expectOk "legacy-author" (ActorId.parse "author-1")
+  let fixer1 ← expectOk "legacy-fixer" (ActorId.parse "fixer-1")
+  let checkerProof ← expectOk "legacy-checker-proof"
+    (AuthorityProof.mintIndependentChecker e1.repo checker1 .independentChecker .unattendedAutomation [author1, docEditor, fixer1])
+  let riskProp : ClosureProposal :=
+    { defectId := legDef.defectId
+      instanceAction := .fixedBeforeLanding
+      systemicAction := .requestOwnerAcceptedRisk riskRat
+      certifier := .independentChecker checkerProof
+      fixerActor := some fixer1 }
+  let (s6b, _) ← stepAndCommit "legacy-park-for-owner-snap" store s6 2055
+    (.submitClosureProposals e1.runId (NonEmptyList.singleton riskProp)) true
+
+  let ownerProof ← expectOk "legacy-owner-proof"
+    (AuthorityProof.mintOwner e1.ownership alice .humanOwner .explicitInteractive [author1, docEditor, fixer1])
+  let (s7, _) ← stepAndCommit "legacy-owner-accept-tail" store s6b 2060
+    (.ownerDecided e1.runId (.acceptSystemicRisk ownerProof legacySource riskRat))
+
+  let latestSnap? ← expectOk "legacy-latest-snap" (← loadLatestSnapshot store e1.repo)
+  let latestSnap ← match latestSnap? with
+    | some sn => pure sn
+    | none => throw (IO.userError "StoreTest FAILED (legacy-doc): expected persisted snapshot")
+  requireTrue "legacy-doc snapshot contains historical unclassified@rule:doc-factual-accuracy SM1 record"
+    (latestSnap.state.ledger.sm1.any fun r => r.source == legacySource)
+  let snapRt ← expectOk "legacy-doc snapshot codec roundtrip" (decodeSnapshotJson (encodeSnapshotJson latestSnap))
+  requireTrue "legacy-doc snapshot codec exact equality" (snapRt == latestSnap)
+
+  let allEntries ← expectOk "legacy-doc allEntries" (← loadAllJournalEntries store e1.repo)
+  for entry in allEntries do
+    let entryRt ← expectOk s!"legacy-doc journal entry {entry.seqNo} codec roundtrip"
+      (decodeJournalEntryJson (encodeJournalEntryJson entry))
+    requireTrue s!"legacy-doc journal entry {entry.seqNo} exact equality" (entryRt == entry)
+
+  let rehydSnap ← expectOk "legacy-doc rehydrateRepoState" (← rehydrateRepoState store e1.ownership)
+  let rehydFull ← expectOk "legacy-doc replayFull" (replayFull e1.ownership allEntries)
+  requireTrue "legacy-doc replaySnapshot == replayFull == live s7"
+    (rehydSnap == rehydFull && rehydSnap == s7)
+  requireTrue "legacy-doc rehydrated SM1 preserves historical source"
+    (rehydSnap.ledger.sm1.any fun r => r.source == legacySource)
+  let brStatus ← expectOk "legacy-doc cold RO probeBranchStatus"
+    (← probeBranchStatusReadOnly home e1.repo "feat/legacy-doc")
+  requireTrue "legacy-doc cold RO branch status matches projection"
+    (brStatus == some (projectBranchStatus s7 "feat/legacy-doc"))
+  let _ ← expectOk "legacy-doc close store" (← store.close)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -592,6 +713,7 @@ public def main (args : List String) : IO UInt32 := do
   testRollbackReplayIdempotencyAndRecovery base
   testReviewReportGlobMetacharFallback
   testAutoFixBudgetsCodecCompat
+  testLegacyDocFactualAccuracyReplay base
   testMeasuredLatencies base
   IO.println "vandv-store-test (Lean FFI + SQLite WAL): all store integration checks passed"
   return 0

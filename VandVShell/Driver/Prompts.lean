@@ -55,6 +55,14 @@ theorem allKnownRuleIds_complete (r : KnownRuleId) :
     allKnownRuleIds.contains r = true := by
   cases r <;> rfl
 
+def promptKnownRuleIds : List KnownRuleId :=
+  allKnownRuleIds.filter fun r => !isCatchAllUnclassifiedRule r
+
+theorem promptKnownRuleIds_excludes_catchAll (r : KnownRuleId)
+    (h : isCatchAllUnclassifiedRule r = true) :
+    promptKnownRuleIds.contains r = false := by
+  cases r <;> simp [isCatchAllUnclassifiedRule, promptKnownRuleIds, allKnownRuleIds] at h ⊢
+
 def allSDLCStages : List SDLCStage :=
   [ .intent, .spec, .design, .code, .check, .instruction ]
 
@@ -188,12 +196,12 @@ def verifyClaimSchemaSpec : String :=
 
 def gateFindingSchemaSpec : String :=
   let defectClassVals := formatQuotedAlternatives (allDefectClasses.map DefectClass.wireName)
-  let knownRuleVals := formatQuotedAlternatives (allKnownRuleIds.map KnownRuleId.wireName)
+  let knownRuleVals := formatQuotedAlternatives (promptKnownRuleIds.map KnownRuleId.wireName)
   let stageVals := formatQuotedAlternatives (allSDLCStages.map SDLCStage.wireName)
   "Element schema for each item in \"findings\" (strict keys ONLY; never set \"carries_risk_accept\": true or \"carries_closure\": true):\n" ++
   "- Common required keys: \"finding_id\" (strict non-empty token), \"run_id\" (exact run_id), \"category\" (\"confirmed-defect\"|\"refuted-false-positive\"|\"non-blocking-observation\"|\"infrastructure-flake\"), \"description\" (non-empty).\n" ++
   "- \"confirmed-defect\": also include \"defect_class\" (null or one of " ++ defectClassVals ++ "), " ++
-  "\"scope\" (null or strict {\"kind\": \"repo-file\"|\"package-dir\"|\"known-rule\", \"value\": \"<non-empty>\"}, where \"repo-file\"/\"package-dir\" \"value\" MUST be a canonical repo-relative path existing in the repo tree at head_sha and never a synthetic scope, and \"known-rule\" \"value\" MUST be one of " ++ knownRuleVals ++ "; at least one of \"defect_class\" or \"scope\" MUST be non-null), " ++
+  "\"scope\" (null or strict {\"kind\": \"repo-file\"|\"package-dir\"|\"known-rule\", \"value\": \"<non-empty>\"}, where \"repo-file\"/\"package-dir\" \"value\" MUST be a canonical repo-relative path existing in the repo tree at head_sha and never a synthetic scope, and \"known-rule\" \"value\" MUST be one of " ++ knownRuleVals ++ "; at least one of \"defect_class\" or \"scope\" MUST be non-null; scope file-specific documentation findings with {\"kind\": \"repo-file\", \"value\": \"<canonical-path>\"} or {\"kind\": \"package-dir\", \"value\": \"<canonical-dir>\"} when spanning one doc directory, never pairing \"defect_class\": null with catch-all rule:doc-factual-accuracy), " ++
   "\"attributed_changes\" (non-empty array of change IDs from Owner intents), \"root_causes\" (non-empty array of strict {\"stage\": " ++ stageVals ++ ", \"summary\": \"<non-empty>\"}), \"content_key\" (non-empty), and \"repair_introduced\" (true|false); omit \"rule_fix_target_repo\" and \"flake_source\".\n" ++
   "- \"non-blocking-observation\": include ONLY \"finding_id\", \"run_id\", \"category\", and \"description\".\n" ++
   "- \"refuted-false-positive\": include ONLY \"finding_id\", \"run_id\", \"category\", \"description\", and optional \"rule_fix_target_repo\" (null|\"<repo-id>\").\n" ++
@@ -212,6 +220,7 @@ def buildReviewPrompt
   "All changed paths (unfiltered):\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Required reviewable paths (must all appear in reviewed_paths):\n" ++ formatPathListBlock reviewable ++ "\n" ++
   "Matched path instructions:\n" ++ formatPathInstructionsBlock matchedRules ++ "\n" ++
+  "Scope file-specific documentation findings with {\"kind\": \"repo-file\", \"value\": \"<canonical-path>\"} (or {\"kind\": \"package-dir\", \"value\": \"<canonical-dir>\"} when spanning one doc directory); never emit an unclassified finding with catch-all rule:doc-factual-accuracy.\n" ++
   "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"reviewed_paths\": [...], \"findings\": [...]}.\n" ++
   gateFindingSchemaSpec
 
@@ -226,6 +235,7 @@ def buildDocumentPrompt
   "Owner intents:\n" ++ formatIntentsBlock spec.changeIntents ++ "\n" ++
   "Changed paths:\n" ++ formatPathListBlock allChangedPaths ++ "\n" ++
   "Document instructions:\n" ++ instr ++ "\n" ++
+  "Scope every file-specific documentation finding with {\"kind\": \"repo-file\", \"value\": \"<canonical-path>\"} (or {\"kind\": \"package-dir\", \"value\": \"<canonical-dir>\"} when spanning one doc directory); never emit an unclassified finding with catch-all rule:doc-factual-accuracy.\n" ++
   "Respond with ONLY a strict JSON object: {\"head_sha\": \"<sha40>\", \"findings\": [...], \"auto_edit_kind\": null, \"modified_paths\": []}.\n" ++
   readOnlyDocumentRulesSpec ++
   gateFindingSchemaSpec
