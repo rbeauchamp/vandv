@@ -39,7 +39,7 @@ def cliUsageText : String :=
   "  vandv capabilities [--json]\n" ++
   "  vandv init [--repo <path>] [--remote <name>] [--upstream <name>] [--default-branch <name>] [--json]\n" ++
   "  vandv admit-push [--repo-id <id>] [--default-branch <name>] [--gate-dir <path>] [--json]\n" ++
-  "  vandv run (--intent <text> | --intent-file <path>) [--change <spec>]... [--closes <ref>]...\n" ++
+  "  vandv run (--intent <text> | --intent-file <path>) [--title <text>] [--change <spec>]... [--closes <ref>]...\n" ++
   "            [--branch <b|current>] [--repo <path>] [--remote <name>] [--default-branch <name>]\n" ++
   "            [--author <actor>]... [--owner <actor>]... [--human-only] [--json]\n" ++
   "  vandv respond [--run <id>] [--branch <b|current>] [--action fix|approve|abort|retry]\n" ++
@@ -93,6 +93,7 @@ structure AdmitPushOptions where
 structure RunOptions where
   intent : Option String := none
   intentFile : Option String := none
+  title : Option String := none
   changes : List String := []
   closes : List String := []
   branch : Option String := none
@@ -431,6 +432,8 @@ def classifyRunFlag : String → Option (FlagKind RunOptions)
       if o.intent.isSome then .error "duplicate --intent flag" else .ok { o with intent := some v })
   | "--intent-file" => some (.valueFlag "a path" fun o v =>
       if o.intentFile.isSome then .error "duplicate --intent-file flag" else .ok { o with intentFile := some v })
+  | "--title" => some (.valueFlag "a single-line PR title" fun o v =>
+      if o.title.isSome then .error "duplicate --title flag" else .ok { o with title := some v })
   | "--change" => some (.valueFlag "a spec" fun o v => .ok { o with changes := o.changes ++ [v] })
   | "--closes" => some (.valueFlag "an issue reference" fun o v => .ok { o with closes := o.closes ++ [v] })
   | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
@@ -748,7 +751,17 @@ def parseArgs : List String → Except String Command
         if o.intent.isSome && o.intentFile.isSome then
           .error "--intent and --intent-file are mutually exclusive"
         else
-          .ok (.run o))
+          match o.title with
+          | none => .ok (.run o)
+          | some rawTitle =>
+            match VandVCore.decodeExplicitPRTitle "--title" rawTitle with
+            | .ok cleanTitle => .ok (.run { o with title := some cleanTitle })
+            | .error (.emptyValue _) => .error "--title must not be empty"
+            | .error (.controlCharacters _) => .error "--title must not contain ASCII control characters"
+            | .error (.tooLong _ actual limit) =>
+              .error s!"--title exceeds maximum length of {limit} characters ({actual})"
+            | .error (.schemaViolation _ detail) => .error detail
+            | .error other => .error s!"invalid --title: {reprStr other}")
       rest {}
   | "respond" :: rest =>
     parseFlagLoop "respond" classifyRespondFlag
@@ -892,5 +905,28 @@ theorem wantsJsonOnError_migrate_ignoresOptionValue :
 
 theorem wantsJsonOnError_migrate_detectsFlag :
     wantsJsonOnError ["migrate", "config", "--from", ".", "--bad", "--json"] = true := rfl
+
+theorem parseArgs_run_title_ok :
+    parseArgs ["run", "--intent", "Synthesize PR titles", "--title", "  fix(cli): add --title flag  "] =
+      .ok (.run { intent := some "Synthesize PR titles", title := some "fix(cli): add --title flag" }) := rfl
+
+theorem parseArgs_run_title_inlineEq_ok :
+    parseArgs ["run", "--intent", "Synthesize PR titles", "--title=fix(cli): inline title"] =
+      .ok (.run { intent := some "Synthesize PR titles", title := some "fix(cli): inline title" }) := rfl
+
+theorem parseArgs_run_title_empty_rejected :
+    (parseArgs ["run", "--intent", "ok", "--title", "   "]).isOk = false := rfl
+
+theorem parseArgs_run_title_multiline_rejected :
+    (parseArgs ["run", "--intent", "ok", "--title", "line1\nline2"]).isOk = false := rfl
+
+theorem parseArgs_run_title_control_rejected :
+    (parseArgs ["run", "--intent", "ok", "--title", "bad\ttitle"]).isOk = false := rfl
+
+theorem parseArgs_run_title_duplicate_rejected :
+    (parseArgs ["run", "--intent", "ok", "--title", "a", "--title", "b"]).isOk = false := rfl
+
+theorem wantsJsonOnError_run_title_ignoresOptionValue :
+    wantsJsonOnError ["run", "--title", "--json", "--bad"] = false := rfl
 
 end VandVCLI

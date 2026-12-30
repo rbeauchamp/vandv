@@ -2200,6 +2200,117 @@ def testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics (ce : CliEnv) : IO 
 
   IO.println "CliTest Suite 10 (pre-entry remote containment preflight, FailFast exit 11 precedence & mid-run SHA diagnostics): OK"
 
+def testSuite11PRTitleOverrideAndSynthesis (ce : CliEnv) : IO Unit := do
+  let (remoteDir, srcDir, _) ← initTestRepoPair ce.workDir "suite11-title" defaultRepoYaml
+  let coldHome := ce.workDir ++ "/suite11-cold-home"
+  let vandvHome := ce.workDir ++ "/suite11-home"
+  let fakeAgyDir := ce.workDir ++ "/suite11-agy"
+  let ghStateDir := ce.workDir ++ "/suite11-gh"
+  let binDir := ce.workDir ++ "/suite11-bin"
+
+  let helpOut ← runVandv ce #["--help"] coldHome (some ce.cleanDir)
+  requireTrue "suite11 --help lists --title <text>"
+    (helpOut.exitCode == 0 && hasSubstring helpOut.stdout "[--title <text>]")
+
+  let leakHomeTitle := "fix(cli): path /" ++ "Users" ++ "/alice/work"
+  let leakTokTitle := "fix(cli): token " ++ "gh" ++ "p_1234567890abcdef1234567890abcdef1234"
+  let leakRunTitle := "fix(cli): internal run-123456"
+  for (label, titleArgs, expectedSub) in
+      [ ("empty", #["--title", ""], "must not be empty")
+      , ("whitespace", #["--title", "   "], "must not be empty")
+      , ("multiline", #["--title", "line1\nline2"], "must be single-line")
+      , ("control-tab", #["--title", "bad\ttitle"], "control characters")
+      , ("duplicate", #["--title", "feat: first", "--title", "feat: second"], "duplicate --title")
+      , ("leak-home", #["--title", leakHomeTitle], "machine-local home directory path")
+      , ("leak-token", #["--title", leakTokTitle], "credential token pattern")
+      , ("leak-run-id", #["--title", leakRunTitle], "internal run-* identifier") ] do
+    let badOut ← runVandv ce
+      (#["run", "--repo", srcDir, "--intent", "Validate --title refusal"] ++ titleArgs ++ #["--json"])
+      coldHome (some ce.cleanDir)
+    requireTrue s!"suite11 {label} exits 2 (got {badOut.exitCode}, out={badOut.stdout}, err={badOut.stderr})"
+      (badOut.exitCode == 2)
+    let badEs ← expectObj s!"suite11 {label}" (← expectJson s!"suite11 {label}" badOut.stdout)
+    requireTrue s!"suite11 {label} ok=false" (!(← expectBoolField s!"suite11 {label}" badEs "ok"))
+    requireTrue s!"suite11 {label} exit_code=2" ((← expectNatField s!"suite11 {label}" badEs "exit_code") == 2)
+    let badErr ← expectStrField s!"suite11 {label}" badEs "error"
+    requireTrue s!"suite11 {label} mentions '{expectedSub}' (got {badErr})"
+      (hasSubstring badErr expectedSub)
+  requireTrue "suite11 invalid/leaky --title created zero cold VANDV_HOME files" (!(← pathExists coldHome))
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite11 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "clean-pass"
+  let runEnv : Array (String × Option String) :=
+    #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+
+  let mdIntentFile := ce.workDir ++ "/suite11-md-intent.md"
+  writeText mdIntentFile
+    "# Markdown Heading That Should Not Become PR Title\n\nDetailed intent description explaining the change.\n"
+  let refsIntentFile := ce.workDir ++ "/suite11-refs-intent.md"
+  writeText refsIntentFile
+    "# Fix PR Title Synthesis for Long Prose Lines Across Gate Runs (Refs #77 and details)\n\nExtra context.\n"
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s11-explicit-title"
+    "src/app.txt" "s11_explicit=1\n" "feat(driver): commit subject overridden by --title"
+  let runExplicit ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s11-explicit-title",
+      "--intent-file", mdIntentFile,
+      "--title", "fix(cli): explicit PR title from --title flag",
+      "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite11 explicit --title exits 0 (got {runExplicit.exitCode}, out={runExplicit.stdout}, err={runExplicit.stderr})"
+    (runExplicit.exitCode == 0)
+  let prExplicitEs ← expectObj "suite11 explicit pr_77.json"
+    (← expectJson "suite11 explicit pr_77.json" (← IO.FS.readFile (System.FilePath.mk (ghStateDir ++ "/pr_77.json"))))
+  let prExplicitTitle ← expectStrField "suite11 explicit pr_77.json" prExplicitEs "title"
+  requireTrue s!"suite11 explicit --title published verbatim (got {reprStr prExplicitTitle})"
+    (prExplicitTitle == "fix(cli): explicit PR title from --title flag")
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s11-head-cc"
+    "src/app.txt" "s11_head_cc=1\n" "fix(driver,cli): synthesize PR title from HEAD subject"
+  let runHeadCc ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s11-head-cc",
+      "--intent-file", mdIntentFile, "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite11 HEAD CC synthesis exits 0 (got {runHeadCc.exitCode}, out={runHeadCc.stdout}, err={runHeadCc.stderr})"
+    (runHeadCc.exitCode == 0)
+  let prHeadEs ← expectObj "suite11 head-cc pr_78.json"
+    (← expectJson "suite11 head-cc pr_78.json" (← IO.FS.readFile (System.FilePath.mk (ghStateDir ++ "/pr_78.json"))))
+  let prHeadTitle ← expectStrField "suite11 head-cc pr_78.json" prHeadEs "title"
+  requireTrue s!"suite11 Markdown --intent-file inherits HEAD CC subject (got {reprStr prHeadTitle})"
+    (prHeadTitle == "fix(driver,cli): synthesize PR title from HEAD subject")
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s11-fallback-clean"
+    "src/app.txt" "s11_fallback=1\n" "WIP non-conventional commit subject"
+  let runFallback ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s11-fallback-clean",
+      "--intent-file", refsIntentFile, "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite11 sanitized fallback exits 0 (got {runFallback.exitCode}, out={runFallback.stdout}, err={runFallback.stderr})"
+    (runFallback.exitCode == 0)
+  let prFbEs ← expectObj "suite11 fallback pr_79.json"
+    (← expectJson "suite11 fallback pr_79.json" (← IO.FS.readFile (System.FilePath.mk (ghStateDir ++ "/pr_79.json"))))
+  let prFbTitle ← expectStrField "suite11 fallback pr_79.json" prFbEs "title"
+  requireTrue s!"suite11 non-CC fallback strips # heading and dangling (Refs (got {reprStr prFbTitle})"
+    (prFbTitle == "Fix PR Title Synthesis for Long Prose Lines Across Gate Runs")
+
+  writeText (fakeAgyDir ++ "/scenario") "pr-narrative-with-title"
+  let _ ← checkoutFeatureBranch srcDir "feat/s11-draft-title"
+    "src/app.txt" "s11_draft_title=1\n" "WIP draft title commit"
+  let runDraft ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s11-draft-title",
+      "--intent-file", mdIntentFile, "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite11 PRNarrativeDraft.title exits 0 (got {runDraft.exitCode}, out={runDraft.stdout}, err={runDraft.stderr})"
+    (runDraft.exitCode == 0)
+  let prDraftEs ← expectObj "suite11 draft pr_80.json"
+    (← expectJson "suite11 draft pr_80.json" (← IO.FS.readFile (System.FilePath.mk (ghStateDir ++ "/pr_80.json"))))
+  let prDraftTitle ← expectStrField "suite11 draft pr_80.json" prDraftEs "title"
+  requireTrue s!"suite11 PRNarrativeDraft.title published cleanly (got {reprStr prDraftTitle})"
+    (prDraftTitle == "feat(driver): synthesized title from PRNarrativeDraft")
+
+  IO.println "CliTest Suite 11 (--title override, fail-closed hygiene refusal, HEAD CC synthesis & Markdown/Refs fallback): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -2215,7 +2326,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite8RuntimeTimeoutsAndPersistedOwnership ce
     testSuite9ConfigWiringParityAndDeletedKeys ce
     testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics ce
-    IO.println "vandv-cli-test: all 10 black-box CLI suites passed"
+    testSuite11PRTitleOverrideAndSynthesis ce
+    IO.println "vandv-cli-test: all 11 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"
