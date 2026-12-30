@@ -6,6 +6,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Added
+
+- **Clean Author Re-Sweep on Non-Reserved Exhausted Parks (`#59`, `#84`):** Added core obligation `O17` and reachability witness `witness_authorResweep`, write-ahead `prepareResweepWorktree` custody handling, `resweepSubmittedHeads` pre-push containment parity, and `DriverTest`/`CliTest`/`StoreTest`/`GitTest` coverage so authors can push a local fix on non-reserved `autoFixBudgetExhausted` parks and re-run `vandv run` cleanly without fabricating SM1 recurrence, while keeping all six reserved Owner triggers, Fork 4 PTY auth, Fork 5a, and `O14` fail-closed.
+- **Pre-Entry Remote Branch Divergence Fail-Fast (`#72`, `#78`):** Added read-only pre-entry remote containment preflight (`decodePreEntryContainment`, `probePreEntryRemoteContainment`) before writing SQLite state, preserving `FailFast` exit `11` precedence and reporting `branch`, `submitted_head`, `remote_head`, and recovery options on non-contained remote divergence (`GitTest` + `CliTest` Suite 10).
+- **OpenSSF Scorecard & Pull-Request Dependency Review (`#81`):** Added [`.github/workflows/scorecard.yml`](.github/workflows/scorecard.yml) (`push: [main]`, weekly cron, `workflow_dispatch`, public `publish_results: true`, least-privilege `id-token: write` + `contents: read`) and the required pull-request `dependency-review` job in [`.github/workflows/ci.yml`](.github/workflows/ci.yml), synchronized [GOVERNANCE.md](GOVERNANCE.md), and marked vendored SQLite (`csrc/sqlite3/**`) as `linguist-vendored` in [`.gitattributes`](.gitattributes).
+
+### Fixed
+
+- **Deterministic PR Title Synthesis & `--title` Override (`#77`, `#83`):** Replaced raw intent line-1 truncation with pure `VandVCore.resolvePRTitlePure` (explicit `--title` override, optional `PRNarrativeDraft.title`, Conventional Commit intent or latest non-internal branch commit subject, and sanitized fallback stripping ATX `#` markers, unclosed delimiters, and dangling connectors) with `20` `DecoderProps` and `7` `Args` proofs and symmetric fail-closed `checkPRTitleOutboundHygiene` across CLI, Driver, and GitHub create/update boundaries (`ForgeTest`, `DriverTest` Scenario O, `CliTest` Suite 11).
+- **Fail-Closed Live SQLite Permissions & CodeQL Zero-Alert Closure (`#79`, `#82`):** Deleted the live-file `fchmodat`/`chmod` fallback in `csrc/vandv_sqlite.c` (`vv_harden_live_file` is now strictly `lstat`-only, failing closed on any mode other than `0600` while preserving hostile `umask 0277` creation and POSIX `fcntl` byte-range locks) and eliminated all `14` test-harness TOCTOU patterns in `tests/store/test_sqlite.c`, closing all `16/16` CodeQL alerts in code with zero dismissals.
+- **POSIX Zombie & Exiting Process Teardown Reprobe (`#70`, `#80`):** Treated macOS `SZOMB`/`P_WEXIT` + `KERN_PROCARGS2` `EINVAL`/`EIO`/`EFAULT` teardown races (with `p_starttime` PID-reuse verification) and Linux `/proc/PID/stat` `Z`/`X`/`x` + cmdline reprobe as `notFound` in `csrc/vandv_posix.c` while keeping live OS errors and Fork 4 ancestry fail-closed, with deterministic C ASan+UBSan and Lean FFI zombie tests and resolution of the remaining `tests/ffi/test_posix.c` CodeQL alert.
+- **Strict File-Scoped Documentation Findings (`#71`, `#75`):** Rejected fresh catch-all `unclassified@rule:doc-factual-accuracy` document findings fail-closed so SM1 defect tracking requires concrete repository file scopes (`DriverTest` Scenario N).
+
+### Changed
+
+- **Version-Agnostic Top-Level Documentation:** Replaced static `v0.1.0` badges and hardcoded release/count prose in [README.md](README.md), [SUPPORT.md](SUPPORT.md), and [docs/start-here/installation.md](docs/start-here/installation.md) with dynamic GitHub Release and OpenSSF Scorecard badges so `VandVCore/Version.lean`, `CHANGELOG.md`, and signed Git tags remain the sole version source of truth.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
@@ -19,4 +38,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cross-Platform Hardened CI & Signed Release Pipeline:** Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ubuntu-24.04` and `macos-latest` verification under hostile `TMPDIR`, NFR benchmarks via `scripts/bench-nfr.sh --require-audit`, SHA-256-pinned `actionlint` `1.7.12`, `zizmor` `1.33.1`, `shellcheck` `v0.12.0`, and `gitleaks` `8.30.1`), SHA-256-verified [`.github/actions/install-lean/action.yml`](.github/actions/install-lean/action.yml), and signed-tag release automation ([`.github/workflows/release.yml`](.github/workflows/release.yml) + `scripts/check-release-contract.sh`) publishing deterministic `darwin-arm64` and `linux-x86_64` archives, `SHA256SUMS.txt`, and GitHub SLSA build provenance attestations.
 - **Documentation, Governance & Verification Evidence:** Authored [INTENT.md](INTENT.md), [docs/concepts/domain-model.md](docs/concepts/domain-model.md), [SPEC.md](SPEC.md), [spec/shell-contract.md](spec/shell-contract.md), [README.md](README.md), [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SUPPORT.md](SUPPORT.md), newcomer/user/reference guides (`docs/start-here/`, `docs/guides/`, `docs/reference/`), GitHub governance and issue/PR templates (`.github/`), the cross-platform NFR and dogfood burn-in report ([docs/verification/burn-in-report.md](docs/verification/burn-in-report.md)), and the pre-public clean-room and adversarial security audit report ([docs/verification/pre-public-audit.md](docs/verification/pre-public-audit.md)).
 
+[Unreleased]: https://github.com/rbeauchamp/vandv/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/rbeauchamp/vandv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0
