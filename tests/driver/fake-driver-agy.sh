@@ -183,6 +183,32 @@ case "$turn" in
           --argjson paths "$req_paths_json" \
           '{head_sha: $sha, reviewed_paths: $paths, findings: []}')"
       fi
+    elif [ "$scenario" = "review-unclassified-catchall-always" ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        --argjson paths "$req_paths_json" \
+        '{
+          head_sha: $sha,
+          reviewed_paths: $paths,
+          findings: [{
+            finding_id: "f-rev-doc-catchall",
+            run_id: $rid,
+            category: "confirmed-defect",
+            description: "unclassified doc drift attributed to catch-all rule:doc-factual-accuracy",
+            defect_class: null,
+            scope: {kind: "known-rule", value: "rule:doc-factual-accuracy"},
+            attributed_changes: [$cid],
+            root_causes: [{stage: "spec", summary: "review turn emitted catch-all doc rule scope"}],
+            content_key: "rev-doc-catchall",
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: null,
+            carries_risk_accept: false,
+            carries_closure: false
+          }]
+        }')"
     else
       payload="$(jq -cn \
         --arg sha "$head_sha" \
@@ -192,7 +218,115 @@ case "$turn" in
     emit_stream_obj "$payload"
     ;;
   document)
-    if [ "$scenario" = "doc-flake" ] && [ "$turn_n" -eq 1 ]; then
+    if [ "$scenario" = "doc-unclassified-catchall-always" ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: $sha,
+          findings: [{
+            finding_id: "f-doc-catchall-always",
+            run_id: $rid,
+            category: "confirmed-defect",
+            description: "unclassified doc drift attributed to catch-all rule:doc-factual-accuracy",
+            defect_class: null,
+            scope: {kind: "known-rule", value: "rule:doc-factual-accuracy"},
+            attributed_changes: [$cid],
+            root_causes: [{stage: "spec", summary: "doc turn emitted catch-all rule scope"}],
+            content_key: "doc-catchall-always",
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: null,
+            carries_risk_accept: false,
+            carries_closure: false
+          }],
+          auto_edit_kind: null,
+          modified_paths: []
+        }')"
+    elif [ "$scenario" = "doc-unclassified-catchall-then-repo-file" ] && [ "$turn_n" -eq 1 ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: $sha,
+          findings: [{
+            finding_id: "f-doc-catchall-1",
+            run_id: $rid,
+            category: "confirmed-defect",
+            description: "unclassified doc drift initially using catch-all scope",
+            defect_class: null,
+            scope: {kind: "known-rule", value: "rule:doc-factual-accuracy"},
+            attributed_changes: [$cid],
+            root_causes: [{stage: "spec", summary: "doc turn initially tried catch-all rule scope"}],
+            content_key: "doc-catchall-1",
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: null,
+            carries_risk_accept: false,
+            carries_closure: false
+          }],
+          auto_edit_kind: null,
+          modified_paths: []
+        }')"
+    elif [ "$scenario" = "doc-unclassified-catchall-then-repo-file" ] && [ "$turn_n" -eq 2 ]; then
+      if grep -Fq 'invalidScope' "$prompt_file" && grep -Fq 'rule:doc-factual-accuracy' "$prompt_file"; then
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --arg rid "$run_id" \
+          --arg cid "$first_cid" \
+          '{
+            head_sha: $sha,
+            findings: [{
+              finding_id: "f-doc-catchall-corrected",
+              run_id: $rid,
+              category: "confirmed-defect",
+              description: "factual documentation mismatch in docs/guide.md",
+              defect_class: null,
+              scope: {kind: "repo-file", value: "docs/guide.md"},
+              attributed_changes: [$cid],
+              root_causes: [{stage: "spec", summary: "guide omitted updated scope rule"}],
+              content_key: "doc-guide-corrected",
+              repair_introduced: false,
+              rule_fix_target_repo: null,
+              flake_source: null,
+              carries_risk_accept: false,
+              carries_closure: false
+            }],
+            auto_edit_kind: null,
+            modified_paths: []
+          }')"
+      else
+        payload="$(jq -cn --arg sha "$head_sha" '{head_sha: $sha, findings: [], auto_edit_kind: "invalid-missing-correction", modified_paths: []}')"
+      fi
+    elif [ "$scenario" = "doc-repo-file-second-doc-autorepair" ] && [ "$turn_n" -eq 1 ]; then
+      payload="$(jq -cn \
+        --arg sha "$head_sha" \
+        --arg rid "$run_id" \
+        --arg cid "$first_cid" \
+        '{
+          head_sha: $sha,
+          findings: [{
+            finding_id: "f-doc-other-1",
+            run_id: $rid,
+            category: "confirmed-defect",
+            description: "factual documentation mismatch in docs/other.md",
+            defect_class: null,
+            scope: {kind: "repo-file", value: "docs/other.md"},
+            attributed_changes: [$cid],
+            root_causes: [{stage: "spec", summary: "other doc omitted updated behavior"}],
+            content_key: "doc-other-drift",
+            repair_introduced: false,
+            rule_fix_target_repo: null,
+            flake_source: null,
+            carries_risk_accept: false,
+            carries_closure: false
+          }],
+          auto_edit_kind: null,
+          modified_paths: []
+        }')"
+    elif [ "$scenario" = "doc-flake" ] && [ "$turn_n" -eq 1 ]; then
       payload="$(jq -cn \
         --arg sha "$head_sha" \
         --arg rid "$run_id" \
@@ -675,9 +809,12 @@ case "$turn" in
     emit_stream_obj "$payload"
     ;;
   fixer)
-    if [ "$scenario" = "doc-factual-defect" ] || [ "$scenario" = "rca-grounded-readonly-doc-auto-repair" ]; then
+    if [ "$scenario" = "doc-factual-defect" ] || [ "$scenario" = "rca-grounded-readonly-doc-auto-repair" ] || [ "$scenario" = "doc-unclassified-catchall-then-repo-file" ]; then
       mkdir -p docs
       printf 'documented contract update\n' >> docs/guide.md
+    elif [ "$scenario" = "doc-repo-file-second-doc-autorepair" ]; then
+      mkdir -p docs
+      printf 'documented other update\n' >> docs/other.md
     else
       mkdir -p src
       printf 'validated_boundary=true\n' >> src/app.txt

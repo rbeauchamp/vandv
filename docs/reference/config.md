@@ -90,6 +90,8 @@ Optional regular non-symlink file (`0600`, `<= 1 MiB`) at `$VANDV_HOME/config.ya
 
 `rule:go-vet`, `rule:staticcheck`, `rule:exhaustive`, `rule:lean-no-sorry`, `rule:lean-audit-purity`, `rule:lean-no-comments`, `rule:regula-standard-logical`, `rule:shellcheck`, `rule:hygiene-boundary`, `rule:trusted-config-boundary`, `rule:protected-path-boundary`, `rule:neutralization-boundary`, `rule:push-safety-boundary`, `rule:verify-claim-contract`, `rule:review-coverage-contract`, `rule:doc-factual-accuracy`.
 
+Fresh agent finding decoding (`VandVCore.decodeGateFinding`) rejects unclassified (`defect_class: null`) findings paired with catch-all `rule:doc-factual-accuracy` fail-closed (requiring file-specific `repo-file` or `package-dir` scopes for documentation findings; `gateFindingSchemaSpec` advertises only the `15` concrete rules), while `KnownRuleId.parse` and `VandVShell/Store/Codec.lean` retain `rule:doc-factual-accuracy` for backward-compatible SQLite journal/snapshot replay and Owner resolution of historical records.
+
 **Forbidden synthetic scopes (`11`):** `verify/test-verdict`, `verify/test-command`, `verify/verify-verdict`, `verify/verify-command`, `verify/general`, `verify/verdict`, `review/general`, `test/verdict`, `test/command`, `general`, `unclassified`.
 
 ### `EliminationForm` (`7` Valid Structural Forms)
