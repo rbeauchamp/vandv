@@ -104,4 +104,4 @@ Sources: Owner-confirmed architecture decisions of `2026-12-20` (`100%` pure Lea
 
 ---
 
-*Execution mechanics below this contract — the conceptual ORM 2 schema and state machines live in [docs/concepts/domain-model.md](docs/concepts/domain-model.md), and detailed architecture, disposable worktrees, zero-daemon `FailFast` locking, push-safety reconciliation, auto-fix budgets, runtime/agent configuration, and formal shell/protocol specifications will be documented in planned `SPEC.md` and `spec/` files.*
+*Execution mechanics below this contract — the conceptual ORM 2 schema and state machines live in [docs/concepts/domain-model.md](docs/concepts/domain-model.md), and detailed architecture, disposable worktrees, zero-daemon `FailFast` locking, push-safety reconciliation, auto-fix budgets, runtime/agent configuration, and formal shell/protocol specifications live in [SPEC.md](SPEC.md) and [spec/](spec/).*

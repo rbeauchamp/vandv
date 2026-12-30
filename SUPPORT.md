@@ -4,7 +4,7 @@
 
 Need help understanding `vandv`'s Owner Contract, running local Lean 4 verification checks, or clarifying Trusted Computing Base boundaries? Start with the documentation and checks below before opening an issue.
 
-> **Pre-`v0.1.0` development notice:** `vandv` is currently in active M1–M6 development prior to its initial public release. Detailed runtime specification (`SPEC.md`) documentation will be added in an upcoming milestone.
+> **Pre-`v0.1.0` development notice:** `vandv` is currently in pre-`v0.1.0` development prior to its initial public release. See [SPEC.md](SPEC.md) for the runtime architecture and Trusted Computing Base specification, and [spec/shell-contract.md](spec/shell-contract.md) for the imperative shell contract.
 
 ## 1. Check Existing Documentation First
 
