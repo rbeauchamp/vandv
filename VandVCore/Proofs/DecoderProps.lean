@@ -593,6 +593,91 @@ theorem prePushSafetyPlan_rejects_recovery_anchor_only
   simp only [hParse, hNoExp, hClean, hNoAnc, hNoTree, hNoExact, Bool.false_eq_true, ↓reduceIte]
   exact PrePushSafetyPlan.construct_missing_containment_rejected sha none raw.archiveRef .clean
 
+theorem preEntryContainment_noRemoteBranch_contained
+    (raw : RawPreEntryContainmentFacts) (sub : CommitSha)
+    (hSub : CommitSha.parse raw.submittedHeadSha = .ok sub)
+    (hNoRem : raw.remoteHeadSha = none) :
+    decodePreEntryContainment raw = .ok (.contained .noRemoteBranch) := by
+  unfold decodePreEntryContainment
+  simp [hSub, hNoRem]
+
+theorem preEntryContainment_valid_conditions_never_diverge
+    (raw : RawPreEntryContainmentFacts) (sub rem : CommitSha) (remRaw : String)
+    (hSub : CommitSha.parse raw.submittedHeadSha = .ok sub)
+    (hRemSome : raw.remoteHeadSha = some remRaw)
+    (hRem : CommitSha.parse remRaw = .ok rem)
+    (hCond :
+      rem = sub ∨
+      raw.remoteIsAncestorOfSubmitted = true ∨
+      raw.remoteIsAncestorOfDefaultBase = true ∨
+      raw.hasIdenticalTree = true) :
+    ∃ reason, decodePreEntryContainment raw = .ok (.contained reason) := by
+  unfold decodePreEntryContainment
+  simp only [hSub, hRemSome, hRem]
+  by_cases hEq : (rem == sub) = true
+  · exact ⟨.exactMatch, by simp [hEq]⟩
+  · by_cases hAncSub : raw.remoteIsAncestorOfSubmitted = true
+    · exact ⟨.remoteAncestorOfSubmitted, by simp [hEq, hAncSub]⟩
+    · by_cases hAncBase : raw.remoteIsAncestorOfDefaultBase = true
+      · exact ⟨.remoteAncestorOfDefaultBase, by simp [hEq, hAncSub, hAncBase]⟩
+      · by_cases hTree : raw.hasIdenticalTree = true
+        · exact ⟨.identicalTree, by simp [hEq, hAncSub, hAncBase, hTree]⟩
+        · rcases hCond with rfl | h1 | h2 | h3
+          · exfalso
+            exact hEq (by simp)
+          · exact absurd h1 hAncSub
+          · exact absurd h2 hAncBase
+          · exact absurd h3 hTree
+
+theorem preEntryContainment_diverged_iff
+    (raw : RawPreEntryContainmentFacts) (sub rem : CommitSha) (remRaw : String)
+    (hSub : CommitSha.parse raw.submittedHeadSha = .ok sub)
+    (hRemSome : raw.remoteHeadSha = some remRaw)
+    (hRem : CommitSha.parse remRaw = .ok rem) :
+    decodePreEntryContainment raw = .ok (.diverged sub rem) ↔
+      (rem ≠ sub ∧
+       raw.remoteIsAncestorOfSubmitted = false ∧
+       raw.remoteIsAncestorOfDefaultBase = false ∧
+       raw.hasIdenticalTree = false) := by
+  unfold decodePreEntryContainment
+  simp only [hSub, hRemSome, hRem]
+  constructor
+  · intro hDiv
+    by_cases hEq : (rem == sub) = true
+    · simp [hEq] at hDiv
+    · by_cases hAncSub : raw.remoteIsAncestorOfSubmitted = true
+      · simp [hEq, hAncSub] at hDiv
+      · by_cases hAncBase : raw.remoteIsAncestorOfDefaultBase = true
+        · simp [hEq, hAncSub, hAncBase] at hDiv
+        · by_cases hTree : raw.hasIdenticalTree = true
+          · simp [hEq, hAncSub, hAncBase, hTree] at hDiv
+          · refine ⟨?_, ?_, ?_, ?_⟩
+            · intro hSame
+              exact hEq (by simp [hSame])
+            · cases hA : raw.remoteIsAncestorOfSubmitted <;> simp_all
+            · cases hB : raw.remoteIsAncestorOfDefaultBase <;> simp_all
+            · cases hT : raw.hasIdenticalTree <;> simp_all
+  · rintro ⟨hNe, hAncSub, hAncBase, hTree⟩
+    have hBeqFalse : (rem == sub) = false := beq_false_of_ne hNe
+    simp [hBeqFalse, hAncSub, hAncBase, hTree]
+
+theorem preEntryContainment_rejects_invalid_shas
+    (raw : RawPreEntryContainmentFacts) :
+    (∀ err, CommitSha.parse raw.submittedHeadSha = .error err →
+      decodePreEntryContainment raw = .error err) ∧
+    (∀ sub remRaw err,
+      CommitSha.parse raw.submittedHeadSha = .ok sub →
+      raw.remoteHeadSha = some remRaw →
+      CommitSha.parse remRaw = .error err →
+      decodePreEntryContainment raw = .error err) := by
+  constructor
+  · intro err hSub
+    unfold decodePreEntryContainment
+    simp [hSub]
+  · intro sub remRaw err hSub hSome hRem
+    unfold decodePreEntryContainment
+    simp [hSub, hSome, hRem]
+
 theorem decodePersistedAuthority_rejects_invalid_combinations
     (repoRaw actorRaw : String) (repo : RepoId) (actor : ActorId)
     (hRepo : RepoId.parse repoRaw = .ok repo)
