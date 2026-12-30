@@ -220,14 +220,30 @@ static void test_pragmas_params_rollback_and_modes(const char *base) {
   CHECK(lstat(dbp, &st) == 0 && (st.st_mode & 07777) == 0600);
   if (lstat(shmp, &st) == 0) CHECK((st.st_mode & 07777) == 0600);
 
+  umask(orig);
+}
+
+static void test_symlinked_wal_sidecar(const char *base) {
+  char dirp[PATH_MAX], dbp[PATH_MAX], walp[PATH_MAX], eb[256];
+  sqlite3 *db = NULL, *ro = NULL;
+  int sq = 0;
+
+  join2(dirp, sizeof(dirp), base, "store-sym-wal");
+  CHECK(mkdir(dirp, 0700) == 0);
+  join2(dbp, sizeof(dbp), dirp, "state.sqlite3");
+  append_suffix(walp, sizeof(walp), dbp, "-wal");
+
+  CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_OK && db != NULL);
+  CHECK(vv_sql_exec_params(db, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
+  CHECK(vv_sql_close(db, &sq) == VV_SQL_OK);
+  db = NULL;
+
   /* Symlinked -wal sidecar rejected on both RW and RO open. */
-  unlink(walp);
+  CHECK(unlink(walp) == 0 || errno == ENOENT);
   CHECK(symlink(dbp, walp) == 0);
   CHECK(vv_sql_open_rw(dbp, &db, &sq, eb, sizeof(eb)) == VV_SQL_ERR_SYMLINK && db == NULL);
   CHECK(vv_sql_open_ro(dbp, &ro, &sq, eb, sizeof(eb)) == VV_SQL_ERR_SYMLINK && ro == NULL);
-  unlink(walp);
-
-  umask(orig);
+  CHECK(unlink(walp) == 0);
 }
 
 static void test_concurrent_wal_multiprocess(const char *base) {
@@ -246,11 +262,14 @@ static void test_concurrent_wal_multiprocess(const char *base) {
   CHECK(vv_sql_exec_params(db, "INSERT INTO events (v) VALUES (0)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
 
   /* Post-open overly permissive mode fails closed without calling open()+close(). */
-  CHECK(chmod(walp, 0644) == 0);
+  int fd_wal = open(walp, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  CHECK(fd_wal >= 0);
+  CHECK(fchmod(fd_wal, 0644) == 0);
   CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_ERR_MODE_MISMATCH);
-  CHECK(chmod(walp, 0600) == 0);
+  CHECK(fchmod(fd_wal, 0600) == 0);
   CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_OK);
   CHECK(vv_sql_close(db, &sq) == VV_SQL_OK);
+  CHECK(close(fd_wal) == 0);
 
   pid = fork();
   CHECK(pid >= 0);
@@ -328,36 +347,37 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
   CHECK(vv_sql_exec_params(db, "CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
   CHECK(vv_sql_exec_params(db, "INSERT INTO t (id) VALUES (1)", NULL, 0, &sq, eb, sizeof(eb)) == VV_SQL_OK);
 
-  CHECK(chmod(dbp, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
-  CHECK(lstat(dbp, &st) == 0 && (st.st_mode & 07777) == 0644);
-  CHECK(chmod(dbp, 0600) == 0);
-
-  CHECK(chmod(walp, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
-  CHECK(lstat(walp, &st) == 0 && (st.st_mode & 07777) == 0644);
-  CHECK(chmod(walp, 0600) == 0);
-
-  CHECK(chmod(shmp, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
-  CHECK(lstat(shmp, &st) == 0 && (st.st_mode & 07777) == 0644);
-  CHECK(chmod(shmp, 0600) == 0);
-
   int fd_db = open(dbp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
   int fd_wal = open(walp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
   int fd_shm = open(shmp, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
   CHECK(fd_db >= 0 && fd_wal >= 0 && fd_shm >= 0);
+
+  CHECK(fchmod(fd_db, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(fstat(fd_db, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(fchmod(fd_db, 0600) == 0);
+
+  CHECK(fchmod(fd_wal, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(fstat(fd_wal, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(fchmod(fd_wal, 0600) == 0);
+
+  CHECK(fchmod(fd_shm, 0644) == 0);
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  CHECK(fstat(fd_shm, &st) == 0 && (st.st_mode & 07777) == 0644);
+  CHECK(fchmod(fd_shm, 0600) == 0);
+
   set_fcntl_wrlck(fd_db, (off_t)0x20000000);
   set_fcntl_wrlck(fd_wal, (off_t)4096);
   set_fcntl_wrlck(fd_shm, (off_t)4096);
 
-  CHECK(chmod(dbp, 0400) == 0);
-  CHECK(chmod(walp, 0400) == 0);
-  CHECK(chmod(shmp, 0400) == 0);
+  CHECK(fchmod(fd_db, 0400) == 0);
+  CHECK(fchmod(fd_wal, 0400) == 0);
+  CHECK(fchmod(fd_shm, 0400) == 0);
   CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_OK && rw2 != NULL);
-  CHECK(lstat(dbp, &st) == 0 && (st.st_mode & 07777) == 0600);
-  CHECK(lstat(walp, &st) == 0 && (st.st_mode & 07777) == 0600);
-  CHECK(lstat(shmp, &st) == 0 && (st.st_mode & 07777) == 0600);
+  CHECK(fstat(fd_db, &st) == 0 && (st.st_mode & 07777) == 0600);
+  CHECK(fstat(fd_wal, &st) == 0 && (st.st_mode & 07777) == 0600);
+  CHECK(fstat(fd_shm, &st) == 0 && (st.st_mode & 07777) == 0600);
 
   pid_t parent_pid = getpid();
   pid_t pid = fork();
@@ -373,9 +393,9 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
 
   CHECK(vv_sql_close(rw2, &sq) == VV_SQL_OK);
   CHECK(vv_sql_close(db, &sq) == VV_SQL_OK);
-  close(fd_shm);
-  close(fd_wal);
-  close(fd_db);
+  CHECK(close(fd_shm) == 0);
+  CHECK(close(fd_wal) == 0);
+  CHECK(close(fd_db) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -386,6 +406,7 @@ int main(int argc, char **argv) {
   test_compile_options();
   test_cold_ro_and_symlinks(argv[1]);
   test_pragmas_params_rollback_and_modes(argv[1]);
+  test_symlinked_wal_sidecar(argv[1]);
   test_preopen_permissive_and_fcntl_preservation(argv[1]);
   test_concurrent_wal_multiprocess(argv[1]);
   printf("test_sqlite (C/ASan+UBSan): all SQLite FFI checks passed\n");
