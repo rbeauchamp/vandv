@@ -30,9 +30,9 @@ Source: [INTENT.md](../INTENT.md) (*Sources* section) and accepted ADR `#417` (*
 
 ### 2026-12-29 — Public Visibility Flip & Initial `v0.1.0` Launch Pre-Approval
 
-Source: [INTENT.md](../INTENT.md) (*Sources* section) and [docs/verification/pre-public-audit.md](../docs/verification/pre-public-audit.md).
+Source: [INTENT.md](../INTENT.md) (*Sources* section).
 
-1. **Public launch pre-approval:** Authorized flipping `rbeauchamp/vandv` from `PRIVATE` to `PUBLIC` and cutting the initial public `v0.1.0` release after dual independent `#27` pre-public audit sign-off.
+1. **Public launch pre-approval:** Authorized flipping `rbeauchamp/vandv` from `PRIVATE` to `PUBLIC` and cutting the initial public `v0.1.0` release after dual independent `#27` pre-public audit sign-off (referencing the `#27` pre-public audit report in [docs/verification/pre-public-audit.md](../docs/verification/pre-public-audit.md)).
 
 ## 2. Choices Explicitly Recorded Below `INTENT.md` (Not Owner-Attributed)
 
