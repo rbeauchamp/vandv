@@ -794,6 +794,9 @@ static void test_zombie_and_exiting_proc_info(void) {
         CHECK(obs_ppid == self_pid);
         vv_free_buf(argv_buf, argv_len);
       } else {
+        if (rc != VV_ERR_NOT_FOUND) {
+          fprintf(stderr, "rapid-exit iter=%d unexpected rc=%d oe=%d (errno=%d)\n", iter, rc, e, errno);
+        }
         CHECK(rc == VV_ERR_NOT_FOUND);
         CHECK((e == ESRCH || e == ENOENT) && obs_ppid == 0u && comm[0] == '\0' && argv_buf == NULL && argv_len == 0u);
         saw_not_found = 1;

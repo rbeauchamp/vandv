@@ -285,7 +285,7 @@ static int vv_mac_procargs_err(uint32_t pid, const struct kinfo_proc *kp, int e,
        (kp->kp_proc.p_flag & P_SUGID) != 0)) {
     return vv_err(VV_OK, 0, oe);
   }
-  if (e == EINVAL && vv_mac_proc_reprobe_gone(pid, kp)) {
+  if ((e == EINVAL || e == EIO || e == EFAULT) && vv_mac_proc_reprobe_gone(pid, kp)) {
     return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
   }
   return vv_err(VV_ERR_OS, e, oe);
@@ -490,6 +490,16 @@ static int vv_linux_reprobe_not_live(uint32_t pid, int *oe) {
   if (vv_linux_is_zombie_state(state)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
   return vv_err(VV_OK, 0, oe);
 }
+static int vv_linux_cmdline_read_err(uint32_t pid, int e, int *oe) {
+  if (e == ENOENT || e == ESRCH) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+  if (e == EIO || e == EFAULT) {
+    int re = 0;
+    if (vv_linux_reprobe_not_live(pid, &re) == VV_ERR_NOT_FOUND) {
+      return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
+    }
+  }
+  return vv_err(VV_ERR_OS, e, oe);
+}
 static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_len,
                                 size_t max_argv_bytes, int *oe) {
   char p[64]; int fd, e = 0;
@@ -520,8 +530,7 @@ static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_
         do { xn = read(fd, &extra, 1u); } while (xn < 0 && errno == EINTR);
         if (xn < 0) {
           e = errno; close(fd); vv_free_buf(buf, total);
-          return vv_err((e == ENOENT || e == ESRCH) ? VV_ERR_NOT_FOUND : VV_ERR_OS,
-                        (e == ENOENT || e == ESRCH) ? ESRCH : e, oe);
+          return vv_linux_cmdline_read_err(pid, e, oe);
         }
         if (xn > 0) { close(fd); vv_free_buf(buf, total); return vv_err(VV_ERR_OS, EOVERFLOW, oe); }
         break;
@@ -537,8 +546,7 @@ static int vv_read_proc_cmdline(uint32_t pid, char **out_argv, size_t *out_argv_
     do { n = read(fd, buf + total, cap - total); } while (n < 0 && errno == EINTR);
     if (n < 0) {
       e = errno; close(fd); vv_free_buf(buf, total);
-      return vv_err((e == ENOENT || e == ESRCH) ? VV_ERR_NOT_FOUND : VV_ERR_OS,
-                    (e == ENOENT || e == ESRCH) ? ESRCH : e, oe);
+      return vv_linux_cmdline_read_err(pid, e, oe);
     }
     if (n == 0) break;
     total += (size_t)n;
