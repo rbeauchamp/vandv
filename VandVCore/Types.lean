@@ -1321,6 +1321,19 @@ inductive ContainmentEvidence where
   | exactSubmittedOrLastPushedHead
   deriving @[expose] Repr, @[expose] DecidableEq
 
+inductive PreEntryContainmentReason where
+  | noRemoteBranch
+  | exactMatch
+  | remoteAncestorOfSubmitted
+  | remoteAncestorOfDefaultBase
+  | identicalTree
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+inductive PreEntryContainmentVerdict where
+  | contained (reason : PreEntryContainmentReason)
+  | diverged (submittedHead : CommitSha) (remoteHead : CommitSha)
+  deriving DecidableEq
+
 structure PrePushSafetyPlan where
   private mk ::
   proposedHead : CommitSha
@@ -1492,6 +1505,13 @@ instance : Repr PrePushSafetyPlan where
   reprPrec p _ :=
     s!"PrePushSafetyPlan(head={repr p.proposedHead}, containment={repr p.containment}, archive={repr p.archiveRef})"
 end PrePushSafetyPlan
+
+namespace PreEntryContainmentVerdict
+instance : Repr PreEntryContainmentVerdict where
+  reprPrec
+    | .contained reason, _ => s!"PreEntryContainmentVerdict.contained({repr reason})"
+    | .diverged sub rem, _ => s!"PreEntryContainmentVerdict.diverged(submitted={repr sub}, remote={repr rem})"
+end PreEntryContainmentVerdict
 
 namespace PushSafetyWitness
 instance : Repr PushSafetyWitness where

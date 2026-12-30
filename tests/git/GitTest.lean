@@ -3310,6 +3310,149 @@ def testBareMirrorBaseRefSyncAndBoundaryProbes (base : String) : IO Unit := do
 
   let _ ← expectOk "cleanup wt-mirror-1" (← removeDetachedWorktree cfg gateBare wtParent wtDir)
 
+def testPreEntryRemoteContainmentPreflight (base : String) : IO Unit := do
+  let cfg : GitExecConfig := {}
+  let originBare := base ++ "/preflight-origin.git"
+  let work := base ++ "/preflight-work"
+  let extClone := base ++ "/preflight-ext"
+  initTestBareRepo originBare "main"
+  initTestWorkRepo work "main"
+  let _ ← setupGit work #["remote", "add", "origin", originBare]
+  let baseSha ← commitFile work "base.txt" "base\n" "base"
+  let _ ← setupGit work #["push", "-q", "origin", "main"]
+
+  let _ ← runSetupCmd "git" #["clone", "-q", originBare, extClone]
+  let _ ← setupGit extClone #["config", "user.name", "External Author"]
+  let _ ← setupGit extClone #["config", "user.email", "ext@example.invalid"]
+  let _ ← setupGit extClone #["config", "commit.gpgsign", "false"]
+
+  let brFresh ← expectOk "BranchRef fresh" (VandVCore.BranchRef.parse "feat/preflight-fresh" "main")
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/preflight-fresh"]
+  let cFresh ← commitFile work "fresh.txt" "v1\n" "feat fresh"
+  let pFresh ← expectOk "preflight fresh non-existent remote branch"
+    (← probePreEntryRemoteContainment cfg work "origin" brFresh cFresh [.file])
+  requireTrue "fresh verdict is noRemoteBranch" (pFresh.verdict == .contained .noRemoteBranch)
+  requireTrue "fresh remoteHead is none" pFresh.remoteHead.isNone
+
+  let _ ← setupGit work #["push", "-q", "origin", "feat/preflight-fresh"]
+  let pExact ← expectOk "preflight exact remote match"
+    (← probePreEntryRemoteContainment cfg work "origin" brFresh cFresh [.file])
+  requireTrue "exact match verdict" (pExact.verdict == .contained .exactMatch)
+  requireTrue "exact remoteHead == some cFresh" (pExact.remoteHead == some cFresh)
+
+  let cFf ← commitFile work "fresh.txt" "v2\n" "feat fast-forward"
+  let pFf ← expectOk "preflight fast-forward ancestor"
+    (← probePreEntryRemoteContainment cfg work "origin" brFresh cFf [.file])
+  requireTrue "fast-forward verdict is remoteAncestorOfSubmitted"
+    (pFf.verdict == .contained .remoteAncestorOfSubmitted)
+  requireTrue "fast-forward remoteHead == some cFresh" (pFf.remoteHead == some cFresh)
+
+  let _ ← setupGit work #["push", "-q", "origin", "feat/preflight-fresh"]
+  let _ ← setupGit work #["commit", "--amend", "-q", "-m", "feat fast-forward reworded"]
+  let cAmend ← expectOk "revParse amended" (← revParseCommit cfg work "HEAD")
+  requireTrue "amended sha differs from cFf" (cAmend != cFf)
+  let pLocalTree ← expectOk "preflight local identical-tree amend"
+    (← probePreEntryRemoteContainment cfg work "origin" brFresh cAmend [.file])
+  requireTrue "local amend verdict is identicalTree"
+    (pLocalTree.verdict == .contained .identicalTree)
+
+  let brRemTree ← expectOk "BranchRef unfetched tree" (VandVCore.BranchRef.parse "feat/preflight-unfetched-tree" "main")
+  let _ ← setupGit extClone #["checkout", "-q", "-b", "feat/preflight-unfetched-tree", baseSha.value]
+  let extTreeSha ← commitFile extClone "same.txt" "identical-content\n" "ext tree commit"
+  let _ ← setupGit extClone #["push", "-q", "origin", "feat/preflight-unfetched-tree"]
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/preflight-unfetched-tree", baseSha.value]
+  let locTreeSha ← commitFile work "same.txt" "identical-content\n" "local tree commit with different message"
+  requireTrue "unfetched tree shas differ" (locTreeSha != extTreeSha)
+  requireTrue "extTreeSha absent in work before preflight"
+    (!(← expectOk "exists before tree" (← commitObjectExists cfg work extTreeSha)))
+  let pUnfetchedTree ← expectOk "preflight unfetched identical-tree"
+    (← probePreEntryRemoteContainment cfg work "origin" brRemTree locTreeSha [.file])
+  requireTrue "unfetched identical-tree verdict is identicalTree"
+    (pUnfetchedTree.verdict == .contained .identicalTree)
+  requireTrue "unfetched identical-tree remoteHead == some extTreeSha"
+    (pUnfetchedTree.remoteHead == some extTreeSha)
+  requireTrue "work repo stays read-only after unfetched identical-tree probe"
+    (!(← expectOk "exists after tree" (← commitObjectExists cfg work extTreeSha)))
+
+  let brMerged ← expectOk "BranchRef merged" (VandVCore.BranchRef.parse "feat/preflight-merged" "main")
+  let _ ← setupGit extClone #["checkout", "-q", "-b", "feat/preflight-merged", baseSha.value]
+  let mergedRemoteSha ← commitFile extClone "merged.txt" "merged-remote\n" "remote branch merged into main"
+  let _ ← setupGit extClone #["push", "-q", "origin", "feat/preflight-merged"]
+  let _ ← setupGit extClone #["checkout", "-q", "main"]
+  let _ ← setupGit extClone #["merge", "--no-ff", "-q", "-m", "merge feat/preflight-merged", "feat/preflight-merged"]
+  let newMainSha ← expectOk "revParse new main" (← revParseCommit cfg extClone "HEAD")
+  let _ ← setupGit extClone #["push", "-q", "origin", "main"]
+
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/preflight-merged", baseSha.value]
+  let localReworkSha ← commitFile work "rework.txt" "rework-local\n" "local rework off old base"
+  requireTrue "mergedRemoteSha absent in work before preflight"
+    (!(← expectOk "exists before merged remote" (← commitObjectExists cfg work mergedRemoteSha)))
+  requireTrue "newMainSha absent in work before preflight"
+    (!(← expectOk "exists before new main" (← commitObjectExists cfg work newMainSha)))
+  let pMergedUnfetched ← expectOk "preflight unfetched remote merged into default branch"
+    (← probePreEntryRemoteContainment cfg work "origin" brMerged localReworkSha [.file])
+  requireTrue "unfetched merged verdict is remoteAncestorOfDefaultBase"
+    (pMergedUnfetched.verdict == .contained .remoteAncestorOfDefaultBase)
+  requireTrue "unfetched merged remoteHead == some mergedRemoteSha"
+    (pMergedUnfetched.remoteHead == some mergedRemoteSha)
+  requireTrue "unfetched merged targetDefaultBaseSha == some newMainSha"
+    (pMergedUnfetched.targetDefaultBaseSha == some newMainSha)
+  requireTrue "work repo stays read-only after unfetched merged probe"
+    (!(← expectOk "exists after merged remote" (← commitObjectExists cfg work mergedRemoteSha)) &&
+     !(← expectOk "exists after new main" (← commitObjectExists cfg work newMainSha)))
+
+  let _ ← setupGit work #["fetch", "-q", "origin"]
+  let pMergedLocal ← expectOk "preflight fetched remote merged into default branch"
+    (← probePreEntryRemoteContainment cfg work "origin" brMerged localReworkSha [.file])
+  requireTrue "local merged verdict is remoteAncestorOfDefaultBase"
+    (pMergedLocal.verdict == .contained .remoteAncestorOfDefaultBase)
+
+  let brDiv ← expectOk "BranchRef diverged" (VandVCore.BranchRef.parse "feat/preflight-diverged" "main")
+  let _ ← setupGit extClone #["checkout", "-q", "-b", "feat/preflight-diverged", baseSha.value]
+  let divRemoteSha ← commitFile extClone "remote_only.txt" "remote-diverged\n" "remote diverged commit"
+  let _ ← setupGit extClone #["push", "-q", "origin", "feat/preflight-diverged"]
+  let _ ← setupGit work #["checkout", "-q", "-b", "feat/preflight-diverged", baseSha.value]
+  let divLocalSha ← commitFile work "local_only.txt" "local-diverged\n" "local diverged commit"
+  requireTrue "divRemoteSha absent in work before preflight"
+    (!(← expectOk "exists before div" (← commitObjectExists cfg work divRemoteSha)))
+  let pDivUnfetched ← expectOk "preflight unfetched diverged remote branch"
+    (← probePreEntryRemoteContainment cfg work "origin" brDiv divLocalSha [.file])
+  requireTrue "unfetched diverged verdict matches exact SHAs"
+    (pDivUnfetched.verdict == .diverged divLocalSha divRemoteSha)
+  requireTrue "work repo stays read-only after unfetched diverged probe"
+    (!(← expectOk "exists after div" (← commitObjectExists cfg work divRemoteSha)))
+  let errMsg := formatPreEntryDivergenceError "origin" brDiv divLocalSha divRemoteSha
+  requireTrue "divergence error names branch" ((errMsg.splitOn "branch=feat/preflight-diverged").length > 1)
+  requireTrue "divergence error names submitted_head" ((errMsg.splitOn ("submitted_head=" ++ divLocalSha.value)).length > 1)
+  requireTrue "divergence error names remote_head" ((errMsg.splitOn ("remote_head=" ++ divRemoteSha.value)).length > 1)
+  requireTrue "divergence error lists recovery options"
+    ((errMsg.splitOn "merge 'origin/feat/preflight-diverged'").length > 1 &&
+     (errMsg.splitOn "fresh branch").length > 1 &&
+     (errMsg.splitOn "vandv sync").length > 1)
+
+  let _ ← setupGit work #["fetch", "-q", "origin"]
+  let pDivLocal ← expectOk "preflight local diverged remote branch"
+    (← probePreEntryRemoteContainment cfg work "origin" brDiv divLocalSha [.file])
+  requireTrue "local diverged verdict matches exact SHAs"
+    (pDivLocal.verdict == .diverged divLocalSha divRemoteSha)
+
+  let graftsFile := work ++ "/.git/info/grafts"
+  IO.FS.writeFile (System.FilePath.mk graftsFile) s!"{divLocalSha.value} {divRemoteSha.value}\n"
+  let pDivGraft ← expectOk "preflight ignores .git/info/grafts ancestry forgery"
+    (← probePreEntryRemoteContainment cfg work "origin" brDiv divLocalSha [.file])
+  requireTrue "forged graft still reports diverged"
+    (pDivGraft.verdict == .diverged divLocalSha divRemoteSha)
+  IO.FS.removeFile (System.FilePath.mk graftsFile)
+
+  let archDiv ← expectOk "mkArchiveRef div" (mkArchiveRef brDiv "mid-run" divLocalSha)
+  match ← probeAndDecodePrePushSafetyPlanWithRemote cfg work "origin" brDiv divLocalSha baseSha none archDiv [.file] with
+  | .error (.decodeError .missingContainmentEvidence, some obsRem) =>
+    requireTrue "probeAndDecodePrePushSafetyPlanWithRemote reports exact remoteHead" (obsRem == divRemoteSha)
+  | .error (e, rem?) =>
+    throw (IO.userError s!"GitTest FAILED: expected missingContainmentEvidence with remoteHead, got {reprStr e}, {reprStr rem?}")
+  | .ok _ =>
+    throw (IO.userError "GitTest FAILED: probeAndDecodePrePushSafetyPlanWithRemote unexpectedly succeeded on diverged branch")
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -3331,5 +3474,6 @@ public def main (args : List String) : IO UInt32 := do
   testBareGateConfinementAndUpstream base
   testWorktreeCleanlinessProbes base
   testCustodyContainmentPushAndSync base
+  testPreEntryRemoteContainmentPreflight base
   IO.println "vandv-git-test: all hostile-repo GitEffect and Custody integration checks passed"
   return 0

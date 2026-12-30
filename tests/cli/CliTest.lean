@@ -1989,6 +1989,217 @@ def testSuite9ConfigWiringParityAndDeletedKeys (ce : CliEnv) : IO Unit := do
 
   IO.println "CliTest Suite 9 (100% GlobalConfig runtime wiring parity & 6 deleted key boundary probes): OK"
 
+def testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics (ce : CliEnv) : IO Unit := do
+  let (remoteDir, srcDir, mainSha) ← initTestRepoPair ce.workDir "suite10-preflight-repo" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite10-home"
+  let coldHome := ce.workDir ++ "/suite10-cold-home"
+  let fakeAgyDir := ce.workDir ++ "/suite10-agy"
+  let ghStateDir := ce.workDir ++ "/suite10-gh"
+  let binDir := ce.workDir ++ "/suite10-bin"
+  let extDir := ce.workDir ++ "/suite10-ext-clone"
+
+  let cloneRes ← runProc "git" #["clone", "-q", remoteDir, extDir] none
+    #[("GIT_CONFIG_NOSYSTEM", some "1"), ("GIT_CONFIG_GLOBAL", some "/dev/null")]
+  requireTrue s!"suite10 clone extDir ok (stderr={cloneRes.stderr})" (cloneRes.exitCode == 0)
+  let _ ← runGitChecked extDir #["config", "user.name", "External Teammate"]
+  let _ ← runGitChecked extDir #["config", "user.email", "ext@example.invalid"]
+  let _ ← runGitChecked extDir #["config", "commit.gpgsign", "false"]
+
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite10 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathWithGh ← setupFakeHarnessForHome ce vandvHome fakeAgyDir ghStateDir remoteDir binDir "clean-pass"
+  let runEnv : Array (String × Option String) :=
+    #[("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+
+  let _ ← runGitChecked extDir #["checkout", "-q", "-b", "feat/s10-diverged", mainSha]
+  writeText (extDir ++ "/src/ext_diverged.txt") "remote_diverged=1\n"
+  let _ ← runGitChecked extDir #["add", "-A"]
+  let _ ← runGitChecked extDir #["commit", "-q", "-m", "feat: remote diverged commit"]
+  let divRemoteSha ← runGitChecked extDir #["rev-parse", "HEAD"]
+  let _ ← runGitChecked extDir #["push", "-q", "origin", "feat/s10-diverged"]
+
+  let divSubmittedSha ← checkoutFeatureBranch srcDir "feat/s10-diverged"
+    "src/app.txt" "local_diverged=1\n" "feat: local diverged commit"
+
+  let coldDivOut ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-diverged",
+      "--intent", "Fail fast on pre-diverged remote branch before creating cold VANDV_HOME", "--json"]
+    coldHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 cold pre-diverged run exits 1 (got {coldDivOut.exitCode}, out={coldDivOut.stdout}, err={coldDivOut.stderr})"
+    (coldDivOut.exitCode == 1)
+  let coldDivEs ← expectObj "suite10 coldDiv" (← expectJson "suite10 coldDiv" coldDivOut.stdout)
+  requireTrue "suite10 coldDiv ok=false" (!(← expectBoolField "suite10 coldDiv" coldDivEs "ok"))
+  requireTrue "suite10 coldDiv exit_code=1" ((← expectNatField "suite10 coldDiv" coldDivEs "exit_code") == 1)
+  let coldDivErr ← expectStrField "suite10 coldDiv" coldDivEs "error"
+  requireTrue s!"suite10 coldDiv error names branch/SHAs/recovery (got {coldDivErr})"
+    (hasSubstring coldDivErr "branch=feat/s10-diverged" &&
+     hasSubstring coldDivErr ("submitted_head=" ++ divSubmittedSha) &&
+     hasSubstring coldDivErr ("remote_head=" ++ divRemoteSha) &&
+     hasSubstring coldDivErr "merge 'origin/feat/s10-diverged'" &&
+     hasSubstring coldDivErr "fresh branch" &&
+     hasSubstring coldDivErr "vandv sync")
+  requireTrue "suite10 cold pre-diverged refusal created zero VANDV_HOME files" (!(← pathExists coldHome))
+
+  let initDivOut ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-diverged",
+      "--intent", "Fail fast on pre-diverged remote branch before SQLite run entry", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 initialized pre-diverged run exits 1 (got {initDivOut.exitCode}, out={initDivOut.stdout}, err={initDivOut.stderr})"
+    (initDivOut.exitCode == 1)
+  let initDivEs ← expectObj "suite10 initDiv" (← expectJson "suite10 initDiv" initDivOut.stdout)
+  let initDivErr ← expectStrField "suite10 initDiv" initDivEs "error"
+  requireTrue s!"suite10 initDiv error names exact SHAs (got {initDivErr})"
+    (hasSubstring initDivErr "branch=feat/s10-diverged" &&
+     hasSubstring initDivErr ("submitted_head=" ++ divSubmittedSha) &&
+     hasSubstring initDivErr ("remote_head=" ++ divRemoteSha))
+  requireTrue "suite10 pre-diverged refusal launched zero agent turns"
+    (!(← pathExists (fakeAgyDir ++ "/count_review")))
+  let divStOut ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/s10-diverged", "--json"]
+    vandvHome (some ce.cleanDir)
+  let divRunEs ← expectObj "suite10 div status.run"
+    (← expectField "suite10 div status" (← expectObj "suite10 div status" (← expectJson "suite10 div status" divStOut.stdout)) "run")
+  requireTrue "suite10 pre-diverged branch status remains idle with id=null"
+    ((← expectStrField "suite10 div status" divRunEs "liveness") == "idle" &&
+     (← expectField "suite10 div status" divRunEs "id") == .null)
+  let divLogsOut ← runVandv ce #["logs", "--repo", srcDir, "--branch", "feat/s10-diverged", "--json"]
+    vandvHome (some ce.cleanDir)
+  let divLogsEntries ← expectArrField "suite10 div logs"
+    (← expectObj "suite10 div logs" (← expectJson "suite10 div logs" divLogsOut.stdout)) "entries"
+  requireTrue "suite10 pre-diverged refusal created zero SQLite journal entries" divLogsEntries.isEmpty
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s10-fresh"
+    "src/app.txt" "fresh_s10=1\n" "feat: fresh remote branch passes preflight"
+  let runFresh ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-fresh",
+      "--intent", "Verify fresh non-existent remote branch proceeds cleanly", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 fresh branch exits 0 (got {runFresh.exitCode}, out={runFresh.stdout}, err={runFresh.stderr})"
+    (runFresh.exitCode == 0)
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s10-ff"
+    "src/app.txt" "ff_v1=1\n" "feat: initial remote commit for fast-forward check"
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "feat/s10-ff"]
+  writeText (srcDir ++ "/src/app.txt") "ff_v2=1\n"
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "-q", "-m", "feat: fast-forward child commit"]
+  let runFf ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-ff",
+      "--intent", "Verify fast-forward ancestor remote branch proceeds cleanly", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 fast-forward branch exits 0 (got {runFf.exitCode}, out={runFf.stdout}, err={runFf.stderr})"
+    (runFf.exitCode == 0)
+
+  let _ ← checkoutFeatureBranch srcDir "feat/s10-same-tree"
+    "src/app.txt" "same_tree_s10=1\n" "feat: initial commit before identical-tree amend"
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "feat/s10-same-tree"]
+  let _ ← runGitChecked srcDir #["commit", "--amend", "-q", "-m", "feat: reworded commit with identical tree"]
+  let runTree ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-same-tree",
+      "--intent", "Verify identical-tree rebased/amended branch proceeds cleanly", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 identical-tree branch exits 0 (got {runTree.exitCode}, out={runTree.stdout}, err={runTree.stderr})"
+    (runTree.exitCode == 0)
+
+  let _ ← runGitChecked extDir #["checkout", "-q", "-b", "feat/s10-merged", mainSha]
+  writeText (extDir ++ "/docs/s10_merged.md") "already merged into main\n"
+  let _ ← runGitChecked extDir #["add", "-A"]
+  let _ ← runGitChecked extDir #["commit", "-q", "-m", "feat: prior branch commit merged into main"]
+  let _ ← runGitChecked extDir #["push", "-q", "origin", "feat/s10-merged"]
+  let _ ← runGitChecked extDir #["checkout", "-q", "main"]
+  let _ ← runGitChecked extDir #["merge", "--no-ff", "-q", "-m", "merge feat/s10-merged into main", "feat/s10-merged"]
+  let _ ← runGitChecked extDir #["push", "-q", "origin", "main"]
+  let _ ← checkoutFeatureBranch srcDir "feat/s10-merged"
+    "src/app.txt" "merged_rework_s10=1\n" "feat: local work after prior remote merged into origin/main"
+  let runMerged ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-merged",
+      "--intent", "Verify remote already merged into default branch proceeds cleanly", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 remote-merged-into-main branch exits 0 (got {runMerged.exitCode}, out={runMerged.stdout}, err={runMerged.stderr})"
+    (runMerged.exitCode == 0)
+
+  writeText (fakeAgyDir ++ "/scenario") "review-defect-then-clean"
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/count_review")) catch _ => pure ()
+  let _ ← runGitChecked srcDir #["fetch", "-q", "origin", "main"]
+  let originMainSha ← runGitChecked srcDir #["rev-parse", "FETCH_HEAD"]
+  let _ ← runGitChecked srcDir #["checkout", "-q", "-b", "feat/s10-parked-div", originMainSha]
+  writeText (srcDir ++ "/src/app.txt") "parked_div_s10=1\n"
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "-q", "-m", "feat: parked branch before remote divergence"]
+  let parkDiv ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-parked-div",
+      "--intent", "Park run to test FailFast exit 11 precedence over pre-entry divergence",
+      "--author", "author-s10", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 parked branch exits 10 (got {parkDiv.exitCode}, out={parkDiv.stdout}, err={parkDiv.stderr})"
+    (parkDiv.exitCode == 10)
+  let _ ← runGitChecked extDir #["checkout", "-q", "-b", "feat/s10-parked-div", originMainSha]
+  writeText (extDir ++ "/src/ext_parked_div.txt") "remote_parked_div=1\n"
+  let _ ← runGitChecked extDir #["add", "-A"]
+  let _ ← runGitChecked extDir #["commit", "-q", "-m", "feat: diverged push while local run parked"]
+  let _ ← runGitChecked extDir #["push", "-q", "origin", "feat/s10-parked-div"]
+  let contendDiv ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-parked-div",
+      "--intent", "Contending run on parked diverged branch must preserve FailFast exit 11", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 parked diverged branch preserves FailFast exit 11 (got {contendDiv.exitCode}, out={contendDiv.stdout}, err={contendDiv.stderr})"
+    (contendDiv.exitCode == 11)
+
+  writeText (fakeAgyDir ++ "/scenario") "clean-pass"
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/review_entered")) catch _ => pure ()
+  let _ ← runGitChecked srcDir #["checkout", "-q", "-b", "feat/s10-midrun-div", originMainSha]
+  writeText (srcDir ++ "/src/app.txt") "midrun_div_s10=1\n"
+  let _ ← runGitChecked srcDir #["add", "-A"]
+  let _ ← runGitChecked srcDir #["commit", "-q", "-m", "feat: fresh branch that diverges mid-sweep"]
+  let midSubSha ← runGitChecked srcDir #["rev-parse", "HEAD"]
+  writeText (fakeAgyDir ++ "/pause_on_review") "1"
+  let midChild ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcDir, "--branch", "feat/s10-midrun-div",
+                "--intent", "Verify mid-run remote divergence still parks with proposed_head and remote_head SHAs",
+                "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := #[("VANDV_HOME", some vandvHome), ("TMPDIR", some ce.cleanDir), ("PATH", some pathWithGh)]
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let midEntered ← waitForFile (fakeAgyDir ++ "/review_entered") 400
+  if !midEntered then
+    try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+    let o ← midChild.stdout.readToEnd
+    let e ← midChild.stderr.readToEnd
+    let rc ← midChild.wait
+    failTest s!"suite10 mid-run child never reached paused review (rc={rc}, out={o}, err={e})"
+  let _ ← runGitChecked extDir #["checkout", "-q", "-b", "feat/s10-midrun-div", originMainSha]
+  writeText (extDir ++ "/src/ext_midrun.txt") "midrun_remote_div=1\n"
+  let _ ← runGitChecked extDir #["add", "-A"]
+  let _ ← runGitChecked extDir #["commit", "-q", "-m", "feat: concurrent mid-run diverged remote push"]
+  let midRemSha ← runGitChecked extDir #["rev-parse", "HEAD"]
+  let _ ← runGitChecked extDir #["push", "-q", "origin", "feat/s10-midrun-div"]
+  let liveContendDiv ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/s10-midrun-div",
+      "--intent", "Contending run on live working diverged branch must preserve FailFast exit 11", "--json"]
+    vandvHome (some ce.cleanDir) runEnv
+  requireTrue s!"suite10 live working diverged branch preserves FailFast exit 11 (got {liveContendDiv.exitCode}, out={liveContendDiv.stdout}, err={liveContendDiv.stderr})"
+    (liveContendDiv.exitCode == 11)
+  try IO.FS.removeFile (System.FilePath.mk (fakeAgyDir ++ "/pause_on_review")) catch _ => pure ()
+  let midStdout ← midChild.stdout.readToEnd
+  let midStderr ← midChild.stderr.readToEnd
+  let midExit ← midChild.wait
+  requireTrue s!"suite10 mid-run divergence parks exit 10 (got {midExit}, out={midStdout}, err={midStderr})"
+    (midExit == 10)
+  let midEs ← expectObj "suite10 midRun" (← expectJson "suite10 midRun" midStdout)
+  requireTrue "suite10 midRun outcome=parked" ((← expectStrField "suite10 midRun" midEs "outcome") == "parked")
+  let midStEs ← expectObj "suite10 midRun.status" (← expectField "suite10 midRun" midEs "status")
+  let midReasons ← expectArrField "suite10 midRun.status" midStEs "parking_reasons"
+  let midReasonsStr := renderJson (.arr midReasons)
+  requireTrue s!"suite10 midRun parking_reasons report missingContainmentEvidence + SHAs (got {midReasonsStr})"
+    (hasSubstring midReasonsStr "pushSafetyBlocked" &&
+     hasSubstring midReasonsStr "missingContainmentEvidence" &&
+     hasSubstring midReasonsStr ("proposed_head=" ++ midSubSha) &&
+     hasSubstring midReasonsStr ("remote_head=" ++ midRemSha))
+
+  IO.println "CliTest Suite 10 (pre-entry remote containment preflight, FailFast exit 11 precedence & mid-run SHA diagnostics): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -2003,7 +2214,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite7DeadRunLivenessAndCoordSeparation ce
     testSuite8RuntimeTimeoutsAndPersistedOwnership ce
     testSuite9ConfigWiringParityAndDeletedKeys ce
-    IO.println "vandv-cli-test: all 9 black-box CLI suites passed"
+    testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics ce
+    IO.println "vandv-cli-test: all 10 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

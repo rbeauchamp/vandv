@@ -416,6 +416,19 @@ def execVerifyUpstreamCommit
   | .ok probe =>
     return .ok (.effectCompleted key (.upstreamCommitVerified probe.landedCommit probe.commitExists probe.isAncestorOrPinned))
 
+@[expose] def formatPublishFactsFailure
+    (proposedHead : CommitSha)
+    (remoteHead? : Option CommitSha)
+    (err : Custody.CustodyError) : String :=
+  match err with
+  | .decodeError .missingContainmentEvidence =>
+    let remoteStr :=
+      match remoteHead? with
+      | some r => r.value
+      | none => "<none>"
+    s!"{reprStr err} (proposed_head={proposedHead.value}, remote_head={remoteStr})"
+  | _ => reprStr err
+
 def execPreparePublishFacts
     (cfg : DriverConfig)
     (rt : DriverRuntime)
@@ -439,8 +452,9 @@ def execPreparePublishFacts
   match ← Custody.ensureArchiveRef cfg.gitConfig wtDir archiveRef headSha with
   | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
   | .ok () =>
-    match ← Custody.probeAndDecodePrePushSafetyPlan cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
-    | .error e => return .ok (.effectCompleted key (.effectFailed (reprStr e)))
+    match ← Custody.probeAndDecodePrePushSafetyPlanWithRemote cfg.gitConfig wtDir remoteUrl branch headSha br.submittedHead none archiveRef cfg.transports with
+    | .error (e, remoteHead?) =>
+      return .ok (.effectCompleted key (.effectFailed (formatPublishFactsFailure headSha remoteHead? e)))
     | .ok probeRes =>
       match ← cfg.host.findPullRequestByBranch branch with
       | .error e => return .ok (.effectCompleted key (.effectFailed e.describe))
