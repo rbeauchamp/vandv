@@ -40,6 +40,15 @@ structure ContainmentProbeResult where
   plan : VandVCore.PrePushSafetyPlan
   deriving DecidableEq
 
+structure PreEntryContainmentProbeResult where
+  branch : VandVCore.BranchRef
+  submittedHead : VandVCore.CommitSha
+  remoteHead : Option VandVCore.CommitSha
+  targetDefaultBaseSha : Option VandVCore.CommitSha
+  rawFacts : VandVCore.RawPreEntryContainmentFacts
+  verdict : VandVCore.PreEntryContainmentVerdict
+  deriving DecidableEq
+
 inductive GuardedPushOutcome where
   | pushed (pushedHead : VandVCore.CommitSha) (archiveRef : String)
   | casConflict (observedRemoteHead : Option VandVCore.CommitSha)
@@ -183,7 +192,7 @@ def fetchRemoteCommitForProbe
         return .ok ()
       | _ => return .ok ()
 
-def probeAndDecodePrePushSafetyPlan
+def probeAndDecodePrePushSafetyPlanWithRemote
     (cfg : Git.GitExecConfig)
     (worktreeDir : String)
     (remote : String)
@@ -192,14 +201,15 @@ def probeAndDecodePrePushSafetyPlan
     (submittedHead : VandVCore.CommitSha)
     (lastPushedHead : Option VandVCore.CommitSha)
     (archiveRef : String)
-    (transports : List Git.TrustedTransport) : IO (Except CustodyError ContainmentProbeResult) := do
+    (transports : List Git.TrustedTransport) :
+    IO (Except (CustodyError × Option VandVCore.CommitSha) ContainmentProbeResult) := do
   let fullRef := "refs/heads/" ++ branch.branch
   let expectedRemoteHead ← match ← Git.lsRemoteExact cfg worktreeDir remote fullRef transports with
     | .ok r => pure r
-    | .error e => return .error (.gitError e)
+    | .error e => return .error (.gitError e, none)
   let rawStatus ← match ← Git.probeRawGitStatus cfg worktreeDir with
     | .ok st => pure st
-    | .error e => return .error (.gitError e)
+    | .error e => return .error (.gitError e, expectedRemoteHead)
   let (isAnc, isSameTree, isExactRunHead) ←
     match expectedRemoteHead with
     | none =>
@@ -208,7 +218,7 @@ def probeAndDecodePrePushSafetyPlan
     | some remoteHead =>
       let hasObj ← match ← Git.commitObjectExists cfg worktreeDir remoteHead with
         | .ok b => pure b
-        | .error e => return .error (.gitError e)
+        | .error e => return .error (.gitError e, expectedRemoteHead)
       if !hasObj then
         let _ ← fetchRemoteCommitForProbe cfg worktreeDir remote branch transports
       let anc ← match ← Git.isAncestor cfg worktreeDir remoteHead proposedHead with
@@ -229,12 +239,254 @@ def probeAndDecodePrePushSafetyPlan
       archiveRef := archiveRef
       gitStatus := rawStatus }
   match VandVCore.decodePrePushSafetyPlan rawFacts with
-  | .error err => return .error (.decodeError err)
+  | .error err => return .error (.decodeError err, expectedRemoteHead)
   | .ok plan =>
     return .ok
       { expectedRemoteHead := expectedRemoteHead
         rawFacts := rawFacts
         plan := plan }
+
+def probeAndDecodePrePushSafetyPlan
+    (cfg : Git.GitExecConfig)
+    (worktreeDir : String)
+    (remote : String)
+    (branch : VandVCore.BranchRef)
+    (proposedHead : VandVCore.CommitSha)
+    (submittedHead : VandVCore.CommitSha)
+    (lastPushedHead : Option VandVCore.CommitSha)
+    (archiveRef : String)
+    (transports : List Git.TrustedTransport) : IO (Except CustodyError ContainmentProbeResult) := do
+  match ← probeAndDecodePrePushSafetyPlanWithRemote cfg worktreeDir remote branch proposedHead submittedHead lastPushedHead archiveRef transports with
+  | .ok res => return .ok res
+  | .error (err, _) => return .error err
+
+@[expose] def formatPreEntryDivergenceError
+    (remoteName : String)
+    (branch : VandVCore.BranchRef)
+    (submittedHead : VandVCore.CommitSha)
+    (remoteHead : VandVCore.CommitSha) : String :=
+  s!"remote branch '{remoteName}/{branch.branch}' has diverged without containment " ++
+  s!"(branch={branch.branch}, submitted_head={submittedHead.value}, remote_head={remoteHead.value}); " ++
+  s!"refusing gate entry before sweep to prevent unpushable work. " ++
+  s!"Recovery options: merge '{remoteName}/{branch.branch}' into '{branch.branch}', " ++
+  s!"re-submit on a fresh branch name, or reconcile custody with 'vandv sync'"
+
+private def resolveRemoteUrlForScratchProbe
+    (cfg : Git.GitExecConfig)
+    (repoDir : String)
+    (remote : String) : IO (Except Git.GitError String) := do
+  if !Git.isValidRemoteToken remote then
+    return .error (.invalidArgument s!"invalid remote: {remote}")
+  let layout ← match ← Git.resolveAndScanRepo cfg repoDir with
+    | .ok l => pure l
+    | .error e => return .error e
+  let rawTarget ←
+    if remote.startsWith "/" then
+      pure remote
+    else
+      match ← Git.readConfiguredRemoteUrls cfg layout.repoDir s!"remote.{remote}.url" with
+      | .error e => return .error e
+      | .ok (url :: _) => pure url
+      | .ok [] => pure remote
+  match Git.classifyLocalRemotePath layout.repoDir rawTarget with
+  | .error e => return .error e
+  | .ok (some absLocal) => return .ok absLocal
+  | .ok none => return .ok rawTarget
+
+def probePreEntryRemoteContainment
+    (cfg : Git.GitExecConfig)
+    (repoDir : String)
+    (remote : String)
+    (branch : VandVCore.BranchRef)
+    (submittedHead : VandVCore.CommitSha)
+    (transports : List Git.TrustedTransport)
+    (targetBaseBranch? : Option String := none) :
+    IO (Except CustodyError PreEntryContainmentProbeResult) := do
+  let fullRef := "refs/heads/" ++ branch.branch
+  let remoteHead? ← match ← Git.lsRemoteExact cfg repoDir remote fullRef transports with
+    | .ok r => pure r
+    | .error e => return .error (.gitError e)
+  match remoteHead? with
+  | none =>
+    let rawFacts : VandVCore.RawPreEntryContainmentFacts :=
+      { submittedHeadSha := submittedHead.value
+        remoteHeadSha := none
+        remoteIsAncestorOfSubmitted := false
+        remoteIsAncestorOfDefaultBase := false
+        hasIdenticalTree := false }
+    match VandVCore.decodePreEntryContainment rawFacts with
+    | .error err => return .error (.decodeError err)
+    | .ok verdict =>
+      return .ok
+        { branch := branch
+          submittedHead := submittedHead
+          remoteHead := none
+          targetDefaultBaseSha := none
+          rawFacts := rawFacts
+          verdict := verdict }
+  | some remoteHead =>
+    let quickFacts : VandVCore.RawPreEntryContainmentFacts :=
+      { submittedHeadSha := submittedHead.value
+        remoteHeadSha := some remoteHead.value
+        remoteIsAncestorOfSubmitted := false
+        remoteIsAncestorOfDefaultBase := false
+        hasIdenticalTree := false }
+    match VandVCore.decodePreEntryContainment quickFacts with
+    | .error err => return .error (.decodeError err)
+    | .ok (.contained reason) =>
+      return .ok
+        { branch := branch
+          submittedHead := submittedHead
+          remoteHead := some remoteHead
+          targetDefaultBaseSha := none
+          rawFacts := quickFacts
+          verdict := .contained reason }
+    | .ok (.diverged _ _) =>
+      let hasRemoteLocal ← match ← Git.commitObjectExists cfg repoDir remoteHead with
+        | .ok b => pure b
+        | .error e => return .error (.gitError e)
+      let ancSubmittedLocal ←
+        if hasRemoteLocal then
+          match ← Git.isAncestor cfg repoDir remoteHead submittedHead with
+          | .ok b => pure b
+          | .error _ => pure false
+        else
+          pure false
+      let ancQuickFacts : VandVCore.RawPreEntryContainmentFacts :=
+        { submittedHeadSha := submittedHead.value
+          remoteHeadSha := some remoteHead.value
+          remoteIsAncestorOfSubmitted := ancSubmittedLocal
+          remoteIsAncestorOfDefaultBase := false
+          hasIdenticalTree := false }
+      match VandVCore.decodePreEntryContainment ancQuickFacts with
+      | .error err => return .error (.decodeError err)
+      | .ok (.contained reason) =>
+        return .ok
+          { branch := branch
+            submittedHead := submittedHead
+            remoteHead := some remoteHead
+            targetDefaultBaseSha := none
+            rawFacts := ancQuickFacts
+            verdict := .contained reason }
+      | .ok (.diverged _ _) =>
+        let rawBase := targetBaseBranch?.getD branch.defaultBranch
+        let baseBranch := VandVCore.BranchRef.stripHeadsPrefix (VandVCore.trimStr rawBase)
+        let baseFullRef := "refs/heads/" ++ baseBranch
+        if !Git.isValidRefName baseFullRef then
+          return .error (.gitError (.invalidArgument s!"invalid target default branch: {rawBase}"))
+        let targetDefaultBaseSha? ← match ← Git.lsRemoteExact cfg repoDir remote baseFullRef transports with
+          | .ok b => pure b
+          | .error e => return .error (.gitError e)
+        let hasBaseLocal ←
+          match targetDefaultBaseSha? with
+          | none => pure true
+          | some baseSha =>
+            match ← Git.commitObjectExists cfg repoDir baseSha with
+            | .ok b => pure b
+            | .error e => return .error (.gitError e)
+        let sameTreeLocal ←
+          if hasRemoteLocal then
+            match ← Git.revParseTree cfg repoDir remoteHead, ← Git.revParseTree cfg repoDir submittedHead with
+            | .ok rt, .ok st => pure (rt == st)
+            | _, _ => pure false
+          else
+            pure false
+        let ancDefaultLocal ←
+          if hasRemoteLocal && hasBaseLocal then
+            match targetDefaultBaseSha? with
+            | none => pure false
+            | some baseSha =>
+              match ← Git.isAncestor cfg repoDir remoteHead baseSha with
+              | .ok b => pure b
+              | .error _ => pure false
+          else
+            pure false
+        let localFacts : VandVCore.RawPreEntryContainmentFacts :=
+          { submittedHeadSha := submittedHead.value
+            remoteHeadSha := some remoteHead.value
+            remoteIsAncestorOfSubmitted := ancSubmittedLocal
+            remoteIsAncestorOfDefaultBase := ancDefaultLocal
+            hasIdenticalTree := sameTreeLocal }
+        match VandVCore.decodePreEntryContainment localFacts with
+        | .error err => return .error (.decodeError err)
+        | .ok (.contained reason) =>
+          return .ok
+            { branch := branch
+              submittedHead := submittedHead
+              remoteHead := some remoteHead
+              targetDefaultBaseSha := targetDefaultBaseSha?
+              rawFacts := localFacts
+              verdict := .contained reason }
+        | .ok (.diverged subHead remHead) =>
+          if hasRemoteLocal && hasBaseLocal then
+            return .ok
+              { branch := branch
+                submittedHead := submittedHead
+                remoteHead := some remoteHead
+                targetDefaultBaseSha := targetDefaultBaseSha?
+                rawFacts := localFacts
+                verdict := .diverged subHead remHead }
+          let effectiveRemote ← match ← resolveRemoteUrlForScratchProbe cfg repoDir remote with
+            | .ok u => pure u
+            | .error e => return .error (.gitError e)
+          let scratchDir ← match ← Git.createPrivateScratchDir with
+            | .ok d => pure d
+            | .error e => return .error (.gitError e)
+          try
+            let scratchBare := Git.joinPath scratchDir "probe.git"
+            match ← Git.initBareGateRepo cfg scratchBare with
+            | .error e => return .error (.gitError e)
+            | .ok () =>
+              let authOverlay ← match ← Git.scanRemoteTargetAndResolveAuth cfg scratchBare effectiveRemote transports false with
+                | .ok ov => pure ov
+                | .error e => return .error (.gitError e)
+              let refspecs : Array String :=
+                match targetDefaultBaseSha? with
+                | some _ =>
+                  if baseBranch != branch.branch then
+                    #[ s!"+refs/heads/{branch.branch}:refs/vandv/probe/remote"
+                     , s!"+refs/heads/{baseBranch}:refs/vandv/probe/base" ]
+                  else
+                    #[s!"+refs/heads/{branch.branch}:refs/vandv/probe/remote"]
+                | none =>
+                  #[s!"+refs/heads/{branch.branch}:refs/vandv/probe/remote"]
+              let fetchArgs : Array String :=
+                #["fetch", "--no-tags", "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules", "--refmap=", "--", effectiveRemote] ++ refspecs
+              match ← Git.runGitOnRepoChecked cfg scratchBare fetchArgs transports [] none authOverlay with
+              | .error e => return .error (.gitError e)
+              | .ok _ =>
+                let sameTreeFinal ←
+                  if hasRemoteLocal then
+                    pure sameTreeLocal
+                  else
+                    match ← Git.revParseTree cfg scratchBare remoteHead, ← Git.revParseTree cfg repoDir submittedHead with
+                    | .ok rt, .ok st => pure (rt == st)
+                    | _, _ => pure false
+                let ancDefaultFinal ←
+                  match targetDefaultBaseSha? with
+                  | none => pure false
+                  | some baseSha =>
+                    match ← Git.isAncestor cfg scratchBare remoteHead baseSha with
+                    | .ok b => pure b
+                    | .error _ => pure false
+                let finalFacts : VandVCore.RawPreEntryContainmentFacts :=
+                  { submittedHeadSha := submittedHead.value
+                    remoteHeadSha := some remoteHead.value
+                    remoteIsAncestorOfSubmitted := ancSubmittedLocal
+                    remoteIsAncestorOfDefaultBase := ancDefaultFinal
+                    hasIdenticalTree := sameTreeFinal }
+                match VandVCore.decodePreEntryContainment finalFacts with
+                | .error err => return .error (.decodeError err)
+                | .ok verdict =>
+                  return .ok
+                    { branch := branch
+                      submittedHead := submittedHead
+                      remoteHead := some remoteHead
+                      targetDefaultBaseSha := targetDefaultBaseSha?
+                      rawFacts := finalFacts
+                      verdict := verdict }
+          finally
+            Git.removeDirQuiet scratchDir
 
 @[expose] def isCasPushFailureStderr (stderr : String) : Bool :=
   let low := VandVCore.asciiLower stderr

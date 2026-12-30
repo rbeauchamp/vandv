@@ -117,6 +117,32 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
   let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+  let decodedReq ← match decodeGateEntryRequest rawReq with
+    | .ok r => pure r
+    | .error e =>
+      return ← Format.emitError opts.json nofileLimit? exitUsage (Driver.DriverError.decodeError e).describe
+  let skipPreflightForContention ←
+    match ← Locks.isBranchLockHeldReadOnly vandvHome ctx.repoId decodedReq.branch.branch with
+    | .ok true => pure true
+    | .error _ => pure true
+    | .ok false =>
+      match ← Locks.probeBranchStatusWithLiveness vandvHome ctx.repoId decodedReq.branch.branch with
+      | .ok probe =>
+        pure (probe.lockState == .heldByWriter ||
+          match probe.observed with
+          | .working | .parked | .dead => true
+          | .idle | .terminal => false)
+      | .error _ => pure true
+  if !skipPreflightForContention then
+    match ← Custody.probePreEntryRemoteContainment drvCfg.gitConfig ctx.layout.repoDir ctx.remoteName decodedReq.branch decodedReq.submittedHead ctx.transports with
+    | .error e =>
+      return ← Format.emitError opts.json nofileLimit? exitFailed s!"pre-entry remote containment preflight failed: {reprStr e}"
+    | .ok probeRes =>
+      match probeRes.verdict with
+      | .contained _ => pure ()
+      | .diverged subHead remHead =>
+        let msg := Custody.formatPreEntryDivergenceError ctx.remoteName decodedReq.branch subHead remHead
+        return ← Format.emitError opts.json nofileLimit? exitFailed msg
   match ← Driver.runGate drvCfg rawReq with
   | .error err =>
     return ← Format.emitError opts.json nofileLimit? (classifyRunDriverError err) err.describe

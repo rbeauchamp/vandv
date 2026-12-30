@@ -1210,6 +1210,36 @@ def decodePrePushSafetyPlan (raw : RawPrePushSafetyFacts) : Except DecodeError P
           raw.archiveRef
           cleanliness
 
+structure RawPreEntryContainmentFacts where
+  submittedHeadSha : String
+  remoteHeadSha : Option String
+  remoteIsAncestorOfSubmitted : Bool
+  remoteIsAncestorOfDefaultBase : Bool
+  hasIdenticalTree : Bool
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+def decodePreEntryContainment (raw : RawPreEntryContainmentFacts) :
+    Except DecodeError PreEntryContainmentVerdict :=
+  match CommitSha.parse raw.submittedHeadSha with
+  | .error err => .error err
+  | .ok submitted =>
+    match raw.remoteHeadSha with
+    | none => .ok (.contained .noRemoteBranch)
+    | some remoteRaw =>
+      match CommitSha.parse remoteRaw with
+      | .error err => .error err
+      | .ok remote =>
+        if remote == submitted then
+          .ok (.contained .exactMatch)
+        else if raw.remoteIsAncestorOfSubmitted then
+          .ok (.contained .remoteAncestorOfSubmitted)
+        else if raw.remoteIsAncestorOfDefaultBase then
+          .ok (.contained .remoteAncestorOfDefaultBase)
+        else if raw.hasIdenticalTree then
+          .ok (.contained .identicalTree)
+        else
+          .ok (.diverged submitted remote)
+
 structure RawNeutralizationEnvProbe where
   disableProjectSettings : Bool
   turnKind : AgentTurnKind
