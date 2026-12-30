@@ -43,26 +43,10 @@ static int vv_make_sidecars(const char *p, char *wal, size_t wcap, char *shm, si
 }
 static int vv_open_r(const char *p, int fl, mode_t m) { int fd; do { fd = open(p, fl, m); } while (fd < 0 && errno == EINTR); return fd; }
 static int vv_harden_live_file(const char *p, int *oe) {
-  struct stat st, st2;
+  struct stat st;
   if (lstat(p, &st) != 0) { int e = errno; if (oe) *oe = e; return e == ENOENT ? VV_SQL_OK : e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
   if (S_ISLNK(st.st_mode)) { if (oe) *oe = ELOOP; return VV_SQL_ERR_SYMLINK; }
-  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid()) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  if ((st.st_mode & 07777) == 0600) return VV_SQL_OK;
-  if ((st.st_mode & 07177) != 0) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
-  if (fchmodat(AT_FDCWD, p, 0600, AT_SYMLINK_NOFOLLOW) != 0) {
-    int e = errno;
-    int notsup = (e == ENOTSUP || e == EINVAL);
-#if defined(EOPNOTSUPP) && (EOPNOTSUPP != ENOTSUP)
-    notsup = notsup || (e == EOPNOTSUPP);
-#endif
-    if (!notsup) { if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
-    if (chmod(p, 0600) != 0) { e = errno; if (oe) *oe = e; return VV_SQL_ERR_OS; }
-  }
-  if (lstat(p, &st2) != 0) { int e = errno; if (oe) *oe = e; return e == ELOOP ? VV_SQL_ERR_SYMLINK : VV_SQL_ERR_OS; }
-  if (!S_ISREG(st2.st_mode) || st2.st_uid != geteuid() || st2.st_dev != st.st_dev || st2.st_ino != st.st_ino || (st2.st_mode & 07777) != 0600) {
-    if (oe) *oe = EPERM;
-    return VV_SQL_ERR_MODE_MISMATCH;
-  }
+  if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 07777) != 0600) { if (oe) *oe = EPERM; return VV_SQL_ERR_MODE_MISMATCH; }
   return VV_SQL_OK;
 }
 static int vv_harden_preopen_file(const char *p, int create, int *oe) {

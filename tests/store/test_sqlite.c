@@ -335,7 +335,7 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
   char dirp[PATH_MAX], dbp[PATH_MAX], walp[PATH_MAX], shmp[PATH_MAX], eb[256];
   sqlite3 *db = NULL, *rw2 = NULL;
   struct stat st;
-  int sq = 0, wst = 0;
+  int sq = 0, os_e = 0, wst = 0;
 
   join2(dirp, sizeof(dirp), base, "store-preopen-fcntl");
   CHECK(mkdir(dirp, 0700) == 0);
@@ -353,17 +353,20 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
   CHECK(fd_db >= 0 && fd_wal >= 0 && fd_shm >= 0);
 
   CHECK(fchmod(fd_db, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  sq = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
   CHECK(fstat(fd_db, &st) == 0 && (st.st_mode & 07777) == 0644);
   CHECK(fchmod(fd_db, 0600) == 0);
 
   CHECK(fchmod(fd_wal, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  sq = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
   CHECK(fstat(fd_wal, &st) == 0 && (st.st_mode & 07777) == 0644);
   CHECK(fchmod(fd_wal, 0600) == 0);
 
   CHECK(fchmod(fd_shm, 0644) == 0);
-  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL);
+  sq = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
   CHECK(fstat(fd_shm, &st) == 0 && (st.st_mode & 07777) == 0644);
   CHECK(fchmod(fd_shm, 0600) == 0);
 
@@ -371,10 +374,33 @@ static void test_preopen_permissive_and_fcntl_preservation(const char *base) {
   set_fcntl_wrlck(fd_wal, (off_t)4096);
   set_fcntl_wrlck(fd_shm, (off_t)4096);
 
+  /* Overly restrictive 0400 on db, -wal, or -shm fails closed without mode mutation or fcntl lock loss. */
   CHECK(fchmod(fd_db, 0400) == 0);
+  sq = 0;
+  os_e = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_ERR_MODE_MISMATCH && os_e == EPERM);
+  CHECK(fstat(fd_db, &st) == 0 && (st.st_mode & 07777) == 0400);
+  CHECK(fchmod(fd_db, 0600) == 0);
+
   CHECK(fchmod(fd_wal, 0400) == 0);
+  sq = 0;
+  os_e = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_ERR_MODE_MISMATCH && os_e == EPERM);
+  CHECK(fstat(fd_wal, &st) == 0 && (st.st_mode & 07777) == 0400);
+  CHECK(fchmod(fd_wal, 0600) == 0);
+
   CHECK(fchmod(fd_shm, 0400) == 0);
+  sq = 0;
+  os_e = 0;
+  CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_ERR_MODE_MISMATCH && rw2 == NULL && sq == EPERM);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_ERR_MODE_MISMATCH && os_e == EPERM);
+  CHECK(fstat(fd_shm, &st) == 0 && (st.st_mode & 07777) == 0400);
+  CHECK(fchmod(fd_shm, 0600) == 0);
+
   CHECK(vv_sql_open_rw(dbp, &rw2, &sq, eb, sizeof(eb)) == VV_SQL_OK && rw2 != NULL);
+  CHECK(vv_sql_harden_sidecars(dbp, &os_e) == VV_SQL_OK);
   CHECK(fstat(fd_db, &st) == 0 && (st.st_mode & 07777) == 0600);
   CHECK(fstat(fd_wal, &st) == 0 && (st.st_mode & 07777) == 0600);
   CHECK(fstat(fd_shm, &st) == 0 && (st.st_mode & 07777) == 0600);
