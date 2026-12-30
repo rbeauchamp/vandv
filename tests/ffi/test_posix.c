@@ -190,8 +190,6 @@ static void test_modes_and_umask(const char *base) {
   umask(0022);
   join2(weakd, sizeof(weakd), base, "weak_dir");
   CHECK(mkdir(weakd, 0755) == 0);
-  int wdfd = open(weakd, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-  CHECK(wdfd >= 0 && fchmod(wdfd, 0755) == 0 && close(wdfd) == 0);
   CHECK(vv_mkdir_0700(weakd, 1, &e) == VV_OK);
   CHECK(lstat(weakd, &st) == 0 && (st.st_mode & 07777) == 0700);
 
