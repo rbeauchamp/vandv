@@ -45,7 +45,7 @@ Run once at supervisor startup to confirm `vandv` runtime semantics and exit cod
 ```json
 {
   "tool": "vandv",
-  "version": "0.0.0-dev",
+  "version": "0.1.0",
   "schema_version": 2,
   "no_daemon": true,
   "concurrency_mode": "fail-fast",

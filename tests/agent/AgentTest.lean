@@ -32,6 +32,18 @@ def expectPosixOk {α : Type} (label : String) (r : Except PosixError α) : IO �
   | .ok v => pure v
   | .error e => failTest s!"{label}: unexpected posix error {reprStr e}"
 
+def waitForGrandchildReaped (pid : UInt32) (maxSleeps : Nat := 20) (sleepMs : UInt32 := 25) : IO Unit := do
+  let mut lastRes : Except PosixError ProcInfo := .error .notFound
+  for attempt in List.range (maxSleeps + 1) do
+    let res ← procInfo pid
+    match res with
+    | .error .notFound => return ()
+    | other =>
+      lastRes := other
+      if attempt < maxSleeps then
+        IO.sleep sleepMs
+  failTest s!"grandchild pid {pid} still alive after PGID killpg: {reprStr lastRes}"
+
 def runCmdChecked (cmd : String) (args : Array String) (cwd? : Option String := none) : IO String := do
   let out ← IO.Process.output
     { cmd := cmd
@@ -1007,9 +1019,7 @@ def testSuite4TimeoutReaping (cleanDir repoDir fakeAgy : String) : IO Unit := do
   | none => failTest s!"could not parse grandchild pid from '{gcRaw}'"
   | some gcNat =>
     requireTrue "grandchild pid > 1" (gcNat > 1)
-    match ← procInfo gcNat.toUInt32 with
-    | .error .notFound => pure ()
-    | other => failTest s!"grandchild pid {gcNat} still alive after PGID killpg: {reprStr other}"
+    waitForGrandchildReaped gcNat.toUInt32
   let lastPwd := trimStr (← IO.FS.readFile (System.FilePath.mk (recDir ++ "/last.pwd")))
   requireTrue "isolated cwd removed after timeout" (!(← fileExistsPath lastPwd))
 

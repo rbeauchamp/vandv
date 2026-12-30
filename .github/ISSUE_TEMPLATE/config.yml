@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Report a security or soundness vulnerability privately
     url: https://github.com/rbeauchamp/vandv/security/advisories/new
-    about: Report a vulnerability or soundness bypass covered by SECURITY.md privately (GitHub PVR activates on public launch; see SECURITY.md during private development).
+    about: Report a vulnerability or soundness bypass covered by SECURITY.md privately via GitHub Private Vulnerability Reporting.
   - name: Read documentation and support guidance
     url: https://github.com/rbeauchamp/vandv/blob/main/SUPPORT.md
     about: Check documentation, local verification commands, and Trusted Computing Base boundaries before opening an issue.

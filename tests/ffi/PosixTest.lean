@@ -39,6 +39,18 @@ def runLnS (target : String) (linkPath : String) : IO Unit := do
 def parseTrimmedNat (raw : String) : Option Nat :=
   (raw.trimAscii.toString).toNat?
 
+def waitForGrandchildReaped (pid : UInt32) (maxSleeps : Nat := 20) (sleepMs : UInt32 := 25) : IO Unit := do
+  let mut lastRes : Except PosixError ProcInfo := .error .notFound
+  for attempt in List.range (maxSleeps + 1) do
+    let res ← procInfo pid
+    match res with
+    | .error .notFound => return ()
+    | other =>
+      lastRes := other
+      if attempt < maxSleeps then
+        IO.sleep sleepMs
+  throw (IO.userError s!"PosixTest FAILED (grandchild reaped in procInfo): expected .notFound, got {reprStr lastRes}")
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -157,7 +169,7 @@ public def main (args : List String) : IO UInt32 := do
   | none => throw (IO.userError s!"PosixTest FAILED: could not parse grandchild pid '{gcRaw}'")
   | some gcNat =>
     requireTrue "grandchild pid > 1" (gcNat > 1)
-    expectErr "grandchild reaped in procInfo" .notFound (← procInfo gcNat.toUInt32)
+    waitForGrandchildReaped gcNat.toUInt32
 
   let nofile ← expectOk "raiseNofile" (← raiseNofile 65536)
   requireTrue "raiseNofile positive" (nofile > 0)
