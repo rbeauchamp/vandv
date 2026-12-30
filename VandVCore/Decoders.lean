@@ -2805,6 +2805,338 @@ def validatePersistedSnapshot (expectedOwnership : RepoOwnership) (snap : Snapsh
                         | .error err => .error err
                         | .ok () => .ok snap
 
+def maxExplicitPRTitleChars : Nat := 256
+def maxSynthesizedPRTitleChars : Nat := 72
+
+def conventionalCommitTypes : List String :=
+  [ "feat", "fix", "docs", "style", "refactor", "perf",
+    "test", "build", "ci", "chore", "revert" ]
+
+def isConventionalPrefixChars (cs : List Char) : Bool :=
+  match cs.reverse with
+  | ':' :: beforeColonRev =>
+    let body :=
+      match beforeColonRev with
+      | '!' :: restRev => restRev.reverse
+      | _ => beforeColonRev.reverse
+    let typeChars := body.takeWhile isAsciiLetter
+    let typeName := String.ofList typeChars
+    if typeChars.isEmpty || !conventionalCommitTypes.contains typeName then false
+    else
+      match body.drop typeChars.length with
+      | [] => true
+      | '(' :: afterOpen =>
+        match afterOpen.reverse with
+        | ')' :: scopeRev =>
+          !scopeRev.isEmpty && scopeRev.all (fun c =>
+            isAsciiLetter c || isAsciiDigit c || c == '-' || c == '_' || c == '/' || c == '.' || c == ',')
+        | _ => false
+      | _ => false
+  | _ => false
+
+def isConventionalPrefixToken (tok : String) : Bool :=
+  isConventionalPrefixChars tok.toList
+
+def isTrailingTitleSeparator (c : Char) : Bool :=
+  c == ',' || c == ';' || c == ':' || c == '-' || c == '/' ||
+  c == '+' || c == '&' || c == '|' || c == '(' || c == '[' || c == '{' ||
+  isUnicodeWhitespace c
+
+def trimWhitespaceChars (cs : List Char) : List Char :=
+  let noLead := cs.dropWhile isUnicodeWhitespace
+  (noLead.reverse.dropWhile isUnicodeWhitespace).reverse
+
+def trimTrailingTitleSeparatorsChars (cs : List Char) : List Char :=
+  (cs.reverse.dropWhile isTrailingTitleSeparator).reverse
+
+def trimTrailingTitleSeparators (s : String) : String :=
+  String.ofList (trimTrailingTitleSeparatorsChars s.toList)
+
+def splitLinesChars (cs : List Char) : List (List Char) :=
+  let rec go (xs : List Char) (curRev : List Char) (accRev : List (List Char)) : List (List Char) :=
+    match xs with
+    | [] => (curRev.reverse :: accRev).reverse
+    | '\r' :: '\n' :: rest => go rest [] (curRev.reverse :: accRev)
+    | '\r' :: rest => go rest [] (curRev.reverse :: accRev)
+    | '\n' :: rest => go rest [] (curRev.reverse :: accRev)
+    | c :: rest => go rest (c :: curRev) accRev
+  go cs [] []
+
+def splitWordsChars (cs : List Char) : List (List Char) :=
+  let rec go (xs : List Char) (curRev : List Char) (accRev : List (List Char)) : List (List Char) :=
+    match xs with
+    | [] =>
+      let acc' := if curRev.isEmpty then accRev else curRev.reverse :: accRev
+      acc'.reverse
+    | c :: rest =>
+      if isUnicodeWhitespace c then
+        let acc' := if curRev.isEmpty then accRev else curRev.reverse :: accRev
+        go rest [] acc'
+      else
+        go rest (c :: curRev) accRev
+  go cs [] []
+
+def joinWithSpaceChars : List (List Char) → List Char
+  | [] => []
+  | [w] => w
+  | w :: rest => w ++ (' ' :: joinWithSpaceChars rest)
+
+def hasConventionalCommitSubjectChars (cs : List Char) : Bool :=
+  match splitWordsChars (trimWhitespaceChars cs) with
+  | w0 :: w1 :: rest =>
+    isConventionalPrefixChars w0 &&
+    (w1 :: rest).any (fun w => !(trimTrailingTitleSeparatorsChars w).isEmpty)
+  | _ => false
+
+def hasConventionalCommitSubject (line : String) : Bool :=
+  hasConventionalCommitSubjectChars line.toList
+
+def countLeadingCharCore (c : Char) : List Char → Nat
+  | [] => 0
+  | x :: xs => if x == c then 1 + countLeadingCharCore c xs else 0
+
+def isMarkdownHeadingPrefixChars (cs : List Char) : Bool :=
+  let trimmed := trimWhitespaceChars cs
+  let hashes := countLeadingCharCore '#' trimmed
+  if hashes >= 1 && hashes <= 6 then
+    match trimmed.drop hashes with
+    | [] => true
+    | c :: _ => isUnicodeWhitespace c
+  else
+    false
+
+def isMarkdownHeadingPrefix (line : String) : Bool :=
+  isMarkdownHeadingPrefixChars line.toList
+
+def stripTrailingAtxHashesChars (cs : List Char) : List Char :=
+  let trimmed := trimWhitespaceChars cs
+  let rev := trimmed.reverse
+  let trailHashes := countLeadingCharCore '#' rev
+  if trailHashes == 0 then
+    trimmed
+  else
+    match rev.drop trailHashes with
+    | [] => []
+    | c :: rest =>
+      if isUnicodeWhitespace c then
+        trimWhitespaceChars (c :: rest).reverse
+      else
+        trimmed
+
+def stripMarkdownHeadingPrefixChars (cs : List Char) : List Char :=
+  let trimmed := trimWhitespaceChars cs
+  let hashes := countLeadingCharCore '#' trimmed
+  if hashes >= 1 && hashes <= 6 then
+    match trimmed.drop hashes with
+    | [] => []
+    | c :: rest =>
+      if isUnicodeWhitespace c then
+        stripTrailingAtxHashesChars rest
+      else
+        trimmed
+  else
+    trimmed
+
+def stripMarkdownHeadingPrefix (line : String) : String :=
+  String.ofList (stripMarkdownHeadingPrefixChars line.toList)
+
+def isInternalGateCommitSubject (subj : String) : Bool :=
+  let cleaned := trimStr subj
+  cleaned == "style(vandv): mechanical format normalization" ||
+  cleaned == "fix(vandv): pass-1 lint repair" ||
+  strStartsWith cleaned "fix(vandv): repair "
+
+def isTitleLineBreakChar (c : Char) : Bool :=
+  c == '\n' || c == '\r' || c.val == 0x2028 || c.val == 0x2029
+
+def hasTitleLineBreak (raw : String) : Bool :=
+  raw.toList.any isTitleLineBreakChar
+
+def decodeExplicitPRTitle (field raw : String) : Except DecodeError String :=
+  if hasTitleLineBreak raw then
+    .error (.schemaViolation field s!"'{field}' must be single-line")
+  else if hasForbiddenControl raw false then
+    .error (.controlCharacters field)
+  else
+    let trimmed := trimStr raw
+    if trimmed.isEmpty then
+      .error (.emptyValue field)
+    else if trimmed.length > maxExplicitPRTitleChars then
+      .error (.tooLong field trimmed.length maxExplicitPRTitleChars)
+    else
+      .ok trimmed
+
+def decodePRNarrativeDraftTitle (field raw : String) : Except DecodeError String :=
+  match decodeExplicitPRTitle field raw with
+  | .error err => .error err
+  | .ok validated =>
+    if isMarkdownHeadingPrefix validated then
+      .error (.schemaViolation field s!"'{field}' must not start with a Markdown heading marker ('#')")
+    else
+      .ok validated
+
+def stripUnclosedDelimitersChars (cs : List Char) : List Char :=
+  let rec go (xs : List Char) (idx : Nat) (stack : List (Char × Nat)) : List (Char × Nat) :=
+    match xs with
+    | [] => stack
+    | c :: rest =>
+      match stack with
+      | ('"', _) :: tail =>
+        if c == '"' then go rest (idx + 1) tail
+        else go rest (idx + 1) stack
+      | ('`', _) :: tail =>
+        if c == '`' then go rest (idx + 1) tail
+        else go rest (idx + 1) stack
+      | _ =>
+        if c == '(' then go rest (idx + 1) ((')', idx) :: stack)
+        else if c == '[' then go rest (idx + 1) ((']', idx) :: stack)
+        else if c == '{' then go rest (idx + 1) (('}', idx) :: stack)
+        else if c == '"' || c == '`' then go rest (idx + 1) ((c, idx) :: stack)
+        else if c == ')' || c == ']' || c == '}' then
+          match stack with
+          | (expected, _) :: tail =>
+            if c == expected then go rest (idx + 1) tail
+            else go rest (idx + 1) stack
+          | [] => go rest (idx + 1) stack
+        else
+          go rest (idx + 1) stack
+  let remaining := go cs 0 []
+  match remaining.reverse with
+  | [] => cs
+  | (_, earliestIdx) :: _ => cs.take earliestIdx
+
+def stripUnclosedDelimiters (s : String) : String :=
+  String.ofList (stripUnclosedDelimitersChars s.toList)
+
+def asciiLowerCharCore (c : Char) : Char :=
+  if 'A' <= c && c <= 'Z' then Char.ofNat (c.toNat + 32) else c
+
+def trailingTitleConnectorWords : List String :=
+  [ "a", "an", "and", "as", "at", "but", "by", "for", "from",
+    "in", "instead", "into", "of", "on", "or", "over", "per",
+    "that", "the", "to", "under", "via", "with", "without" ]
+
+def isTrailingTitleConnectorChars (cs : List Char) : Bool :=
+  trailingTitleConnectorWords.contains (String.ofList (cs.map asciiLowerCharCore))
+
+def stripTrailingConnectorsAndSepsChars (cs : List Char) : List Char :=
+  let rec go (revWords : List (List Char)) : List (List Char) :=
+    match revWords with
+    | [] => []
+    | w :: rest =>
+      let wClean := trimTrailingTitleSeparatorsChars w
+      if wClean.isEmpty || isTrailingTitleConnectorChars wClean then
+        go rest
+      else
+        wClean :: rest
+  let trimmed := trimTrailingTitleSeparatorsChars cs
+  let words := splitWordsChars trimmed
+  trimTrailingTitleSeparatorsChars (joinWithSpaceChars (go words.reverse).reverse)
+
+def firstCleanTitleChars (cs : List Char) : List Char :=
+  match (splitLinesChars cs).findSome? (fun line =>
+    let stripped := stripMarkdownHeadingPrefixChars line
+    let cleaned := joinWithSpaceChars (splitWordsChars stripped)
+    if cleaned.isEmpty then none else some cleaned) with
+  | some line => line
+  | none => []
+
+def firstCleanTitleLine (raw : String) : String :=
+  String.ofList (firstCleanTitleChars raw.toList)
+
+def takeWordsCharsWithinLimit (maxLen : Nat) (words : List (List Char)) : List (List Char) :=
+  let rec go (accRev : List (List Char)) (curLen : Nat) : List (List Char) → List (List Char)
+    | [] => accRev.reverse
+    | w :: rest =>
+      let wLen := w.length
+      let added := if accRev.isEmpty then wLen else curLen + 1 + wLen
+      if added <= maxLen then
+        go (w :: accRev) added rest
+      else
+        accRev.reverse
+  go [] 0 words
+
+def cleanTruncatedSegmentChars (seg : List Char) : List Char :=
+  let noUnclosed := stripUnclosedDelimitersChars seg
+  let noTrailSep := trimTrailingTitleSeparatorsChars noUnclosed
+  let noConnectors := stripTrailingConnectorsAndSepsChars noTrailSep
+  if !noConnectors.isEmpty then
+    noConnectors
+  else
+    noTrailSep
+
+def truncateTitleChars (cleaned : List Char) (maxLen : Nat) : List Char :=
+  if cleaned.length <= maxLen then
+    cleaned
+  else
+    let words := splitWordsChars cleaned
+    let kept := takeWordsCharsWithinLimit maxLen words
+    let hardCut := cleaned.take maxLen
+    match kept with
+    | [] => hardCut
+    | [onlyWord] =>
+      if isConventionalPrefixChars onlyWord then hardCut
+      else
+        let trimmed := trimTrailingTitleSeparatorsChars (stripUnclosedDelimitersChars onlyWord)
+        if trimmed.isEmpty then onlyWord else trimmed
+    | w0 :: rest =>
+      if isConventionalPrefixChars w0 then
+        let rawSubj := joinWithSpaceChars rest
+        let cleanedSubj := cleanTruncatedSegmentChars rawSubj
+        if !cleanedSubj.isEmpty then
+          w0 ++ (' ' :: cleanedSubj)
+        else
+          let fallbackSubj := trimTrailingTitleSeparatorsChars rawSubj
+          if fallbackSubj.isEmpty then hardCut
+          else w0 ++ (' ' :: fallbackSubj)
+      else
+        let joined := joinWithSpaceChars kept
+        let cleanedJoined := cleanTruncatedSegmentChars joined
+        if !cleanedJoined.isEmpty then
+          cleanedJoined
+        else
+          let fallbackJoined := trimTrailingTitleSeparatorsChars joined
+          if fallbackJoined.isEmpty then joined else fallbackJoined
+
+def sanitizeSingleLineTitle (raw : String) (fallback : String) (maxLen : Nat := maxSynthesizedPRTitleChars) : String :=
+  let cleaned := firstCleanTitleChars raw.toList
+  if !cleaned.isEmpty then
+    String.ofList (truncateTitleChars cleaned maxLen)
+  else
+    let fbClean := firstCleanTitleChars fallback.toList
+    if fbClean.isEmpty then
+      String.ofList (truncateTitleChars "feat: update branch".toList maxLen)
+    else
+      String.ofList (truncateTitleChars fbClean maxLen)
+
+def resolvePRTitlePure
+    (titleOverride? : Option String)
+    (draftTitle? : Option String)
+    (headCommitSubject? : Option String)
+    (firstIntent : String)
+    (fallback : String)
+    (maxLen : Nat := maxSynthesizedPRTitleChars) : String :=
+  match titleOverride? with
+  | some ov => ov
+  | none =>
+    match draftTitle? with
+    | some dt => sanitizeSingleLineTitle dt fallback maxLen
+    | none =>
+      let intentChars := firstCleanTitleChars firstIntent.toList
+      if !hasConventionalCommitSubjectChars intentChars then
+        match headCommitSubject? with
+        | some rawSubj =>
+          let cleanSubjChars := joinWithSpaceChars (splitWordsChars (trimWhitespaceChars rawSubj.toList))
+          if !hasTitleLineBreak rawSubj && !isMarkdownHeadingPrefix rawSubj &&
+             hasConventionalCommitSubjectChars cleanSubjChars then
+            sanitizeSingleLineTitle (String.ofList cleanSubjChars) fallback maxLen
+          else
+            sanitizeSingleLineTitle firstIntent fallback maxLen
+        | none =>
+          sanitizeSingleLineTitle firstIntent fallback maxLen
+      else
+        sanitizeSingleLineTitle firstIntent fallback maxLen
+
 end
 
 end VandVCore

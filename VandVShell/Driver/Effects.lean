@@ -98,90 +98,38 @@ private def probeWorktreeHeadAndCleanliness
     | .error e => return .error (.gitError e)
   return .ok (headSha, cl)
 
-private def isConventionalPrefixToken (tok : String) : Bool :=
-  match tok.toList.reverse with
-  | ':' :: beforeColonRev =>
-    let body :=
-      match beforeColonRev with
-      | '!' :: restRev => restRev.reverse
-      | _ => beforeColonRev.reverse
-    let typeChars := body.takeWhile isAsciiLetter
-    if typeChars.isEmpty then false
+private def loadPRHeadCommitSubject
+    (gitCfg : Git.GitExecConfig)
+    (worktreeDir : String)
+    (mergeBaseSha headSha : CommitSha) : IO (Option String) := do
+  if mergeBaseSha == headSha then
+    return none
+  let parseSubjects (raw : String) : Option String :=
+    ((Host.normalizeNewlines raw).splitOn "\n").findSome? fun rawLine =>
+      let cleaned := trimStr rawLine
+      if cleaned.isEmpty || isInternalGateCommitSubject cleaned then none
+      else some cleaned
+  match ← Git.runGitOnRepo gitCfg worktreeDir
+      #["log", "-n", "20", "--first-parent", "--no-merges", "--format=%s",
+        s!"{mergeBaseSha.value}..{headSha.value}"] with
+  | .ok out =>
+    if out.exitCode == 0 then
+      match String.fromUTF8? out.stdoutBytes with
+      | some txt =>
+        match parseSubjects txt with
+        | some subj => return some subj
+        | none => pure ()
+      | none => pure ()
+  | .error _ => pure ()
+  match ← Git.runGitOnRepo gitCfg worktreeDir #["log", "-1", "--format=%s", headSha.value] with
+  | .ok out =>
+    if out.exitCode == 0 then
+      match String.fromUTF8? out.stdoutBytes with
+      | some txt => return parseSubjects txt
+      | none => return none
     else
-      match body.drop typeChars.length with
-      | [] => true
-      | '(' :: afterOpen =>
-        match afterOpen.reverse with
-        | ')' :: scopeRev =>
-          !scopeRev.isEmpty && scopeRev.all (fun c =>
-            isAsciiLetter c || isAsciiDigit c || c == '-' || c == '_' || c == '/' || c == '.' || c == ',')
-        | _ => false
-      | _ => false
-  | _ => false
-
-private def isTrailingTitleSeparator (c : Char) : Bool :=
-  c == ',' || c == ';' || c == ':' || c == '-' || c == '/' ||
-  c == '+' || c == '&' || c == '|' || c == '(' || c == '[' || c == '{' ||
-  isUnicodeWhitespace c
-
-private def trimTrailingTitleSeparators (s : String) : String :=
-  let rev := s.toList.reverse.dropWhile isTrailingTitleSeparator
-  String.ofList rev.reverse
-
-private def firstNonEmptyLine (raw : String) : String :=
-  let norm := Host.normalizeNewlines raw
-  match (norm.splitOn "\n").find? (fun l => !(trimStr l).isEmpty) with
-  | some l => l
-  | none => ""
-
-private def takeWordsWithinLimit (maxLen : Nat) (words : List String) : List String :=
-  let rec go (accRev : List String) (curLen : Nat) : List String → List String
-    | [] => accRev.reverse
-    | w :: rest =>
-      let wLen := w.length
-      let added := if accRev.isEmpty then wLen else curLen + 1 + wLen
-      if added <= maxLen then
-        go (w :: accRev) added rest
-      else
-        accRev.reverse
-  go [] 0 words
-
-private def truncateTitleLine (cleaned : String) (maxLen : Nat) : String :=
-  if cleaned.length <= maxLen then
-    cleaned
-  else
-    let words := splitWhitespaceFields cleaned
-    let kept := takeWordsWithinLimit maxLen words
-    let hardCut := String.ofList (cleaned.toList.take maxLen)
-    match kept with
-    | [] => hardCut
-    | [onlyWord] =>
-      if isConventionalPrefixToken onlyWord then hardCut
-      else
-        let trimmed := trimTrailingTitleSeparators onlyWord
-        if trimmed.isEmpty then onlyWord else trimmed
-    | w0 :: rest =>
-      if isConventionalPrefixToken w0 then
-        let trimmedSubj := trimTrailingTitleSeparators (String.intercalate " " rest)
-        if trimmedSubj.isEmpty then hardCut
-        else w0 ++ " " ++ trimmedSubj
-      else
-        let joined := String.intercalate " " kept
-        let trimmed := trimTrailingTitleSeparators joined
-        if trimmed.isEmpty then joined else trimmed
-
-def sanitizeSingleLineTitle (raw : String) (fallback : String) (maxLen : Nat := 72) : String :=
-  let firstLine := firstNonEmptyLine raw
-  let cleaned := trimStr (String.intercalate " " (splitWhitespaceFields firstLine))
-  if !cleaned.isEmpty then
-    truncateTitleLine cleaned maxLen
-  else
-    let fbLine := firstNonEmptyLine fallback
-    let fbClean := trimStr (String.intercalate " " (splitWhitespaceFields fbLine))
-    if fbClean.isEmpty then
-      truncateTitleLine "feat: update branch" maxLen
-    else
-      truncateTitleLine fbClean maxLen
+      return none
+  | .error _ => return none
 
 private def buildPRRenderInputWithDraft
     (cfg : DriverConfig)
@@ -208,10 +156,14 @@ private def buildPRRenderInputWithDraft
     verificationSummary := draft.verificationSummary
     riskSummary := draft.riskSummary }
 
-private def resolvePRTitle (cfg : DriverConfig) (br : BranchRunState) : String :=
+private def resolvePRTitle
+    (titleOverride? : Option String)
+    (draftTitle? : Option String)
+    (headCommitSubject? : Option String)
+    (br : BranchRunState) : String :=
   let firstIntent := (br.changes.head?.map fun c => c.intent.text).getD ""
-  let defaultTitle := sanitizeSingleLineTitle firstIntent s!"feat: update {br.branch.branch}"
-  cfg.prTitleOverride.getD defaultTitle
+  resolvePRTitlePure titleOverride? draftTitle? headCommitSubject?
+    firstIntent s!"feat: update {br.branch.branch}"
 
 private def synthesizePRContent
     (cfg : DriverConfig)
@@ -222,6 +174,13 @@ private def synthesizePRContent
     (effectiveBaseBranch : String)
     (headSha : CommitSha)
     (closingRefs : List String) : IO (Except DriverError Host.PRContent) := do
+  let validatedOverride? ←
+    match cfg.prTitleOverride with
+    | none => pure none
+    | some rawOverride =>
+      match GitHub.checkPRTitleOutboundHygiene rawOverride (some br.runId.value) with
+      | .ok cleanOverride => pure (some cleanOverride)
+      | .error hostErr => return .error (.hostError hostErr)
   let (_, wtDir) ← match ← requireConfinedActiveWorktree cfg rt.paths br with
     | .ok v => pure v
     | .error e => return .error e
@@ -231,11 +190,11 @@ private def synthesizePRContent
   let (mergeBaseSha, changedPaths, diffStat) ← match ← loadPRDiffSummary cfg.gitConfig wtDir baseSha headSha with
     | .ok v => pure v
     | .error e => return .error e
+  let headCommitSubject? ← loadPRHeadCommitSubject cfg.gitConfig wtDir mergeBaseSha headSha
   let verEv? :=
     match ← rt.lastVerifyEvidenceRef.get with
     | some ev => if ev.headSha == headSha then some ev else none
     | none => none
-  let title := resolvePRTitle cfg br
   let requiredHeadings :=
     match metaVal.prTemplateContent with
     | some tpl => GitHub.extractTemplateH1Headings tpl
@@ -244,6 +203,7 @@ private def synthesizePRContent
     headSha mergeBaseSha br.branch.branch effectiveBaseBranch
     changedPaths diffStat (changeIntentsOf br) verEv? br.defects
     closingRefs metaVal.prTemplateContent requiredHeadings
+    headCommitSubject? validatedOverride?
   let req : Agent.ReadOnlyTurnRequest :=
     { turnKind := .readOnlyDocument
       disableProjectSettings := pol.disableProjectSettings
@@ -256,6 +216,7 @@ private def synthesizePRContent
   | .ok () =>
     let decodeAndRender (payload : BoundaryPayload) : Except DecodeError Host.PRContent := do
       let draft ← decodePRNarrativeDraftJson headSha payload
+      let title := resolvePRTitle validatedOverride? draft.title headCommitSubject? br
       let renderIn := buildPRRenderInputWithDraft cfg pol metaVal br headSha closingRefs draft
       match GitHub.renderPullRequest title renderIn with
       | .ok content => .ok content

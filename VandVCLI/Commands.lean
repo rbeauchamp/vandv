@@ -63,6 +63,13 @@ def classifyRunDriverError : Driver.DriverError → UInt32
   | _ => exitFailed
 
 def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
+  let validatedTitle? ←
+    match opts.title with
+    | none => pure none
+    | some rawTitle =>
+      match GitHub.checkPRTitleOutboundHygiene rawTitle none with
+      | .ok cleanTitle => pure (some cleanTitle)
+      | .error err => return ← Format.emitError opts.json nofileLimit? exitUsage err.describe
   let vandvHome ← match ← Context.resolveVandvHomeCli with
     | .ok h => pure h
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
@@ -114,7 +121,7 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
   let gcfg ← match ← Context.loadGlobalConfigReadOnly vandvHome with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg with
+  let drvCfg ← match ← Context.buildDriverConfig vandvHome ctx gcfg validatedTitle? with
     | .ok c => pure c
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   let decodedReq ← match decodeGateEntryRequest rawReq with

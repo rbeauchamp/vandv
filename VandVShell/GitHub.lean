@@ -328,6 +328,23 @@ def collectLeakViolationsForText (label text : String) (forbiddenRunId : Option 
   ctrlErrs ++ homeErrs ++ ledgerErrs ++ explicitRunIdErrs ++ runLabelErrs ++
     ulidErrs ++ runTokErrs ++ trailerErrs ++ privKeyErrs ++ tokenErrs
 
+def describePRTitleDecodeError : VandVCore.DecodeError → String
+  | .emptyValue _ => "PR title must not be empty"
+  | .controlCharacters _ => "PR title contains forbidden ASCII control characters"
+  | .tooLong _ actual limit => s!"PR title exceeds maximum length of {limit} characters ({actual})"
+  | .schemaViolation _ detail => detail
+  | other => s!"invalid PR title: {reprStr other}"
+
+def checkPRTitleOutboundHygiene
+    (title : String)
+    (forbiddenRunId : Option String := none) : Except HostError String :=
+  match VandVCore.decodeExplicitPRTitle "PR title" title with
+  | .error err => .error (.hygieneViolation [describePRTitleDecodeError err])
+  | .ok cleanTitle =>
+    let errs := collectLeakViolationsForText "PR title" cleanTitle forbiddenRunId
+    if errs.isEmpty then .ok cleanTitle
+    else .error (.hygieneViolation errs)
+
 def checkOutboundLeakHygiene
     (title body : String)
     (forbiddenRunId : Option String := none) : Except HostError Unit :=
@@ -859,12 +876,9 @@ def renderPullRequestBody (input : PRRenderInput) : Except HostError String :=
                   .ok body
 
 def renderPullRequest (title : String) (input : PRRenderInput) : Except HostError PRContent :=
-  let cleanTitle := VandVCore.trimStr title
-  if cleanTitle.isEmpty then
-    .error (.hygieneViolation ["PR title must not be empty"])
-  else if cleanTitle.toList.contains '\n' || cleanTitle.toList.contains '\r' then
-    .error (.hygieneViolation ["PR title must be single-line"])
-  else
+  match checkPRTitleOutboundHygiene title (some input.runId.value) with
+  | .error err => .error err
+  | .ok cleanTitle =>
     match renderPullRequestBody input with
     | .error err => .error err
     | .ok body =>
@@ -1773,27 +1787,37 @@ def createPullRequestImpl
   let _ ← match splitOwnerRepo cfg.repoSlug with
     | .ok pair => pure pair
     | .error err => return .error err
-  match checkOutboundLeakHygiene content.title content.body none with
+  let cleanTitle ← match checkPRTitleOutboundHygiene content.title none with
+    | .ok t => pure t
+    | .error err => return .error err
+  match checkOutboundLeakHygiene cleanTitle content.body none with
   | .error err => return .error err
   | .ok () => pure ()
   let normBase := VandVCore.BranchRef.stripHeadsPrefix (VandVCore.trimStr baseBranch)
   if !VandVCore.isStrictToken normBase VandVCore.maxIdentifierBytes then
     return .error (.decodeError (.invalidIdentifier "base_branch" "invalid PR base branch"))
-  if (VandVCore.trimStr content.title).isEmpty then
-    return .error (.hygieneViolation ["PR title must not be empty"])
   let ghExe ← match ← resolveGhExecutable cfg.ghExecutable with
     | .ok p => pure p
     | .error err => return .error err
-  createPullRequestLoop cfg ghExe sleepMs branch normBase content cfg.maxTransientRetries
+  createPullRequestLoop cfg ghExe sleepMs branch normBase { content with title := cleanTitle } cfg.maxTransientRetries
 
 def updatePullRequestImpl
     (cfg : GitHubConfig)
     (sleepMs : Nat → IO Unit)
     (prRef : VandVCore.PullRequestRef)
     (content : PRContent) : IO (Except HostError VandVCore.PullRequestRef) := do
-  match checkOutboundLeakHygiene content.title content.body none with
-  | .error err => return .error err
-  | .ok () => pure ()
+  let titleOpt? ←
+    if content.title.isEmpty then
+      match checkOutboundLeakHygiene "" content.body none with
+      | .error err => return .error err
+      | .ok () => pure none
+    else
+      let cleanTitle ← match checkPRTitleOutboundHygiene content.title none with
+        | .ok t => pure t
+        | .error err => return .error err
+      match checkOutboundLeakHygiene cleanTitle content.body none with
+      | .error err => return .error err
+      | .ok () => pure (some cleanTitle)
   let prNum ← match extractPrNumberFromRef cfg prRef with
     | .ok n => pure n
     | .error err => return .error err
@@ -1801,10 +1825,9 @@ def updatePullRequestImpl
     | .ok pair => pure pair
     | .error err => return .error err
   let fields : List (String × VandVCore.JsonValue) :=
-    if (VandVCore.trimStr content.title).isEmpty then
-      [("body", .str content.body)]
-    else
-      [("title", .str content.title), ("body", .str content.body)]
+    match titleOpt? with
+    | none => [("body", .str content.body)]
+    | some cleanTitle => [("title", .str cleanTitle), ("body", .str content.body)]
   let payloadJson := VandVCore.renderJson (.obj fields)
   let mut args : Array String := #["api"]
   let h := normalizedHost cfg
