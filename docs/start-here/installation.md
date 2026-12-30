@@ -12,11 +12,9 @@ To operate `vandv` on repositories:
   - GitHub CLI (`gh`) authenticated for GitHub pull request creation, attestation, and foreground CI checks.
   - A configured coding-agent harness binary (defaults to `agy`, overridable in `~/.vandv/config.yaml`; see [Harnesses](../guides/harnesses.md)).
 
-## Option 1: Signed Release Archive (Recommended Once `v0.1.0+` Ships)
+## Option 1: Signed Release Archive (Recommended)
 
-> **Pre-`v0.1.0` notice:** Signed binary archives are built and published by [`.github/workflows/release.yml`](../../.github/workflows/release.yml) once signed SemVer tags (`v0.1.0+`) are cut after explicit Owner launch sign-off. Until then, use [Option 2: Build & Install from Source](#option-2-build--install-from-source-zero-drain-atomic-upgrade).
-
-Each release publishes three assets on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases):
+Signed binary archives for `v0.1.0` and subsequent signed SemVer tags (`vX.Y.Z`) are built and published by [`.github/workflows/release.yml`](../../.github/workflows/release.yml). Each release publishes three assets on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases):
 
 - `vandv-vX.Y.Z-darwin-arm64.tar.gz`
 - `vandv-vX.Y.Z-linux-x86_64.tar.gz`

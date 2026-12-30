@@ -1,10 +1,10 @@
 # vandv
 
-[![CI](https://github.com/rbeauchamp/vandv/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/vandv/actions/workflows/ci.yml) [![Lean 4 v4.37.1](https://img.shields.io/badge/Lean%204-v4.37.1-4f46e5)](INTENT.md#non-functional-requirements) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/rbeauchamp/vandv/actions/workflows/ci.yml/badge.svg)](https://github.com/rbeauchamp/vandv/actions/workflows/ci.yml) [![Release v0.1.0](https://img.shields.io/badge/release-v0.1.0-0ea5e9)](https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0) [![Lean 4 v4.37.1](https://img.shields.io/badge/Lean%204-v4.37.1-4f46e5)](INTENT.md#non-functional-requirements) [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 `vandv` is a local, correct-by-construction **Verification** (*built correctly*) and **Validation** (*the right software is built*) gate for individual software owners directing one or many coding agents. Catching mistakes before a change is shared is the temporary job; driving every confirmed defect back to first principles so its root cause is eliminated permanently upstream is the real one.
 
-> **Project status:** `vandv` is in active pre-`v0.1.0` milestone development. The pure Lean 4 core (`O1`–`O16` + `17` reachability witnesses), isolated `lean-intent` specification gate, TLA+/TLC shell models, zero-daemon SQLite WAL shell, unified CLI, migration tooling, M5 self-hosting via [`.vandv.yaml`](.vandv.yaml) and `vandv run`, and signed-tag release pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml) + `make check-release-contract`) are implemented; public `v0.1.0` launch awaits explicit human Owner Go/No-Go sign-off.
+> **Project status:** `vandv` `v0.1.0` is the initial public release. The pure Lean 4 core (`O1`–`O16` + `17` reachability witnesses), isolated `lean-intent` specification gate, TLA+/TLC shell models, zero-daemon SQLite WAL shell, unified CLI, migration tooling, self-hosting via [`.vandv.yaml`](.vandv.yaml) and `vandv run`, and signed-tag release pipeline ([`.github/workflows/release.yml`](.github/workflows/release.yml) + `make check-release-contract`) are verified across cross-platform NFR and multi-repository dogfood burn-in ([docs/verification/burn-in-report.md](docs/verification/burn-in-report.md)) and an independent pre-public clean-room and adversarial security audit ([docs/verification/pre-public-audit.md](docs/verification/pre-public-audit.md)).
 
 ## Why `vandv`
 
@@ -18,7 +18,7 @@
 
 ### Signed Release Archive (`darwin-arm64` / `linux-x86_64`)
 
-Once signed SemVer releases (`vX.Y.Z`) are published on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases) by [`.github/workflows/release.yml`](.github/workflows/release.yml), download the platform archive (`vandv-vX.Y.Z-<os>-<arch>.tar.gz`) and `SHA256SUMS.txt`, verify both the SHA-256 digest and GitHub SLSA build provenance attestation before extracting, and install `vandv` onto your `PATH`:
+Download the platform archive (`vandv-vX.Y.Z-<os>-<arch>.tar.gz`) and `SHA256SUMS.txt` for `v0.1.0` or any subsequent signed SemVer release from [GitHub Releases](https://github.com/rbeauchamp/vandv/releases) (published by [`.github/workflows/release.yml`](.github/workflows/release.yml)), verify both the SHA-256 digest and GitHub SLSA build provenance attestation before extracting, and install `vandv` onto your `PATH`:
 
 ```sh
 # 1. Verify downloaded archive SHA-256 checksum (Linux)

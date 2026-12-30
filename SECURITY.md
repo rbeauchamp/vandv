@@ -8,15 +8,13 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `main` (pre-`v0.1.0` development) | Yes |
+| `0.1.x` / `main` | Yes |
 
-Once `v0.1.0` ships, security fixes will land on `main` and ship as signed Semantic Versioning tags on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases).
+Security fixes land on `main` and ship as signed Semantic Versioning tags on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases).
 
 ## Reporting a Vulnerability
 
 Please report security and soundness vulnerabilities **privately** using [GitHub Private Vulnerability Reporting for rbeauchamp/vandv](https://github.com/rbeauchamp/vandv/security/advisories/new).
-
-> **Note on pre-launch private repository availability:** While `rbeauchamp/vandv` remains `PRIVATE` during pre-`v0.1.0` development, GitHub Private Vulnerability Reporting is unavailable on private personal repositories without GitHub Advanced Security and activates immediately upon the Owner-approved `PRIVATE -> PUBLIC` launch. During the private bootstrap phase, report security or soundness flaws directly to [@rbeauchamp](https://github.com/rbeauchamp) via private collaborator channels rather than opening issues or pull requests containing exploit details.
 
 - **Do not** open public issues, pull requests, commit messages, or comments describing unpatched vulnerabilities, soundness bypasses, or exploit inputs.
 - Include the affected commit SHA or release tag, OS and architecture, minimal reproducible proof of concept, observed versus expected behavior, and the violated security or soundness boundary.
@@ -45,7 +43,7 @@ Reports relying solely on these documented TCB assumptions are out of scope unle
 
 ## Release Verification
 
-Signed binary releases (`vandv-vX.Y.Z-darwin-arm64.tar.gz` and `vandv-vX.Y.Z-linux-x86_64.tar.gz`, each containing strictly the verified `<= 10 MiB` `Init`/`Std`-only `vandv` binary, `LICENSE`, and `README.md`) are published by [`.github/workflows/release.yml`](.github/workflows/release.yml) strictly from GitHub-verified signed annotated SemVer tags (`vMAJOR.MINOR.PATCH`) on `origin/main` protected by the `release-tags` ruleset. Every release run re-verifies the full CI gate via `workflow_call`, checks version/`CHANGELOG.md` lockstep parity, verifies binary size, dynamic library allowlists, and zero `Lean`/`Lake` module initializers, and ships `SHA256SUMS.txt` alongside GitHub SLSA build provenance attestations (no public `v0.1.0` tag is cut before Owner sign-off). Verify any downloaded archive before execution:
+Signed binary releases (`vandv-vX.Y.Z-darwin-arm64.tar.gz` and `vandv-vX.Y.Z-linux-x86_64.tar.gz`, each containing strictly the verified `<= 10 MiB` `Init`/`Std`-only `vandv` binary, `LICENSE`, and `README.md`) are published by [`.github/workflows/release.yml`](.github/workflows/release.yml) strictly from GitHub-verified signed annotated SemVer tags (`vMAJOR.MINOR.PATCH`) on `origin/main` protected by the `release-tags` ruleset. Every release run re-verifies the full CI gate via `workflow_call`, checks version/`CHANGELOG.md` lockstep parity, verifies binary size, dynamic library allowlists, and zero `Lean`/`Lake` module initializers, and ships `SHA256SUMS.txt` alongside GitHub SLSA build provenance attestations. Verify any downloaded archive before execution:
 
 ```sh
 # Verify the signed annotated Git tag in a clone

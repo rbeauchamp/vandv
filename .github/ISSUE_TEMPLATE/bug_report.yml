@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thank you for reporting a bug! For security or soundness vulnerabilities covered by [SECURITY.md](https://github.com/rbeauchamp/vandv/blob/main/SECURITY.md), please report privately via [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/vandv/security/advisories/new) (once public; see `SECURITY.md` during private development) instead of opening an issue. Please redact secrets, tokens, private identifiers, and local home directory paths before submitting.
+        Thank you for reporting a bug! For security or soundness vulnerabilities covered by [SECURITY.md](https://github.com/rbeauchamp/vandv/blob/main/SECURITY.md), please report privately via [GitHub Private Vulnerability Reporting](https://github.com/rbeauchamp/vandv/security/advisories/new) instead of opening an issue. Please redact secrets, tokens, private identifiers, and local home directory paths before submitting.
   - type: textarea
     id: summary
     attributes:

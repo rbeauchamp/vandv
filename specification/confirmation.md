@@ -28,6 +28,12 @@ Source: [INTENT.md](../INTENT.md) (*Sources* section) and accepted ADR `#417` (*
 4. **Fork 4 (`RT-06`) — Portable same-UID Owner-auth floor & documented residual TCB:** Enforce interactive TTY verification, non-agent process-ancestry checks, strict credential environment scrubbing (`GH_TOKEN`, `GITHUB_TOKEN`, `SSH_AUTH_SOCK`), and `allow_repo_commands: false` by default while documenting the residual same-UID Trusted Computing Base in [SECURITY.md](../SECURITY.md) (deferring OS sandboxing such as `sandbox-exec`/Landlock until untrusted-repository need is empirically demonstrated).
 5. **Fork 5a (`RT-14`) — Strict non-self-certification of `Eliminated upstream`:** No role — not even a solo authoring `humanOwner` — may self-certify `Eliminated upstream` on code they authored or fixed (the human owner retains `Owner-accepted risk` and `Scoped shipped exception`).
 
+### 2026-12-29 — Public Visibility Flip & Initial `v0.1.0` Launch Pre-Approval
+
+Source: [INTENT.md](../INTENT.md) (*Sources* section) and [docs/verification/pre-public-audit.md](../docs/verification/pre-public-audit.md).
+
+1. **Public launch pre-approval:** Authorized flipping `rbeauchamp/vandv` from `PRIVATE` to `PUBLIC` and cutting the initial public `v0.1.0` release after dual independent `#27` pre-public audit sign-off.
+
 ## 2. Choices Explicitly Recorded Below `INTENT.md` (Not Owner-Attributed)
 
 The following engineering choices live below the Owner Contract in [INTENT.md](../INTENT.md) and are recorded honestly as *agent-decided* or *peer-converged* rather than human owner confirmations:
@@ -41,4 +47,4 @@ The following engineering choices live below the Owner Contract in [INTENT.md](.
 
 Per [INTENT.md](../INTENT.md) (*Open*):
 
-- Explicit human Owner Go/No-Go sign-off remains required before flipping `rbeauchamp/vandv` from `PRIVATE` to `PUBLIC` and cutting the initial public `v0.1.0` release (including whether any additional agent harnesses beyond the initial pluggable `Harness` adapter ship in `v0.1.0`).
+- Whether additional first-party agent harnesses beyond the initial pluggable `Harness` adapter will be added in future releases.

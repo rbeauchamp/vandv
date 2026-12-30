@@ -39,7 +39,7 @@ This Code of Conduct applies within all community spaces managed by `vandv` on G
 
 `vandv` does not currently publish a private direct email address for conduct-only reports. For abusive, harassing, or spam content or accounts in `vandv`'s GitHub spaces, report them directly through [GitHub's abuse-reporting workflow](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam) so GitHub Support and repository moderation controls can act promptly.
 
-Report security or soundness vulnerabilities covered by [SECURITY.md](SECURITY.md) privately per [SECURITY.md](SECURITY.md) (via [GitHub Private Vulnerability Reporting for rbeauchamp/vandv](https://github.com/rbeauchamp/vandv/security/advisories/new) once public). Do not use security advisories for conduct-only complaints.
+Report security or soundness vulnerabilities covered by [SECURITY.md](SECURITY.md) privately per [SECURITY.md](SECURITY.md) (via [GitHub Private Vulnerability Reporting for rbeauchamp/vandv](https://github.com/rbeauchamp/vandv/security/advisories/new)). Do not use security advisories for conduct-only complaints.
 
 ## Enforcement Guidelines
 

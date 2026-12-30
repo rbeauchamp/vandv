@@ -51,5 +51,5 @@ make check-shell-boundaries
 
 ## Additional Records
 
-- [confirmation.md](confirmation.md): Honest provenance log of genuine recorded owner confirmations (`2026-12-20` and `2026-12-22`), strictly separated from agent-decided engineering choices below `INTENT.md`.
+- [confirmation.md](confirmation.md): Honest provenance log of genuine recorded owner confirmations (`2026-12-20`, `2026-12-22`, and `2026-12-29`), strictly separated from agent-decided engineering choices below `INTENT.md`.
 - [comparison-notes.md](comparison-notes.md): Independent 136-case blind formalization comparison notes, three-path isolation summary, and mechanized theorem index (`VandVSpecification/BlindComparison.lean`).
