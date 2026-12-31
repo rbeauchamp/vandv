@@ -239,39 +239,56 @@ EOF
     ( cd "$rid_dir" && "$@" )
   }
 
-  # 2. Symlink refusals on .lake, .lake/build, .lake/build/c, sqlite3.c, and cached object.
+  # 2. Live-symlink refusals on .lake, .lake/build, .lake/build/c, sqlite3.c, sqlite3.h, and cached object.
+  # Every target below is a real existing directory or regular file so removing any [ -L ] guard fails --self-test.
+  st_real_dir="${st_root}/real-target-dir"
+  mkdir -p "$st_real_dir"
+  st_real_c="${st_root}/real-sqlite3.c"
+  st_real_h="${st_root}/real-sqlite3.h"
+  printf 'int sqlite3_stub_fn(void) { return 42; }\n' > "$st_real_c"
+  printf 'int sqlite3_stub_fn(void);\n' > "$st_real_h"
+
   st_sym="${st_root}/repo-sym-lake"
   make_fixture_repo "$st_sym"
-  ln -s /nonexistent-lake "${st_sym}/.lake"
+  ln -s "$st_real_dir" "${st_sym}/.lake"
   expect_fail "symlink-lake" "refusing symlink or non-directory .lake" \
     run_in_dir "$st_sym" "$self_script"
 
   st_sym="${st_root}/repo-sym-build"
   make_fixture_repo "$st_sym"
   mkdir -p "${st_sym}/.lake"
-  ln -s /nonexistent-build "${st_sym}/.lake/build"
+  ln -s "$st_real_dir" "${st_sym}/.lake/build"
   expect_fail "symlink-lake-build" "refusing symlink or non-directory .lake/build" \
     run_in_dir "$st_sym" "$self_script"
 
   st_sym="${st_root}/repo-sym-c"
   make_fixture_repo "$st_sym"
   mkdir -p "${st_sym}/.lake/build"
-  ln -s /nonexistent-c "${st_sym}/.lake/build/c"
+  ln -s "$st_real_dir" "${st_sym}/.lake/build/c"
   expect_fail "symlink-lake-build-c" "refusing symlink or non-directory .lake/build/c" \
     run_in_dir "$st_sym" "$self_script"
 
-  st_sym="${st_root}/repo-sym-src"
+  st_sym="${st_root}/repo-sym-src-c"
   make_fixture_repo "$st_sym"
   rm -f "${st_sym}/csrc/sqlite3/sqlite3.c"
-  ln -s /nonexistent-src "${st_sym}/csrc/sqlite3/sqlite3.c"
-  expect_fail "symlink-sqlite-src" "missing, symlinked, or non-regular source file" \
+  ln -s "$st_real_c" "${st_sym}/csrc/sqlite3/sqlite3.c"
+  expect_fail "symlink-sqlite-src-c" "missing, symlinked, or non-regular source file" \
+    run_in_dir "$st_sym" "$self_script"
+
+  st_sym="${st_root}/repo-sym-src-h"
+  make_fixture_repo "$st_sym"
+  rm -f "${st_sym}/csrc/sqlite3/sqlite3.h"
+  ln -s "$st_real_h" "${st_sym}/csrc/sqlite3/sqlite3.h"
+  expect_fail "symlink-sqlite-src-h" "missing, symlinked, or non-regular source file" \
     run_in_dir "$st_sym" "$self_script"
 
   st_sym="${st_root}/repo-sym-obj"
   make_fixture_repo "$st_sym"
   obj_s="$( cd "$st_sym" && "$self_script" )"
+  st_real_obj="${st_root}/real-sqlite3-asan.o"
+  cp -- "$obj_s" "$st_real_obj"
   rm -f -- "$obj_s"
-  ln -s /nonexistent-obj "$obj_s"
+  ln -s "$st_real_obj" "$obj_s"
   expect_fail "symlink-cache-obj" "refusing symlink or non-regular cache object" \
     run_in_dir "$st_sym" "$self_script"
 

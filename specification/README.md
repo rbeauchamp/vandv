@@ -7,7 +7,7 @@ This directory is a standalone Lake package (`vandv_specification`) enforcing pa
 
 ## Verification Gate
 
-From the repository root, build and verify the root package first, then run the isolated specification gate (also wired as `make check-specification` and executed in CI on `ubuntu-24.04` and `macos-latest`):
+From the repository root, build and verify the root package first, then run the isolated specification gate (also wired as `make check-specification`, enforced in CI via required `verify (ubuntu-24.04)` on pull requests, signed-tag releases, weekly scheduled `main` runs, and manual dispatches, and run locally on both Linux and macOS via `make check`):
 
 ```sh
 make build
