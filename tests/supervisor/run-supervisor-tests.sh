@@ -104,8 +104,14 @@ assert_status_json() {
     --argjson steps_len "$asj_steps" \
     '
     type == "object" and
-    (keys | sort) == ["lock_state", "repo", "reprobed", "run"] and
+    (keys | sort) == ["lock_state", "ownership", "repo", "reprobed", "run"] and
     (.repo | type == "string") and
+    (.ownership == null or (
+      (.ownership | type == "object") and
+      (.ownership | keys | sort) == ["human_only_governance", "owners"] and
+      (.ownership.owners | type == "array" and length >= 1 and all(.[]; type == "string" and length > 0)) and
+      (.ownership.human_only_governance | type == "boolean")
+    )) and
     .lock_state == $lock and
     (.reprobed | type == "boolean") and
     (.run | type == "object" and (keys | sort) == [
@@ -585,6 +591,7 @@ run_inner_suite() {
 
       ( cd "$cur_cwd" && TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" status --json ) > "${out_dir}/status_${tag}.json"
       assert_status_json "${out_dir}/status_${tag}.json" "$tag" "missing" "idle" false false false 0
+      jq -e '.ownership == null' "${out_dir}/status_${tag}.json" >/dev/null || fail "${tag}-status: expected ownership == null when cold"
       assert_cold_home_absent "$cold_home" "${tag}-status"
 
       ( cd "$cur_cwd" && TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" stats --fv --json ) > "${out_dir}/stats_${tag}.json"
@@ -718,8 +725,8 @@ EOF
     TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
       "$vandv_bin" status --repo "$live_src" --branch "feat/sup-working" --json > "${out_dir}/status_working_${mode}.json"
     assert_status_json "${out_dir}/status_working_${mode}.json" "live-working-${mode}" "held" "working" false true true 1
-    jq -e '.run.branch == "feat/sup-working" and .run.id != null and .run.changeset_id != null and .run.active_steps[0].step == "review"' \
-      "${out_dir}/status_working_${mode}.json" >/dev/null || fail "live-working-${mode}: active step or metadata mismatch"
+    jq -e '.ownership == {"owners":["owner-alice"],"human_only_governance":false} and .run.branch == "feat/sup-working" and .run.id != null and .run.changeset_id != null and .run.active_steps[0].step == "review"' \
+      "${out_dir}/status_working_${mode}.json" >/dev/null || fail "live-working-${mode}: active step, ownership, or metadata mismatch"
   done
 
   rc=0
@@ -751,6 +758,8 @@ EOF
     TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
       "$vandv_bin" status --repo "$live_src" --branch "feat/sup-working" --json > "${out_dir}/status_terminal_${mode}.json"
     assert_status_json "${out_dir}/status_terminal_${mode}.json" "live-terminal-${mode}" "unlocked" "terminal" false false true 0
+    jq -e '.ownership == {"owners":["owner-alice"],"human_only_governance":false}' \
+      "${out_dir}/status_terminal_${mode}.json" >/dev/null || fail "live-terminal-${mode}: ownership mismatch"
 
     TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
       "$vandv_bin" stats --fv --repo "$live_src" --json > "${out_dir}/stats_live_${mode}.json"
@@ -783,8 +792,8 @@ EOF
     TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
       "$vandv_bin" status --repo "$live_src" --branch "feat/sup-parked" --json > "${out_dir}/status_parked_${mode}.json"
     assert_status_json "${out_dir}/status_parked_${mode}.json" "live-parked-${mode}" "unlocked" "parked" true false true 0
-    jq -e '.run.open_defect_count >= 1 and (.run.parking_reasons | length) >= 1' \
-      "${out_dir}/status_parked_${mode}.json" >/dev/null || fail "live-parked-${mode}: missing open defect or parking reason"
+    jq -e '.ownership == {"owners":["owner-alice"],"human_only_governance":false} and .run.open_defect_count >= 1 and (.run.parking_reasons | length) >= 1' \
+      "${out_dir}/status_parked_${mode}.json" >/dev/null || fail "live-parked-${mode}: missing ownership, open defect, or parking reason"
   done
 
   measure_status_latency "$vandv_bin" "$live_home" "$normal_tmp" "$live_src" "feat/sup-parked" "parked" "live-parked-normal"
@@ -829,6 +838,8 @@ EOF
     TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
       "$vandv_bin" status --repo "$live_src" --branch "feat/sup-dead" --json > "${out_dir}/status_dead_${mode}.json"
     assert_status_json "${out_dir}/status_dead_${mode}.json" "live-dead-${mode}" "unlocked" "dead" false false true 1
+    jq -e '.ownership == {"owners":["owner-alice"],"human_only_governance":false}' \
+      "${out_dir}/status_dead_${mode}.json" >/dev/null || fail "live-dead-${mode}: ownership mismatch"
   done
 
   rc=0

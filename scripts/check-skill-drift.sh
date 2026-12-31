@@ -247,6 +247,85 @@ extract_skill_invocations() {
         subst_line[subst_tail] = line_no
       }
     }
+    function is_placeholder_char(ch) {
+      if (ch == "" || is_space(ch) || ch == "\n") return 0
+      if (ch == "<" || ch == ">" || ch == ";" || ch == "&" || ch == "(" || ch == ")") return 0
+      if (ch == "\"" || ch == "\047" || ch == "\140" || ch == "$" || ch == "\\") return 0
+      return 1
+    }
+    function find_placeholder_end(text, open_pos, len,    k, ch) {
+      if (open_pos + 1 > len) return 0
+      for (k = open_pos + 1; k <= len; k++) {
+        ch = substr(text, k, 1)
+        if (ch == ">") {
+          return (k > open_pos + 1) ? k : 0
+        }
+        if (!is_placeholder_char(ch)) {
+          return 0
+        }
+      }
+      return 0
+    }
+    function consume_redir_target(text, start_pos, len, line_no,    k, ch, end_pos, in_sq, in_dq, esc) {
+      k = start_pos
+      while (k <= len && is_space(substr(text, k, 1))) {
+        k++
+      }
+      in_sq = 0
+      in_dq = 0
+      esc = 0
+      for (; k <= len; k++) {
+        ch = substr(text, k, 1)
+        if (in_sq) {
+          if (ch == "\047") in_sq = 0
+        } else if (in_dq) {
+          if (esc) {
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\"") {
+            in_dq = 0
+          } else if (ch == "$" && k < len && substr(text, k + 1, 1) == "(") {
+            end_pos = find_dollar_paren_end(text, k + 1, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, k + 2, end_pos - k - 2), line_no)
+              k = end_pos
+            }
+          } else if (ch == "\140") {
+            end_pos = find_backtick_end(text, k, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, k + 1, end_pos - k - 1), line_no)
+              k = end_pos
+            }
+          }
+        } else {
+          if (esc) {
+            esc = 0
+          } else if (ch == "\\") {
+            esc = 1
+          } else if (ch == "\047") {
+            in_sq = 1
+          } else if (ch == "\"") {
+            in_dq = 1
+          } else if (ch == "$" && k < len && substr(text, k + 1, 1) == "(") {
+            end_pos = find_dollar_paren_end(text, k + 1, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, k + 2, end_pos - k - 2), line_no)
+              k = end_pos
+            }
+          } else if (ch == "\140") {
+            end_pos = find_backtick_end(text, k, len)
+            if (end_pos > 0) {
+              enqueue_subst(substr(text, k + 1, end_pos - k - 1), line_no)
+              k = end_pos
+            }
+          } else if (is_space(ch) || ch == ";" || ch == "|" || ch == "&" || ch == "(" || ch == ")" || ch == "<" || ch == ">") {
+            return k - 1
+          }
+        }
+      }
+      return len
+    }
     function scan_shell_text(text, line_no,    len, i, c, nextc, end_pos, in_sq, in_dq, esc, cur, has_tok, seg_len, seg_toks) {
       len = length(text)
       in_sq = 0
@@ -339,7 +418,7 @@ extract_skill_invocations() {
               cur = ""
               has_tok = 0
             }
-          } else if (c == ";" || c == "|" || c == "&" || c == "(" || c == ")" || c == "<" || c == ">") {
+          } else if (c == ";" || c == "|" || c == "&" || c == "(" || c == ")") {
             if (has_tok) {
               seg_len++
               seg_toks[seg_len] = cur
@@ -353,6 +432,43 @@ extract_skill_invocations() {
             nextc = (i < len ? substr(text, i + 1, 1) : "")
             if ((c == "|" && nextc == "|") || (c == "&" && nextc == "&")) {
               i++
+            }
+          } else if (c == "<" || c == ">") {
+            nextc = (i < len ? substr(text, i + 1, 1) : "")
+            if (nextc == "(") {
+              end_pos = find_dollar_paren_end(text, i + 1, len)
+              if (end_pos > 0) {
+                enqueue_subst(substr(text, i + 2, end_pos - i - 2), line_no)
+                i = end_pos
+                has_tok = 1
+              } else {
+                cur = cur c
+                has_tok = 1
+              }
+            } else if (c == "<" && (end_pos = find_placeholder_end(text, i, len)) > 0) {
+              cur = cur substr(text, i, end_pos - i + 1)
+              has_tok = 1
+              i = end_pos
+            } else {
+              if (has_tok) {
+                if (cur !~ /^[0-9]+$/) {
+                  seg_len++
+                  seg_toks[seg_len] = cur
+                }
+                cur = ""
+                has_tok = 0
+              }
+              if (c == ">" && (nextc == ">" || nextc == "&" || nextc == "|")) {
+                i++
+              } else if (c == "<" && (nextc == "&" || nextc == ">")) {
+                i++
+              } else if (c == "<" && nextc == "<") {
+                i++
+                if (i < len && (substr(text, i + 1, 1) == "-" || substr(text, i + 1, 1) == "<")) {
+                  i++
+                }
+              }
+              i = consume_redir_target(text, i + 1, len, line_no)
             }
           } else {
             cur = cur c
@@ -805,6 +921,18 @@ run_drift_check() {
         ;;
     esac
   done <"${rdc_tmp}/seen_cmds.tsv"
+
+  while IFS='	' read -r rec_kind rec_line rec_cmd _rec_sub rec_flag; do
+    [ "$rec_kind" = "FLAG" ] || continue
+    case "$rec_cmd" in
+      respond|sync|abort|eject-change|gate-escape)
+        if [ "$rec_flag" = "--human-only" ]; then
+          echo "check-skill-drift: forbidden hardcoded '--human-only' on 'vandv ${rec_cmd}' example invocation at ${rdc_skill}:${rec_line} (omit --human-only on initialized-repo recipes; adopt persisted ownership)" >&2
+          rdc_failed=1
+        fi
+        ;;
+    esac
+  done <"${rdc_tmp}/extracted.tsv"
 
   while IFS='	' read -r f_cmd f_sub f_flag; do
     [ -n "$f_cmd" ] || continue
@@ -1343,6 +1471,69 @@ EOF
   if [ "$st_sf_rc" -eq 0 ] || ! grep -Fq -- "unknown or retired subcommand 'vandv frobnicate'" "${st_root}/probe.log"; then
     echo "check-skill-drift --self-test FAILED (ignore-ambient-skill-file): ambient VANDV_SKILL_FILE hijacked drift_root" >&2
     cat "${st_root}/probe.log" >&2
+    exit 1
+  fi
+
+  # Negative 23: R2 guard forbids hardcoded --human-only on initialized-repo recipes
+  for ho_cmd in respond sync abort eject-change gate-escape; do
+    st_case="${st_root}/case-hardcoded-human-only-${ho_cmd}"
+    make_fixture_dir "$st_case"
+    printf '\n%ssh\nvandv %s --human-only --json\n%s\n' "$fence" "$ho_cmd" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+    expect_fail_case "hardcoded-human-only-${ho_cmd}" "$st_case" "forbidden hardcoded '--human-only' on 'vandv ${ho_cmd}' example invocation"
+  done
+
+  st_case="${st_root}/case-inline-hardcoded-human-only-abort"
+  make_fixture_dir "$st_case"
+  printf '\nCancel via %svandv abort --run run-1 --reason "test" --human-only --json%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "inline-hardcoded-human-only-abort" "$st_case" "forbidden hardcoded '--human-only' on 'vandv abort' example invocation"
+
+  # Negative 24: angle-bracket placeholders (including <b|current>) and shell redirections must not truncate flag scanning
+  st_case="${st_root}/case-placeholder-human-only-abort"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv abort --run <id> --reason "test" --human-only --json\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-human-only-abort" "$st_case" "forbidden hardcoded '--human-only' on 'vandv abort' example invocation"
+
+  st_case="${st_root}/case-placeholder-human-only-respond"
+  make_fixture_dir "$st_case"
+  printf '\nRecover via %svandv respond --run <id> --action retry --human-only --json%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-human-only-respond" "$st_case" "forbidden hardcoded '--human-only' on 'vandv respond' example invocation"
+
+  st_case="${st_root}/case-placeholder-human-only-eject"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv eject-change --change <id> --reason "x" --human-only\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-human-only-eject" "$st_case" "forbidden hardcoded '--human-only' on 'vandv eject-change' example invocation"
+
+  st_case="${st_root}/case-placeholder-pipe-human-only-sync"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv sync --branch <b|current> --human-only\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-pipe-human-only-sync" "$st_case" "forbidden hardcoded '--human-only' on 'vandv sync' example invocation"
+
+  st_case="${st_root}/case-placeholder-human-only-gate-escape"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv gate-escape --defect <id> --commit <sha> --reason "x" --human-only\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-human-only-gate-escape" "$st_case" "forbidden hardcoded '--human-only' on 'vandv gate-escape' example invocation"
+
+  st_case="${st_root}/case-placeholder-unknown-flag-status"
+  make_fixture_dir "$st_case"
+  printf '\nCheck via %svandv status --run <id> --repo <path> --bogus-after-placeholder --json%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "placeholder-unknown-flag-status" "$st_case" "unknown or retired flag '--bogus-after-placeholder' for 'vandv status'"
+
+  st_case="${st_root}/case-redir-human-only-abort"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv abort --run run-1 >/dev/null 2>&1 --human-only\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "redir-human-only-abort" "$st_case" "forbidden hardcoded '--human-only' on 'vandv abort' example invocation"
+
+  st_case="${st_root}/case-proc-subst-bogus"
+  make_fixture_dir "$st_case"
+  printf '\n%ssh\nvandv run --intent-file <(vandv frobnicate) --json\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "proc-subst-bogus" "$st_case" "unknown or retired subcommand 'vandv frobnicate'"
+
+  st_case="${st_root}/case-positive-run-human-only-optin"
+  make_fixture_dir "$st_case"
+  printf '\nOpt in with %s--human-only%s on run:\n\n%ssh\nvandv run --intent "Opt-in human-only init" --owner owner-id --human-only --json\n%s\n' "$bt" "$bt" "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  if ! VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >/dev/null 2>&1; then
+    echo "check-skill-drift --self-test FAILED (positive-run-human-only-optin): opt-in vandv run --human-only and standalone prose rejected" >&2
+    VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" || true
     exit 1
   fi
 

@@ -170,7 +170,7 @@ def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt
   | none =>
     let coldProbe : Locks.StatusProbeResult :=
       { observed := .idle, status := none, lockState := .missing, reprobed := false }
-    Format.emitView opts.json (Format.statusProbeToJson "" opts.branch coldProbe nowMs)
+    Format.emitView opts.json (Format.statusProbeToJson "" opts.branch coldProbe nowMs none)
     return exitOk
   | some root =>
     let ctx ← match ← Context.resolveRepoContextFast root opts.remote with
@@ -190,8 +190,11 @@ def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt
     match probeRes with
     | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"status probe failed: {reprStr e}"
     | .ok probe =>
+      let persistedOwnership? ← match ← Context.loadPersistedOwnershipReadOnly vandvHome ctx.repoId with
+        | .ok own? => pure own?
+        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
       let fallbackBr := opts.branch.orElse (fun _ => ctx.currentBranch)
-      Format.emitView opts.json (Format.statusProbeToJson ctx.repoId.value fallbackBr probe nowMs)
+      Format.emitView opts.json (Format.statusProbeToJson ctx.repoId.value fallbackBr probe nowMs persistedOwnership?)
       return exitOk
 
 def readArtifactLogsReadOnly (resolvedHome : String) (repo : RepoId) (runId? : Option RunId) :

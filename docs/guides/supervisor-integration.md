@@ -84,6 +84,10 @@ Run once at supervisor startup to confirm `vandv` runtime semantics and exit cod
 ```json
 {
   "repo": "owner/repo",
+  "ownership": {
+    "owners": ["owner-id"],
+    "human_only_governance": false
+  },
   "lock_state": "missing|held|unlocked",
   "reprobed": false,
   "run": {
@@ -118,6 +122,7 @@ Run once at supervisor startup to confirm `vandv` runtime semantics and exit cod
 
 Supervisor decision rules on `status --json`:
 
+- **`ownership` (`null` or `{"owners": [...], "human_only_governance": bool}`):** Read cold read-only (`O_RDONLY`, `0` files created when cold, fails closed if persisted ownership metadata is corrupt). `null` when `VANDV_HOME` or persisted repository state is absent; populated once repository state exists so supervisors and operators can inspect persisted `owners` and `human_only_governance` (omit both `--owner` and `--human-only` on initialized repositories to adopt persisted ownership in both `false` and `true` governance modes — explicit `--owner` must match the full persisted `owners` list in order and `--human-only` fails closed whenever `human_only_governance` is `false` — and pass `--actor <persisted-owner> --principal human-owner` for interactive `vandv respond`/`vandv abort`/`vandv eject-change`).
 - **`idle` (`has_gate: false`, `lock_state: "missing"`):** No run recorded for the repository/branch (including when `VANDV_HOME` is absent). Safe to launch `vandv run`.
 - **`working` (`lock_state: "held"`):** Active foreground writer holds the kernel `flock` lease. Monitor `active_steps[0].active_seconds`, `round_active_seconds`, and `last_activity` when `active_steps` is non-empty (plus `awaiting_effect_key` and `awaiting_agent` during effect, RCA, or CI phases); never launch an overlapping same-branch run or mutate the worktree.
 - **`parked` (`parked: true`):** Run paused fail-closed. When the incumbent run is parked on `ParkedResumeTarget.resumeTwoPartClosure` with strictly non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (zero reserved Owner triggers, zero reserved/recurring SM1 defects, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody), a local author fix advancing `HEAD` past `parkedHead`, initial `submittedHead`, and prior `resweepSubmittedHeads` followed by `vandv run` re-sweeps the incumbent run in place without Fork 4 PTY intervention (actor-certifier conflicts fail closed with exit `1`); for non-`resumeTwoPartClosure` `boundedEffortExhausted` parks (such as worktree/rebase/repair reconcile-limit or interrupted-sweep-step pauses), reserved triggers, or unchanged/reused heads, `vandv run` fails closed with exit `11` and the run must be surfaced to the Owner or authorized coordinator for explicit `vandv respond` over an interactive TTY per Fork 4.

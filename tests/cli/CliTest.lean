@@ -285,7 +285,7 @@ def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
 
   let hOut ← runVandv ce #["--help"] coldHome (some ce.cleanDir)
   requireTrue "--help exit 0" (hOut.exitCode == 0 && hasSubstring hOut.stdout "vandv run")
-  for flagTok in ["--author", "--owner", "--human-only", "--actor", "--principal", "--fixer", "--external", "vandv migrate db", "vandv migrate config"] do
+  for flagTok in ["--author", "--owner", "--human-only", "--actor", "--principal", "--fixer", "--external", "vandv migrate db", "vandv migrate config", "Ownership & Principal Notes:", "vandv status --json"] do
     requireTrue s!"--help documents {flagTok}" (hasSubstring hOut.stdout flagTok)
   let hShort ← runVandv ce #["-h"] coldHome (some ce.cleanDir)
   requireTrue "-h exit 0" (hShort.exitCode == 0)
@@ -394,6 +394,7 @@ def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
   let stOut ← runVandv ce #["status", "--json"] coldHome (some coldRepoDir)
   let stVal ← expectJson "cold status" stOut.stdout
   let stEs ← expectObj "cold status" stVal
+  requireTrue "cold status ownership is null" ((← expectField "cold status" stEs "ownership") == .null)
   let runVal ← expectField "cold status" stEs "run"
   let runEs ← expectObj "cold status.run" runVal
   assertWatchdogRunShape "cold-status" runEs
@@ -402,6 +403,13 @@ def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
   requireTrue "cold status parked=false" (!(← expectBoolField "cold-status" runEs "parked"))
   requireTrue "cold status awaiting_agent=false" (!(← expectBoolField "cold-status" runEs "awaiting_agent"))
   requireTrue "cold status active_steps empty" ((← expectArrField "cold-status" runEs "active_steps").isEmpty)
+  let nonRepoStOut ← runVandv ce #["status", "--json"] coldHome (some ce.cleanDir)
+  requireTrue "cold non-repo status exit 0" (nonRepoStOut.exitCode == 0)
+  let nonRepoStEs ← expectObj "cold non-repo status" (← expectJson "cold non-repo status" nonRepoStOut.stdout)
+  requireTrue "cold non-repo status ownership is null" ((← expectField "cold non-repo status" nonRepoStEs "ownership") == .null)
+  let coldToonOut ← runVandv ce #["status"] coldHome (some coldRepoDir)
+  requireTrue "cold TOON status exit 0" (coldToonOut.exitCode == 0 && hasSubstring coldToonOut.stdout "ownership: null")
+  requireTrue "coldHome still absent after cold status ownership checks" (!(← pathExists coldHome))
 
   let docOut ← runVandv ce #["doctor", "--json"] coldHome (some coldRepoDir)
   let docVal ← expectJson "cold doctor" docOut.stdout
@@ -1608,6 +1616,22 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
     (← VandVCLI.Context.loadPersistedOwnershipReadOnly homeOwn ctxOwn.repoId)
   requireTrue "suite8 loaded persisted ownership matches seeded multi-owner snapshot"
     (loadedOwn? == some seededOwn)
+  let stOwnJsonOut ← runVandv ce #["status", "--repo", srcOwn, "--json"] homeOwn (some ce.cleanDir)
+  requireTrue s!"suite8 status --json on initialized human_only=false repo exits 0 (stderr={stOwnJsonOut.stderr})"
+    (stOwnJsonOut.exitCode == 0)
+  let stOwnEs ← expectObj "suite8 status own" (← expectJson "suite8 status own" stOwnJsonOut.stdout)
+  let stOwnField ← expectObj "suite8 status own.ownership" (← expectField "suite8 status own" stOwnEs "ownership")
+  let stOwnList ← expectArrField "suite8 status own.ownership" stOwnField "owners"
+  requireTrue s!"suite8 status ownership.owners matches seeded list (got {renderJson (.arr stOwnList)})"
+    (stOwnList == [.str "repo-owner", .str "owner-alice"])
+  requireTrue "suite8 status ownership.human_only_governance=false"
+    (!(← expectBoolField "suite8 status own.ownership" stOwnField "human_only_governance"))
+  let stOwnToonOut ← runVandv ce #["status", "--repo", srcOwn] homeOwn (some ce.cleanDir)
+  requireTrue s!"suite8 status TOON renders ownership cleanly (got {stOwnToonOut.stdout})"
+    (stOwnToonOut.exitCode == 0 &&
+     hasSubstring stOwnToonOut.stdout "ownership:" &&
+     hasSubstring stOwnToonOut.stdout "owners[2]: repo-owner,owner-alice" &&
+     hasSubstring stOwnToonOut.stdout "human_only_governance: false")
 
   let envOtherUser : Array (String × Option String) :=
     #[ ("TMPDIR", some ce.cleanDir)
@@ -1667,8 +1691,13 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
       "--owner", "wrong-owner", "--json"]
     homeOwn (some ce.cleanDir) envOtherUser
   requireTrue "suite8 run with explicit wrong --owner fails closed" (runWrongOwn.exitCode != 0)
-  requireTrue s!"suite8 runWrongOwn reports snapshot ownership mismatch (got {runWrongOwn.stdout} {runWrongOwn.stderr})"
-    (hasSubstring (runWrongOwn.stdout ++ runWrongOwn.stderr) "snapshot ownership does not match expected repository ownership")
+  let runWrongOwnOut := runWrongOwn.stdout ++ runWrongOwn.stderr
+  requireTrue s!"suite8 runWrongOwn reports actionable expected vs persisted owners without spurious --human-only hint (got {runWrongOwnOut})"
+    (hasSubstring runWrongOwnOut "snapshot ownership does not match expected repository ownership" &&
+     hasSubstring runWrongOwnOut "owners=[wrong-owner]" &&
+     hasSubstring runWrongOwnOut "owners=[repo-owner, owner-alice]" &&
+     hasSubstring runWrongOwnOut "human_only_governance=false" &&
+     !hasSubstring runWrongOwnOut "omit --human-only")
 
   let runWrongHo ← runVandv ce
     #["run", "--repo", srcOwn, "--branch", "feat/adopted-wrong",
@@ -1676,8 +1705,12 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
       "--human-only", "--json"]
     homeOwn (some ce.cleanDir) envOtherUser
   requireTrue "suite8 run with explicit mismatched --human-only fails closed" (runWrongHo.exitCode != 0)
-  requireTrue s!"suite8 runWrongHo reports snapshot ownership mismatch (got {runWrongHo.stdout} {runWrongHo.stderr})"
-    (hasSubstring (runWrongHo.stdout ++ runWrongHo.stderr) "snapshot ownership does not match expected repository ownership")
+  let runWrongHoOut := runWrongHo.stdout ++ runWrongHo.stderr
+  requireTrue s!"suite8 runWrongHo reports actionable snapshot ownership mismatch and omit --human-only hint (got {runWrongHoOut})"
+    (hasSubstring runWrongHoOut "snapshot ownership does not match expected repository ownership" &&
+     hasSubstring runWrongHoOut "human_only_governance=true" &&
+     hasSubstring runWrongHoOut "human_only_governance=false" &&
+     hasSubstring runWrongHoOut "omit --human-only")
 
   writeText (agyOwn ++ "/scenario") "review-defect-then-clean"
   try IO.FS.removeFile (System.FilePath.mk (agyOwn ++ "/count_review")) catch _ => pure ()
@@ -1712,15 +1745,45 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
      hasSubstring (unauthAbort.stdout ++ unauthAbort.stderr) "unauthorizedPrincipal" &&
      hasSubstring (unauthAbort.stdout ++ unauthAbort.stderr) "unauthorized-bob")
 
+  let abortWrongHo ← runVandvPty ce
+    #["abort", "--repo", srcOwn, "--branch", "feat/adopted-parked",
+      "--actor", "owner-alice", "--principal", "human-owner", "--human-only",
+      "--reason", "Aborting persisted human_only=false repo with --human-only must fail closed", "--json"]
+    homeOwn (some ce.cleanDir) envOtherUser
+  requireTrue "suite8 abort with mismatched --human-only fails closed" (abortWrongHo.exitCode != 0)
+  let abortWrongHoOut := abortWrongHo.stdout ++ abortWrongHo.stderr
+  requireTrue s!"suite8 abortWrongHo reports actionable mismatch with human_only_governance and omit --human-only hint (got {abortWrongHoOut})"
+    (hasSubstring abortWrongHoOut "snapshot ownership does not match expected repository ownership" &&
+     hasSubstring abortWrongHoOut "owners=[repo-owner, owner-alice]" &&
+     hasSubstring abortWrongHoOut "human_only_governance=true" &&
+     hasSubstring abortWrongHoOut "human_only_governance=false" &&
+     hasSubstring abortWrongHoOut "omit --human-only")
+
   let authAbort ← runVandvPty ce
     #["abort", "--repo", srcOwn, "--branch", "feat/adopted-parked",
-      "--actor", "owner-alice",
-      "--reason", "Authorized owner aborting with omitted --owner", "--json"]
+      "--actor", "owner-alice", "--principal", "human-owner",
+      "--reason", "Authorized owner aborting with omitted --owner and --human-only", "--json"]
     homeOwn (some ce.cleanDir) envOtherUser
   requireTrue s!"suite8 authorized abort with omitted --owner exits 0 (got {authAbort.exitCode}, stdout={authAbort.stdout}, stderr={authAbort.stderr})"
     (authAbort.exitCode == 0)
   let authAbortEs ← expectObj "suite8 authAbort" (← expectJson "suite8 authAbort" authAbort.stdout)
   requireTrue "suite8 authAbort ok=true" (← expectBoolField "suite8 authAbort" authAbortEs "ok")
+
+  let homeCorruptSt := ce.workDir ++ "/suite8-corrupt-status-home"
+  let _ ← seedMultiOwnerSnapshot homeCorruptSt ctxOwn.repoId ["repo-owner", "owner-alice"] false
+  let corruptStore ← expectCliOk "suite8 open corrupt status store"
+    (← VandVShell.Store.openReadWrite homeCorruptSt VandVShell.Store.defaultDbFileName {})
+  try
+    let _ ← expectCliOk "suite8 corrupt snapshot_json"
+      (← VandVShell.Store.execSql corruptStore.db
+        "UPDATE snapshots SET snapshot_json = ?1 WHERE repo = ?2"
+        #[.text "{corrupt", .text ctxOwn.repoId.value])
+  finally
+    let _ ← corruptStore.close
+  let corruptStOut ← runVandv ce #["status", "--repo", srcOwn, "--json"] homeCorruptSt (some ce.cleanDir)
+  requireTrue "suite8 status fails closed on corrupt persisted ownership snapshot" (corruptStOut.exitCode != 0)
+  requireTrue s!"suite8 corrupt status error mentions failed reading persisted ownership (got {corruptStOut.stdout} {corruptStOut.stderr})"
+    (hasSubstring (corruptStOut.stdout ++ corruptStOut.stderr) "failed reading persisted ownership")
 
   let (remoteHo, srcHo, _) ← initTestRepoPair ce.workDir "suite8-humanonly-repo" defaultRepoYaml
   let homeHo := ce.workDir ++ "/suite8-humanonly-home"
@@ -1733,6 +1796,16 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
   let ctxHo ← expectCliOk "suite8 resolveRepoContextFast humanOnly"
     (← VandVCLI.Context.resolveRepoContextFast srcHo "origin")
   let _ ← seedMultiOwnerSnapshot homeHo ctxHo.repoId ["repo-owner", "owner-alice"] true
+  let stHoJsonOut ← runVandv ce #["status", "--repo", srcHo, "--json"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite8 status --json on initialized human_only=true repo exits 0 (stderr={stHoJsonOut.stderr})"
+    (stHoJsonOut.exitCode == 0)
+  let stHoEs ← expectObj "suite8 status ho" (← expectJson "suite8 status ho" stHoJsonOut.stdout)
+  let stHoField ← expectObj "suite8 status ho.ownership" (← expectField "suite8 status ho" stHoEs "ownership")
+  let stHoList ← expectArrField "suite8 status ho.ownership" stHoField "owners"
+  requireTrue s!"suite8 status humanOnly ownership.owners matches seeded list (got {renderJson (.arr stHoList)})"
+    (stHoList == [.str "repo-owner", .str "owner-alice"])
+  requireTrue "suite8 status ownership.human_only_governance=true"
+    (← expectBoolField "suite8 status ho.ownership" stHoField "human_only_governance")
   let envHo : Array (String × Option String) :=
     #[ ("TMPDIR", some ce.cleanDir)
      , ("PATH", some pathHo)
@@ -1804,6 +1877,16 @@ def testSuite8RuntimeTimeoutsAndPersistedOwnership (ce : CliEnv) : IO Unit := do
     (← VandVCLI.Context.loadPersistedOwnershipReadOnly homeJrn ctxJrn.repoId)
   requireTrue "suite8 loadPersistedOwnershipReadOnly early-journal matches parked multi-owner set"
     (loadedJrnOwn? == some expectedJrnOwn)
+  let stJrnJsonOut ← runVandv ce #["status", "--repo", srcJrn, "--branch", "feat/journal-parked", "--json"] homeJrn (some ce.cleanDir)
+  requireTrue s!"suite8 early-journal status --json exits 0 (stderr={stJrnJsonOut.stderr})"
+    (stJrnJsonOut.exitCode == 0)
+  let stJrnEs ← expectObj "suite8 status jrn" (← expectJson "suite8 status jrn" stJrnJsonOut.stdout)
+  let stJrnField ← expectObj "suite8 status jrn.ownership" (← expectField "suite8 status jrn" stJrnEs "ownership")
+  let stJrnList ← expectArrField "suite8 status jrn.ownership" stJrnField "owners"
+  requireTrue s!"suite8 early-journal status ownership.owners matches parked multi-owner set (got {renderJson (.arr stJrnList)})"
+    (stJrnList == [.str "repo-owner", .str "owner-alice"])
+  requireTrue "suite8 early-journal status ownership.human_only_governance=false"
+    (!(← expectBoolField "suite8 status jrn.ownership" stJrnField "human_only_governance"))
   let unauthJrn ← runVandvPty ce
     #["abort", "--repo", srcJrn, "--branch", "feat/journal-parked",
       "--actor", "unauthorized-bob",

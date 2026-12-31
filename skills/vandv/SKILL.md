@@ -99,12 +99,22 @@ vandv run \
   --change "chg-auth=Require non-agent process ancestry on owner pauses" \
   --change "chg-docs=Document Two-Part Closure payload fields" \
   --author author-id \
+  --json
+```
+
+Only when initializing a new repository under strict human-only governance (`human_only_governance: true`, forbidding `authorized-owner-coordinator`) or explicitly asserting that governance mode, opt in with `--owner` and `--human-only`:
+
+```sh
+vandv run \
+  --intent "Initialize strict human-only governance repository" \
+  --branch current \
+  --repo . \
   --owner owner-id \
   --human-only \
   --json
 ```
 
-Omitting `--owner` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository owners and `humanOnlyGovernance` read-only from `VANDV_HOME` without creating files when cold (so migrated or multi-owner repositories do not require repeating `--owner`, while explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`), while `.vandv.yaml` `heavy_steps.<step>.timeout` overrides per-step command timeouts and `heavy_steps.<step>.limit` populates `vandv admit` claim/waiter `limit` records (see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
+Omitting `--owner` and `--human-only` on `run`, `respond`, `sync`, `abort`, `eject-change`, or `gate-escape` adopts persisted repository `owners` and `human_only_governance` read-only from `VANDV_HOME` without creating files when cold (inspect persisted settings via `vandv status --json`; explicit `--owner` or mismatched `--human-only` still fails closed). Gate agent and repository-command timeouts read `~/.vandv/config.yaml` `heavy_work.default_timeout` (default `30m`), while `.vandv.yaml` `heavy_steps.<step>.timeout` overrides per-step command timeouts and `heavy_steps.<step>.limit` populates `vandv admit` claim/waiter `limit` records (see `spec/shell-contract.md` for driver timeout, polling, and rehydration invariants).
 
 If exit code is `11`, inspect the incumbent non-terminal run via `vandv status --json` rather than launching overlapping same-branch runs. If exit code is `10`, inspect `parking_reasons`: when parked on `ParkedResumeTarget.resumeTwoPartClosure` strictly on non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (with zero reserved Owner triggers, zero reserved/recurring SM1 states, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody), committing a local fix on the same branch advancing `HEAD` past `parkedHead`, initial `submittedHead`, and every prior `resweepSubmittedHeads` entry and re-running `vandv run` re-sweeps the incumbent run in place while preserving existing `ChangeId`s and avoiding fabricated SM1 recurrence (actor-certifier conflicts fail closed with exit `1`); non-`resumeTwoPartClosure` parks (such as worktree/rebase/repair reconcile-limit or interrupted-sweep-step pauses), unchanged or reused `HEAD`, and all reserved or non-resweepable pauses fail closed (exit `11` on `vandv run`) until resolved via `vandv respond`.
 
@@ -134,7 +144,6 @@ vandv respond \
   --run run-feature-01 \
   --branch current \
   --actor reviewer-owner \
-  --owner reviewer-owner \
   --principal human-owner \
   --two-part-proposal '{"defect_id":"def-1","instance_action":"fixed-before-landing","systemic_action":"eliminated-upstream","forms":["deterministic-check"],"landed_commit":"1111111111111111111111111111111111111111","fixer_actor":"fixer-id"}' \
   --json
@@ -194,7 +203,6 @@ vandv respond \
   --repo . \
   --remote origin \
   --default-branch main \
-  --human-only \
   --json
 
 vandv respond \
@@ -217,6 +225,10 @@ Watchdog `status --json` schema:
 ```json
 {
   "repo": "owner/repo",
+  "ownership": {
+    "owners": ["owner-id"],
+    "human_only_governance": false
+  },
   "lock_state": "missing|held|unlocked",
   "reprobed": false,
   "run": {
@@ -249,6 +261,7 @@ Watchdog `status --json` schema:
 }
 ```
 
+- `ownership` is `null` when cold or uninitialized (`0` files created) and `{"owners": [...], "human_only_governance": bool}` once repository state is persisted; inspect `ownership.owners` and `ownership.human_only_governance` before preparing interactive `vandv respond`, `vandv abort`, or `vandv eject-change` commands.
 - `status: "working"` with `lock_state: "held"` means an active writer holds the kernel lease.
 - `status: "parked"` means the run awaits `vandv respond` (inspect `parking_reasons`).
 - `status: "dead"` means the writer exited abnormally while non-terminal; recover via `vandv respond --run <id> --action retry`.
@@ -267,16 +280,16 @@ Recover held branch custody after a push conflict, interruption, or published re
 
 ```sh
 vandv sync --recover --branch current --repo . --remote origin --default-branch main --json
-vandv sync --keep-local --branch current --repo . --owner owner-id --human-only --json
+vandv sync --keep-local --branch current --repo . --json
 vandv sync --adopt-published --branch current --repo . --json
 ```
 
 Cancel a non-terminal run explicitly with interactive Owner auth (clean worktrees at `submittedHead` or archived heads clean up automatically; dirty, head-mismatched, unarchived, or `resumeResweepPrepare` worktrees are preserved on disk):
 
-> **Flag & persisted-owner pitfall:** The run selector flag is `--run <id>` (never invent alternate flag names from memory). While omitting `--owner` adopts persisted repository owners from `VANDV_HOME`, omitting `--actor` still defaults to `$USER`—which fails Fork 4 owner authentication whenever the persisted owner differs (for example, `repo-owner` on v1-migrated repositories). Before handing off an interactive `vandv abort` or `vandv respond` command, verify the run via `vandv status --run <id> --repo <path> --json` and pass `--actor <persisted-owner>` when persisted ownership differs from `$USER`.
+> **Flag & persisted-owner pitfall:** The run selector flag is `--run <id>` (never invent alternate flag names from memory). Before handing off an interactive `vandv respond`, `vandv abort`, or `vandv eject-change` command, inspect the run and `ownership` (`owners`, `human_only_governance`) via `vandv status --run <id> --repo <path> --json`: pass `--actor <persisted-owner> --principal human-owner` (omitting `--actor` defaults to `$USER`, which fails Fork 4 when persisted ownership differs, such as `repo-owner` on v1-migrated repositories), and omit both `--owner` and `--human-only` on initialized repositories to adopt persisted `owners` and `human_only_governance` automatically in both `false` and `true` governance modes (explicit `--owner` must match the full persisted `owners` list in order, and `--human-only` fails closed whenever `ownership.human_only_governance` is `false`).
 
 ```sh
-vandv abort --run run-feature-01 --branch current --reason "Abandoning superseded branch" --actor owner-id --owner owner-id --principal human-owner --human-only --repo . --remote origin --default-branch main --json
+vandv abort --run run-feature-01 --branch current --reason "Abandoning superseded branch" --actor owner-id --principal human-owner --repo . --remote origin --default-branch main --json
 ```
 
 Eject a parked Change out of a multi-Change batch so clean siblings can land while preserving the ejected Change's defect history under its stable identity (perform Git branch splitting outside `vandv`):
@@ -288,9 +301,7 @@ vandv eject-change \
   --branch current \
   --reason "Split parked change out so clean siblings land independently" \
   --actor owner-id \
-  --owner owner-id \
   --principal human-owner \
-  --human-only \
   --repo . \
   --remote origin \
   --default-branch main \
@@ -311,8 +322,6 @@ vandv gate-escape \
   --repo . \
   --remote origin \
   --default-branch main \
-  --owner owner-id \
-  --human-only \
   --json
 ```
 
