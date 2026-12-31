@@ -158,7 +158,19 @@ def runGateCmd (opts : RunOptions) (nofileLimit? : Option UInt64) : IO UInt32 :=
     Format.emitView opts.json (Format.driverResultToJson res nowMs)
     return Respond.exitCodeForDriverResult res false
 
-def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
+def lookupCachedOwnership
+    (ro : Store.ReadOnlyStore)
+    (cache : List (RepoId × Option RepoOwnership))
+    (repo : RepoId) :
+    IO (Except Store.StoreError (Option RepoOwnership × List (RepoId × Option RepoOwnership))) := do
+  match cache.find? fun p => p.1 == repo with
+  | some (_, own?) => return .ok (own?, cache)
+  | none =>
+    match ← Store.withReadTx ro.db (Context.inferPersistedOwnershipFromReadOnlyStore ro repo) with
+    | .error e => return .error e
+    | .ok own? => return .ok (own?, (repo, own?) :: cache)
+
+def runStatusAllCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
   let vandvHome ← match ← Context.resolveVandvHomeCli with
     | .ok h => pure h
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
@@ -166,36 +178,99 @@ def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt
   let repoRoot? ← match ← Context.findRepoRoot opts.repoPath with
     | .ok v => pure v
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-  match repoRoot? with
-  | none =>
-    let coldProbe : Locks.StatusProbeResult :=
-      { observed := .idle, status := none, lockState := .missing, reprobed := false }
-    Format.emitView opts.json (Format.statusProbeToJson "" opts.branch coldProbe nowMs none)
-    return exitOk
-  | some root =>
-    let ctx ← match ← Context.resolveRepoContextFast root opts.remote with
-      | .ok c => pure c
+  let repoFilter? ←
+    match repoRoot? with
+    | none => pure none
+    | some root =>
+      match ← Context.resolveRepoContextFast root opts.remote with
+      | .ok ctx => pure (some ctx.repoId)
       | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-    let probeRes ←
-      match opts.runId with
-      | some rawRid =>
-        match RunId.parse rawRid with
-        | .error e => return ← Format.emitError opts.json nofileLimit? exitUsage s!"invalid --run: {reprStr e}"
-        | .ok rid => Locks.probeRunLiveness vandvHome ctx.repoId rid
-      | none =>
-        match opts.branch.orElse (fun _ => ctx.currentBranch) with
-        | some b => Locks.probeBranchStatusWithLiveness vandvHome ctx.repoId b
-        | none =>
-          pure (.ok { observed := .idle, status := none, lockState := .missing, reprobed := false })
-    match probeRes with
+  let repoLabel? := repoFilter?.map (·.value)
+  match ← Locks.inspectReadOnlyHome vandvHome with
+  | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"inspect VANDV_HOME failed: {reprStr e}"
+  | .ok none =>
+    Format.emitView opts.json (Format.statusAllToJson repoLabel? true [] nowMs)
+    return exitOk
+  | .ok (some resolvedHome) =>
+    match ← Locks.inspectReadOnlyLocksDir resolvedHome with
     | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"status probe failed: {reprStr e}"
-    | .ok probe =>
-      let persistedOwnership? ← match ← Context.loadPersistedOwnershipReadOnly vandvHome ctx.repoId with
-        | .ok own? => pure own?
-        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
-      let fallbackBr := opts.branch.orElse (fun _ => ctx.currentBranch)
-      Format.emitView opts.json (Format.statusProbeToJson ctx.repoId.value fallbackBr probe nowMs persistedOwnership?)
+    | .ok _ => pure ()
+    let readRes ← Store.withReadOnlyStore resolvedHome Store.defaultDbFileName fun ro => do
+      let mut ownCache : List (RepoId × Option RepoOwnership) := []
+      match repoFilter? with
+      | some targetRepo =>
+        match ← lookupCachedOwnership ro ownCache targetRepo with
+        | .error e =>
+          return .ok (Except.error s!"failed reading persisted ownership: {reprStr e}")
+        | .ok (_, cache') =>
+          ownCache := cache'
+      | none => pure ()
+      match ← Locks.probeNonTerminalRunsOnStore resolvedHome ro repoFilter? with
+      | .error e =>
+        return .ok (Except.error s!"status probe failed: {reprStr e}")
+      | .ok probedRuns =>
+        let mut out : List (Locks.NonTerminalRunProbe × Option RepoOwnership) := []
+        for entry in probedRuns do
+          match ← lookupCachedOwnership ro ownCache entry.repo with
+          | .error e =>
+            return .ok (Except.error s!"failed reading persisted ownership: {reprStr e}")
+          | .ok (own?, cache') =>
+            ownCache := cache'
+            out := out ++ [(entry, own?)]
+        return .ok (Except.ok out)
+    match readRes with
+    | .error .notFound =>
+      Format.emitView opts.json (Format.statusAllToJson repoLabel? false [] nowMs)
       return exitOk
+    | .error e =>
+      return ← Format.emitError opts.json nofileLimit? exitFailed s!"status probe failed: {reprStr e}"
+    | .ok (.error msg) =>
+      return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    | .ok (.ok entries) =>
+      Format.emitView opts.json (Format.statusAllToJson repoLabel? false entries nowMs)
+      return exitOk
+
+def runStatusCmd (opts : StatusOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
+  match opts.selector with
+  | .allNonTerminal => runStatusAllCmd opts nofileLimit?
+  | .single branchOpt? runIdOpt? =>
+    let vandvHome ← match ← Context.resolveVandvHomeCli with
+      | .ok h => pure h
+      | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    let nowMs ← Context.currentWallClockMs
+    let repoRoot? ← match ← Context.findRepoRoot opts.repoPath with
+      | .ok v => pure v
+      | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+    match repoRoot? with
+    | none =>
+      let coldProbe : Locks.StatusProbeResult :=
+        { observed := .idle, status := none, lockState := .missing, reprobed := false }
+      Format.emitView opts.json (Format.statusProbeToJson "" branchOpt? coldProbe nowMs none)
+      return exitOk
+    | some root =>
+      let ctx ← match ← Context.resolveRepoContextFast root opts.remote with
+        | .ok c => pure c
+        | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+      let probeRes ←
+        match runIdOpt? with
+        | some rawRid =>
+          match RunId.parse rawRid with
+          | .error e => return ← Format.emitError opts.json nofileLimit? exitUsage s!"invalid --run: {reprStr e}"
+          | .ok rid => Locks.probeRunLiveness vandvHome ctx.repoId rid
+        | none =>
+          match branchOpt?.orElse (fun _ => ctx.currentBranch) with
+          | some b => Locks.probeBranchStatusWithLiveness vandvHome ctx.repoId b
+          | none =>
+            pure (.ok { observed := .idle, status := none, lockState := .missing, reprobed := false })
+      match probeRes with
+      | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"status probe failed: {reprStr e}"
+      | .ok probe =>
+        let persistedOwnership? ← match ← Context.loadPersistedOwnershipReadOnly vandvHome ctx.repoId with
+          | .ok own? => pure own?
+          | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+        let fallbackBr := branchOpt?.orElse (fun _ => ctx.currentBranch)
+        Format.emitView opts.json (Format.statusProbeToJson ctx.repoId.value fallbackBr probe nowMs persistedOwnership?)
+        return exitOk
 
 def readArtifactLogsReadOnly (resolvedHome : String) (repo : RepoId) (runId? : Option RunId) :
     IO (List JsonValue) := do

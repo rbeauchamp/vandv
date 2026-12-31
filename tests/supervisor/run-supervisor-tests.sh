@@ -171,6 +171,72 @@ assert_status_json() {
   }
 }
 
+assert_status_all_json() {
+  asaj_file="$1"
+  asaj_label="$2"
+  asaj_cold="$3"
+  asaj_count="$4"
+  jq -e \
+    --argjson cold "$asaj_cold" \
+    --argjson count "$asaj_count" \
+    '
+    type == "object" and
+    (keys | sort) == ["cold_missing_home", "repo", "runs"] and
+    (.repo == null or (.repo | type == "string" and length > 0)) and
+    .cold_missing_home == $cold and
+    (.runs | type == "array" and length == $count and all(.[];
+      type == "object" and
+      (keys | sort) == [
+        "active_steps",
+        "awaiting_agent",
+        "awaiting_effect_key",
+        "branch",
+        "changeset_id",
+        "has_gate",
+        "liveness",
+        "lock_state",
+        "open_defect_count",
+        "ownership",
+        "parked",
+        "parking_reasons",
+        "passed_with_override",
+        "pending_recheck",
+        "repo",
+        "reprobed",
+        "run_id",
+        "status"
+      ] and
+      (.repo | type == "string" and length > 0) and
+      (.run_id | type == "string" and length > 0) and
+      (.branch == null or (.branch | type == "string")) and
+      (.changeset_id == null or (.changeset_id | type == "string" and length > 0)) and
+      (.status | IN("working", "parked", "dead")) and
+      .liveness == .status and
+      (.parked | type == "boolean") and
+      (.awaiting_agent | type == "boolean") and
+      (.has_gate | type == "boolean") and
+      (.lock_state | IN("missing", "held", "unlocked")) and
+      (.reprobed | type == "boolean") and
+      (.active_steps | type == "array") and
+      (.pending_recheck | type == "array" and all(.[]; type == "string")) and
+      (.open_defect_count | type == "number" and floor == . and . >= 0) and
+      (.passed_with_override | type == "boolean") and
+      (.awaiting_effect_key == null or (.awaiting_effect_key | type == "string")) and
+      (.parking_reasons | type == "array" and all(.[]; type == "string")) and
+      (.ownership == null or (
+        (.ownership | type == "object") and
+        (.ownership | keys | sort) == ["human_only_governance", "owners"] and
+        (.ownership.owners | type == "array" and length >= 1 and all(.[]; type == "string" and length > 0)) and
+        (.ownership.human_only_governance | type == "boolean")
+      ))
+    ))
+    ' "$asaj_file" >/dev/null 2>&1 || {
+    printf '%s\n' "--- ${asaj_label} status --all payload ---" >&2
+    cat "$asaj_file" >&2
+    fail "${asaj_label}: status --all --json schema or count mismatch"
+  }
+}
+
 assert_stats_fv_json() {
   afj_file="$1"
   afj_label="$2"
@@ -476,6 +542,46 @@ measure_status_latency() {
   ' "$msl_bin" "$msl_home" "$msl_tmp" "$msl_repo" "$msl_branch" "$msl_expect_state" "$msl_label"
 }
 
+measure_status_all_latency() {
+  msal_bin="$1"
+  msal_home="$2"
+  msal_tmp="$3"
+  msal_cwd="$4"
+  msal_expect_count="$5"
+  msal_label="$6"
+  ruby -ropen3 -rjson -e '
+    bin, home, tmp, cwd, expect_count_s, label = ARGV
+    expect_count = Integer(expect_count_s)
+    env = { "VANDV_HOME" => home, "TMPDIR" => tmp }
+    cmd = [bin, "status", "--all", "--json"]
+    2.times do
+      out, err, st = Open3.capture3(env, *cmd, chdir: cwd)
+      abort("#{label}: warmup failed rc=#{st.exitstatus} err=#{err}") unless st.success?
+      data = JSON.parse(out)
+      abort("#{label}: warmup count mismatch: #{data["runs"]&.length}") unless data["runs"]&.length == expect_count
+    end
+    samples = []
+    15.times do
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+      out, err, st = Open3.capture3(env, *cmd, chdir: cwd)
+      t1 = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+      abort("#{label}: probe failed rc=#{st.exitstatus} err=#{err}") unless st.success?
+      data = JSON.parse(out)
+      abort("#{label}: count mismatch: #{data["runs"]&.length}") unless data["runs"]&.length == expect_count
+      samples << ((t1 - t0) / 1_000_000.0)
+    end
+    samples.sort!
+    min_ms = samples.first
+    med_ms = samples[samples.length / 2]
+    max_ms = samples.last
+    puts format("supervisor-test latency (%s): n=%d min=%.2fms median=%.2fms max=%.2fms (limit < 50.00ms)",
+                label, samples.length, min_ms, med_ms, max_ms)
+    if med_ms >= 50.0
+      abort(format("%s: warm median status --all --json latency %.2fms >= 50.00ms", label, med_ms))
+    end
+  ' "$msal_bin" "$msal_home" "$msal_tmp" "$msal_cwd" "$msal_expect_count" "$msal_label"
+}
+
 run_inner_suite() {
   repo_root="$1"
   vandv_bin="$2"
@@ -594,6 +700,15 @@ run_inner_suite() {
       jq -e '.ownership == null' "${out_dir}/status_${tag}.json" >/dev/null || fail "${tag}-status: expected ownership == null when cold"
       assert_cold_home_absent "$cold_home" "${tag}-status"
 
+      ( cd "$cur_cwd" && TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" status --all --json ) > "${out_dir}/status_all_${tag}.json"
+      assert_status_all_json "${out_dir}/status_all_${tag}.json" "${tag}-all" true 0
+      if [ "$ctx" = "nonrepo" ]; then
+        jq -e '.repo == null' "${out_dir}/status_all_${tag}.json" >/dev/null || fail "${tag}-status-all: expected repo == null outside git repo"
+      else
+        jq -e '.repo != null' "${out_dir}/status_all_${tag}.json" >/dev/null || fail "${tag}-status-all: expected non-null repo inside git repo"
+      fi
+      assert_cold_home_absent "$cold_home" "${tag}-status-all"
+
       ( cd "$cur_cwd" && TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" stats --fv --json ) > "${out_dir}/stats_${tag}.json"
       assert_stats_fv_json "${out_dir}/stats_${tag}.json" "$tag" true
       assert_cold_home_absent "$cold_home" "${tag}-stats"
@@ -620,6 +735,16 @@ run_inner_suite() {
     [ "$rc" -eq 2 ] || fail "${mode}: stats without --fv expected exit 2, got ${rc}"
     assert_json_error "${out_dir}/err_stats_${mode}.json" 2 "stats requires --fv" "${mode}-stats-no-fv"
 
+    rc=0
+    TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" status --all --branch feat/x --json > "${out_dir}/err_status_all_br_${mode}.json" 2>/dev/null || rc=$?
+    [ "$rc" -eq 2 ] || fail "${mode}: status --all --branch expected exit 2, got ${rc}"
+    assert_json_error "${out_dir}/err_status_all_br_${mode}.json" 2 "--all cannot be combined with --branch or --run" "${mode}-status-all-branch"
+
+    rc=0
+    TMPDIR="$cur_tmp" VANDV_HOME="$cold_home" "$vandv_bin" status --all --run run-1 --json > "${out_dir}/err_status_all_run_${mode}.json" 2>/dev/null || rc=$?
+    [ "$rc" -eq 2 ] || fail "${mode}: status --all --run expected exit 2, got ${rc}"
+    assert_json_error "${out_dir}/err_status_all_run_${mode}.json" 2 "--all cannot be combined with --branch or --run" "${mode}-status-all-run"
+
     assert_usage_exit2 "$cur_tmp" "$cold_home" "${mode}-retired-wait" \
       "'--wait' polling flag does not exist in vandv" \
       "$vandv_bin" run --wait --intent valid
@@ -632,6 +757,7 @@ run_inner_suite() {
     assert_cold_home_absent "$cold_home" "${mode}-negative-probes"
 
     measure_status_latency "$vandv_bin" "$cold_home" "$cur_tmp" "$cold_src" "" "idle" "cold-${mode}"
+    measure_status_all_latency "$vandv_bin" "$cold_home" "$cur_tmp" "$non_repo_dir" 0 "cold-all-${mode}"
     assert_cold_home_absent "$cold_home" "${mode}-after-latency"
   done
 
@@ -840,7 +966,32 @@ EOF
     assert_status_json "${out_dir}/status_dead_${mode}.json" "live-dead-${mode}" "unlocked" "dead" false false true 1
     jq -e '.ownership == {"owners":["owner-alice"],"human_only_governance":false}' \
       "${out_dir}/status_dead_${mode}.json" >/dev/null || fail "live-dead-${mode}: ownership mismatch"
+
+    TMPDIR="$cur_tmp" VANDV_HOME="$live_home" \
+      "$vandv_bin" status --all --repo "$live_src" --json > "${out_dir}/status_all_repo_${mode}.json"
+    assert_status_all_json "${out_dir}/status_all_repo_${mode}.json" "live-all-repo-${mode}" false 2
+    jq -e '
+      (.repo | type == "string" and length > 0) and
+      ([.runs[].branch] == ["feat/sup-dead", "feat/sup-parked"]) and
+      ([.runs[].status] == ["dead", "parked"]) and
+      ([.runs[].lock_state] == ["unlocked", "unlocked"]) and
+      (.runs[0].parked == false and .runs[0].awaiting_agent == false) and
+      (.runs[1].parked == true and (.runs[1].parking_reasons | length) >= 1) and
+      (all(.runs[]; .ownership == {"owners":["owner-alice"],"human_only_governance":false}))
+    ' "${out_dir}/status_all_repo_${mode}.json" >/dev/null || fail "live-all-repo-${mode}: entries or ownership mismatch"
+
+    ( cd "$non_repo_dir" && TMPDIR="$cur_tmp" VANDV_HOME="$live_home" "$vandv_bin" status --all --json ) > "${out_dir}/status_all_global_${mode}.json"
+    assert_status_all_json "${out_dir}/status_all_global_${mode}.json" "live-all-global-${mode}" false 2
+    jq -e '
+      .repo == null and
+      ([.runs[].branch] == ["feat/sup-dead", "feat/sup-parked"]) and
+      ([.runs[].status] == ["dead", "parked"]) and
+      (all(.runs[]; .ownership == {"owners":["owner-alice"],"human_only_governance":false}))
+    ' "${out_dir}/status_all_global_${mode}.json" >/dev/null || fail "live-all-global-${mode}: entries or ownership mismatch"
   done
+
+  measure_status_all_latency "$vandv_bin" "$live_home" "$normal_tmp" "$non_repo_dir" 2 "live-all-normal"
+  measure_status_all_latency "$vandv_bin" "$live_home" "$hostile_tmp" "$non_repo_dir" 2 "live-all-hostile"
 
   rc=0
   TMPDIR="$normal_tmp" VANDV_HOME="$live_home" PATH="$live_path" \

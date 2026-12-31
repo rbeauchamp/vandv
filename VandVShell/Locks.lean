@@ -59,6 +59,13 @@ structure StatusProbeResult where
   reprobed : Bool
   deriving DecidableEq
 
+structure NonTerminalRunProbe where
+  repo : RepoId
+  runId : RunId
+  fallbackBranch : String
+  probe : StatusProbeResult
+  deriving DecidableEq
+
 structure LockRoot where
   private mk ::
   vandvHome : String
@@ -617,12 +624,18 @@ def readBranchStatusAllowCold
   | .error .notFound => return .ok none
   | .error e => return .error (.store e)
 
-def probeRunLivenessOnce
-    (resolvedHome : String)
+def readRunStatusOnStore
+    (ro : ReadOnlyStore)
     (repo : RepoId)
-    (runId : RunId)
+    (runId : RunId) : IO (Except LockError (Option RunStatusView)) := do
+  match ← ro.probeRunStatus repo runId with
+  | .ok v? => return .ok v?
+  | .error e => return .error (.store e)
+
+def probeRunLivenessOnceWith
+    (resolvedHome : String)
     (lockFileName : String)
-    (dbRelName : String)
+    (readView : IO (Except LockError (Option RunStatusView)))
     (afterProbeHook : Option (IO Unit) := none) :
     IO (Except LockError (LockProbeState × Option RunStatusView)) := do
   match ← probeLockFileReadOnly resolvedHome lockFileName with
@@ -631,14 +644,14 @@ def probeRunLivenessOnce
     match afterProbeHook with
     | some hook => hook
     | none => pure ()
-    match ← readRunStatusAllowCold resolvedHome repo runId dbRelName with
+    match ← readView with
     | .error e => return .error e
     | .ok view? => return .ok (.missing, view?)
   | .ok .wouldBlock =>
     match afterProbeHook with
     | some hook => hook
     | none => pure ()
-    match ← readRunStatusAllowCold resolvedHome repo runId dbRelName with
+    match ← readView with
     | .error e => return .error e
     | .ok view? => return .ok (.heldByWriter, view?)
   | .ok (.acquiredSh fd _) =>
@@ -647,12 +660,55 @@ def probeRunLivenessOnce
         match afterProbeHook with
         | some hook => hook
         | none => pure ()
-        readRunStatusAllowCold resolvedHome repo runId dbRelName
+        readView
       finally
         releaseLockFd fd
     match dbRes with
     | .error e => return .error e
     | .ok view? => return .ok (.unlocked, view?)
+
+def probeRunLivenessOnce
+    (resolvedHome : String)
+    (repo : RepoId)
+    (runId : RunId)
+    (lockFileName : String)
+    (dbRelName : String)
+    (afterProbeHook : Option (IO Unit) := none) :
+    IO (Except LockError (LockProbeState × Option RunStatusView)) :=
+  probeRunLivenessOnceWith resolvedHome lockFileName
+    (readRunStatusAllowCold resolvedHome repo runId dbRelName) afterProbeHook
+
+def probeRunLivenessLoopWith
+    (resolvedHome : String)
+    (lockFileName : String)
+    (readView : IO (Except LockError (Option RunStatusView)))
+    (afterInitialProbeHook : Option (IO Unit) := none) : IO (Except LockError StatusProbeResult) := do
+  match ← probeRunLivenessOnceWith resolvedHome lockFileName readView afterInitialProbeHook with
+  | .error e => return .error e
+  | .ok (lockState1, view1?) =>
+    match lockState1, view1? with
+    | .missing, some v =>
+      if v.liveness == .working then
+        match ← probeRunLivenessOnceWith resolvedHome lockFileName readView none with
+        | .error e => return .error e
+        | .ok (lockState2, view2?) =>
+          return .ok
+            { observed := classifyObservedLiveness view2? lockState2
+              status := view2?
+              lockState := lockState2
+              reprobed := true }
+      else
+        return .ok
+          { observed := classifyObservedLiveness (some v) .missing
+            status := some v
+            lockState := .missing
+            reprobed := false }
+    | _, _ =>
+      return .ok
+        { observed := classifyObservedLiveness view1? lockState1
+          status := view1?
+          lockState := lockState1
+          reprobed := false }
 
 def probeRunLivenessWithHook
     (vandvHome : String)
@@ -670,32 +726,8 @@ def probeRunLivenessWithHook
   | .ok none =>
     return .ok { observed := .idle, status := none, lockState := .missing, reprobed := false }
   | .ok (some resolvedHome) =>
-    match ← probeRunLivenessOnce resolvedHome repo runId lockFileName dbRelName afterInitialProbeHook with
-    | .error e => return .error e
-    | .ok (lockState1, view1?) =>
-      match lockState1, view1? with
-      | .missing, some v =>
-        if v.liveness == .working then
-          match ← probeRunLivenessOnce resolvedHome repo runId lockFileName dbRelName none with
-          | .error e => return .error e
-          | .ok (lockState2, view2?) =>
-            return .ok
-              { observed := classifyObservedLiveness view2? lockState2
-                status := view2?
-                lockState := lockState2
-                reprobed := true }
-        else
-          return .ok
-            { observed := classifyObservedLiveness (some v) .missing
-              status := some v
-              lockState := .missing
-              reprobed := false }
-      | _, _ =>
-        return .ok
-          { observed := classifyObservedLiveness view1? lockState1
-            status := view1?
-            lockState := lockState1
-            reprobed := false }
+    probeRunLivenessLoopWith resolvedHome lockFileName
+      (readRunStatusAllowCold resolvedHome repo runId dbRelName) afterInitialProbeHook
 
 def probeRunLiveness
     (vandvHome : String)
@@ -703,6 +735,37 @@ def probeRunLiveness
     (runId : RunId)
     (dbRelName : String := VandVShell.Store.defaultDbFileName) : IO (Except LockError StatusProbeResult) :=
   probeRunLivenessWithHook vandvHome repo runId dbRelName none
+
+def probeRunLivenessOnStore
+    (resolvedHome : String)
+    (ro : ReadOnlyStore)
+    (repo : RepoId)
+    (runId : RunId) : IO (Except LockError StatusProbeResult) := do
+  let lockFileName ← match runLockFileName repo runId with
+    | .ok f => pure f
+    | .error e => return .error e
+  probeRunLivenessLoopWith resolvedHome lockFileName (readRunStatusOnStore ro repo runId) none
+
+def probeNonTerminalRunsOnStore
+    (resolvedHome : String)
+    (ro : ReadOnlyStore)
+    (repoFilter? : Option RepoId) : IO (Except LockError (List NonTerminalRunProbe)) := do
+  match ← inspectReadOnlyLocksDir resolvedHome with
+  | .error e => return .error e
+  | .ok _ =>
+    let rows ← match ← ro.listNonTerminalRuns repoFilter? with
+      | .ok rs => pure rs
+      | .error e => return .error (.store e)
+    let mut out : List NonTerminalRunProbe := []
+    for row in rows do
+      match ← probeRunLivenessOnStore resolvedHome ro row.repo row.runId with
+      | .error e => return .error e
+      | .ok probe =>
+        match probe.observed with
+        | .working | .parked | .dead =>
+          out := out ++ [{ repo := row.repo, runId := row.runId, fallbackBranch := row.branchName, probe := probe }]
+        | .idle | .terminal => pure ()
+    return .ok out
 
 def isBranchLockHeldReadOnly
     (vandvHome : String)

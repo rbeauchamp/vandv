@@ -195,13 +195,19 @@ The `source` field accepts either a string (`[owner/repo/]<defect-class>[@<scope
 
 ### `vandv status`
 
-Cold read-only watchdog probe (`O_RDONLY` `flock(LOCK_SH | LOCK_NB)` with `ENOENT`->`working` TOCTOU re-probe; `< 50 ms` warm; `0` files created when cold; fails closed if persisted ownership metadata is corrupt).
+Cold read-only watchdog probe (`O_RDONLY` `flock(LOCK_SH | LOCK_NB)` with `ENOENT`->`working` TOCTOU re-probe; `< 50 ms` warm; `0` files created when cold; fails closed if persisted ownership metadata or status snapshots are corrupt).
 
 ```sh
 vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--remote <name>] [--json]
+vandv status --all [--repo <path>] [--remote <name>] [--json]
 ```
 
-JSON fields: `repo`, `ownership` (`null` when cold/uninitialized or `{"owners": [...], "human_only_governance": bool}` once repository state is persisted), `lock_state` (`"missing"|"held"|"unlocked"`), `reprobed`, `run` (`id`, `branch`, `changeset_id`, `status`, `liveness`, `parked`, `awaiting_agent`, `has_gate`, `active_steps[{step,status,active_seconds,round_active_seconds,round,fix_round,fix_budget,last_activity}]`, `pending_recheck`, `open_defect_count`, `passed_with_override`, `awaiting_effect_key`, `parking_reasons`). See [External Supervisor Integration](../guides/supervisor-integration.md) for supervisor decision rules.
+**Mutual exclusion:** `--all` cannot be combined with `--branch` (including `--branch current`) or `--run` (exits `2`).
+
+- **Single-run / single-branch mode (default):** JSON fields: `repo`, `ownership` (`null` when cold/uninitialized or `{"owners": [...], "human_only_governance": bool}` once repository state is persisted), `lock_state` (`"missing"|"held"|"unlocked"`), `reprobed`, `run` (`id`, `branch`, `changeset_id`, `status`, `liveness`, `parked`, `awaiting_agent`, `has_gate`, `active_steps[{step,status,active_seconds,round_active_seconds,round,fix_round,fix_budget,last_activity}]`, `pending_recheck`, `open_defect_count`, `passed_with_override`, `awaiting_effect_key`, `parking_reasons`).
+- **All non-terminal runs mode (`--all`):** Enumerates all non-terminal runs (`working`, `parked`, and live `flock`-probed crashed `dead` runs; excludes `terminal` runs) in `run_status_index` for the target repository (when `--repo` is supplied or invoked inside a Git repository) or across every repository in `VANDV_HOME` (when `--repo` is omitted outside a Git repository). Returns exit `0` with an empty `runs` array on cold/absent `VANDV_HOME`, missing `state.sqlite3`, or all-terminal stores, and fails closed if any inspected repository snapshot, status index row, or lock file is corrupt or unsafe. JSON fields: `repo` (`null` across all repositories or canonical repo ID when scoped), `cold_missing_home` (boolean), `runs[{repo,run_id,branch,changeset_id,status,liveness,parked,awaiting_agent,has_gate,lock_state,reprobed,active_steps,pending_recheck,open_defect_count,passed_with_override,awaiting_effect_key,parking_reasons,ownership}]`, where `ownership` uses the exact same `null` or `{"owners": [...], "human_only_governance": bool}` schema as single-run `vandv status --json`.
+
+See [External Supervisor Integration](../guides/supervisor-integration.md) for supervisor decision rules.
 
 ---
 

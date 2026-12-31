@@ -48,7 +48,7 @@ def cliUsageText : String :=
   "                [--reason <text>] [--fixer <actor>] [--external]\n" ++
   "                [--actor <actor>] [--owner <actor>]... [--principal human-owner|authorized-owner-coordinator]\n" ++
   "                [--human-only] [--repo <path>] [--remote <name>] [--default-branch <name>] [--json]\n" ++
-  "  vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--json]\n" ++
+  "  vandv status ([--branch <b|current>] [--run <id>] | --all) [--repo <path>] [--remote <name>] [--json]\n" ++
   "  vandv logs [--run <id>] [--branch <b|current>] [--repo <path>] [--all] [--json]\n" ++
   "  vandv sync [--recover | --keep-local | --adopt-published] [--branch <b|current>] [--repo <path>]\n" ++
   "             [--remote <name>] [--default-branch <name>] [--owner <actor>]... [--human-only] [--json]\n" ++
@@ -138,9 +138,26 @@ structure RespondOptions where
   json : Bool := false
   deriving @[expose] DecidableEq
 
+inductive StatusSelector where
+  | single (branch : Option String := none) (runId : Option String := none)
+  | allNonTerminal
+  deriving @[expose] DecidableEq
+
 structure StatusOptions where
-  branch : Option String := none
-  runId : Option String := none
+  selector : StatusSelector := .single none none
+  repoPath : Option String := none
+  remote : String := "origin"
+  json : Bool := false
+  deriving @[expose] DecidableEq
+
+inductive StatusScopeState where
+  | unspecified
+  | single (branch : Option String) (runId : Option String)
+  | allNonTerminal
+  deriving @[expose] DecidableEq
+
+structure StatusParseState where
+  scope : StatusScopeState := .unspecified
   repoPath : Option String := none
   remote : String := "origin"
   json : Bool := false
@@ -480,10 +497,22 @@ def classifyRespondFlag : String → Option (FlagKind RespondOptions)
       | .ok p => .ok { o with principal := some p })
   | _ => none
 
-def classifyStatusFlag : String → Option (FlagKind StatusOptions)
+def classifyStatusFlag : String → Option (FlagKind StatusParseState)
   | "--json" => some (.boolFlag fun o => .ok { o with json := true })
-  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v => .ok { o with branch := parseBranchFlag v })
-  | "--run" => some (.valueFlag "a run id" fun o v => .ok { o with runId := some v })
+  | "--all" => some (.boolFlag fun o =>
+      match o.scope with
+      | .unspecified | .allNonTerminal => .ok { o with scope := .allNonTerminal }
+      | .single _ _ => .error "--all cannot be combined with --branch or --run")
+  | "--branch" => some (.valueFlag "a branch name or 'current'" fun o v =>
+      match o.scope with
+      | .unspecified => .ok { o with scope := .single (parseBranchFlag v) none }
+      | .single _ rid => .ok { o with scope := .single (parseBranchFlag v) rid }
+      | .allNonTerminal => .error "--all cannot be combined with --branch or --run")
+  | "--run" => some (.valueFlag "a run id" fun o v =>
+      match o.scope with
+      | .unspecified => .ok { o with scope := .single none (some v) }
+      | .single br _ => .ok { o with scope := .single br (some v) }
+      | .allNonTerminal => .error "--all cannot be combined with --branch or --run")
   | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
   | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
   | _ => none
@@ -781,7 +810,15 @@ def parseArgs : List String → Except String Command
           .ok (.respond o))
       rest {}
   | "status" :: rest =>
-    parseFlagLoop "status" classifyStatusFlag (fun o => .ok (.status o)) rest {}
+    parseFlagLoop "status" classifyStatusFlag
+      (fun o =>
+        let sel :=
+          match o.scope with
+          | .unspecified => .single none none
+          | .single br rid => .single br rid
+          | .allNonTerminal => .allNonTerminal
+        .ok (.status { selector := sel, repoPath := o.repoPath, remote := o.remote, json := o.json }))
+      rest {}
   | "logs" :: rest =>
     parseFlagLoop "logs" classifyLogsFlag (fun o => .ok (.logs o)) rest {}
   | "sync" :: rest =>
@@ -932,5 +969,39 @@ theorem parseArgs_run_title_duplicate_rejected :
 
 theorem wantsJsonOnError_run_title_ignoresOptionValue :
     wantsJsonOnError ["run", "--title", "--json", "--bad"] = false := rfl
+
+theorem parseArgs_status_all_ok :
+    parseArgs ["status", "--all"] = .ok (.status { selector := .allNonTerminal }) := rfl
+
+theorem parseArgs_status_all_repo_remote_json_ok :
+    parseArgs ["status", "--all", "--repo", "/tmp/r", "--remote", "upstream", "--json"] =
+      .ok (.status { selector := .allNonTerminal, repoPath := some "/tmp/r", remote := "upstream", json := true }) := rfl
+
+theorem parseArgs_status_all_branch_rejected :
+    (parseArgs ["status", "--all", "--branch", "feat/x"]).isOk = false := rfl
+
+theorem parseArgs_status_branch_all_rejected :
+    (parseArgs ["status", "--branch", "feat/x", "--all"]).isOk = false := rfl
+
+theorem parseArgs_status_all_branchCurrent_rejected :
+    (parseArgs ["status", "--all", "--branch", "current"]).isOk = false := rfl
+
+theorem parseArgs_status_branchCurrent_all_rejected :
+    (parseArgs ["status", "--branch", "current", "--all"]).isOk = false := rfl
+
+theorem parseArgs_status_all_run_rejected :
+    (parseArgs ["status", "--all", "--run", "run-1"]).isOk = false := rfl
+
+theorem parseArgs_status_run_all_rejected :
+    (parseArgs ["status", "--run", "run-1", "--all"]).isOk = false := rfl
+
+theorem parseArgs_status_all_inlineValue_rejected :
+    (parseArgs ["status", "--all=true"]).isOk = false := rfl
+
+theorem wantsJsonOnError_status_all_conflict_detectsJson :
+    wantsJsonOnError ["status", "--all", "--branch", "feat/x", "--json"] = true := rfl
+
+theorem wantsJsonOnError_status_ignoresBranchValue :
+    wantsJsonOnError ["status", "--branch", "--json", "--all"] = false := rfl
 
 end VandVCLI

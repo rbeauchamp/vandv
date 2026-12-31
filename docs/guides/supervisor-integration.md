@@ -10,9 +10,9 @@ This guide defines the machine-readable CLI contracts for external supervisors, 
 
 ## Cold Read-Only & Latency Guarantees
 
-- **Zero side effects when cold:** `vandv --version`, `vandv --help`, `vandv capabilities --json`, `vandv status --json`, `vandv logs --json`, `vandv stats --fv --json`, `vandv doctor --json`, `vandv admit --help`, `vandv admit status --json`, and cold `vandv gc --json` never create `VANDV_HOME` or any file under it when `VANDV_HOME` is absent, and remain safe under hostile (`>= 92`-byte git-parented) `TMPDIR`.
-- **`O_RDONLY` probe-before-read locking:** `vandv status --json` opens lock files read-only (`O_RDONLY | O_NOFOLLOW`) and probes `flock(LOCK_SH | LOCK_NB)` before reading SQLite WAL status, performing a bounded `ENOENT`-to-`working` TOCTOU re-probe (`reprobed: true`) if a run lock file appears concurrently. It never creates, touches, or unlinks lock files.
-- **Warm latency bar (`< 50 ms`):** Warm `vandv status --json` median latency is enforced strictly `< 50 ms` across `>= 11` invocations (both cold-idle and populated live states) so external watchdogs can poll without maintaining a persistent daemon or IPC socket.
+- **Zero side effects when cold:** `vandv --version`, `vandv --help`, `vandv capabilities --json`, `vandv status --json`, `vandv status --all --json`, `vandv logs --json`, `vandv stats --fv --json`, `vandv doctor --json`, `vandv admit --help`, `vandv admit status --json`, and cold `vandv gc --json` never create `VANDV_HOME` or any file under it when `VANDV_HOME` is absent, and remain safe under hostile (`>= 92`-byte git-parented) `TMPDIR`.
+- **`O_RDONLY` probe-before-read locking:** `vandv status --json` and `vandv status --all --json` open lock files read-only (`O_RDONLY | O_NOFOLLOW`) and probe `flock(LOCK_SH | LOCK_NB)` before reading SQLite WAL status, performing a bounded `ENOENT`-to-`working` TOCTOU re-probe (`reprobed: true`) if a run lock file appears concurrently. They never create, touch, or unlink lock files.
+- **Warm latency bar (`< 50 ms`):** Warm `vandv status --json` and `vandv status --all --json` median latency is enforced strictly `< 50 ms` across `>= 11` invocations (both cold-idle and populated live states) so external watchdogs can poll without maintaining a persistent daemon or IPC socket.
 
 ## Exit Codes & JSON Error Envelope
 
@@ -128,6 +128,45 @@ Supervisor decision rules on `status --json`:
 - **`parked` (`parked: true`):** Run paused fail-closed. When the incumbent run is parked on `ParkedResumeTarget.resumeTwoPartClosure` with strictly non-reserved `autoFixBudgetExhausted` or `boundedEffortExhausted` (zero reserved Owner triggers, zero reserved/recurring SM1 defects, zero waiving staged closures, zero unfixed staged head matches, and clean pipeline custody), a local author fix advancing `HEAD` past `parkedHead`, initial `submittedHead`, and prior `resweepSubmittedHeads` followed by `vandv run` re-sweeps the incumbent run in place without Fork 4 PTY intervention (actor-certifier conflicts fail closed with exit `1`); for non-`resumeTwoPartClosure` `boundedEffortExhausted` parks (such as worktree/rebase/repair reconcile-limit or interrupted-sweep-step pauses), reserved triggers, or unchanged/reused heads, `vandv run` fails closed with exit `11` and the run must be surfaced to the Owner or authorized coordinator for explicit `vandv respond` over an interactive TTY per Fork 4.
 - **`dead` (`lock_state: "unlocked"` or `"missing"` while persisted run was `working`):** Foreground writer terminated abnormally (for example `SIGKILL`). Recover explicitly via `vandv respond --run <id> --action retry` or cancel via `vandv abort --run <id> --reason "..."`.
 - **`terminal` (`active_steps: []`):** Run finished (`clean-pass` or `passed-with-closure` — both reported as `outcome: "checks-passed"` by `vandv run`/`vandv respond` — or `aborted`). Reclaim old lock/artifact files periodically via `vandv gc --json`.
+
+#### Non-Terminal Run Enumeration (`vandv status --all [--repo <path>] [--remote <name>] --json`)
+
+List every non-terminal run (`working`, `parked`, and `flock`-probed crashed `dead` runs; terminal runs excluded) for the target repository (when `--repo` is supplied or invoked inside a Git repository) or across all repositories in `VANDV_HOME` (when `--repo` is omitted outside a Git repository). Combining `--all` with `--branch` or `--run` exits `2`.
+
+```json
+{
+  "repo": null,
+  "cold_missing_home": false,
+  "runs": [
+    {
+      "repo": "owner/repo",
+      "run_id": "run-feature-01",
+      "branch": "feat/example",
+      "changeset_id": "cs-feature-01",
+      "status": "working|parked|dead",
+      "liveness": "working|parked|dead",
+      "parked": false,
+      "awaiting_agent": false,
+      "has_gate": true,
+      "lock_state": "missing|held|unlocked",
+      "reprobed": false,
+      "active_steps": [],
+      "pending_recheck": [],
+      "open_defect_count": 0,
+      "passed_with_override": false,
+      "awaiting_effect_key": null,
+      "parking_reasons": [],
+      "ownership": {
+        "owners": ["owner-id"],
+        "human_only_governance": false
+      }
+    }
+  ]
+}
+```
+
+- When `VANDV_HOME` is absent, `status --all --json` exits `0` with `cold_missing_home: true`, `runs: []`, and `0` files created; when `state.sqlite3` is absent or all runs are terminal, it exits `0` with `cold_missing_home: false` and `runs: []`.
+- Each entry's `ownership` object matches single-run `vandv status --json` (`null` or `{"owners": [...], "human_only_governance": bool}`), failing closed on corrupt persisted snapshots.
 
 ### 3. Per-Change FV Telemetry (`vandv stats --fv [--repo <path>] [--remote <name>] --json`)
 

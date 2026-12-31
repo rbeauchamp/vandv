@@ -157,6 +157,20 @@ def ownershipToJson (own? : Option RepoOwnership) : JsonValue :=
       [ ("owners", .arr (own.owners.toList.map fun a => .str a.value))
       , ("human_only_governance", .bool own.humanOnlyGovernance) ]
 
+def activeStepsToJson (v : RunStatusView) (obsName : String) (nowMs : Nat) : List JsonValue :=
+  match v.activeStep with
+  | none => []
+  | some st =>
+    [ .obj
+        [ ("step", .str (checkStepWireName st))
+        , ("status", .str obsName)
+        , ("active_seconds", JsonValue.ofNat (v.activeSeconds nowMs))
+        , ("round_active_seconds", JsonValue.ofNat (v.roundActiveSeconds nowMs))
+        , ("round", JsonValue.ofNat v.sweepsCompleted)
+        , ("fix_round", JsonValue.ofNat v.repairRounds)
+        , ("fix_budget", JsonValue.ofNat v.fixBudget)
+        , ("last_activity", match v.lastActivityAtMs with | some ts => JsonValue.ofNat ts | none => .null) ] ]
+
 def statusProbeToJson
     (repoLabel : String)
     (fallbackBranch? : Option String)
@@ -183,19 +197,6 @@ def statusProbeToJson
         , ("awaiting_effect_key", .null)
         , ("parking_reasons", .arr []) ]
     | some v =>
-      let activeSteps : List JsonValue :=
-        match v.activeStep with
-        | none => []
-        | some st =>
-          [ .obj
-              [ ("step", .str (checkStepWireName st))
-              , ("status", .str obsName)
-              , ("active_seconds", JsonValue.ofNat (v.activeSeconds nowMs))
-              , ("round_active_seconds", JsonValue.ofNat (v.roundActiveSeconds nowMs))
-              , ("round", JsonValue.ofNat v.sweepsCompleted)
-              , ("fix_round", JsonValue.ofNat v.repairRounds)
-              , ("fix_budget", JsonValue.ofNat v.fixBudget)
-              , ("last_activity", match v.lastActivityAtMs with | some ts => JsonValue.ofNat ts | none => .null) ] ]
       let effBranch :=
         match v.branch with
         | some b => some b.branch
@@ -209,7 +210,7 @@ def statusProbeToJson
         , ("parked", .bool v.parked)
         , ("awaiting_agent", .bool (probe.observed == .working && v.awaitingAgent))
         , ("has_gate", .bool v.hasGate)
-        , ("active_steps", .arr activeSteps)
+        , ("active_steps", .arr (activeStepsToJson v obsName nowMs))
         , ("pending_recheck", .arr (v.pendingRecheck.map fun st => .str (checkStepWireName st)))
         , ("open_defect_count", JsonValue.ofNat v.openDefectCount)
         , ("passed_with_override", .bool v.passedWithOverride)
@@ -221,6 +222,69 @@ def statusProbeToJson
     , ("lock_state", .str (lockProbeStateWire probe.lockState))
     , ("reprobed", .bool probe.reprobed)
     , ("run", runObj) ]
+
+def statusAllEntryToJson
+    (entry : VandVShell.Locks.NonTerminalRunProbe)
+    (ownership? : Option RepoOwnership)
+    (nowMs : Nat) : JsonValue :=
+  let obsName := entry.probe.observed.wireName
+  let lockWire := lockProbeStateWire entry.probe.lockState
+  match entry.probe.status with
+  | none =>
+    let effBranch? := if entry.fallbackBranch.isEmpty then none else some entry.fallbackBranch
+    .obj
+      [ ("repo", .str entry.repo.value)
+      , ("run_id", .str entry.runId.value)
+      , ("branch", match effBranch? with | some b => .str b | none => .null)
+      , ("changeset_id", .null)
+      , ("status", .str obsName)
+      , ("liveness", .str obsName)
+      , ("parked", .bool false)
+      , ("awaiting_agent", .bool false)
+      , ("has_gate", .bool false)
+      , ("lock_state", .str lockWire)
+      , ("reprobed", .bool entry.probe.reprobed)
+      , ("active_steps", .arr [])
+      , ("pending_recheck", .arr [])
+      , ("open_defect_count", JsonValue.ofNat 0)
+      , ("passed_with_override", .bool false)
+      , ("awaiting_effect_key", .null)
+      , ("parking_reasons", .arr [])
+      , ("ownership", ownershipToJson ownership?) ]
+  | some v =>
+    let effBranch? :=
+      match v.branch with
+      | some b => some b.branch
+      | none => if entry.fallbackBranch.isEmpty then none else some entry.fallbackBranch
+    .obj
+      [ ("repo", .str entry.repo.value)
+      , ("run_id", .str entry.runId.value)
+      , ("branch", match effBranch? with | some b => .str b | none => .null)
+      , ("changeset_id", match v.changeSetId with | some c => .str c.value | none => .null)
+      , ("status", .str obsName)
+      , ("liveness", .str obsName)
+      , ("parked", .bool v.parked)
+      , ("awaiting_agent", .bool (entry.probe.observed == .working && v.awaitingAgent))
+      , ("has_gate", .bool v.hasGate)
+      , ("lock_state", .str lockWire)
+      , ("reprobed", .bool entry.probe.reprobed)
+      , ("active_steps", .arr (activeStepsToJson v obsName nowMs))
+      , ("pending_recheck", .arr (v.pendingRecheck.map fun st => .str (checkStepWireName st)))
+      , ("open_defect_count", JsonValue.ofNat v.openDefectCount)
+      , ("passed_with_override", .bool v.passedWithOverride)
+      , ("awaiting_effect_key", match v.awaitingEffectKey with | some k => .str k.render | none => .null)
+      , ("parking_reasons", .arr (v.parkingReasons.map fun r => .str (reprStr r)))
+      , ("ownership", ownershipToJson ownership?) ]
+
+def statusAllToJson
+    (repoFilter? : Option String)
+    (coldMissingHome : Bool)
+    (entries : List (VandVShell.Locks.NonTerminalRunProbe × Option RepoOwnership))
+    (nowMs : Nat) : JsonValue :=
+  .obj
+    [ ("repo", match repoFilter? with | some r => .str r | none => .null)
+    , ("cold_missing_home", .bool coldMissingHome)
+    , ("runs", .arr (entries.map fun (e, own?) => statusAllEntryToJson e own? nowMs)) ]
 
 def auditReceiptToJson (r : AuditReceiptView) : JsonValue :=
   .obj
