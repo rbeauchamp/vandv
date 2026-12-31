@@ -195,13 +195,13 @@ The `source` field accepts either a string (`[owner/repo/]<defect-class>[@<scope
 
 ### `vandv status`
 
-Cold read-only watchdog probe (`O_RDONLY` `flock(LOCK_SH | LOCK_NB)` with `ENOENT`->`working` TOCTOU re-probe; `< 50 ms` warm).
+Cold read-only watchdog probe (`O_RDONLY` `flock(LOCK_SH | LOCK_NB)` with `ENOENT`->`working` TOCTOU re-probe; `< 50 ms` warm; `0` files created when cold; fails closed if persisted ownership metadata is corrupt).
 
 ```sh
 vandv status [--branch <b|current>] [--run <id>] [--repo <path>] [--remote <name>] [--json]
 ```
 
-JSON fields: `repo`, `lock_state` (`"missing"|"held"|"unlocked"`), `reprobed`, `run` (`id`, `branch`, `changeset_id`, `status`, `liveness`, `parked`, `awaiting_agent`, `has_gate`, `active_steps[{step,status,active_seconds,round_active_seconds,round,fix_round,fix_budget,last_activity}]`, `pending_recheck`, `open_defect_count`, `passed_with_override`, `awaiting_effect_key`, `parking_reasons`). See [External Supervisor Integration](../guides/supervisor-integration.md) for supervisor decision rules.
+JSON fields: `repo`, `ownership` (`null` when cold/uninitialized or `{"owners": [...], "human_only_governance": bool}` once repository state is persisted), `lock_state` (`"missing"|"held"|"unlocked"`), `reprobed`, `run` (`id`, `branch`, `changeset_id`, `status`, `liveness`, `parked`, `awaiting_agent`, `has_gate`, `active_steps[{step,status,active_seconds,round_active_seconds,round,fix_round,fix_budget,last_activity}]`, `pending_recheck`, `open_defect_count`, `passed_with_override`, `awaiting_effect_key`, `parking_reasons`). See [External Supervisor Integration](../guides/supervisor-integration.md) for supervisor decision rules.
 
 ---
 

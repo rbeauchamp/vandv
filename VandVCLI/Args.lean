@@ -67,7 +67,11 @@ def cliUsageText : String :=
   "  vandv admit --memory <size> --limit <policy> [--timeout-ms <ms> | --timeout <dur>] -- <cmd...>\n" ++
   "  vandv gc [--retention-ms <ms>] [--json]\n" ++
   "  vandv migrate db --from <v1-db> [--dry-run] [--owner <actor>]... [--as-of-ms <ms>] [--json]\n" ++
-  "  vandv migrate config --from <repo-or-file> [--write] [--json]"
+  "  vandv migrate config --from <repo-or-file> [--write] [--json]\n\n" ++
+  "Ownership & Principal Notes:\n" ++
+  "  --principal human-owner|authorized-owner-coordinator selects the Fork 4 caller principal.\n" ++
+  "  --owner and --human-only assert repo-level ownership; omit both on initialized repos to adopt\n" ++
+  "  persisted ownership (inspect via 'vandv status --json'; explicit mismatch fails closed)."
 
 def isPrintableAscii (c : Char) : Bool :=
   32 ≤ c.toNat && c.toNat ≤ 126

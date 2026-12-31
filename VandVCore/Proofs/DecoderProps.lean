@@ -777,6 +777,42 @@ theorem validatePersistedSnapshot_rejects_ownership_mismatch
           simp [hMismatch]
         exact ⟨_, by simp [hVer, hRepo, hLedRepo, hOwnNe]; rfl⟩
 
+theorem validatePersistedSnapshot_ownership_mismatch_detail
+    (expectedOwnership : RepoOwnership) (snap : Snapshot)
+    (hVer : snap.schemaVersion = currentSchemaVersion)
+    (hRepo : snap.repo = expectedOwnership.repo)
+    (hLedRepo : snap.state.ledger.repo = expectedOwnership.repo)
+    (hMismatch : snap.state.ledger.ownership ≠ expectedOwnership) :
+    validatePersistedSnapshot expectedOwnership snap =
+      .error (.persistedAuthorityInvalid
+        (formatSnapshotOwnershipMismatch expectedOwnership snap.state.ledger.ownership)) := by
+  unfold validatePersistedSnapshot
+  have h1 : (snap.schemaVersion != currentSchemaVersion) = false := by simp [hVer]
+  have h2 : (snap.repo != expectedOwnership.repo) = false := by simp [hRepo]
+  have h3 : (snap.state.ledger.repo != expectedOwnership.repo) = false := by simp [hLedRepo]
+  have h4 : (snap.state.ledger.ownership != expectedOwnership) = true := by simp [hMismatch]
+  simp [h1, h2, h3, h4]
+
+theorem formatSnapshotOwnershipMismatch_humanOnly_hint
+    (expectedOwnership persistedOwnership : RepoOwnership)
+    (hExp : expectedOwnership.humanOnlyGovernance = true)
+    (hPer : persistedOwnership.humanOnlyGovernance = false) :
+    formatSnapshotOwnershipMismatch expectedOwnership persistedOwnership =
+      s!"snapshot ownership does not match expected repository ownership: expected {formatOwnershipDiagnosticSummary expectedOwnership}; persisted {formatOwnershipDiagnosticSummary persistedOwnership}" ++
+        " (omit --human-only unless this repository uses human-only governance)" := by
+  unfold formatSnapshotOwnershipMismatch
+  simp [hExp, hPer]
+
+theorem formatSnapshotOwnershipMismatch_no_spurious_hint
+    (expectedOwnership persistedOwnership : RepoOwnership)
+    (hNoHint : expectedOwnership.humanOnlyGovernance = false ∨ persistedOwnership.humanOnlyGovernance = true) :
+    formatSnapshotOwnershipMismatch expectedOwnership persistedOwnership =
+      s!"snapshot ownership does not match expected repository ownership: expected {formatOwnershipDiagnosticSummary expectedOwnership}; persisted {formatOwnershipDiagnosticSummary persistedOwnership}" := by
+  unfold formatSnapshotOwnershipMismatch
+  rcases hNoHint with hExp | hPer
+  · simp [hExp]
+  · simp [hPer]
+
 private theorem eraseDups_pair_length_eq {α : Type} [BEq α] [LawfulBEq α] {a b : α} (h : a ≠ b) :
     ([a, b].eraseDups.length != [a, b].length) = false := by
   have hNe : (b == a) = false := beq_false_of_ne (Ne.symm h)

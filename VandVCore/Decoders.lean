@@ -2788,6 +2788,18 @@ def validateSnapshotGateEscape (ledger : RepoLedger) (esc : GateEscape) :
   else
     validateOccurrenceInLedgerAuthors ledger esc.attributedChanges "gateEscape.attributedChanges"
 
+def formatOwnershipDiagnosticSummary (o : RepoOwnership) : String :=
+  let ownersStr := String.intercalate ", " (o.owners.toList.map (·.value))
+  s!"owners=[{ownersStr}], human_only_governance={o.humanOnlyGovernance}"
+
+def formatSnapshotOwnershipMismatch (expectedOwnership persistedOwnership : RepoOwnership) : String :=
+  let base :=
+    s!"snapshot ownership does not match expected repository ownership: expected {formatOwnershipDiagnosticSummary expectedOwnership}; persisted {formatOwnershipDiagnosticSummary persistedOwnership}"
+  if expectedOwnership.humanOnlyGovernance && !persistedOwnership.humanOnlyGovernance then
+    base ++ " (omit --human-only unless this repository uses human-only governance)"
+  else
+    base
+
 def validatePersistedSnapshot (expectedOwnership : RepoOwnership) (snap : Snapshot) :
     Except RehydrationError Snapshot :=
   if snap.schemaVersion != currentSchemaVersion then
@@ -2799,7 +2811,7 @@ def validatePersistedSnapshot (expectedOwnership : RepoOwnership) (snap : Snapsh
     if ledger.repo != expectedOwnership.repo then
       .error (.crossRepoEntry expectedOwnership.repo ledger.repo)
     else if ledger.ownership != expectedOwnership then
-      .error (.persistedAuthorityInvalid "snapshot ownership does not match expected repository ownership")
+      .error (.persistedAuthorityInvalid (formatSnapshotOwnershipMismatch expectedOwnership ledger.ownership))
     else if snap.state.seqNo != snap.snapshotSeq then
       .error (.nonMonotonicSequence snap.snapshotSeq snap.state.seqNo)
     else

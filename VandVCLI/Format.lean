@@ -149,11 +149,20 @@ def lockProbeStateWire : VandVShell.Locks.LockProbeState → String
   | .heldByWriter => "held"
   | .unlocked => "unlocked"
 
+def ownershipToJson (own? : Option RepoOwnership) : JsonValue :=
+  match own? with
+  | none => .null
+  | some own =>
+    .obj
+      [ ("owners", .arr (own.owners.toList.map fun a => .str a.value))
+      , ("human_only_governance", .bool own.humanOnlyGovernance) ]
+
 def statusProbeToJson
     (repoLabel : String)
     (fallbackBranch? : Option String)
     (probe : VandVShell.Locks.StatusProbeResult)
-    (nowMs : Nat) : JsonValue :=
+    (nowMs : Nat)
+    (ownership? : Option RepoOwnership := none) : JsonValue :=
   let obsName := probe.observed.wireName
   let runObj : JsonValue :=
     match probe.status with
@@ -208,6 +217,7 @@ def statusProbeToJson
         , ("parking_reasons", .arr (v.parkingReasons.map fun r => .str (reprStr r))) ]
   .obj
     [ ("repo", .str repoLabel)
+    , ("ownership", ownershipToJson ownership?)
     , ("lock_state", .str (lockProbeStateWire probe.lockState))
     , ("reprobed", .bool probe.reprobed)
     , ("run", runObj) ]

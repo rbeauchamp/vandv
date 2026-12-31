@@ -806,6 +806,18 @@ run_drift_check() {
     esac
   done <"${rdc_tmp}/seen_cmds.tsv"
 
+  while IFS='	' read -r rec_kind rec_line rec_cmd _rec_sub rec_flag; do
+    [ "$rec_kind" = "FLAG" ] || continue
+    case "$rec_cmd" in
+      respond|sync|abort|eject-change|gate-escape)
+        if [ "$rec_flag" = "--human-only" ]; then
+          echo "check-skill-drift: forbidden hardcoded '--human-only' on 'vandv ${rec_cmd}' example invocation at ${rdc_skill}:${rec_line} (omit --human-only on initialized-repo recipes; adopt persisted ownership)" >&2
+          rdc_failed=1
+        fi
+        ;;
+    esac
+  done <"${rdc_tmp}/extracted.tsv"
+
   while IFS='	' read -r f_cmd f_sub f_flag; do
     [ -n "$f_cmd" ] || continue
     case "$f_cmd" in
@@ -1343,6 +1355,28 @@ EOF
   if [ "$st_sf_rc" -eq 0 ] || ! grep -Fq -- "unknown or retired subcommand 'vandv frobnicate'" "${st_root}/probe.log"; then
     echo "check-skill-drift --self-test FAILED (ignore-ambient-skill-file): ambient VANDV_SKILL_FILE hijacked drift_root" >&2
     cat "${st_root}/probe.log" >&2
+    exit 1
+  fi
+
+  # Negative 23: R2 guard forbids hardcoded --human-only on initialized-repo recipes
+  for ho_cmd in respond sync abort eject-change gate-escape; do
+    st_case="${st_root}/case-hardcoded-human-only-${ho_cmd}"
+    make_fixture_dir "$st_case"
+    printf '\n%ssh\nvandv %s --human-only --json\n%s\n' "$fence" "$ho_cmd" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+    expect_fail_case "hardcoded-human-only-${ho_cmd}" "$st_case" "forbidden hardcoded '--human-only' on 'vandv ${ho_cmd}' example invocation"
+  done
+
+  st_case="${st_root}/case-inline-hardcoded-human-only-abort"
+  make_fixture_dir "$st_case"
+  printf '\nCancel via %svandv abort --run run-1 --reason "test" --human-only --json%s.\n' "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
+  expect_fail_case "inline-hardcoded-human-only-abort" "$st_case" "forbidden hardcoded '--human-only' on 'vandv abort' example invocation"
+
+  st_case="${st_root}/case-positive-run-human-only-optin"
+  make_fixture_dir "$st_case"
+  printf '\nOpt in with %s--human-only%s on run:\n\n%ssh\nvandv run --intent "Opt-in human-only init" --owner owner-id --human-only --json\n%s\n' "$bt" "$bt" "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
+  if ! VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >/dev/null 2>&1; then
+    echo "check-skill-drift --self-test FAILED (positive-run-human-only-optin): opt-in vandv run --human-only and standalone prose rejected" >&2
+    VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" || true
     exit 1
   fi
 
