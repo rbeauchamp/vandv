@@ -859,14 +859,24 @@ def testScenario5RetriesAndIdempotency (base fakeGh : String) : IO Unit := do
     ((← readCounter state502Replay "pr_list") == 1)
 
   let stateTimeoutAdopt ← mkStateDir base "s5c-timeout-adopt"
-  writeText (stateTimeoutAdopt ++ "/pr_create_post_write_sleep_1") "5"
-  let hostTimeoutAdopt := mkHost (mkCfg fakeGh stateTimeoutAdopt (timeoutMs := 250)) noSleep
+  writeText (stateTimeoutAdopt ++ "/pr_create_post_write_sleep_1") "10"
+  let hostTimeoutAdopt := mkHost (mkCfg fakeGh stateTimeoutAdopt (timeoutMs := 2000)) noSleep
+  let t0Timeout ← IO.monoMsNow
   let prTimedAdopted ← expectOk "s5c PGID timeout after create adopts without duplicate"
     (← hostTimeoutAdopt.createPullRequest branch "main" content)
+  let elapsedTimeoutMs := (← IO.monoMsNow) - t0Timeout
+  requireTrue s!"s5c PGID timeout terminated early (elapsedMs={elapsedTimeoutMs} < 8000)"
+    (elapsedTimeoutMs < 8000)
+  requireTrue s!"s5c PGID timeout waited for configured timeout window (elapsedMs={elapsedTimeoutMs} >= 1500)"
+    (elapsedTimeoutMs >= 1500)
   requireTrue "s5c adopted PR #77 after timeout"
     (prTimedAdopted.prRef.value == "https://github.com/example-org/example-repo/pull/77")
   requireTrue "s5c pr_create called once"
     ((← readCounter stateTimeoutAdopt "pr_create") == 1)
+  requireTrue "s5c pre-replay pr_list called"
+    ((← readCounter stateTimeoutAdopt "pr_list") >= 1)
+  requireTrue "s5c pre-replay pr_view called"
+    ((← readCounter stateTimeoutAdopt "pr_view") >= 1)
 
   for (code, msg) in
       [ (422, "HTTP 422 Unprocessable Entity: validation failed"),

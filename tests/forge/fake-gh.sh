@@ -221,6 +221,7 @@ case "$cmd1" in
           head_oid="$(cat "${state_dir}/default_head_oid")"
         fi
         head_branch="${head_arg#*:}"
+        tmp_pr="${state_dir}/pr_${next_num}.json.tmp.$$"
         jq -n \
           --argjson num "$next_num" \
           --arg url "$pr_url" \
@@ -231,18 +232,21 @@ case "$cmd1" in
           --arg title "$title_arg" \
           --arg body "$body_text" \
           '{number:$num, url:$url, state:$state, headRefName:$headRef, baseRefName:$baseRef, headRefOid:$headOid, title:$title, body:$body}' \
-          > "${state_dir}/pr_${next_num}.json"
+          > "$tmp_pr"
+        mv -f -- "$tmp_pr" "${state_dir}/pr_${next_num}.json"
         existing_list='[]'
         if [ -f "${state_dir}/pr_list.json" ]; then
           existing_list="$(cat "${state_dir}/pr_list.json")"
         fi
+        tmp_list="${state_dir}/pr_list.json.tmp.$$"
         printf '%s' "$existing_list" | jq \
           --argjson num "$next_num" \
           --arg url "$pr_url" \
           --arg headRef "$head_branch" \
           --arg baseRef "$base_arg" \
           '. + [{number:$num, url:$url, baseRefName:$baseRef, headRefName:$headRef, headRepositoryOwner:{login:"example-org"}}]' \
-          > "${state_dir}/pr_list.json"
+          > "$tmp_list"
+        mv -f -- "$tmp_list" "${state_dir}/pr_list.json"
         if [ -f "${state_dir}/pr_create_post_write_fail_${n}" ]; then
           cat "${state_dir}/pr_create_post_write_fail_${n}" >&2
           exit 1
