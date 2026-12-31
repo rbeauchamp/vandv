@@ -40,6 +40,7 @@ Individual targets provided by the `Makefile`:
 
 ```sh
 make build            # lake build --wfail
+make build-all        # single parallel lake build of production targets, vandv-audit, and all 12 test binaries
 make lint             # env -u REGULA_FULL lake lint
 make audit            # build all production targets + vandv-audit and run --self-test and full audit
 make smoke            # vandv --version, --help, capabilities --json, and <= 10 MiB binary size check
@@ -62,12 +63,12 @@ make test-install           # end-to-end install, DESTDIR/PREFIX/$HOME, zero-dra
 make bench-nfr              # build vandv + vandv-audit and run scripts/bench-nfr.sh --require-audit NFR benchmark harness (footprint, latency, WAL, liveness)
 make check-sqlite-pin       # SHA-256 verification of vendored csrc/sqlite3/sqlite3.{c,h} against sqlite3.pin
 make check-specification    # build, regula-lint, and run isolated specification/ spec-check --self-test & spec-check (lean-intent v0.9.0)
-make check-comments         # SHA-256-verified no-comments check and 0-comment inventory across root and specification/
+make check-comments         # SHA-256-verified no-comments check asserting 0 comments and 0 lines across root and specification/
 make check-shell-boundaries # static anti-logic boundary guard (--self-test + VandVShell/, VandVCLI/, & non-core witness checks)
 make check-skill-drift      # live CLI vs skills/vandv/SKILL.md & examples/*.yaml drift guard (--self-test + live check)
 make check-release-contract # deterministic release workflow, SemVer/CHANGELOG parity, archive, and SHA256SUMS verifier (--self-test + live)
 make check-spec             # run spec/check.sh TLA+/TLC suite (requires java JDK 17+)
-make check-hygiene          # script --self-test probes (check-hygiene.sh, ci-hostile-tmpdir, bench-nfr.sh), SHA-256-pinned shellcheck (shellcheck.pin), YAML/JSON validation, zero *.py, portable-path/trailer checks, and SHA-256-pinned gitleaks (gitleaks.pin) secret scanning
+make check-hygiene          # script --self-test probes (check-hygiene.sh, ci-hostile-tmpdir, build-sqlite-asan.sh, bench-nfr.sh), SHA-256-pinned shellcheck (shellcheck.pin), YAML/JSON validation, zero *.py, portable-path/trailer checks, and SHA-256-pinned gitleaks (gitleaks.pin) secret scanning
 ```
 
 `make check` runs all targets above except `install`, `uninstall`, and `bench-nfr` (running `scripts/bench-nfr.sh --self-test` via `check-hygiene`), runs `make check-specification` strictly before `make check-comments` (ensuring the isolated `specification/` workspace is built before dual-workspace comment scanning), and runs `make check-spec` (`bash spec/check.sh`, requiring `java` JDK 17+) automatically. Run `make bench-nfr` to execute the full `--require-audit` NFR benchmark harness locally (also enforced in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) on `ubuntu-24.04` and `macos-latest`).

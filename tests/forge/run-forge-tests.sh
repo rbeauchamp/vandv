@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -20,7 +37,11 @@ if [ ! -x "$fake_gh" ]; then
   exit 1
 fi
 
-lake build --wfail vandv-forge-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv-forge-test
+fi
+test_bin="${repo_root}/.lake/build/bin/vandv-forge-test"
+test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
 
 GH_TOKEN="fake-gh-auth-ok" \
 GH_HOST="ambient-ghes.example.invalid" \
@@ -29,4 +50,4 @@ DEBUG="1" \
 GIT_DIR="/nonexistent/evil-git-dir" \
 GIT_WORK_TREE="/nonexistent/evil-work-tree" \
 UNRELATED_SECRET="must-not-leak" \
-  ./.lake/build/bin/vandv-forge-test "$work_dir" "$fake_gh"
+  "$test_bin" "$work_dir" "$fake_gh"

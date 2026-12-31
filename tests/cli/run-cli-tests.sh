@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -43,10 +60,14 @@ else
   mkdir -p "$hostile_tmp"
 fi
 
-lake build --wfail vandv vandv-cli-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv vandv-cli-test
+fi
 
 vandv_bin="${repo_root}/.lake/build/bin/vandv"
 test_bin="${repo_root}/.lake/build/bin/vandv-cli-test"
+test ! -L "$vandv_bin" && test -f "$vandv_bin" && test -x "$vandv_bin"
+test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
 fake_cli_agy="${repo_root}/tests/cli/fake-cli-agy.sh"
 fake_driver_agy="${repo_root}/tests/driver/fake-driver-agy.sh"
 fake_driver_gh="${repo_root}/tests/driver/fake-driver-gh.sh"

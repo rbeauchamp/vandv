@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -15,31 +32,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-sqlite_obj="${work_dir}/sqlite3_asan.o"
+sqlite_obj="$(./scripts/build-sqlite-asan.sh)"
 c_test_bin="${work_dir}/test_sqlite_asan"
 c_test_dir="${work_dir}/c-run"
 lean_test_dir="${work_dir}/lean-run"
 mkdir -p "$c_test_dir" "$lean_test_dir"
-
-"$cc_bin" \
-  -O1 \
-  -g \
-  -fno-omit-frame-pointer \
-  -fPIC \
-  -fsanitize=address,undefined \
-  -DSQLITE_DISABLE_LFS \
-  -DSQLITE_DQS=0 \
-  -DSQLITE_DEFAULT_MEMSTATUS=0 \
-  -DSQLITE_DEFAULT_FILE_PERMISSIONS=0600 \
-  -DSQLITE_OMIT_LOAD_EXTENSION \
-  -DSQLITE_OMIT_DEPRECATED \
-  -DSQLITE_THREADSAFE=1 \
-  -DSQLITE_USE_URI=0 \
-  -DSQLITE_TEMP_STORE=2 \
-  -I "${repo_root}/csrc/sqlite3" \
-  -c \
-  -o "$sqlite_obj" \
-  "${repo_root}/csrc/sqlite3/sqlite3.c"
 
 "$cc_bin" \
   -std=c11 \
@@ -80,5 +77,9 @@ ASAN_OPTIONS="$asan_opts" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   "$c_test_bin" "$c_test_dir"
 
-lake build --wfail vandv-store-test
-./.lake/build/bin/vandv-store-test "$lean_test_dir"
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv-store-test
+fi
+test_bin="${repo_root}/.lake/build/bin/vandv-store-test"
+test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+"$test_bin" "$lean_test_dir"

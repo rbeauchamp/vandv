@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -49,9 +66,12 @@ else
   mkdir -p "$hostile_dir"
 fi
 
-lake build --wfail vandv-agent-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv-agent-test
+fi
 
 self_bin="${repo_root}/.lake/build/bin/vandv-agent-test"
+test ! -L "$self_bin" && test -f "$self_bin" && test -x "$self_bin"
 fake_agy="${repo_root}/tests/agent/fake-agy.sh"
 chmod 0755 "$fake_agy"
 
