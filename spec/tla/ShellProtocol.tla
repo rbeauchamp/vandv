@@ -20,18 +20,23 @@ EXTENDS Naturals, FiniteSets
 (*      (`Fault408SiblingCollision`).                                      *)
 (*   5. Disjoint Verify verdict vs. SM1 standing-state isolation           *)
 (*      (`Fault409GlobalVerdictKey`).                                      *)
+(*   6. Non-destructive archive-before-reap orphan GC (`GCOrphanReap`)     *)
+(*      preserving live flock leases, mid-push reconciliation, archive     *)
+(*      refs, and SM1/ledger immutability (`Fault90UnsafeOrphanReap`).     *)
 (***************************************************************************)
 
 CONSTANTS
     FaultLockUnlink,         \* TRUE injects lock pathname-unlink race (Fault403LockUnlink)
     FaultUnscopedSibling,    \* TRUE injects same-Change sibling SM1 deadlock (Fault408SiblingCollision)
     FaultGlobalVerdictKey,   \* TRUE injects global verify/test-verdict SM1 key (Fault409GlobalVerdictKey)
-    FaultPreemptNonTerminal  \* TRUE injects RT-08 preemption of Parked/Crashed sibling run
+    FaultPreemptNonTerminal, \* TRUE injects RT-08 preemption of Parked/Crashed sibling run
+    FaultUnsafeOrphanReap    \* TRUE injects unsafe orphan GC (live-locked, unarchived, or mid-push reap)
 
 ASSUME FaultLockUnlink \in BOOLEAN
 ASSUME FaultUnscopedSibling \in BOOLEAN
 ASSUME FaultGlobalVerdictKey \in BOOLEAN
 ASSUME FaultPreemptNonTerminal \in BOOLEAN
+ASSUME FaultUnsafeOrphanReap \in BOOLEAN
 
 Runs == {"r1", "r2"}
 TerminalStates == {"Committed", "Aborted", "ContentionRejected"}
@@ -61,14 +66,16 @@ VARIABLES
     verifyNoGoChecked,      \* BOOLEAN (at most one zero-finding verify no-go scenario explored)
     crashesLeft,            \* 0..1 (finite crash budget for liveness checking)
     timeoutsLeft,           \* 0..1 (finite hung-subprocess PGID reap budget)
-    externalPushDone        \* BOOLEAN (at most one concurrent external remote push)
+    externalPushDone,       \* BOOLEAN (at most one concurrent external remote push)
+    gcOrphanReaped          \* [Runs -> BOOLEAN] (TRUE iff run was reaped by GCOrphanReap)
 
 vars == <<
     pc, lockPathInode, nextInode, heldInode, resumedOnce,
     journalPending, remoteHead, expectedRemote, remotePushCount,
     worktreeArchived, dupDelivered, sm1Scoped, sm1OriginChange,
     defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-    verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone
+    verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+    gcOrphanReaped
 >>
 
 AllTerminal == \A r \in Runs : pc[r] \in TerminalStates
@@ -101,6 +108,7 @@ TypeOK ==
     /\ crashesLeft \in 0..1
     /\ timeoutsLeft \in 0..1
     /\ externalPushDone \in BOOLEAN
+    /\ gcOrphanReaped \in [Runs -> BOOLEAN]
 
 Init ==
     /\ pc = [r \in Runs |-> "Idle"]
@@ -124,6 +132,7 @@ Init ==
     /\ crashesLeft = 1
     /\ timeoutsLeft = 1
     /\ externalPushDone = FALSE
+    /\ gcOrphanReaped = [r \in Runs |-> FALSE]
 
 (***************************************************************************)
 (* 1. Kernel flock Acquisition (FailFast), Branch State Guard, & Lock Race *)
@@ -150,7 +159,7 @@ AcquireLock(r) ==
                    remotePushCount, worktreeArchived, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* FailFast: rejects immediately on EWOULDBLOCK OR when branch-state inspection
 \* after acquiring branch.lock observes an existing Parked or Crashed run (RT-08).
@@ -163,7 +172,8 @@ FailFastContention(r) ==
                    journalPending, remoteHead, expectedRemote, remotePushCount,
                    worktreeArchived, dupDelivered, sm1Scoped, sm1OriginChange,
                    defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 \* Fault403LockUnlink injection: unsafe GC or scratch-root unlink deletes lock pathname
 \* while a live, parked, or crashed run still depends on that lock file!
@@ -176,7 +186,7 @@ UnsafeUnlinkActiveLock ==
                    remoteHead, expectedRemote, remotePushCount, worktreeArchived,
                    dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   crashesLeft, timeoutsLeft, externalPushDone>>
+                   crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 (***************************************************************************)
 (* 2. Checking, Verify Disjointness, SM1 Sibling Closure, & PGID Reap      *)
@@ -206,7 +216,7 @@ VerifyNoGoZeroFinding(r) ==
            UNCHANGED <<sm1Scoped, sm1OriginChange, sm1FromVerdictKey, crossPrVerdictPoisoned>>
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, journalPending, remoteHead,
                    expectedRemote, remotePushCount, worktreeArchived, dupDelivered,
-                   defectsLeft, crashesLeft, timeoutsLeft, externalPushDone>>
+                   defectsLeft, crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* Hung child subprocess hits bounded timeout: shell sends SIGTERM -> SIGKILL to
 \* isolated PGID, archives held work, parks cleanly, and releases flock.
@@ -222,7 +232,7 @@ SubprocessTimeoutAndReap(r) ==
                    expectedRemote, remotePushCount, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   externalPushDone>>
+                   externalPushDone, gcOrphanReaped>>
 
 \* Checking transitions to defect closure when defects exist, or plans push when clean.
 FinishChecking(r) ==
@@ -247,7 +257,8 @@ FinishChecking(r) ==
            /\ UNCHANGED <<sm1Scoped, sm1OriginChange, sm1FromVerdictKey, crossPrVerdictPoisoned>>
     /\ UNCHANGED <<lockPathInode, nextInode, heldInode, resumedOnce,
                    remoteHead, expectedRemote, remotePushCount, dupDelivered,
-                   defectsLeft, verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   defectsLeft, verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 \* Close one open ConfirmedDefect via SM1 (N=1 same-Change sibling rule).
 \* When FaultUnscopedSibling = TRUE, same-Change sibling #2 has NO valid SM1
@@ -278,7 +289,8 @@ CloseOneDefect(r) ==
           /\ UNCHANGED <<sm1Scoped, sm1OriginChange, defectsLeft, crossPrVerdictPoisoned>>
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, journalPending, remoteHead,
                    expectedRemote, remotePushCount, worktreeArchived, dupDelivered,
-                   sm1FromVerdictKey, verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   sm1FromVerdictKey, verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 \* Once all defects are closed, fsync write-ahead PushPlanned before external push.
 PlanPushAfterClosure(r) ==
@@ -291,7 +303,7 @@ PlanPushAfterClosure(r) ==
                    remoteHead, expectedRemote, remotePushCount, dupDelivered,
                    sm1Scoped, sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* Write-ahead non-reserved author re-sweep (`vandv run` on a branch parked on a
 \* resweepable pause after advancing local HEAD): re-acquires branch+run flock on
@@ -312,7 +324,7 @@ PlanAuthorResweep(r) ==
                    remotePushCount, worktreeArchived, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* Execute pre-resweep archive + worktree checkout strictly AFTER `ResweepPlanned`
 \* is fsynced in the journal.
@@ -325,7 +337,7 @@ ExecuteAuthorResweepWorktree(r) ==
                    journalPending, remoteHead, expectedRemote, remotePushCount,
                    dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   crashesLeft, timeoutsLeft, externalPushDone>>
+                   crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* Settle `ResweepPlanned` into full Checking re-sweep (or fail-closed Parked on
 \* dirty/unsafe worktree checkout without clobbering disk).
@@ -341,7 +353,7 @@ CommitResweepJournal(r) ==
                    expectedRemote, remotePushCount, worktreeArchived,
                    dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   crashesLeft, timeoutsLeft, externalPushDone>>
+                   crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 \* Real `vandv respond` resume path: Owner approves/resumes a parked run on
 \* the branch (acquiring branch+run flock in fixed order, planning push once
@@ -360,7 +372,8 @@ OwnerResumeParked(r) ==
     /\ UNCHANGED <<lockPathInode, nextInode, remoteHead, expectedRemote,
                    remotePushCount, dupDelivered, sm1Scoped, sm1OriginChange,
                    defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 \* Explicit Owner resolves a parked run via authenticated abortRun (acquiring
 \* branch+run flock, archiving work, writing terminal outcome, releasing flock).
@@ -374,6 +387,32 @@ OwnerResolveParked(r) ==
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, journalPending, remoteHead,
                    expectedRemote, remotePushCount, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
+                   crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
+
+\* Non-destructive archive-before-reap orphan GC (`vandv gc` under gc.lock ->
+\* branch.lock LOCK_NB -> run.lock LOCK_NB -> repo.lock LOCK_EX):
+\* Reaps only unlocked Parked/Crashed runs with no pending mid-push effect
+\* (`journalPending # "PushPlanned"`), archiving `submittedHead` before removing
+\* any internal worktree, keeping lockPathInode intact and SM1/ledger unchanged.
+GCOrphanReap(r) ==
+    /\ ~gcOrphanReaped[r]
+    /\ IF ~FaultUnsafeOrphanReap THEN
+           /\ pc[r] \in {"Parked", "Crashed"}
+           /\ heldInode[r] = 0
+           /\ lockPathInode > 0
+           /\ InodeFree(lockPathInode)
+           /\ journalPending[r] # "PushPlanned"
+           /\ worktreeArchived' = [worktreeArchived EXCEPT ![r] = TRUE]
+           /\ journalPending' = [journalPending EXCEPT ![r] = "None"]
+       ELSE
+           /\ pc[r] \in {"Parked", "Crashed"}
+           /\ UNCHANGED <<worktreeArchived, journalPending>>
+    /\ pc' = [pc EXCEPT ![r] = "Aborted"]
+    /\ gcOrphanReaped' = [gcOrphanReaped EXCEPT ![r] = TRUE]
+    /\ UNCHANGED <<lockPathInode, nextInode, heldInode, resumedOnce,
+                   remoteHead, expectedRemote, remotePushCount, dupDelivered,
+                   sm1Scoped, sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
                    timeoutsLeft, externalPushDone>>
 
@@ -396,7 +435,8 @@ ExecuteExternalPush(r) ==
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, journalPending, expectedRemote,
                    worktreeArchived, dupDelivered, sm1Scoped, sm1OriginChange,
                    defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 CommitPushJournal(r) ==
     /\ pc[r] = "EffectExecuting"
@@ -408,7 +448,7 @@ CommitPushJournal(r) ==
                    remotePushCount, worktreeArchived, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 DuplicateEffectDelivery(r) ==
     /\ pc[r] = "Committed"
@@ -419,7 +459,7 @@ DuplicateEffectDelivery(r) ==
                    journalPending, remoteHead, expectedRemote, remotePushCount,
                    worktreeArchived, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   crashesLeft, timeoutsLeft, externalPushDone>>
+                   crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 CrashRun(r) ==
     /\ crashesLeft > 0
@@ -431,7 +471,7 @@ CrashRun(r) ==
                    remoteHead, expectedRemote, remotePushCount, worktreeArchived,
                    dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 RecoverCrashedRun(r) ==
     /\ pc[r] = "Crashed"
@@ -446,7 +486,7 @@ RecoverCrashedRun(r) ==
                    remoteHead, expectedRemote, remotePushCount, worktreeArchived,
                    dupDelivered, sm1Scoped, sm1OriginChange, defectsLeft,
                    sm1FromVerdictKey, crossPrVerdictPoisoned, verifyNoGoChecked,
-                   crashesLeft, timeoutsLeft, externalPushDone>>
+                   crashesLeft, timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 ReconcilePendingPush(r) ==
     /\ pc[r] = "Reconciling"
@@ -466,7 +506,7 @@ ReconcilePendingPush(r) ==
                    remotePushCount, worktreeArchived, dupDelivered, sm1Scoped,
                    sm1OriginChange, defectsLeft, sm1FromVerdictKey,
                    crossPrVerdictPoisoned, verifyNoGoChecked, crashesLeft,
-                   timeoutsLeft, externalPushDone>>
+                   timeoutsLeft, externalPushDone, gcOrphanReaped>>
 
 ReconcilePendingResweep(r) ==
     /\ pc[r] = "Reconciling"
@@ -484,7 +524,8 @@ ReconcilePendingResweep(r) ==
     /\ UNCHANGED <<lockPathInode, nextInode, resumedOnce, remoteHead, expectedRemote,
                    remotePushCount, dupDelivered, sm1Scoped, sm1OriginChange,
                    defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone>>
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, externalPushDone,
+                   gcOrphanReaped>>
 
 ExternalRemotePush ==
     /\ ~externalPushDone
@@ -495,7 +536,7 @@ ExternalRemotePush ==
                    journalPending, expectedRemote, remotePushCount,
                    worktreeArchived, dupDelivered, sm1Scoped, sm1OriginChange,
                    defectsLeft, sm1FromVerdictKey, crossPrVerdictPoisoned,
-                   verifyNoGoChecked, crashesLeft, timeoutsLeft>>
+                   verifyNoGoChecked, crashesLeft, timeoutsLeft, gcOrphanReaped>>
 
 Done ==
     /\ AllTerminal
@@ -526,6 +567,7 @@ Next ==
         \/ SubprocessTimeoutAndReap(r)
         \/ DuplicateEffectDelivery(r)
         \/ CrashRun(r)
+        \/ GCOrphanReap(r)
     \/ ExternalRemotePush
     \/ UnsafeUnlinkActiveLock
     \/ Done
@@ -575,6 +617,14 @@ NeverOverwriteExternalRemote ==
 
 NoVerdictSM1Pollution ==
     ~crossPrVerdictPoisoned
+
+NoUnsafeOrphanReap ==
+    \A r \in Runs :
+        gcOrphanReaped[r] =>
+            /\ pc[r] = "Aborted"
+            /\ heldInode[r] = 0
+            /\ worktreeArchived[r]
+            /\ journalPending[r] # "PushPlanned"
 
 EventualTermination == <>AllTerminal
 

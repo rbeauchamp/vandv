@@ -80,15 +80,16 @@ Concurrency, lock ordering, crash reconciliation, rebase-sequencer guarding, and
 
 - **Mandatory deadlock checking:** Every `spec/tla/*.cfg` must explicitly declare `CHECK_DEADLOCK TRUE` (verified after stripping both `\*` and nested `(* ... *)` comments).
 - **3 deadlock-free baselines:** `BaselineFailFast.cfg` (`ShellProtocol.tla`), `BaselineRebaseRecovery.cfg` (`RebaseRecovery.tla`), and `BaselineStatusProbe.cfg` (`StatusProbe.tla`).
-- **8 deliberate fault-injection falsifications** asserting exact counterexample exit codes (`11` for TLC deadlock, `12` for invariant violation) and invariant names:
+- **9 deliberate fault-injection falsifications** asserting exact counterexample exit codes (`11` for TLC deadlock, `12` for invariant violation) and invariant names:
   1. `Fault403LockUnlink.cfg` -> `NoSplitLockOrOrphanLease` (exit `12`)
   2. `Fault408SiblingCollision.cfg` -> real TLC deadlock (exit `11`)
   3. `Fault409GlobalVerdictKey.cfg` -> `NoVerdictSM1Pollution` (exit `12`)
-  4. `FaultRT08ParkedPreemption.cfg` -> `SingleNonTerminalRunPerBranch` (exit `12`)
-  5. `FaultRT08CrashedPreemption.cfg` -> `NoNewRunOverCrashedPendingEffect` (exit `12`)
-  6. `FaultRT08PushedRunStranded.cfg` -> `NoPushedRunStrandedBySibling` (exit `12`)
-  7. `FaultRT07TruncatedRebase.cfg` -> `NeverCommitTruncatedRebase` (exit `12`)
-  8. `FaultRT17StatusToctou.cfg` -> `NeverMisclassifyLiveWriterAsDead` (exit `12`)
+  4. `Fault90UnsafeOrphanReap.cfg` -> `NoUnsafeOrphanReap` (exit `12`)
+  5. `FaultRT08ParkedPreemption.cfg` -> `SingleNonTerminalRunPerBranch` (exit `12`)
+  6. `FaultRT08CrashedPreemption.cfg` -> `NoNewRunOverCrashedPendingEffect` (exit `12`)
+  7. `FaultRT08PushedRunStranded.cfg` -> `NoPushedRunStrandedBySibling` (exit `12`)
+  8. `FaultRT07TruncatedRebase.cfg` -> `NeverCommitTruncatedRebase` (exit `12`)
+  9. `FaultRT17StatusToctou.cfg` -> `NeverMisclassifyLiveWriterAsDead` (exit `12`)
 - **Completeness & negative probes:** `spec/check.sh` enforces exact 1:1 parity between executed configs and `spec/tla/*.cfg` on disk and runs disposable-temp guard probes. See [spec/shell-contract.md](spec/shell-contract.md) for the full anti-logic shell contract.
 
 ## 5. Hostile-Repository Git & Agent Neutralization
