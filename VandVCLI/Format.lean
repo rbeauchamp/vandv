@@ -310,6 +310,16 @@ def driverResultToJson (res : VandVShell.Driver.DriverResult) (nowMs : Nat) : Js
     , ("status", res.status.toJson nowMs)
     , ("receipt", auditReceiptToJson res.receipt) ]
 
+def reapedOrphanRunToJson (r : VandVShell.GC.ReapedOrphanRun) : JsonValue :=
+  .obj
+    [ ("repo", .str r.repo)
+    , ("run_id", .str r.runId)
+    , ("branch", .str r.branch)
+    , ("trigger", .str r.trigger)
+    , ("reason", .str r.reason)
+    , ("archive_ref", match r.archiveRef with | some a => .str a | none => .null)
+    , ("worktree_removed", .bool r.worktreeRemoved) ]
+
 def gcReceiptToJson (r : VandVShell.GC.GCReceipt) : JsonValue :=
   .obj
     [ ("skipped_contended", .bool r.skippedContended)
@@ -317,8 +327,12 @@ def gcReceiptToJson (r : VandVShell.GC.GCReceipt) : JsonValue :=
     , ("scanned_keys", JsonValue.ofNat r.scannedKeys)
     , ("reaped_lock_files", .arr (r.reapedLockFiles.map JsonValue.str))
     , ("reaped_artifacts", .arr (r.reapedArtifacts.map JsonValue.str))
+    , ("reaped_orphan_runs", .arr (r.reapedOrphanRuns.map reapedOrphanRunToJson))
     , ("skipped_live_held", .arr (r.skippedLiveHeld.map JsonValue.str))
     , ("skipped_non_terminal", .arr (r.skippedNonTerminal.map JsonValue.str))
+    , ("skipped_active_branch", .arr (r.skippedActiveBranch.map JsonValue.str))
+    , ("skipped_unverifiable", .arr (r.skippedUnverifiable.map JsonValue.str))
+    , ("skipped_dirty_or_moved", .arr (r.skippedDirtyOrMoved.map JsonValue.str))
     , ("skipped_within_retention", .arr (r.skippedWithinRetention.map JsonValue.str))
     , ("skipped_unknown", .arr (r.skippedUnknown.map JsonValue.str))
     , ("skipped_unsafe", .arr (r.skippedUnsafe.map JsonValue.str)) ]

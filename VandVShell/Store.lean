@@ -1017,6 +1017,36 @@ def ReadOnlyStore.probeFVMetrics (ro : ReadOnlyStore) (repo : RepoId) :
     IO (Except StoreError (Option PersistedFVSummary)) :=
   probeFVMetricsOnDb ro.db repo
 
+def inferPersistedOwnershipFromDb (db : VandVFFI.Sqlite.DbHandle) (repo : RepoId) :
+    IO (Except StoreError (Option RepoOwnership)) := do
+  match ← loadLatestSnapshotFromDb db repo with
+  | .error e => return .error e
+  | .ok (some snap) =>
+    if snap.schemaVersion != currentSchemaVersion then
+      return .error (.schemaMismatch s!"unsupported snapshot schema version {snap.schemaVersion}, expected {currentSchemaVersion}")
+    else if snap.repo != repo || snap.state.ledger.repo != repo || snap.state.ledger.ownership.repo != repo then
+      return .error (.schemaMismatch s!"persisted snapshot repo mismatch for '{repo.value}'")
+    else
+      return .ok (some snap.state.ledger.ownership)
+  | .ok none =>
+    match ← loadJournalEntriesFromDb db repo 0 with
+    | .error e => return .error e
+    | .ok entries =>
+      match entries.findSome? fun e =>
+        match e.event with
+        | .enterChangeSet req => some (e.repo, req)
+        | _ => none with
+      | none => return .ok none
+      | some (entryRepo, req) =>
+        if entryRepo != repo || req.repo != repo || req.ownership.repo != repo then
+          return .error (.schemaMismatch s!"persisted journal entry repo mismatch for '{repo.value}'")
+        else
+          return .ok (some req.ownership)
+
+def ReadOnlyStore.inferPersistedOwnership (ro : ReadOnlyStore) (repo : RepoId) :
+    IO (Except StoreError (Option RepoOwnership)) :=
+  withReadTx ro.db (inferPersistedOwnershipFromDb ro.db repo)
+
 def withReadOnlyStore {α : Type}
     (vandvHome : String)
     (dbRelName : String := defaultDbFileName)

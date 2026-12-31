@@ -828,6 +828,49 @@ def testLegacyDocFactualAccuracyReplay (base : String) : IO Unit := do
     (brStatus == some (projectBranchStatus s7 "feat/legacy-doc"))
   let _ ← expectOk "legacy-doc close store" (← store.close)
 
+def testOrphanReapCodecRoundtrip : IO Unit := do
+  let rid ← expectOk "orphan-codec-rid" (RunId.parse "run-orphan-codec-1")
+  let hA ← expectOk "orphan-codec-shaA" (CommitSha.parse shaA)
+  let arch := "refs/vandv/archive/feat/orphan/gc-0123456789abcdef/" ++ shaA
+  let cases : List OrphanReapRequest :=
+    [ { runId := rid
+        lockState := .unlockedOrMissing
+        branchState := .verifiedAbsentLocallyAndRemote
+        worktreeState := .presentClean hA arch
+        retentionMs := 604800000
+        reason := "orphan GC: source branch absent" }
+    , { runId := rid
+        lockState := .unlockedOrMissing
+        branchState := .unverifiable
+        worktreeState := .absent (some arch)
+        retentionMs := 1000
+        reason := "orphan GC: dead past retention with archive" }
+    , { runId := rid
+        lockState := .unlockedOrMissing
+        branchState := .present
+        worktreeState := .absent none
+        retentionMs := 0
+        reason := "orphan GC: dead past retention no worktree" }
+    , { runId := rid
+        lockState := .held
+        branchState := .present
+        worktreeState := .presentUnclean hA .dirtyUncommitted
+        retentionMs := 1000
+        reason := "orphan GC: unclean probe" }
+    , { runId := rid
+        lockState := .unlockedOrMissing
+        branchState := .unverifiable
+        worktreeState := .unreadable "lstat failed"
+        retentionMs := 1000
+        reason := "orphan GC: unreadable probe" } ]
+  for req in cases do
+    let ev : PersistedEvent := .reapOrphanRun req
+    requireTrue "orphan codec kind" (persistedEventKind ev == "reap-orphan-run")
+    requireTrue "orphan codec eventRunId?" (eventRunId? ev == some rid)
+    let encoded := encodePersistedEventJson ev
+    let decoded ← expectOk "orphan codec decode" (decodePersistedEventJson encoded)
+    requireTrue "orphan codec roundtrip exact equality" (decoded == ev)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -841,6 +884,7 @@ public def main (args : List String) : IO UInt32 := do
   testAutoFixBudgetsCodecCompat
   testLegacyDocFactualAccuracyReplay base
   testAuthorResweepCodecRoundtrip
+  testOrphanReapCodecRoundtrip
   testMeasuredLatencies base
   IO.println "vandv-store-test (Lean FFI + SQLite WAL): all store integration checks passed"
   return 0
