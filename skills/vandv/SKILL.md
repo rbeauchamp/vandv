@@ -15,7 +15,7 @@ Use `vandv` as the opt-in local gate between private feature-branch work and sha
 ## Core Runtime Model & Exit Codes
 
 - **Synchronous foreground execution:** `vandv run` executes in the foreground and exits immediately when checks pass (`outcome: checks-passed`, exit `0`). There is no background polling flag, no multi-day PR babysitting, no separate agent subcommand prefix, no interactive terminal UI or setup assistant, and no in-binary self-updater.
-- **Cold read-only guarantee:** `vandv --version`, `vandv -V`, `vandv --help`, `vandv -h`, `vandv capabilities --json`, `vandv status --json`, `vandv logs --json`, `vandv stats --fv --json`, `vandv doctor --json`, `vandv admit status --json`, and cold `vandv gc --json` never create `VANDV_HOME` or any files when `VANDV_HOME` is absent.
+- **Cold read-only guarantee:** `vandv --version`, `vandv -V`, `vandv --help`, `vandv -h`, `vandv capabilities --json`, `vandv status --json`, `vandv status --all --json`, `vandv logs --json`, `vandv stats --fv --json`, `vandv doctor --json`, `vandv admit status --json`, and cold `vandv gc --json` never create `VANDV_HOME` or any files when `VANDV_HOME` is absent.
 - **Trusted policy source:** `.vandv.yaml` is always read from the trusted default branch (never from the untrusted feature branch being checked). Repository commands under `commands.*` stay stripped unless `allow_repo_commands: true` is explicitly set on the default branch.
 - **Exit codes:**
   - `0` (`ok`): gate passed (`checks-passed`), or command/abort completed cleanly.
@@ -218,6 +218,8 @@ Probe run liveness without mutating `VANDV_HOME` (`O_RDONLY` `flock(LOCK_SH | LO
 ```sh
 vandv status --branch current --repo . --remote origin --json
 vandv status --run run-feature-01 --repo . --json
+vandv status --all --repo . --remote origin --json
+vandv status --all --json
 ```
 
 Watchdog `status --json` schema:
@@ -266,6 +268,7 @@ Watchdog `status --json` schema:
 - `status: "parked"` means the run awaits `vandv respond` (inspect `parking_reasons`).
 - `status: "dead"` means the writer exited abnormally while non-terminal; recover via `vandv respond --run <id> --action retry`.
 - `status: "terminal"` or `"idle"` means no active gate work is running.
+- `vandv status --all` (mutually exclusive with `--branch` and `--run`, exit `2`) enumerates every non-terminal run (`working`, `parked`, and `flock`-probed `dead`) for the target repo or across all repos in `VANDV_HOME` when `--repo` is omitted outside a Git repo, emitting `{repo, cold_missing_home, runs[]}` where each entry includes `repo`, `run_id`, `branch`, `status`, `liveness`, `parked`, `lock_state`, `parking_reasons`, and the same `ownership` object (`{"owners": [...], "human_only_governance": bool}` or `null`).
 
 Inspect journal summaries, actionable defect details (`status`, `parked`, `parking_reasons`, `defects`, and entry `detail`), and secret-redacted confined step artifact logs read-only:
 

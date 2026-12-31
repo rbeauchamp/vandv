@@ -285,7 +285,7 @@ def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
 
   let hOut ← runVandv ce #["--help"] coldHome (some ce.cleanDir)
   requireTrue "--help exit 0" (hOut.exitCode == 0 && hasSubstring hOut.stdout "vandv run")
-  for flagTok in ["--author", "--owner", "--human-only", "--actor", "--principal", "--fixer", "--external", "vandv migrate db", "vandv migrate config", "Ownership & Principal Notes:", "vandv status --json"] do
+  for flagTok in ["--author", "--owner", "--human-only", "--actor", "--principal", "--fixer", "--external", "| --all)", "vandv migrate db", "vandv migrate config", "Ownership & Principal Notes:", "vandv status --json"] do
     requireTrue s!"--help documents {flagTok}" (hasSubstring hOut.stdout flagTok)
   let hShort ← runVandv ce #["-h"] coldHome (some ce.cleanDir)
   requireTrue "-h exit 0" (hShort.exitCode == 0)
@@ -328,10 +328,27 @@ def testSuite1BinaryAndUsageSurface (ce : CliEnv) : IO Unit := do
     , ("abort-empty-reason", #["abort", "--reason", "   "])
     , ("stats-missing-fv", #["stats"])
     , ("respond-action-and-resolution", #["respond", "--action", "fix", "--owner-resolution", "{\"kind\":\"retry-parked-step\"}"])
-    , ("respond-action-and-proposal", #["respond", "--action", "fix", "--two-part-proposal", "{}"]) ]
+    , ("respond-action-and-proposal", #["respond", "--action", "fix", "--two-part-proposal", "{}"])
+    , ("status-all-branch", #["status", "--all", "--branch", "feat/x"])
+    , ("status-branch-all", #["status", "--branch", "feat/x", "--all"])
+    , ("status-all-branch-current", #["status", "--all", "--branch", "current"])
+    , ("status-branch-current-all", #["status", "--branch", "current", "--all"])
+    , ("status-all-run", #["status", "--all", "--run", "run-1"])
+    , ("status-run-all", #["status", "--run", "run-1", "--all"])
+    , ("status-all-inline-val", #["status", "--all=true"]) ]
   for (label, args) in badInvocations do
     let out ← runVandv ce args coldHome (some ce.cleanDir)
     requireTrue s!"{label} exits 2 (got {out.exitCode})" (out.exitCode == 2)
+  let statusAllConflictJson ← runVandv ce #["status", "--all", "--branch", "feat/x", "--json"] coldHome (some ce.cleanDir)
+  requireTrue s!"status --all --branch --json exits 2 (got {statusAllConflictJson.exitCode})"
+    (statusAllConflictJson.exitCode == 2)
+  let statusAllConflictEs ← expectObj "statusAllConflictJson"
+    (← expectJson "statusAllConflictJson" statusAllConflictJson.stdout)
+  requireTrue "statusAllConflictJson ok=false" (!(← expectBoolField "statusAllConflictJson" statusAllConflictEs "ok"))
+  requireTrue "statusAllConflictJson exit_code=2" ((← expectNatField "statusAllConflictJson" statusAllConflictEs "exit_code") == 2)
+  requireTrue "statusAllConflictJson error explains exclusivity"
+    (hasSubstring (← expectStrField "statusAllConflictJson" statusAllConflictEs "error")
+      "--all cannot be combined with --branch or --run")
   let eqValErr ← runVandv ce #["run", "--intent", "--foo=--json", "--bogus-flag"] coldHome (some ce.cleanDir)
   requireTrue s!"eqValErr exits 2 (got {eqValErr.exitCode})" (eqValErr.exitCode == 2)
   requireTrue "eqValErr does not treat --json inside --intent value as --json flag"
@@ -375,6 +392,8 @@ def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
     , ("capabilities --json", #["capabilities", "--json"])
     , ("status", #["status"])
     , ("status --json", #["status", "--json"])
+    , ("status --all", #["status", "--all"])
+    , ("status --all --json", #["status", "--all", "--json"])
     , ("logs", #["logs"])
     , ("logs --json", #["logs", "--json"])
     , ("stats --fv", #["stats", "--fv"])
@@ -409,6 +428,30 @@ def testSuite2ColdZeroFileCreationAndLatency (ce : CliEnv) : IO Unit := do
   requireTrue "cold non-repo status ownership is null" ((← expectField "cold non-repo status" nonRepoStEs "ownership") == .null)
   let coldToonOut ← runVandv ce #["status"] coldHome (some coldRepoDir)
   requireTrue "cold TOON status exit 0" (coldToonOut.exitCode == 0 && hasSubstring coldToonOut.stdout "ownership: null")
+  let coldAllRepoOut ← runVandv ce #["status", "--all", "--json"] coldHome (some coldRepoDir)
+  requireTrue "cold status --all in repo exit 0" (coldAllRepoOut.exitCode == 0)
+  let coldAllRepoEs ← expectObj "cold status --all repo" (← expectJson "cold status --all repo" coldAllRepoOut.stdout)
+  requireTrue "cold status --all in repo sets non-empty repo string"
+    (!(← expectStrField "cold status --all repo" coldAllRepoEs "repo").isEmpty)
+  requireTrue "cold status --all in repo cold_missing_home=true"
+    (← expectBoolField "cold status --all repo" coldAllRepoEs "cold_missing_home")
+  requireTrue "cold status --all in repo runs empty"
+    ((← expectArrField "cold status --all repo" coldAllRepoEs "runs").isEmpty)
+  let coldAllGlobalOut ← runVandv ce #["status", "--all", "--json"] coldHome (some ce.cleanDir)
+  requireTrue "cold status --all outside repo exit 0" (coldAllGlobalOut.exitCode == 0)
+  let coldAllGlobalEs ← expectObj "cold status --all global" (← expectJson "cold status --all global" coldAllGlobalOut.stdout)
+  requireTrue "cold status --all outside repo sets repo=null"
+    ((← expectField "cold status --all global" coldAllGlobalEs "repo") == .null)
+  requireTrue "cold status --all outside repo cold_missing_home=true"
+    (← expectBoolField "cold status --all global" coldAllGlobalEs "cold_missing_home")
+  requireTrue "cold status --all outside repo runs empty"
+    ((← expectArrField "cold status --all global" coldAllGlobalEs "runs").isEmpty)
+  let coldAllToonOut ← runVandv ce #["status", "--all"] coldHome (some ce.cleanDir)
+  requireTrue "cold status --all TOON exit 0"
+    (coldAllToonOut.exitCode == 0 &&
+     hasSubstring coldAllToonOut.stdout "repo: null" &&
+     hasSubstring coldAllToonOut.stdout "cold_missing_home: true" &&
+     hasSubstring coldAllToonOut.stdout "runs[0]:")
   requireTrue "coldHome still absent after cold status ownership checks" (!(← pathExists coldHome))
 
   let docOut ← runVandv ce #["doctor", "--json"] coldHome (some coldRepoDir)
@@ -2645,6 +2688,422 @@ def testSuite12AuthorResweepEndToEnd (ce : CliEnv) : IO Unit := do
 
   IO.println "CliTest Suite 12 (author re-sweep end-to-end, FV metrics & reserved-pause fail-closed): OK"
 
+def assertStatusAllEntryShape
+    (label : String)
+    (entryVal : JsonValue) : IO (List (String × JsonValue)) := do
+  let es ← expectObj label entryVal
+  let _ ← expectStrField label es "repo"
+  let _ ← expectStrField label es "run_id"
+  let _ ← expectField label es "branch"
+  let _ ← expectField label es "changeset_id"
+  let st ← expectStrField label es "status"
+  let lv ← expectStrField label es "liveness"
+  requireTrue s!"{label} status==liveness and non-terminal (got {st}/{lv})"
+    (st == lv && (st == "working" || st == "parked" || st == "dead"))
+  let _ ← expectBoolField label es "parked"
+  let _ ← expectBoolField label es "awaiting_agent"
+  let _ ← expectBoolField label es "has_gate"
+  let ls ← expectStrField label es "lock_state"
+  requireTrue s!"{label} lock_state valid (got {ls})"
+    (ls == "missing" || ls == "held" || ls == "unlocked")
+  let _ ← expectBoolField label es "reprobed"
+  let _ ← expectArrField label es "active_steps"
+  let _ ← expectArrField label es "pending_recheck"
+  let _ ← expectNatField label es "open_defect_count"
+  let _ ← expectBoolField label es "passed_with_override"
+  let _ ← expectField label es "awaiting_effect_key"
+  let _ ← expectArrField label es "parking_reasons"
+  let ownVal ← expectField label es "ownership"
+  match ownVal with
+  | .null => pure ()
+  | other =>
+    let ownEs ← expectObj s!"{label}.ownership" other
+    let owners ← expectArrField s!"{label}.ownership" ownEs "owners"
+    requireTrue s!"{label}.ownership.owners non-empty" (!owners.isEmpty)
+    let _ ← expectBoolField s!"{label}.ownership" ownEs "human_only_governance"
+  return es
+
+def testSuite13StatusAllNonTerminal (ce : CliEnv) : IO Unit := do
+  let (remoteA, srcA, _) ← initTestRepoPair ce.workDir "suite13-repo-a" defaultRepoYaml
+  let (remoteB, srcB, _) ← initTestRepoPair ce.workDir "suite13-repo-b" defaultRepoYaml
+  let vandvHome := ce.workDir ++ "/suite13-home"
+  let agyA := ce.workDir ++ "/suite13-agy-a"
+  let ghA := ce.workDir ++ "/suite13-gh-a"
+  let binA := ce.workDir ++ "/suite13-bin-a"
+  let agyB := ce.workDir ++ "/suite13-agy-b"
+  let ghB := ce.workDir ++ "/suite13-gh-b"
+  let binB := ce.workDir ++ "/suite13-bin-b"
+
+  let initA ← runVandv ce #["init", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite13 init repoA exit 0 (stderr={initA.stderr})" (initA.exitCode == 0)
+  let initB ← runVandv ce #["init", "--repo", srcB, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite13 init repoB exit 0 (stderr={initB.stderr})" (initB.exitCode == 0)
+  let ctxA ← expectCliOk "suite13 ctxA" (← VandVCLI.Context.resolveRepoContextFast srcA "origin")
+  let ctxB ← expectCliOk "suite13 ctxB" (← VandVCLI.Context.resolveRepoContextFast srcB "origin")
+  requireTrue "suite13 repoA != repoB" (ctxA.repoId != ctxB.repoId)
+
+  let noDbRepoOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite13 status --all without DB exits 0 (stderr={noDbRepoOut.stderr})" (noDbRepoOut.exitCode == 0)
+  let noDbRepoEs ← expectObj "suite13 noDbRepo" (← expectJson "suite13 noDbRepo" noDbRepoOut.stdout)
+  requireTrue "suite13 noDbRepo repo matches repoA" ((← expectStrField "suite13 noDbRepo" noDbRepoEs "repo") == ctxA.repoId.value)
+  requireTrue "suite13 noDbRepo cold_missing_home=false" (!(← expectBoolField "suite13 noDbRepo" noDbRepoEs "cold_missing_home"))
+  requireTrue "suite13 noDbRepo runs empty" ((← expectArrField "suite13 noDbRepo" noDbRepoEs "runs").isEmpty)
+  requireTrue "suite13 status --all did not create state.sqlite3"
+    (!(← pathExists (vandvHome ++ "/state.sqlite3")))
+
+  let pathA ← setupFakeHarnessForHome ce vandvHome agyA ghA remoteA binA "clean-pass"
+  let envA : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathA)]
+
+  let _ ← checkoutFeatureBranch srcA "feat/s13-terminal" "src/app.txt" "s13_term=1\n" "feat: terminal run excluded from status --all"
+  let termRun ← runVandv ce
+    #["run", "--repo", srcA, "--branch", "feat/s13-terminal",
+      "--intent", "Complete clean pass so terminal runs are excluded by status --all",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) envA
+  requireTrue s!"suite13 terminal run exits 0 (got {termRun.exitCode}, out={termRun.stdout}, err={termRun.stderr})"
+    (termRun.exitCode == 0)
+
+  let allTermRepoOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "suite13 all-terminal single-repo status --all exits 0" (allTermRepoOut.exitCode == 0)
+  let allTermRepoEs ← expectObj "suite13 allTermRepo" (← expectJson "suite13 allTermRepo" allTermRepoOut.stdout)
+  requireTrue "suite13 all-terminal single-repo returns empty runs"
+    ((← expectArrField "suite13 allTermRepo" allTermRepoEs "runs").isEmpty)
+  let allTermGlobalOut ← runVandv ce #["status", "--all", "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "suite13 all-terminal multi-repo status --all exits 0" (allTermGlobalOut.exitCode == 0)
+  let allTermGlobalEs ← expectObj "suite13 allTermGlobal" (← expectJson "suite13 allTermGlobal" allTermGlobalOut.stdout)
+  requireTrue "suite13 all-terminal multi-repo repo=null and runs empty"
+    ((← expectField "suite13 allTermGlobal" allTermGlobalEs "repo") == .null &&
+     (← expectArrField "suite13 allTermGlobal" allTermGlobalEs "runs").isEmpty)
+
+  writeText (agyA ++ "/scenario") "review-defect-then-clean"
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/count_review")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcA "feat/s13-parked" "src/app.txt" "s13_parked=1\n" "feat: parked run for status --all"
+  let parkA ← runVandv ce
+    #["run", "--repo", srcA, "--branch", "feat/s13-parked",
+      "--intent", "Park a run on repo A for status --all coverage",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    vandvHome (some ce.cleanDir) envA
+  requireTrue s!"suite13 repoA parked run exits 10 (got {parkA.exitCode}, out={parkA.stdout}, err={parkA.stderr})"
+    (parkA.exitCode == 10)
+  let parkARunId ← expectStrField "suite13 parkA" (← expectObj "suite13 parkA" (← expectJson "suite13 parkA" parkA.stdout)) "run_id"
+
+  writeText (agyA ++ "/scenario") "clean-pass"
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/count_review")) catch _ => pure ()
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/review_entered")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcA "feat/s13-dead" "src/app.txt" "s13_dead=1\n" "feat: crashed dead run for status --all"
+  writeText (agyA ++ "/pause_on_review") "1"
+  let deadChild ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcA, "--branch", "feat/s13-dead",
+                "--intent", "Crash mid-review to test dead detection in status --all",
+                "--author", "author-carol", "--owner", "owner-alice", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := #[("VANDV_HOME", some vandvHome), ("TMPDIR", some ce.cleanDir), ("PATH", some pathA)]
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let deadEntered ← waitForFile (agyA ++ "/review_entered") 400
+  if !deadEntered then
+    try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/pause_on_review")) catch _ => pure ()
+    let _ ← deadChild.kill
+    let _ ← deadChild.wait
+    failTest "suite13 deadChild never reached review_entered"
+  deadChild.kill
+  let _ ← deadChild.wait
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/pause_on_review")) catch _ => pure ()
+
+  let _ ← seedMultiOwnerSnapshot vandvHome ctxB.repoId ["repo-owner", "owner-alice"] true
+  let pathB ← setupFakeHarnessForHome ce vandvHome agyB ghB remoteB binB "review-defect-then-clean"
+  let envB : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathB)]
+  let _ ← checkoutFeatureBranch srcB "feat/s13-b-parked" "src/app.txt" "s13_b_parked=1\n" "feat: repoB human-only parked run"
+  let parkB ← runVandv ce
+    #["run", "--repo", srcB, "--branch", "feat/s13-b-parked",
+      "--intent", "Park run on repo B under human-only governance",
+      "--author", "author-carol", "--json"]
+    vandvHome (some ce.cleanDir) envB
+  requireTrue s!"suite13 repoB parked run exits 10 (got {parkB.exitCode}, out={parkB.stdout}, err={parkB.stderr})"
+    (parkB.exitCode == 10)
+  let parkBRunId ← expectStrField "suite13 parkB" (← expectObj "suite13 parkB" (← expectJson "suite13 parkB" parkB.stdout)) "run_id"
+
+  let pathA2 ← setupFakeHarnessForHome ce vandvHome agyA ghA remoteA binA "clean-pass"
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/review_entered")) catch _ => pure ()
+  let _ ← checkoutFeatureBranch srcA "feat/s13-working" "src/app.txt" "s13_working=1\n" "feat: live working run for status --all"
+  writeText (agyA ++ "/pause_on_review") "1"
+  let workChild ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcA, "--branch", "feat/s13-working",
+                "--intent", "Hold live working run during status --all probe",
+                "--author", "author-carol", "--owner", "owner-alice", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := #[("VANDV_HOME", some vandvHome), ("TMPDIR", some ce.cleanDir), ("PATH", some pathA2)]
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let workEntered ← waitForFile (agyA ++ "/review_entered") 400
+  if !workEntered then
+    try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/pause_on_review")) catch _ => pure ()
+    let _ ← workChild.kill
+    let _ ← workChild.wait
+    failTest "suite13 workChild never reached review_entered"
+
+  let repoAAllOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  let multiAllOut ← runVandv ce #["status", "--all", "--json"] vandvHome (some ce.cleanDir)
+  let cwdBAllOut ← runVandv ce #["status", "--all", "--json"] vandvHome (some srcB)
+  let multiToonOut ← runVandv ce #["status", "--all"] vandvHome (some ce.cleanDir)
+
+  try IO.FS.removeFile (System.FilePath.mk (agyA ++ "/pause_on_review")) catch _ => pure ()
+  let workStdout ← workChild.stdout.readToEnd
+  let workStderr ← workChild.stderr.readToEnd
+  let workExit ← workChild.wait
+  requireTrue s!"suite13 workChild finished exit 0 (got {workExit}, out={workStdout}, err={workStderr})"
+    (workExit == 0)
+
+  requireTrue s!"suite13 repoA status --all exits 0 (stderr={repoAAllOut.stderr})" (repoAAllOut.exitCode == 0)
+  let repoAAllEs ← expectObj "suite13 repoAAll" (← expectJson "suite13 repoAAll" repoAAllOut.stdout)
+  requireTrue "suite13 repoAAll repo matches repoA"
+    ((← expectStrField "suite13 repoAAll" repoAAllEs "repo") == ctxA.repoId.value)
+  requireTrue "suite13 repoAAll cold_missing_home=false"
+    (!(← expectBoolField "suite13 repoAAll" repoAAllEs "cold_missing_home"))
+  let repoARuns ← expectArrField "suite13 repoAAll" repoAAllEs "runs"
+  requireTrue s!"suite13 repoAAll returns 3 non-terminal runs (got {repoARuns.length}: {repoAAllOut.stdout})"
+    (repoARuns.length == 3)
+  let mut deadRunIdStr := ""
+  let mut repoABranches : List String := []
+  for (rv, idx) in repoARuns.zipIdx do
+    let res ← assertStatusAllEntryShape s!"suite13 repoA.runs[{idx}]" rv
+    let br ← expectStrField s!"suite13 repoA.runs[{idx}]" res "branch"
+    repoABranches := repoABranches ++ [br]
+    let st ← expectStrField s!"suite13 repoA.runs[{idx}]" res "status"
+    let ls ← expectStrField s!"suite13 repoA.runs[{idx}]" res "lock_state"
+    let pk ← expectBoolField s!"suite13 repoA.runs[{idx}]" res "parked"
+    let aw ← expectBoolField s!"suite13 repoA.runs[{idx}]" res "awaiting_agent"
+    let ownEs ← expectObj s!"suite13 repoA.runs[{idx}].ownership" (← expectField s!"suite13 repoA.runs[{idx}]" res "ownership")
+    requireTrue s!"suite13 repoA.runs[{idx}] ownership.owners==[owner-alice]"
+      ((← expectArrField "own" ownEs "owners") == [.str "owner-alice"])
+    requireTrue s!"suite13 repoA.runs[{idx}] human_only_governance==false"
+      (!(← expectBoolField "own" ownEs "human_only_governance"))
+    if br == "feat/s13-dead" then
+      deadRunIdStr ← expectStrField "dead" res "run_id"
+      requireTrue "suite13 dead entry status=dead, lock_state=unlocked, parked=false, awaiting_agent=false"
+        (st == "dead" && ls == "unlocked" && !pk && !aw)
+    else if br == "feat/s13-parked" then
+      requireTrue "suite13 parked entry run_id, status=parked, lock_state=unlocked, parked=true, reasons non-empty"
+        ((← expectStrField "parked" res "run_id") == parkARunId &&
+         st == "parked" && ls == "unlocked" && pk && !aw &&
+         !(← expectArrField "parked" res "parking_reasons").isEmpty)
+    else if br == "feat/s13-working" then
+      let steps ← expectArrField "working" res "active_steps"
+      requireTrue "suite13 working entry status=working, lock_state=held, awaiting_agent=true, 1 active step"
+        (st == "working" && ls == "held" && !pk && aw && steps.length == 1)
+    else
+      failTest s!"suite13 unexpected branch '{br}' in repoA status --all"
+  requireTrue "suite13 deadRunIdStr populated" (!deadRunIdStr.isEmpty)
+  requireTrue s!"suite13 repoA branches deterministically sorted (got {reprStr repoABranches})"
+    (repoABranches == ["feat/s13-dead", "feat/s13-parked", "feat/s13-working"])
+
+  requireTrue s!"suite13 multi-repo status --all exits 0 (stderr={multiAllOut.stderr})" (multiAllOut.exitCode == 0)
+  let multiAllEs ← expectObj "suite13 multiAll" (← expectJson "suite13 multiAll" multiAllOut.stdout)
+  requireTrue "suite13 multiAll repo=null" ((← expectField "suite13 multiAll" multiAllEs "repo") == .null)
+  let multiRuns ← expectArrField "suite13 multiAll" multiAllEs "runs"
+  requireTrue s!"suite13 multiAll returns 4 non-terminal runs across 2 repos (got {multiRuns.length})"
+    (multiRuns.length == 4)
+  let mut sawRepoB := false
+  for (rv, idx) in multiRuns.zipIdx do
+    let res ← assertStatusAllEntryShape s!"suite13 multi.runs[{idx}]" rv
+    let rRepo ← expectStrField "multi" res "repo"
+    let ownEs ← expectObj "multi.own" (← expectField "multi" res "ownership")
+    if rRepo == ctxB.repoId.value then
+      sawRepoB := true
+      requireTrue "suite13 multi repoB entry matches parked run and human_only=true ownership"
+        ((← expectStrField "multi.b" res "run_id") == parkBRunId &&
+         (← expectStrField "multi.b" res "branch") == "feat/s13-b-parked" &&
+         (← expectStrField "multi.b" res "status") == "parked" &&
+         (← expectArrField "multi.b.own" ownEs "owners") == [.str "repo-owner", .str "owner-alice"] &&
+         (← expectBoolField "multi.b.own" ownEs "human_only_governance"))
+    else
+      requireTrue s!"suite13 multi repoA entry repo matches (got {rRepo})" (rRepo == ctxA.repoId.value)
+      requireTrue "suite13 multi repoA ownership human_only=false"
+        ((← expectArrField "multi.a.own" ownEs "owners") == [.str "owner-alice"] &&
+         !(← expectBoolField "multi.a.own" ownEs "human_only_governance"))
+  requireTrue "suite13 multiAll included repoB entry" sawRepoB
+
+  requireTrue s!"suite13 cwd=srcB status --all exits 0 (stderr={cwdBAllOut.stderr})" (cwdBAllOut.exitCode == 0)
+  let cwdBAllEs ← expectObj "suite13 cwdBAll" (← expectJson "suite13 cwdBAll" cwdBAllOut.stdout)
+  requireTrue "suite13 cwdBAll scoped to repoB" ((← expectStrField "suite13 cwdBAll" cwdBAllEs "repo") == ctxB.repoId.value)
+  requireTrue "suite13 cwdBAll returns exactly 1 run" ((← expectArrField "suite13 cwdBAll" cwdBAllEs "runs").length == 1)
+
+  requireTrue s!"suite13 multi-repo TOON exit 0 (out={multiToonOut.stdout})"
+    (multiToonOut.exitCode == 0 &&
+     !(trimStr multiToonOut.stdout).startsWith "{" &&
+     hasSubstring multiToonOut.stdout "repo: null" &&
+     hasSubstring multiToonOut.stdout "runs[4]:" &&
+     hasSubstring multiToonOut.stdout "status: working" &&
+     hasSubstring multiToonOut.stdout "status: parked" &&
+     hasSubstring multiToonOut.stdout "status: dead" &&
+     hasSubstring multiToonOut.stdout "owners[2]: repo-owner,owner-alice" &&
+     hasSubstring multiToonOut.stdout "human_only_governance: true" &&
+     hasSubstring multiToonOut.stdout "human_only_governance: false")
+
+  let postWorkAOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue "suite13 post-completion status --all exits 0" (postWorkAOut.exitCode == 0)
+  let postWorkARuns ← expectArrField "suite13 postWorkA"
+    (← expectObj "suite13 postWorkA" (← expectJson "suite13 postWorkA" postWorkAOut.stdout)) "runs"
+  requireTrue s!"suite13 completed working run excluded from status --all (got {postWorkARuns.length})"
+    (postWorkARuns.length == 2)
+
+  let deadRid ← expectCliOk "suite13 parse deadRunIdStr" (RunId.parse deadRunIdStr)
+  let deadLockName ← expectCliOk "suite13 deadLockFileName" (VandVShell.Locks.runLockFileName ctxA.repoId deadRid)
+  let deadLockPath := vandvHome ++ "/locks/" ++ deadLockName
+  IO.FS.removeFile (System.FilePath.mk deadLockPath)
+  let missingLockAllOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] vandvHome (some ce.cleanDir)
+  requireTrue s!"suite13 missing-lock status --all exits 0 (stderr={missingLockAllOut.stderr})"
+    (missingLockAllOut.exitCode == 0)
+  let missingLockRuns ← expectArrField "suite13 missingLockAll"
+    (← expectObj "suite13 missingLockAll" (← expectJson "suite13 missingLockAll" missingLockAllOut.stdout)) "runs"
+  let deadMissingEntry ← match missingLockRuns.find? fun rv =>
+      match rv.asObject? with
+      | some es => jsonFindEntry es "branch" == some (.str "feat/s13-dead")
+      | none => false with
+    | some v => expectObj "suite13 deadMissingEntry" v
+    | none => failTest "suite13 deadMissingEntry not found"
+  requireTrue "suite13 missing-lock dead run reports status=dead, lock_state=missing, reprobed=true"
+    ((← expectStrField "deadMissing" deadMissingEntry "status") == "dead" &&
+     (← expectStrField "deadMissing" deadMissingEntry "liveness") == "dead" &&
+     (← expectStrField "deadMissing" deadMissingEntry "lock_state") == "missing" &&
+     (← expectBoolField "deadMissing" deadMissingEntry "reprobed"))
+  requireTrue "suite13 missing-lock status --all created 0 lock files" (!(← pathExists deadLockPath))
+
+  let corruptSnapHome := ce.workDir ++ "/suite13-corrupt-snap-home"
+  let cpSnap ← runProc "cp" #["-pR", vandvHome, corruptSnapHome]
+  requireTrue s!"suite13 copy corruptSnapHome ok (exit={cpSnap.exitCode})" (cpSnap.exitCode == 0)
+  let csStore ← expectCliOk "suite13 open corruptSnapHome"
+    (← VandVShell.Store.openReadWrite corruptSnapHome VandVShell.Store.defaultDbFileName {})
+  try
+    let _ ← expectCliOk "suite13 corrupt repoB snapshot_json"
+      (← VandVShell.Store.execSql csStore.db
+        "UPDATE snapshots SET snapshot_json = ?1 WHERE repo = ?2"
+        #[.text "{corrupt", .text ctxB.repoId.value])
+  finally
+    let _ ← csStore.close
+  let corruptSingleOut ← runVandv ce #["status", "--all", "--repo", srcB, "--json"] corruptSnapHome (some ce.cleanDir)
+  requireTrue s!"suite13 single-repo status --all exits 1 on corrupt snapshot (got {corruptSingleOut.exitCode})"
+    (corruptSingleOut.exitCode == 1)
+  let corruptSingleEs ← expectObj "suite13 corruptSingle" (← expectJson "suite13 corruptSingle" corruptSingleOut.stdout)
+  requireTrue "suite13 single-repo corrupt snapshot JSON error reports codec failure"
+    (!(← expectBoolField "corruptSingle" corruptSingleEs "ok") &&
+     (← expectNatField "corruptSingle" corruptSingleEs "exit_code") == 1 &&
+     hasSubstring (← expectStrField "corruptSingle" corruptSingleEs "error") "failed reading persisted ownership" &&
+     hasSubstring (← expectStrField "corruptSingle" corruptSingleEs "error") "codec")
+  let corruptMultiOut ← runVandv ce #["status", "--all", "--json"] corruptSnapHome (some ce.cleanDir)
+  requireTrue s!"suite13 multi-repo status --all exits 1 on corrupt snapshot (got {corruptMultiOut.exitCode})"
+    (corruptMultiOut.exitCode == 1)
+  let corruptMultiEs ← expectObj "suite13 corruptMulti" (← expectJson "suite13 corruptMulti" corruptMultiOut.stdout)
+  requireTrue "suite13 multi-repo corrupt snapshot JSON error reports codec failure"
+    (!(← expectBoolField "corruptMulti" corruptMultiEs "ok") &&
+     (← expectNatField "corruptMulti" corruptMultiEs "exit_code") == 1 &&
+     hasSubstring (← expectStrField "corruptMulti" corruptMultiEs "error") "failed reading persisted ownership" &&
+     hasSubstring (← expectStrField "corruptMulti" corruptMultiEs "error") "codec")
+
+  let corruptIdleHome := ce.workDir ++ "/suite13-corrupt-idle-home"
+  let _ ← seedMultiOwnerSnapshot corruptIdleHome ctxB.repoId ["repo-owner"] false
+  let ciStore ← expectCliOk "suite13 open corruptIdleHome"
+    (← VandVShell.Store.openReadWrite corruptIdleHome VandVShell.Store.defaultDbFileName {})
+  try
+    let _ ← expectCliOk "suite13 corrupt idle snapshot_json"
+      (← VandVShell.Store.execSql ciStore.db
+        "UPDATE snapshots SET snapshot_json = ?1 WHERE repo = ?2"
+        #[.text "{corrupt", .text ctxB.repoId.value])
+  finally
+    let _ ← ciStore.close
+  let corruptIdleOut ← runVandv ce #["status", "--all", "--repo", srcB, "--json"] corruptIdleHome (some ce.cleanDir)
+  requireTrue s!"suite13 scoped status --all with 0 non-terminal runs exits 1 on corrupt snapshot (got {corruptIdleOut.exitCode})"
+    (corruptIdleOut.exitCode == 1)
+  let corruptIdleEs ← expectObj "suite13 corruptIdle" (← expectJson "suite13 corruptIdle" corruptIdleOut.stdout)
+  requireTrue "suite13 corruptIdle JSON error reports codec failure"
+    (!(← expectBoolField "corruptIdle" corruptIdleEs "ok") &&
+     (← expectNatField "corruptIdle" corruptIdleEs "exit_code") == 1 &&
+     hasSubstring (← expectStrField "corruptIdle" corruptIdleEs "error") "failed reading persisted ownership" &&
+     hasSubstring (← expectStrField "corruptIdle" corruptIdleEs "error") "codec")
+
+  let corruptIdxHome := ce.workDir ++ "/suite13-corrupt-idx-home"
+  let cpIdx ← runProc "cp" #["-pR", vandvHome, corruptIdxHome]
+  requireTrue s!"suite13 copy corruptIdxHome ok (exit={cpIdx.exitCode})" (cpIdx.exitCode == 0)
+  let cIdxStore ← expectCliOk "suite13 open corruptIdxHome"
+    (← VandVShell.Store.openReadWrite corruptIdxHome VandVShell.Store.defaultDbFileName {})
+  try
+    let _ ← expectCliOk "suite13 corrupt run_status_index status_json"
+      (← VandVShell.Store.execSql cIdxStore.db
+        "UPDATE run_status_index SET status_json = ?1 WHERE repo = ?2 AND run_id = ?3"
+        #[.text "{corrupt", .text ctxA.repoId.value, .text parkARunId])
+  finally
+    let _ ← cIdxStore.close
+  let corruptIdxOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] corruptIdxHome (some ce.cleanDir)
+  requireTrue s!"suite13 status --all exits 1 on corrupt run_status_index status_json (got {corruptIdxOut.exitCode})"
+    (corruptIdxOut.exitCode == 1)
+  let corruptIdxEs ← expectObj "suite13 corruptIdx" (← expectJson "suite13 corruptIdx" corruptIdxOut.stdout)
+  requireTrue "suite13 corruptIdx JSON error reports codec failure"
+    (!(← expectBoolField "corruptIdx" corruptIdxEs "ok") &&
+     (← expectNatField "corruptIdx" corruptIdxEs "exit_code") == 1 &&
+     hasSubstring (← expectStrField "corruptIdx" corruptIdxEs "error") "status probe failed" &&
+     hasSubstring (← expectStrField "corruptIdx" corruptIdxEs "error") "codec")
+
+  let symLockHome := ce.workDir ++ "/suite13-symlock-home"
+  let cpSym ← runProc "cp" #["-pR", vandvHome, symLockHome]
+  requireTrue s!"suite13 copy symLockHome ok (exit={cpSym.exitCode})" (cpSym.exitCode == 0)
+  let outsideTgt := ce.workDir ++ "/suite13-outside-target.txt"
+  writeText outsideTgt "outside\n"
+  let parkARid ← expectCliOk "suite13 parse parkARunId" (RunId.parse parkARunId)
+  let parkALockName ← expectCliOk "suite13 parkALockName" (VandVShell.Locks.runLockFileName ctxA.repoId parkARid)
+  let symParkLockPath := symLockHome ++ "/locks/" ++ parkALockName
+  try IO.FS.removeFile (System.FilePath.mk symParkLockPath) catch _ => pure ()
+  let lnSym ← runProc "ln" #["-s", outsideTgt, symParkLockPath]
+  requireTrue s!"suite13 ln symlink lock ok (exit={lnSym.exitCode})" (lnSym.exitCode == 0)
+  let symLockOut ← runVandv ce #["status", "--all", "--repo", srcA, "--json"] symLockHome (some ce.cleanDir)
+  requireTrue s!"suite13 status --all exits 1 on symlinked run lock (got {symLockOut.exitCode})"
+    (symLockOut.exitCode == 1)
+  let symLockEs ← expectObj "suite13 symLock" (← expectJson "suite13 symLock" symLockOut.stdout)
+  requireTrue "suite13 symLock JSON error reports symlinkRefused"
+    (!(← expectBoolField "symLock" symLockEs "ok") &&
+     (← expectNatField "symLock" symLockEs "exit_code") == 1 &&
+     hasSubstring (← expectStrField "symLock" symLockEs "error") "status probe failed" &&
+     hasSubstring (← expectStrField "symLock" symLockEs "error") "symlinkRefused")
+
+  let (remoteC, srcC, _) ← initTestRepoPair ce.workDir "suite13-early-repo-c" defaultRepoYaml
+  let earlyHome := ce.workDir ++ "/suite13-early-home"
+  let agyC := ce.workDir ++ "/suite13-agy-c"
+  let ghC := ce.workDir ++ "/suite13-gh-c"
+  let binC := ce.workDir ++ "/suite13-bin-c"
+  let initC ← runVandv ce #["init", "--repo", srcC, "--json"] earlyHome (some ce.cleanDir)
+  requireTrue s!"suite13 init repoC exit 0 (stderr={initC.stderr})" (initC.exitCode == 0)
+  let pathC ← setupFakeHarnessForHome ce earlyHome agyC ghC remoteC binC "review-defect-then-clean"
+  let _ ← checkoutFeatureBranch srcC "feat/s13-early" "src/app.txt" "s13_early=1\n" "feat: early journal ownership"
+  let parkC ← runVandv ce
+    #["run", "--repo", srcC, "--branch", "feat/s13-early",
+      "--intent", "Park run before first snapshot to verify early-journal ownership in status --all",
+      "--author", "author-carol", "--owner", "repo-owner", "--owner", "owner-alice", "--human-only", "--json"]
+    earlyHome (some ce.cleanDir) #[("TMPDIR", some ce.cleanDir), ("PATH", some pathC)]
+  requireTrue s!"suite13 early-journal parkC exits 10 (got {parkC.exitCode})" (parkC.exitCode == 10)
+  let ctxC ← expectCliOk "suite13 ctxC" (← VandVCLI.Context.resolveRepoContextFast srcC "origin")
+  let earlySnap? ← expectCliOk "suite13 verify no snapshot yet"
+    (← VandVShell.Store.withReadOnlyStore earlyHome VandVShell.Store.defaultDbFileName fun ro =>
+      VandVShell.Store.loadLatestSnapshotFromDb ro.db ctxC.repoId)
+  requireTrue "suite13 early-journal repoC has no snapshot yet" earlySnap?.isNone
+  let earlyAllOut ← runVandv ce #["status", "--all", "--repo", srcC, "--json"] earlyHome (some ce.cleanDir)
+  requireTrue s!"suite13 early-journal status --all exits 0 (stderr={earlyAllOut.stderr})" (earlyAllOut.exitCode == 0)
+  let earlyRuns ← expectArrField "suite13 earlyAll"
+    (← expectObj "suite13 earlyAll" (← expectJson "suite13 earlyAll" earlyAllOut.stdout)) "runs"
+  requireTrue "suite13 early-journal status --all returns 1 run" (earlyRuns.length == 1)
+  let earlyRun0 ← assertStatusAllEntryShape "suite13 early.runs[0]" (earlyRuns.head?.getD .null)
+  let earlyOwnEs ← expectObj "suite13 early.own" (← expectField "suite13 early" earlyRun0 "ownership")
+  requireTrue "suite13 early-journal ownership matches [repo-owner, owner-alice] + human_only=true"
+    ((← expectArrField "early.own" earlyOwnEs "owners") == [.str "repo-owner", .str "owner-alice"] &&
+     (← expectBoolField "early.own" earlyOwnEs "human_only_governance"))
+
+  let (saMin, saMed, saMax) ← measureWarmLatencyMs ce #["status", "--all", "--json"] vandvHome ce.cleanDir 5
+  IO.println s!"vandv-cli-test latency (status --all): min/med/max={saMin}/{saMed}/{saMax}ms"
+  requireTrue s!"suite13 warm status --all --json median {saMed}ms < 50ms" (saMed < 50)
+  IO.println "CliTest Suite 13 (status --all cold-RO, single/multi-repo, working/parked/dead, TOCTOU, ownership parity, corrupt fail-closed): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -2662,7 +3121,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite10PreEntryRemoteContainmentAndMidRunDiagnostics ce
     testSuite11PRTitleOverrideAndSynthesis ce
     testSuite12AuthorResweepEndToEnd ce
-    IO.println "vandv-cli-test: all 12 black-box CLI suites passed"
+    testSuite13StatusAllNonTerminal ce
+    IO.println "vandv-cli-test: all 13 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

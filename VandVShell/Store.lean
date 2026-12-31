@@ -68,6 +68,12 @@ structure PersistedFVSummary where
   rolling : Option RollingFVMetricsView
   deriving @[expose] DecidableEq, @[expose] Repr
 
+structure NonTerminalRunRow where
+  repo : RepoId
+  runId : RunId
+  branchName : String
+  deriving @[expose] DecidableEq, @[expose] Repr
+
 def isSafeRelFileName (name : String) : Bool :=
   !name.isEmpty &&
   name != "." &&
@@ -872,19 +878,72 @@ def probeBranchStatusOnDb (db : VandVFFI.Sqlite.DbHandle) (repo : RepoId) (branc
 def probeRunStatusOnDb (db : VandVFFI.Sqlite.DbHandle) (repo : RepoId) (runId : RunId) :
     IO (Except StoreError (Option RunStatusView)) := do
   match ← querySql db
-      "SELECT status_json FROM run_status_index WHERE repo = ?1 AND run_id = ?2"
+      "SELECT liveness, status_json FROM run_status_index WHERE repo = ?1 AND run_id = ?2"
       #[.text repo.value, .text runId.value] with
   | .error e => return .error e
   | .ok rows =>
     match rows[0]? with
     | none => return .ok none
     | some row =>
-      match cellText "run_status_index.status_json" row 0 with
-      | .error e => return .error e
-      | .ok raw =>
-        match decodeRunStatusViewJson raw with
+      let liveRaw ← match cellText "run_status_index.liveness" row 0 with
+        | .ok s => pure s
+        | .error e => return .error e
+      let raw ← match cellText "run_status_index.status_json" row 1 with
+        | .ok s => pure s
+        | .error e => return .error e
+      match decodeRunStatusViewJson raw with
+      | .error e => return .error (.codec e)
+      | .ok view =>
+        if view.repo != repo || view.runId != some runId || liveRaw != view.liveness.wireName then
+          return .error (.schemaMismatch s!"run_status_index view mismatch for repo '{repo.value}' run '{runId.value}'")
+        else
+          return .ok (some view)
+
+def listNonTerminalRunsOnDb
+    (db : VandVFFI.Sqlite.DbHandle)
+    (repoFilter? : Option RepoId) : IO (Except StoreError (List NonTerminalRunRow)) := do
+  let rowsRes ←
+    match repoFilter? with
+    | some repo =>
+      querySql db
+        "SELECT repo, run_id, branch_name, liveness FROM run_status_index WHERE repo = ?1 AND liveness != 'terminal' AND liveness != 'idle' ORDER BY repo ASC, branch_name ASC, run_id ASC"
+        #[.text repo.value]
+    | none =>
+      querySql db
+        "SELECT repo, run_id, branch_name, liveness FROM run_status_index WHERE liveness != 'terminal' AND liveness != 'idle' ORDER BY repo ASC, branch_name ASC, run_id ASC"
+        #[]
+  match rowsRes with
+  | .error e => return .error e
+  | .ok rows =>
+    let mut out : List NonTerminalRunRow := []
+    for row in rows do
+      let repoRaw ← match cellText "run_status_index.repo" row 0 with
+        | .ok s => pure s
+        | .error e => return .error e
+      let runIdRaw ← match cellText "run_status_index.run_id" row 1 with
+        | .ok s => pure s
+        | .error e => return .error e
+      let branchName ← match cellText "run_status_index.branch_name" row 2 with
+        | .ok s => pure s
+        | .error e => return .error e
+      let liveRaw ← match cellText "run_status_index.liveness" row 3 with
+        | .ok s => pure s
+        | .error e => return .error e
+      if liveRaw != "working" && liveRaw != "parked" then
+        return .error (.schemaMismatch s!"unexpected non-terminal liveness '{liveRaw}' in run_status_index")
+      let repo ← match RepoId.parse repoRaw with
+        | .ok r => pure r
         | .error e => return .error (.codec e)
-        | .ok view => return .ok (some view)
+      let runId ← match RunId.parse runIdRaw with
+        | .ok r => pure r
+        | .error e => return .error (.codec e)
+      match repoFilter? with
+      | some expectedRepo =>
+        if repo != expectedRepo then
+          return .error (.schemaMismatch s!"run_status_index repo mismatch: expected '{expectedRepo.value}', got '{repo.value}'")
+      | none => pure ()
+      out := out ++ [{ repo, runId, branchName }]
+    return .ok out
 
 def probeRepoStatusOnDb (db : VandVFFI.Sqlite.DbHandle) (repo : RepoId) :
     IO (Except StoreError (List RunStatusView)) := do
@@ -944,6 +1003,10 @@ def ReadOnlyStore.probeBranchStatus (ro : ReadOnlyStore) (repo : RepoId) (branch
 def ReadOnlyStore.probeRunStatus (ro : ReadOnlyStore) (repo : RepoId) (runId : RunId) :
     IO (Except StoreError (Option RunStatusView)) :=
   probeRunStatusOnDb ro.db repo runId
+
+def ReadOnlyStore.listNonTerminalRuns (ro : ReadOnlyStore) (repoFilter? : Option RepoId) :
+    IO (Except StoreError (List NonTerminalRunRow)) :=
+  listNonTerminalRunsOnDb ro.db repoFilter?
 
 def ReadOnlyStore.probeRepoStatus (ro : ReadOnlyStore) (repo : RepoId) :
     IO (Except StoreError (List RunStatusView)) :=
