@@ -71,7 +71,10 @@ if [ "$skip_build" -eq 0 ]; then
 fi
 
 self_bin="${repo_root}/.lake/build/bin/vandv-agent-test"
-test ! -L "$self_bin" && test -f "$self_bin" && test -x "$self_bin"
+if [ -L "$self_bin" ] || [ ! -f "$self_bin" ] || [ ! -x "$self_bin" ]; then
+  echo "run-agent-tests: compiled vandv-agent-test binary missing, symlinked, or non-executable: ${self_bin}" >&2
+  exit 1
+fi
 fake_agy="${repo_root}/tests/agent/fake-agy.sh"
 chmod 0755 "$fake_agy"
 

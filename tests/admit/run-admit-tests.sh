@@ -25,7 +25,10 @@ if [ "$skip_build" -eq 0 ]; then
   lake build --wfail vandv-admit-test
 fi
 bin="${repo_root}/.lake/build/bin/vandv-admit-test"
-test ! -L "$bin" && test -f "$bin" && test -x "$bin"
+if [ -L "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+  echo "run-admit-tests: compiled vandv-admit-test binary missing, symlinked, or non-executable: ${bin}" >&2
+  exit 1
+fi
 
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"

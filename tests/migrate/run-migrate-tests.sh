@@ -86,8 +86,14 @@ if [ "$skip_build" -eq 0 ]; then
 fi
 vandv_bin="${repo_root}/.lake/build/bin/vandv"
 test_bin="${repo_root}/.lake/build/bin/vandv-migrate-test"
-test ! -L "$vandv_bin" && test -f "$vandv_bin" && test -x "$vandv_bin"
-test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+if [ -L "$vandv_bin" ] || [ ! -f "$vandv_bin" ] || [ ! -x "$vandv_bin" ]; then
+  echo "run-migrate-tests: compiled vandv binary missing, symlinked, or non-executable: ${vandv_bin}" >&2
+  exit 1
+fi
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-migrate-tests: compiled vandv-migrate-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 
 env \
   -u VANDV_HOME \

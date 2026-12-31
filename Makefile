@@ -20,12 +20,19 @@ audit:
 smoke:
 	@set -eu; \
 	bin="./.lake/build/bin/vandv"; \
-	test ! -L "$$bin" && test -f "$$bin" && test -x "$$bin"; \
+	if [ -L "$$bin" ] || [ ! -f "$$bin" ] || [ ! -x "$$bin" ]; then \
+		echo "smoke: compiled vandv binary missing, symlinked, or non-executable: $${bin}" >&2; \
+		exit 1; \
+	fi; \
 	"$$bin" --version; \
 	"$$bin" --help >/dev/null; \
 	caps_json="$$("$$bin" capabilities --json)"; \
 	printf '%s\n' "$$caps_json"; \
-	[ -n "$$caps_json" ] && printf '%s\n' "$$caps_json" | jq empty; \
+	if [ -z "$$caps_json" ]; then \
+		echo "smoke: vandv capabilities --json produced empty output" >&2; \
+		exit 1; \
+	fi; \
+	printf '%s\n' "$$caps_json" | jq empty; \
 	size_bytes="$$(wc -c < "$$bin" | tr -d '[:space:]')"; \
 	max_bytes=10485760; \
 	headroom_bytes=$$((max_bytes - size_bytes)); \
@@ -112,7 +119,10 @@ check-release-contract:
 
 check-comments:
 	@set -eu; \
-	test -f no-comments.pin && test ! -L no-comments.pin; \
+	if [ -L no-comments.pin ] || [ ! -f no-comments.pin ]; then \
+		echo "check-comments: no-comments.pin missing, symlinked, or non-regular" >&2; \
+		exit 1; \
+	fi; \
 	nc_ver=""; \
 	nc_darwin_sha=""; \
 	nc_linux_sha=""; \

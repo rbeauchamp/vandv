@@ -158,8 +158,14 @@ fi
 
 vandv_bin="${repo_root}/.lake/build/bin/vandv"
 test_bin="${repo_root}/.lake/build/bin/vandv-e2e-test"
-test ! -L "$vandv_bin" && test -f "$vandv_bin" && test -x "$vandv_bin"
-test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+if [ -L "$vandv_bin" ] || [ ! -f "$vandv_bin" ] || [ ! -x "$vandv_bin" ]; then
+  echo "run-e2e-tests: compiled vandv binary missing, symlinked, or non-executable: ${vandv_bin}" >&2
+  exit 1
+fi
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-e2e-tests: compiled vandv-e2e-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 fake_agy="${repo_root}/tests/e2e/fake-e2e-agy.sh"
 fake_gh="${repo_root}/tests/e2e/fake-e2e-gh.sh"
 fake_git="${repo_root}/tests/e2e/fake-e2e-git.sh"

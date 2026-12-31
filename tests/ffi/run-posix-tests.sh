@@ -78,5 +78,8 @@ if [ "$skip_build" -eq 0 ]; then
   lake build --wfail vandv-posix-test
 fi
 test_bin="${repo_root}/.lake/build/bin/vandv-posix-test"
-test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-posix-tests: compiled vandv-posix-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 GH_TOKEN="should-not-leak" "$test_bin" "$lean_test_dir"

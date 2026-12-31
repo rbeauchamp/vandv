@@ -92,7 +92,10 @@ jobs:
           LEAN_BIN: ${{ steps.install-lean.outputs.bin-dir }}
         run: |
           set -euo pipefail
-          test -d "$LEAN_BIN" && test -x "${LEAN_BIN}/lean" && test -x "${LEAN_BIN}/lake"
+          if [ ! -d "$LEAN_BIN" ] || [ ! -x "${LEAN_BIN}/lean" ] || [ ! -x "${LEAN_BIN}/lake" ]; then
+            echo "installed Lean toolchain missing or non-executable in ${LEAN_BIN}" >&2
+            exit 1
+          fi
           printf '%s\n' "$LEAN_BIN" >> "$GITHUB_PATH"
 
       - name: Configure Java 17+ on PATH for TLA+/TLC

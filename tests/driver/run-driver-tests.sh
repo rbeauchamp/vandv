@@ -40,7 +40,10 @@ if [ "$skip_build" -eq 0 ]; then
 fi
 
 driver_bin="${repo_root}/.lake/build/bin/vandv-driver-test"
-test ! -L "$driver_bin" && test -f "$driver_bin" && test -x "$driver_bin"
+if [ -L "$driver_bin" ] || [ ! -f "$driver_bin" ] || [ ! -x "$driver_bin" ]; then
+  echo "run-driver-tests: compiled vandv-driver-test binary missing, symlinked, or non-executable: ${driver_bin}" >&2
+  exit 1
+fi
 fake_agy="${repo_root}/tests/driver/fake-driver-agy.sh"
 fake_driver_gh="${repo_root}/tests/driver/fake-driver-gh.sh"
 fake_base_gh="${repo_root}/tests/forge/fake-gh.sh"

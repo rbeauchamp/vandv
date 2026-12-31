@@ -81,5 +81,8 @@ if [ "$skip_build" -eq 0 ]; then
   lake build --wfail vandv-store-test
 fi
 test_bin="${repo_root}/.lake/build/bin/vandv-store-test"
-test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-store-tests: compiled vandv-store-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 "$test_bin" "$lean_test_dir"

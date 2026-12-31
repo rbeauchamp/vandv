@@ -36,7 +36,10 @@ if [ "$skip_build" -eq 0 ]; then
   lake build --wfail vandv-git-test
 fi
 test_bin="${repo_root}/.lake/build/bin/vandv-git-test"
-test ! -L "$test_bin" && test -f "$test_bin" && test -x "$test_bin"
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-git-tests: compiled vandv-git-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 
 GIT_SSH_COMMAND="/usr/bin/false-poisoned" \
 GIT_ASKPASS="/usr/bin/false-poisoned" \
