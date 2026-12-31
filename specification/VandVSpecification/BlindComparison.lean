@@ -266,6 +266,121 @@ theorem blind_case126_idempotent_effect_settlement :
     IdempotentEffectSettlement :=
   impl_o9_idempotentEffectSettlement
 
+theorem blind_case90_01_63_orphan_reap_clean_branch_deleted_and_human_only :
+    ∃ (ownership1 ownership2 : RepoOwnership)
+      (s1 s1' s2 s2' : KernelState) (t1 t2 : Nat)
+      (req1 req2 : OrphanReapRequest) (br1 br1' br2 br2' : BranchRunState) (arch1 : String),
+      ownership1.humanOnlyGovernance = true ∧
+      NonOwnerReachable ownership1 s1 ∧
+      findBranchRunByRunId? s1 req1.runId = some br1 ∧
+      orphanRunKindOfPhase br1.phase = some .parked ∧
+      req1.branchState = .verifiedAbsentLocallyAndRemote ∧
+      req1.worktreeState = .presentClean br1.submittedHead arch1 ∧
+      isValidArchiveRef arch1 = true ∧
+      step s1 t1 (.reapOrphanRun req1) = .ok (.appended s1' []) ∧
+      s1'.ledger = s1.ledger ∧
+      findBranchRunByRunId? s1' req1.runId = some br1' ∧
+      br1'.phase = .aborted (trimStr req1.reason) br1.submittedHead ∧
+      br1'.custody = some (.custodyReturned br1.submittedHead (some arch1)) ∧
+      NonOwnerReachable ownership2 s2 ∧
+      findBranchRunByRunId? s2 req2.runId = some br2 ∧
+      orphanRunKindOfPhase br2.phase = some .dead ∧
+      req2.branchState = .unverifiable ∧
+      t2 ≥ br2.lastActivityAtMs ∧
+      t2 - br2.lastActivityAtMs ≥ req2.retentionMs ∧
+      step s2 t2 (.reapOrphanRun req2) = .ok (.appended s2' []) ∧
+      s2'.ledger = s2.ledger ∧
+      findBranchRunByRunId? s2' req2.runId = some br2' ∧
+      br2'.phase = .aborted (trimStr req2.reason) br2.submittedHead :=
+  impl_o18_orphanReapFailClosed.2.2.2.2.2.2.2
+
+theorem blind_case90_05_post_publish_cleanup_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+      findBranchRunByRunId? s req.runId = some br →
+      ((∃ h pr, br.phase = .cleanPass h pr) ∨
+        (∃ h c pr, br.phase = .passedWithClosure h c pr) ∨
+        (∃ r h, br.phase = .aborted r h) ∨
+        (∃ pend out, br.phase = .awaitingEffect pend (.afterCleanup out) ∧ out.isPublishedPass = true) ∨
+        (∃ rs out, br.phase = .parkedForOwner rs (.resumeCleanup out) ∧ out.isPublishedPass = true)) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej := by
+  intro s nowMs req br hFind hPh
+  apply impl_o18_orphanReapFailClosed.2.1 s nowMs req br hFind
+  rcases hPh with ⟨h, pr, hp⟩ | ⟨h, c, pr, hp⟩ | ⟨r, h, hp⟩ | ⟨pend, out, hp, hPub⟩ | ⟨rs, out, hp, hPub⟩
+  · rw [hp]; rfl
+  · rw [hp]; rfl
+  · rw [hp]; rfl
+  · rw [hp]; simp [orphanRunKindOfPhase, hPub]
+  · rw [hp]; simp [orphanRunKindOfPhase, hPub]
+
+theorem blind_case90_11_15_held_lock_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest),
+      req.lockState = .held →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej :=
+  impl_o18_orphanReapFailClosed.1
+
+theorem blind_case90_16_23_dirty_moved_or_unreadable_worktree_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+      findBranchRunByRunId? s req.runId = some br →
+      (currentHeadOfRun br ≠ br.submittedHead ∨
+        (∃ h cl, req.worktreeState = .presentUnclean h cl) ∨
+        (∃ det, req.worktreeState = .unreadable det) ∨
+        (∃ h a, req.worktreeState = .presentClean h a ∧ h ≠ br.submittedHead)) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej := by
+  intro s nowMs req br hFind hBad
+  rcases hBad with hMoved | hUnclean | hUnreadable | ⟨h, a, hEq, hNe⟩
+  · exact impl_o18_orphanReapFailClosed.2.2.1 s nowMs req br hFind (.inl hMoved)
+  · exact impl_o18_orphanReapFailClosed.2.2.2.1 s nowMs req br hFind (.inl hUnclean)
+  · exact impl_o18_orphanReapFailClosed.2.2.2.1 s nowMs req br hFind (.inr (.inl hUnreadable))
+  · exact impl_o18_orphanReapFailClosed.2.2.2.1 s nowMs req br hFind (.inr (.inr (.inl ⟨h, a, hEq, .inl hNe⟩)))
+
+theorem blind_case90_28_29_push_in_progress_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState)
+      (wtId : String) (propHead : CommitSha) (archRef : String) (attested : Bool),
+      findBranchRunByRunId? s req.runId = some br →
+      br.custody = some (.pushInProgress wtId propHead archRef attested) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej := by
+  intro s nowMs req br wtId propHead archRef attested hFind hCust
+  apply impl_o18_orphanReapFailClosed.2.2.1 s nowMs req br hFind
+  right
+  rw [hCust]
+  rfl
+
+theorem blind_case90_35_42_unverifiable_or_active_branch_parked_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+      findBranchRunByRunId? s req.runId = some br →
+      orphanRunKindOfPhase br.phase = some .parked →
+      (req.branchState = .present ∨ req.branchState = .unverifiable) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej := by
+  intro s nowMs req br hFind hParked hBr
+  apply impl_o18_orphanReapFailClosed.2.2.2.2.1 s nowMs req br hFind hParked
+  rcases hBr with hP | hU
+  · rw [hP]; intro h; cases h
+  · rw [hU]; intro h; cases h
+
+theorem blind_case90_47_49_54_young_or_clock_skew_dead_rejected :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+      findBranchRunByRunId? s req.runId = some br →
+      orphanRunKindOfPhase br.phase = some .dead →
+      req.branchState ≠ .verifiedAbsentLocallyAndRemote →
+      (nowMs < br.lastActivityAtMs ∨ nowMs - br.lastActivityAtMs < req.retentionMs) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej :=
+  impl_o18_orphanReapFailClosed.2.2.2.2.2.1
+
+theorem blind_case90_55_60_archive_required_for_worktree_or_pipeline_owned :
+    ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+      findBranchRunByRunId? s req.runId = some br →
+      ((∃ h a, req.worktreeState = .presentClean h a ∧ isValidArchiveRef a = false) ∨
+        (∃ a, req.worktreeState = .absent (some a) ∧ isValidArchiveRef a = false) ∨
+        (req.worktreeState = .absent none ∧
+          ∃ wtId sub cur cl, br.custody = some (.pipelineOwned wtId sub cur cl))) →
+      ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej := by
+  intro s nowMs req br hFind hBad
+  apply impl_o18_orphanReapFailClosed.2.2.2.1 s nowMs req br hFind
+  rcases hBad with ⟨h, a, hEq, hInv⟩ | ⟨a, hEq, hInv⟩ | ⟨hEq, wtId, sub, cur, cl, hCust⟩
+  · exact .inr (.inr (.inl ⟨h, a, hEq, .inr hInv⟩))
+  · exact .inr (.inr (.inr (.inl ⟨a, hEq, hInv⟩)))
+  · exact .inr (.inr (.inr (.inr ⟨hEq, by rw [hCust]; rfl⟩)))
+
 theorem blind_case130_bounded_replay_equivalence :
     ReplaySnapshotEquivalence :=
   impl_o1_replaySnapshotEquivalence
@@ -317,8 +432,16 @@ noncomputable def kernelStepBlindComparison : LeanIntent.BlindComparison kernelS
     , ⟨blind_case108_ejection_splits_interaction_defect⟩
     , ⟨blind_case113_118_custody_and_prepush_attestation_safety⟩
     , ⟨blind_case120_failfast_same_branch_contention⟩
-    , ⟨blind_case126_idempotent_effect_settlement⟩ ]
-    "Mechanizes key concrete verdicts from the independent 136-case blind reading over verbatim INTENT.md and domain-model.md (see specification/comparison-notes.md), including #408, #409, #420, Case 64, Case 76, Case 80, Case 95 (Fork 5a), Case 108, Case 120, Case 126, and Fork 4."
+    , ⟨blind_case126_idempotent_effect_settlement⟩
+    , ⟨blind_case90_01_63_orphan_reap_clean_branch_deleted_and_human_only⟩
+    , ⟨blind_case90_05_post_publish_cleanup_rejected⟩
+    , ⟨blind_case90_11_15_held_lock_rejected⟩
+    , ⟨blind_case90_16_23_dirty_moved_or_unreadable_worktree_rejected⟩
+    , ⟨blind_case90_28_29_push_in_progress_rejected⟩
+    , ⟨blind_case90_35_42_unverifiable_or_active_branch_parked_rejected⟩
+    , ⟨blind_case90_47_49_54_young_or_clock_skew_dead_rejected⟩
+    , ⟨blind_case90_55_60_archive_required_for_worktree_or_pipeline_owned⟩ ]
+    "Mechanizes key concrete verdicts from the independent 136-case Phase 4 blind reading over verbatim INTENT.md and domain-model.md plus the 2026-12-31 independent 75-case #90 orphan-GC blind reading (see specification/comparison-notes.md), including #408, #409, #420, Case 64, Case 76, Case 80, Case 95 (Fork 5a), Case 108, Case 120, Case 126, Fork 4, and #90 Cases 1-75 (including push_in_progress fail-closed rejection)."
 
 noncomputable def replaySnapshotBlindComparison : LeanIntent.BlindComparison replaySnapshotRecord :=
   .cases

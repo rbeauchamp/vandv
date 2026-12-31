@@ -343,13 +343,11 @@ def isOrphanCleanPersistedCustody
   | some (.userOwned localHead) => localHead == submittedHead
   | some (.pipelineOwned _ subHead curHead .clean) =>
     subHead == submittedHead && curHead == submittedHead
-  | some (.pushInProgress _ proposedHead _ _) =>
-    proposedHead == submittedHead
   | _ => false
 
 def custodyRequiresOrphanArchiveRef (custody : Option WorktreeCustodyState) : Bool :=
   match custody with
-  | some (.pipelineOwned _ _ _ _) | some (.pushInProgress _ _ _ _) => true
+  | some (.pipelineOwned _ _ _ _) => true
   | _ => false
 
 def orphanWorktreeArchiveRef?
