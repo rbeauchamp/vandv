@@ -273,6 +273,8 @@ vandv sync --adopt-published --branch current --repo . --json
 
 Cancel a non-terminal run explicitly with interactive Owner auth (clean worktrees at `submittedHead` or archived heads clean up automatically; dirty, head-mismatched, unarchived, or `resumeResweepPrepare` worktrees are preserved on disk):
 
+> **Flag & persisted-owner pitfall:** The run selector flag is `--run <id>` (never invent alternate flag names from memory). While omitting `--owner` adopts persisted repository owners from `VANDV_HOME`, omitting `--actor` still defaults to `$USER`—which fails Fork 4 owner authentication whenever the persisted owner differs (for example, `repo-owner` on v1-migrated repositories). Before handing off an interactive `vandv abort` or `vandv respond` command, verify the run via `vandv status --run <id> --repo <path> --json` and pass `--actor <persisted-owner>` when persisted ownership differs from `$USER`.
+
 ```sh
 vandv abort --run run-feature-01 --branch current --reason "Abandoning superseded branch" --actor owner-id --owner owner-id --principal human-owner --human-only --repo . --remote origin --default-branch main --json
 ```
