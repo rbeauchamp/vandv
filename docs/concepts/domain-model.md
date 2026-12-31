@@ -356,6 +356,9 @@ stateDiagram-v2
     ParkedForOwner --> Sweeping : Explicit non-automated authorized Owner directs repair / Eliminated Upstream (incl. post-expiry cross-repo merge and pin; advancing Churn Watermark on chronic churn) or caller externally splits parked Change(s) (stable identity transfers history)
     ParkedForOwner --> Sweeping : Non-owner author re-sweep on non-reserved autoFixBudgetExhausted / boundedEffortExhausted resumeTwoPartClosure park with clean advanced HEAD (via write-ahead prepareResweepWorktree; unsafe/unprepared prepares park on resumeResweepPrepare, protected_paths modifications park on protectedPathModified, and clean settlement preserves incumbent ChangeIds and increments rework without fabricating SM1 recurrence)
     ParkedForOwner --> Aborted : Explicit non-automated authorized Owner aborts or bounded effort expires unresolved (fail closed)
+    ParkedForOwner --> Aborted : Non-destructive archive-before-reap orphan GC (vandv gc: unlocked, clean at curHead == submittedHead, source branch verified absent locally and remotely fail-closed; archives submittedHead under refs/vandv/archive/... before worktree removal, leaves s.ledger/SM1 unchanged, uniform under human_only_governance)
+    Sweeping --> Aborted : Non-destructive archive-before-reap orphan GC on crashed dead run (vandv gc: unlocked, clean at curHead == submittedHead, and either source branch verified absent locally and remotely fail-closed or age >= retention-ms; archives submittedHead before worktree removal, leaves s.ledger/SM1 unchanged, uniform under human_only_governance)
+    FirstPrinciplesRCA --> Aborted : Non-destructive archive-before-reap orphan GC on crashed dead run (same fail-closed archive-first predicates; leaves s.ledger/SM1 unchanged)
 
     PassedWithClosure --> [*] : Landed (each Change monitored for Gate Escapes)
     Aborted --> [*] : Closed without landing (held work preserved)

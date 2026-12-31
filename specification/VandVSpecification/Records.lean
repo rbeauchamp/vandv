@@ -76,6 +76,67 @@ def specHasUnfixedStagedAtHead
     | some d => d.detectedAtHead == newHead
     | none => false
 
+def specCurrentHeadOfRun (br : BranchRunState) : CommitSha :=
+  match br.phase with
+  | .sweeping _ _ h => h
+  | .firstPrinciplesRCA _ _ h => h
+  | .awaitingCI h _ => h
+  | .cleanPass h _ => h
+  | .passedWithClosure h _ _ => h
+  | .aborted _ h => h
+  | .awaitingEffect _ (.afterResweepWorktree h _ _ _) => h
+  | .awaitingEffect _ (.afterRebase h _) => h
+  | .awaitingEffect _ (.afterRepairCommit h _ _) => h
+  | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ h _) => h
+  | .awaitingEffect _ (.afterPublishFacts h) => h
+  | .awaitingEffect _ (.afterPrePushAttestation plan _ _) => plan.proposedHead
+  | .awaitingEffect _ (.afterPush h _ _) => h
+  | .awaitingEffect _ (.afterPublishPR h) => h
+  | .awaitingEffect _ (.afterCleanup out) => out.headSha
+  | .parkedForOwner _ (.clearVerifyNoSurface h _) => h
+  | .parkedForOwner _ (.resumeWorktreePrepare h) => h
+  | .parkedForOwner _ (.resumeResweepPrepare h _ _ _) => h
+  | .parkedForOwner _ (.resumeTwoPartClosure h _) => h
+  | .parkedForOwner _ (.resumeSweepStep _ h _) => h
+  | .parkedForOwner _ (.resumePublish h) => h
+  | .parkedForOwner _ (.resumeCI h _) => h
+  | .parkedForOwner _ (.resumeCleanup out) => out.headSha
+  | .awaitingEffect _ .afterPolicyLoad | .awaitingEffect _ .afterWorktreePrepare =>
+    match br.custody with
+    | some (.pipelineOwned _ _ h _) => h
+    | some (.pushInProgress _ h _ _) => h
+    | some (.userOwned h) => h
+    | some (.custodyReturned h _) => h
+    | some (.strandedRecoverable _ h _ _) => h
+    | none => br.submittedHead
+
+def specOrphanRunKindOfPhase : SM2Phase → Option OrphanRunKind
+  | .cleanPass _ _ | .passedWithClosure _ _ _ | .aborted _ _ => none
+  | .awaitingEffect _ (.afterCleanup out) =>
+    if out.isPublishedPass then none else some .dead
+  | .parkedForOwner _ (.resumeCleanup out) =>
+    if out.isPublishedPass then none else some .parked
+  | .awaitingEffect _ _ | .sweeping _ _ _ | .firstPrinciplesRCA _ _ _ | .awaitingCI _ _ =>
+    some .dead
+  | .parkedForOwner _ _ =>
+    some .parked
+
+def specIsOrphanCleanPersistedCustody
+    (custody : Option WorktreeCustodyState)
+    (submittedHead : CommitSha) : Bool :=
+  match custody with
+  | some (.userOwned localHead) => localHead == submittedHead
+  | some (.pipelineOwned _ subHead curHead .clean) =>
+    subHead == submittedHead && curHead == submittedHead
+  | some (.pushInProgress _ proposedHead _ _) =>
+    proposedHead == submittedHead
+  | _ => false
+
+def specCustodyRequiresOrphanArchiveRef (custody : Option WorktreeCustodyState) : Bool :=
+  match custody with
+  | some (.pipelineOwned _ _ _ _) | some (.pushInProgress _ _ _ _) => true
+  | _ => false
+
 def specTakeSnapshot (s : KernelState) : Snapshot :=
   { schemaVersion := currentSchemaVersion
     repo := s.ledger.repo
@@ -650,6 +711,88 @@ def SpecAuthorResweepFailClosed (f : KernelStepFn) : Prop :=
     f s1 t2 (.effectCompleted pend.idempotencyKey (.resweepWorktreePrepared newHead .clean true [])) = .ok (.appended s2 cmds2) ∧
     s2.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds + 1)
 
+def SpecOrphanReapFailClosed (f : KernelStepFn) : Prop :=
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest),
+    req.lockState = .held →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    specFindBranchRunByRunId? s req.runId = some br →
+    specOrphanRunKindOfPhase br.phase = none →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    specFindBranchRunByRunId? s req.runId = some br →
+    (specCurrentHeadOfRun br ≠ br.submittedHead ∨
+      specIsOrphanCleanPersistedCustody br.custody br.submittedHead = false) →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    specFindBranchRunByRunId? s req.runId = some br →
+    ((∃ h cl, req.worktreeState = .presentUnclean h cl) ∨
+      (∃ det, req.worktreeState = .unreadable det) ∨
+      (∃ h a, req.worktreeState = .presentClean h a ∧ (h ≠ br.submittedHead ∨ isValidArchiveRef a = false)) ∨
+      (∃ a, req.worktreeState = .absent (some a) ∧ isValidArchiveRef a = false) ∨
+      (req.worktreeState = .absent none ∧ specCustodyRequiresOrphanArchiveRef br.custody = true)) →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    specFindBranchRunByRunId? s req.runId = some br →
+    specOrphanRunKindOfPhase br.phase = some .parked →
+    req.branchState ≠ .verifiedAbsentLocallyAndRemote →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    specFindBranchRunByRunId? s req.runId = some br →
+    specOrphanRunKindOfPhase br.phase = some .dead →
+    req.branchState ≠ .verifiedAbsentLocallyAndRemote →
+    (nowMs < br.lastActivityAtMs ∨ nowMs - br.lastActivityAtMs < req.retentionMs) →
+    ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (ownership : RepoOwnership) (s : KernelState) (nowMs : Nat)
+      (req : OrphanReapRequest) (br : BranchRunState) (disp : StepJournalDisposition),
+    StepReachable f ownership s →
+    specFindBranchRunByRunId? s req.runId = some br →
+    f s nowMs (.reapOrphanRun req) = .ok disp →
+    ∃ s' kind archRef?,
+      disp = .appended s' [] ∧
+      req.lockState = .unlockedOrMissing ∧
+      specOrphanRunKindOfPhase br.phase = some kind ∧
+      specCurrentHeadOfRun br = br.submittedHead ∧
+      specIsOrphanCleanPersistedCustody br.custody br.submittedHead = true ∧
+      (req.branchState = .verifiedAbsentLocallyAndRemote ∨
+        (kind = .dead ∧ nowMs ≥ br.lastActivityAtMs ∧ nowMs - br.lastActivityAtMs ≥ req.retentionMs)) ∧
+      (∀ h a, req.worktreeState = .presentClean h a →
+        h = br.submittedHead ∧ isValidArchiveRef a = true ∧ archRef? = some a) ∧
+      (specCustodyRequiresOrphanArchiveRef br.custody = true →
+        ∃ a, archRef? = some a ∧ isValidArchiveRef a = true) ∧
+      (∀ a, archRef? = some a → isValidArchiveRef a = true) ∧
+      s'.ledger = s.ledger ∧
+      ∃ br', specFindBranchRunByRunId? s' req.runId = some br' ∧
+        br'.phase = .aborted (trimStr req.reason) br.submittedHead ∧
+        br'.stagedClosures = [] ∧
+        br'.defects = br.defects ∧
+        br'.custody = some (.custodyReturned br.submittedHead archRef?)) ∧
+  (∃ (ownership1 ownership2 : RepoOwnership)
+      (s1 s1' s2 s2' : KernelState) (t1 t2 : Nat)
+      (req1 req2 : OrphanReapRequest) (br1 br1' br2 br2' : BranchRunState) (arch1 : String),
+    ownership1.humanOnlyGovernance = true ∧
+    StepNonOwnerReachable f ownership1 s1 ∧
+    specFindBranchRunByRunId? s1 req1.runId = some br1 ∧
+    specOrphanRunKindOfPhase br1.phase = some .parked ∧
+    req1.branchState = .verifiedAbsentLocallyAndRemote ∧
+    req1.worktreeState = .presentClean br1.submittedHead arch1 ∧
+    isValidArchiveRef arch1 = true ∧
+    f s1 t1 (.reapOrphanRun req1) = .ok (.appended s1' []) ∧
+    s1'.ledger = s1.ledger ∧
+    specFindBranchRunByRunId? s1' req1.runId = some br1' ∧
+    br1'.phase = .aborted (trimStr req1.reason) br1.submittedHead ∧
+    br1'.custody = some (.custodyReturned br1.submittedHead (some arch1)) ∧
+    StepNonOwnerReachable f ownership2 s2 ∧
+    specFindBranchRunByRunId? s2 req2.runId = some br2 ∧
+    specOrphanRunKindOfPhase br2.phase = some .dead ∧
+    req2.branchState = .unverifiable ∧
+    t2 ≥ br2.lastActivityAtMs ∧
+    t2 - br2.lastActivityAtMs ≥ req2.retentionMs ∧
+    f s2 t2 (.reapOrphanRun req2) = .ok (.appended s2' []) ∧
+    s2'.ledger = s2.ledger ∧
+    specFindBranchRunByRunId? s2' req2.runId = some br2' ∧
+    br2'.phase = .aborted (trimStr req2.reason) br2.submittedHead)
+
 def kernelStepRecord : IntentRecord KernelStepFn where
   shape := .function KernelState (fun _ => Nat → InputEvent → Except DomainRejection StepJournalDisposition)
   dom := []
@@ -669,7 +812,8 @@ def kernelStepRecord : IntentRecord KernelStepFn where
     , ⟨"o14_custody_and_prepush_attestation_safety", SpecCustodyAndPrePushAttestationSafety⟩
     , ⟨"o15_no_premature_sm1_mutation", SpecNoPrematureSM1Mutation⟩
     , ⟨"o16_multi_change_batch_recurrence", SpecMultiChangeBatchRecurrence⟩
-    , ⟨"o17_author_resweep_fail_closed", SpecAuthorResweepFailClosed⟩ ]
+    , ⟨"o17_author_resweep_fail_closed", SpecAuthorResweepFailClosed⟩
+    , ⟨"o18_orphan_reap_fail_closed", SpecOrphanReapFailClosed⟩ ]
   vocab :=
     [ ⟨"IsInitState", RepoOwnership × KernelState, fun p => p.2 = specInit p.1⟩
     , ⟨"PhaseRequiresClosed", SM2Phase, specPhaseRequiresClosed⟩

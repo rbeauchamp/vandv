@@ -243,6 +243,29 @@ def projectAuthorResweepCandidate
         none
     | _, _, _ => none
 
+inductive OrphanReapPrecheck where
+  | notEligibleTerminalOrPublished
+  | dirtyOrMovedCustody
+  | eligibleCandidate (kind : OrphanRunKind) (branch : BranchRef) (submittedHead : CommitSha)
+      (worktreeId : Option String) (requiresArchiveRef : Bool) (lastActivityAtMs : Nat)
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+def projectOrphanReapPrecheck (s : KernelState) (runId : RunId) : OrphanReapPrecheck :=
+  match findBranchRunByRunId? s runId with
+  | none => .notEligibleTerminalOrPublished
+  | some br =>
+    match orphanRunKindOfPhase br.phase with
+    | none => .notEligibleTerminalOrPublished
+    | some kind =>
+      if currentHeadOfRun br != br.submittedHead ||
+          !isOrphanCleanPersistedCustody br.custody br.submittedHead then
+        .dirtyOrMovedCustody
+      else
+        .eligibleCandidate kind br.branch br.submittedHead
+          (custodyWorktreeId? br.custody)
+          (custodyRequiresOrphanArchiveRef br.custody)
+          br.lastActivityAtMs
+
 inductive PendingObligation where
   | completeCheckStep (step : CheckStep)
   | closeChangeDefect (defectId : DefectId) (source : DefectSource)

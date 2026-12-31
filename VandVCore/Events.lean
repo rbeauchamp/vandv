@@ -444,6 +444,43 @@ inductive ObservedExternalFact where
   | pullRequestMissing
   deriving DecidableEq
 
+inductive OrphanLockObservation where
+  | held
+  | unlockedOrMissing
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+inductive OrphanBranchObservation where
+  | present
+  | unverifiable
+  | verifiedAbsentLocallyAndRemote
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+inductive OrphanWorktreeObservation where
+  | absent (archiveRef : Option String)
+  | presentClean (observedHead : CommitSha) (archiveRef : String)
+  | presentUnclean (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
+  | unreadable (detail : String)
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+inductive OrphanRunKind where
+  | parked
+  | dead
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+inductive OrphanReapTrigger where
+  | branchDeleted
+  | deadPastRetention
+  deriving @[expose] Repr, @[expose] DecidableEq
+
+structure OrphanReapRequest where
+  runId : RunId
+  lockState : OrphanLockObservation
+  branchState : OrphanBranchObservation
+  worktreeState : OrphanWorktreeObservation
+  retentionMs : Nat
+  reason : String
+  deriving @[expose] Repr, @[expose] DecidableEq
+
 inductive InputEvent where
   | enterChangeSet (req : GateEntryRequest)
   | reviewStepReported (runId : RunId) (report : ReviewStepReport)
@@ -459,6 +496,7 @@ inductive InputEvent where
   | reconcilePendingEffect (key : IdempotencyKey) (observed : ObservedExternalFact)
   | resumeInterruptedStep (runId : RunId) (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
   | authorResweep (runId : RunId) (newHead : CommitSha) (authorActors : NonEmptyList ActorId)
+  | reapOrphanRun (req : OrphanReapRequest)
   | forgeCIReported (runId : RunId) (ci : ForgeCIOutcome)
   | recordGateEscape (escape : GateEscape)
   deriving DecidableEq
@@ -716,6 +754,7 @@ inductive PersistedEvent where
   | reconcilePendingEffect (key : IdempotencyKey) (observed : ObservedExternalFact)
   | resumeInterruptedStep (runId : RunId) (observedHead : CommitSha) (cleanliness : WorktreeCleanliness)
   | authorResweep (runId : RunId) (newHead : CommitSha) (authorActors : NonEmptyList ActorId)
+  | reapOrphanRun (req : OrphanReapRequest)
   | forgeCIReported (runId : RunId) (ci : ForgeCIOutcome)
   | recordGateEscape (escape : GateEscape)
   deriving DecidableEq
@@ -755,6 +794,7 @@ def eraseToPersistedEvent : InputEvent → PersistedEvent
   | .reconcilePendingEffect k obs => .reconcilePendingEffect k obs
   | .resumeInterruptedStep rid h cl => .resumeInterruptedStep rid h cl
   | .authorResweep rid h actors => .authorResweep rid h actors
+  | .reapOrphanRun req => .reapOrphanRun req
   | .forgeCIReported rid ci => .forgeCIReported rid ci
   | .recordGateEscape e => .recordGateEscape e
 

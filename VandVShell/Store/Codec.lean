@@ -1956,6 +1956,76 @@ def decObservedFact (v : JsonValue) : Except DecodeError ObservedExternalFact :=
   | "pull-request-missing" => .ok .pullRequestMissing
   | other => .error (errMsg "observed_external_fact" s!"unknown observed external fact kind: {other}")
 
+def encOrphanLockObservation : OrphanLockObservation → JsonValue
+  | .held => .str "held"
+  | .unlockedOrMissing => .str "unlocked-or-missing"
+
+def decOrphanLockObservation (v : JsonValue) : Except DecodeError OrphanLockObservation :=
+  match v with
+  | .str "held" => .ok .held
+  | .str "unlocked-or-missing" => .ok .unlockedOrMissing
+  | _ => .error (errMsg "orphan_lock_observation" "invalid orphan lock observation")
+
+def encOrphanBranchObservation : OrphanBranchObservation → JsonValue
+  | .present => .str "present"
+  | .unverifiable => .str "unverifiable"
+  | .verifiedAbsentLocallyAndRemote => .str "verified-absent-locally-and-remote"
+
+def decOrphanBranchObservation (v : JsonValue) : Except DecodeError OrphanBranchObservation :=
+  match v with
+  | .str "present" => .ok .present
+  | .str "unverifiable" => .ok .unverifiable
+  | .str "verified-absent-locally-and-remote" => .ok .verifiedAbsentLocallyAndRemote
+  | _ => .error (errMsg "orphan_branch_observation" "invalid orphan branch observation")
+
+def encOrphanWorktreeObservation : OrphanWorktreeObservation → JsonValue
+  | .absent arch? =>
+    .obj [("kind", .str "absent"), ("archive_ref", encOpt JsonValue.str arch?)]
+  | .presentClean h arch =>
+    .obj [("kind", .str "present-clean"), ("observed_head", .str h.value), ("archive_ref", .str arch)]
+  | .presentUnclean h cl =>
+    .obj [("kind", .str "present-unclean"), ("observed_head", .str h.value), ("cleanliness", encWorktreeCleanliness cl)]
+  | .unreadable detail =>
+    .obj [("kind", .str "unreadable"), ("detail", .str detail)]
+
+def decOrphanWorktreeObservation (v : JsonValue) : Except DecodeError OrphanWorktreeObservation := do
+  let es ← jsonObjectStrict "orphan_worktree_observation" v
+    ["kind", "archive_ref", "observed_head", "cleanliness", "detail"]
+  match ← reqStr "orphan_worktree_observation" es "kind" with
+  | "absent" =>
+    .ok (.absent (← optStr "orphan_worktree_observation" es "archive_ref"))
+  | "present-clean" =>
+    .ok (.presentClean
+      (← CommitSha.parse (← reqStr "orphan_worktree_observation" es "observed_head"))
+      (← reqStr "orphan_worktree_observation" es "archive_ref"))
+  | "present-unclean" =>
+    .ok (.presentUnclean
+      (← CommitSha.parse (← reqStr "orphan_worktree_observation" es "observed_head"))
+      (← decWorktreeCleanliness (← reqField "orphan_worktree_observation" es "cleanliness")))
+  | "unreadable" =>
+    .ok (.unreadable (← reqStr "orphan_worktree_observation" es "detail"))
+  | other => .error (errMsg "orphan_worktree_observation" s!"unknown orphan worktree observation kind: {other}")
+
+def encOrphanReapRequest (req : OrphanReapRequest) : JsonValue :=
+  .obj
+    [ ("run_id", .str req.runId.value)
+    , ("lock_state", encOrphanLockObservation req.lockState)
+    , ("branch_state", encOrphanBranchObservation req.branchState)
+    , ("worktree_state", encOrphanWorktreeObservation req.worktreeState)
+    , ("retention_ms", JsonValue.ofNat req.retentionMs)
+    , ("reason", .str req.reason) ]
+
+def decOrphanReapRequest (v : JsonValue) : Except DecodeError OrphanReapRequest := do
+  let es ← jsonObjectStrict "orphan_reap_request" v
+    ["run_id", "lock_state", "branch_state", "worktree_state", "retention_ms", "reason"]
+  .ok
+    { runId := ← RunId.parse (← reqStr "orphan_reap_request" es "run_id")
+      lockState := ← decOrphanLockObservation (← reqField "orphan_reap_request" es "lock_state")
+      branchState := ← decOrphanBranchObservation (← reqField "orphan_reap_request" es "branch_state")
+      worktreeState := ← decOrphanWorktreeObservation (← reqField "orphan_reap_request" es "worktree_state")
+      retentionMs := ← reqNat "orphan_reap_request" es "retention_ms"
+      reason := ← reqStr "orphan_reap_request" es "reason" }
+
 def persistedEventKind : PersistedEvent → String
   | .enterChangeSet _ => "enter-changeset"
   | .reviewStepReported _ _ => "review-step-reported"
@@ -1969,6 +2039,7 @@ def persistedEventKind : PersistedEvent → String
   | .reconcilePendingEffect _ _ => "reconcile-pending-effect"
   | .resumeInterruptedStep _ _ _ => "resume-interrupted-step"
   | .authorResweep _ _ _ => "author-resweep"
+  | .reapOrphanRun _ => "reap-orphan-run"
   | .forgeCIReported _ _ => "forge-ci-reported"
   | .recordGateEscape _ => "record-gate-escape"
 
@@ -2009,6 +2080,8 @@ def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String :
       , ("run_id", .str rid.value)
       , ("new_head", .str h.value)
       , ("author_actors", encNel (fun a => .str a.value) actors) ]
+  | .reapOrphanRun req =>
+    .obj [("kind", .str "reap-orphan-run"), ("request", encOrphanReapRequest req)]
   | .forgeCIReported rid ci =>
     .obj [("kind", .str "forge-ci-reported"), ("run_id", .str rid.value), ("ci", encForgeCIOutcome ci)]
   | .recordGateEscape esc =>
@@ -2076,6 +2149,8 @@ def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := 
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
       (← CommitSha.parse (← reqStr "persisted_event" es "new_head"))
       (← reqNel "persisted_event" es "author_actors" (decodeStringWith "actor_id" ActorId.parse)))
+  | "reap-orphan-run" =>
+    .ok (.reapOrphanRun (← decOrphanReapRequest (← reqField "persisted_event" es "request")))
   | "forge-ci-reported" =>
     .ok (.forgeCIReported
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))

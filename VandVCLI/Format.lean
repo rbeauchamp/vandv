@@ -486,6 +486,8 @@ def journalEventDetail (ev : PersistedEvent) : Option String :=
     | .authorResweep _ head actors =>
       let actorStr := String.intercalate ", " (actors.toList.map (·.value))
       some s!"author re-sweep requested at {head.value} (actors={actorStr})"
+    | .reapOrphanRun req =>
+      some s!"orphan GC reaped ({redactSecretsForLog req.reason})"
     | .forgeCIReported _ ci =>
       match ci with
       | .checksPassed _ => some "CI checks passed"

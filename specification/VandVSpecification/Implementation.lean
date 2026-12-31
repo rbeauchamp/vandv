@@ -91,11 +91,14 @@ theorem impl_o16_multiChangeBatchRecurrence : MultiChangeBatchRecurrence :=
 theorem impl_o17_authorResweepFailClosed : AuthorResweepFailClosed :=
   o17_authorResweepFailClosed
 
+theorem impl_o18_orphanReapFailClosed : OrphanReapFailClosed :=
+  o18_orphanReapFailClosed
+
 theorem kernelStep_meets : kernelStepRecord.Meets VandVCore.step := by
   refine ⟨IntentRecord.dom_of_nil rfl _, ?_⟩
   intro c hc
   simp only [kernelStepRecord, List.mem_cons, List.not_mem_nil, or_false] at hc
-  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · obtain ⟨h1, _, _, ownership, s, s', nowMs, rid?, dec, cmds, hR, hOrig, hSt⟩ :=
       o2_noUnattendedOwnerAuthority
     exact ⟨h1, ownership, s, s', nowMs, rid?, dec, cmds, stepReachable_iff_reachable.mpr hR, hOrig, hSt⟩
@@ -188,6 +191,19 @@ theorem kernelStep_meets : kernelStepRecord.Meets VandVCore.step := by
     refine ⟨hBad, fun hOk => ?_⟩
     obtain ⟨hOh, hSm1, hCA, hRew', br', hF2, hCh, hSub, hRec, _⟩ := hGood hOk
     exact ⟨hOh, hSm1, hCA, hRew', br', hF2, hCh, hSub, hRec⟩
+  · obtain ⟨h1, h2, h3, h4, h5, h6, h7,
+        o1, o2, s1, s1', s2, s2', t1, t2, req1, req2, br1, br1', br2, br2', arch1,
+        hGov1, hR1, hF1, hK1, hB1, hW1, hA1, hSt1, hL1, hF1', hP1', hC1',
+        hR2, hF2, hK2, hB2, hGe2, hAge2, hSt2, hL2, hF2', hP2'⟩ :=
+      o18_orphanReapFailClosed
+    exact ⟨h1, h2, h3, h4, h5, h6,
+      fun o s t req br disp hR' =>
+        h7 o s t req br disp (stepReachable_iff_reachable.mp hR'),
+      o1, o2, s1, s1', s2, s2', t1, t2, req1, req2, br1, br1', br2, br2', arch1,
+      hGov1, stepNonOwnerReachable_iff_nonOwnerReachable.mpr hR1,
+      hF1, hK1, hB1, hW1, hA1, hSt1, hL1, hF1', hP1', hC1',
+      stepNonOwnerReachable_iff_nonOwnerReachable.mpr hR2,
+      hF2, hK2, hB2, hGe2, hAge2, hSt2, hL2, hF2', hP2'⟩
 
 theorem kernelStep_fulfilled : kernelStepRecord.Fulfilled VandVCore.step :=
   fun _ => kernelStep_meets.2

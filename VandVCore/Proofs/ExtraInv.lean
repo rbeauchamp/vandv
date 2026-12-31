@@ -2427,6 +2427,39 @@ theorem extraInv_stepPersisted
             · cases h
             · cases h
               exact ⟨hE, publishStagedEmpty_nil _⟩
+  | reapOrphanRun req =>
+    dsimp only at h
+    split at h
+    · cases h
+    · unfold handleReapOrphanRun at h
+      cases hReq : requireBranchRun s req.runId with
+      | error _ => rw [hReq] at h; cases h
+      | ok br =>
+        rw [hReq] at h; dsimp only at h
+        cases hLock : req.lockState with
+        | held => rw [hLock] at h; cases h
+        | unlockedOrMissing =>
+          rw [hLock] at h; dsimp only at h
+          cases hKind : orphanRunKindOfPhase br.phase with
+          | none => rw [hKind] at h; cases h
+          | some kind =>
+            rw [hKind] at h; dsimp only at h
+            split at h
+            · cases h
+            · cases hWt : orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+              | error _ => rw [hWt] at h; cases h
+              | ok _ =>
+                rw [hWt] at h; dsimp only at h
+                cases hTrig : orphanReapTrigger? kind req.branchState br.lastActivityAtMs nowMs req.retentionMs with
+                | none => rw [hTrig] at h; cases h
+                | some _ =>
+                  rw [hTrig] at h; dsimp only at h
+                  split at h
+                  · cases h
+                  · split at h
+                    · cases h
+                    · exact finalize_extra h hE ⟨reviewRecheckWF_nil_rem _ rfl (fun _ _ _ hp => (by cases hp)),
+                        fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
 
 theorem extraInv_step
     {s s' : KernelState} {nowMs : Nat} {ev : InputEvent} {cmds : List EffectCommand}

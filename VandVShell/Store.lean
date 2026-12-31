@@ -387,6 +387,7 @@ def eventRunId? : PersistedEvent → Option RunId
   | .reconcilePendingEffect key _ => some key.runId
   | .resumeInterruptedStep rid _ _ => some rid
   | .authorResweep rid _ _ => some rid
+  | .reapOrphanRun req => some req.runId
   | .forgeCIReported rid _ => some rid
   | .recordGateEscape _ => none
 
