@@ -8,7 +8,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.1.x` / `main` | Yes |
+| Latest `0.x` release / `main` | Yes |
 
 Security fixes land on `main` and ship as signed Semantic Versioning tags on [GitHub Releases](https://github.com/rbeauchamp/vandv/releases).
 

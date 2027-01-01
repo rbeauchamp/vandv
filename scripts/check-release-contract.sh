@@ -462,6 +462,147 @@ run_markdown_contract() {
       else
         abort("check-release-contract: internal error: unsupported extract output mode #{out_mode}")
       end
+
+    when "security"
+      tag, sec_path = ARGV.fetch(1), ARGV.fetch(2)
+      is_prerelease = (tag == "pre-release")
+      if is_prerelease
+        t_maj = t_min = t_pat = nil
+      else
+        t_maj, t_min, t_pat = tag.sub(/\Av/, "").split(".").map(&:to_i)
+      end
+
+      records = parse_fenced_lines(validate_utf8_and_controls!(File.binread(sec_path), "SECURITY.md"))
+      matches = 0
+      capturing = false
+      section_lines = []
+      records.each do |lineno, line, is_fenced|
+        if !is_fenced && line.match?(/\A {0,3}\#{1,2}(?:[ \t]+|\z)/)
+          capturing = false
+          if line.match?(/\A {0,3}##[ \t]+Supported Versions[ \t]*\z/i)
+            abort("check-release-contract: malformed SECURITY.md heading at line #{lineno}: #{line}") unless line == "## Supported Versions"
+            matches += 1
+            abort("check-release-contract: duplicate SECURITY.md section for Supported Versions") if matches > 1
+            capturing = true
+            next
+          end
+        end
+        next unless capturing && !is_fenced
+        section_lines << [lineno, line]
+      end
+      abort("check-release-contract: missing SECURITY.md section \"## Supported Versions\"") if matches == 0
+      abort("check-release-contract: empty SECURITY.md \"## Supported Versions\" section") if section_lines.all? { |_l, s| s.strip.empty? }
+
+      ver_re = /(?<![A-Za-z0-9._-])(v?)([0-9]+)\.([0-9]+|[xX*])(?:\.([0-9]+|[xX*]))?((?:\.[A-Za-z0-9*]+)*)(?:-([A-Za-z0-9.-]+))?(?!(?:[A-Za-z0-9_-]|\.[A-Za-z0-9*]))/
+
+      validate_line = lambda do |lineno, text, is_no_row|
+        pos = 0
+        while (m = ver_re.match(text, pos))
+          tok = m[0]
+          prefix = text[0...m.begin(0)]
+          maj_s, min_s, pat_s, extra_s, pre_s = m[2], m[3], m[4], m[5], m[6]
+          pos = m.end(0)
+
+          if !extra_s.empty?
+            abort("check-release-contract: malformed version token #{tok.inspect} in SECURITY.md Supported Versions at line #{lineno}")
+          end
+          if maj_s.match?(/\A0[0-9]/) || min_s.match?(/\A0[0-9]/) || (pat_s && pat_s.match?(/\A0[0-9]/))
+            abort("check-release-contract: non-canonical version token #{tok.inspect} in SECURITY.md Supported Versions at line #{lineno}")
+          end
+          if pre_s
+            abort("check-release-contract: prerelease version token #{tok.inspect} in SECURITY.md Supported Versions at line #{lineno}")
+          end
+
+          min_wild = min_s.match?(/\A[xX*]\z/)
+          pat_wild = pat_s && pat_s.match?(/\A[xX*]\z/)
+          if min_wild && !pat_s.nil?
+            abort("check-release-contract: malformed version token #{tok.inspect} in SECURITY.md Supported Versions at line #{lineno}")
+          end
+
+          maj = maj_s.to_i
+          has_le = prefix.match?(/<=[ \t]*\x60?[ \t]*\z/)
+          has_lt = !has_le && prefix.match?(/<[ \t]*\x60?[ \t]*\z/)
+
+          if is_prerelease
+            if is_no_row
+              if min_wild && maj == 0 && !has_lt
+                abort("check-release-contract: SECURITY.md marks pre-release 0.x series unsupported via #{tok.inspect} at line #{lineno}")
+              end
+            else
+              if !min_wild
+                abort("check-release-contract: SECURITY.md Supported Versions pins concrete version #{tok.inspect} during pre-release 0.0.0-dev at line #{lineno}")
+              elsif maj != 0 || has_lt
+                abort("check-release-contract: SECURITY.md Supported Versions entry #{tok.inspect} does not match pre-release 0.0.0-dev at line #{lineno}")
+              end
+            end
+          elsif is_no_row
+            marks_current =
+              if min_wild
+                has_lt ? (t_maj < maj) : (has_le ? (t_maj <= maj) : (t_maj == maj))
+              elsif pat_s.nil? || pat_wild
+                min_v = min_s.to_i
+                cmp = ([t_maj, t_min] <=> [maj, min_v])
+                has_lt ? (cmp < 0) : (has_le ? (cmp <= 0) : (cmp == 0))
+              else
+                min_v = min_s.to_i
+                pat_v = pat_s.to_i
+                cmp = ([t_maj, t_min, t_pat] <=> [maj, min_v, pat_v])
+                has_lt ? (cmp < 0) : (has_le ? (cmp <= 0) : (cmp == 0))
+              end
+            if marks_current
+              abort("check-release-contract: SECURITY.md Supported Versions marks current release #{tag} unsupported via #{tok.inspect} at line #{lineno}")
+            end
+          else
+            if has_lt
+              abort("check-release-contract: SECURITY.md Supported Versions entry #{tok.inspect} excludes #{tag} at line #{lineno}")
+            end
+            if min_wild
+              unless maj == t_maj
+                abort("check-release-contract: SECURITY.md Supported Versions entry #{tok.inspect} does not match #{tag} at line #{lineno}")
+              end
+            elsif pat_s.nil? || pat_wild
+              unless maj == t_maj && min_s.to_i == t_min
+                abort("check-release-contract: SECURITY.md Supported Versions entry #{tok.inspect} does not match #{tag} at line #{lineno}")
+              end
+            else
+              unless maj == t_maj && min_s.to_i == t_min && pat_s.to_i == t_pat
+                abort("check-release-contract: SECURITY.md Supported Versions entry #{tok.inspect} does not match #{tag} at line #{lineno}")
+              end
+            end
+          end
+        end
+      end
+
+      supported_rows = 0
+      section_lines.each do |lineno, line|
+        stripped = line.strip
+        next if stripped.empty?
+        if stripped.include?("|")
+          next if stripped.match?(/\A\|?(?:[ \t]*:?-+:?[ \t]*\|)+[ \t]*:?-+:?[ \t]*\|?\z/)
+          raw_cells = stripped.split("|", -1)
+          raw_cells.shift if stripped.start_with?("|")
+          raw_cells.pop if stripped.end_with?("|")
+          if raw_cells.length >= 2
+            c0 = raw_cells[0].strip.gsub(/[*_\x60]/, "").strip.downcase
+            c1 = raw_cells[1].strip.gsub(/[*_\x60]/, "").strip.downcase
+            next if c0 == "version" && c1 == "supported"
+            if c1 == "yes"
+              supported_rows += 1
+              validate_line.call(lineno, stripped, false)
+            elsif c1 == "no"
+              validate_line.call(lineno, raw_cells[0], true)
+            else
+              validate_line.call(lineno, stripped, false)
+            end
+            next
+          end
+        end
+        validate_line.call(lineno, line, false)
+      end
+
+      if supported_rows == 0
+        abort("check-release-contract: SECURITY.md \"## Supported Versions\" must include at least one supported (Yes) row")
+      end
     else
       abort("check-release-contract: internal error: unsupported markdown mode #{mode}")
     end
@@ -516,6 +657,16 @@ check_readme_badge_parity() {
   ' -- "$crbp_tag" "$crbp_readme" || return 1
 }
 
+check_security_supported_versions() {
+  cssv_tag="$1"
+  if [ "$cssv_tag" != "pre-release" ]; then
+    validate_semver_tag "$cssv_tag" || return 1
+  fi
+  resolve_regular_file "SECURITY.md" "$2" || return 1
+  run_markdown_contract security "$cssv_tag" "$RESOLVED_FILE_PATH" || return 1
+  return 0
+}
+
 verify_binary_version_and_caps() {
   resolve_regular_binary "$1" || return 1
   vbvc_bin="$RESOLVED_BINARY_PATH"
@@ -561,6 +712,7 @@ verify_version_parity() {
   extract_changelog_notes "$vvp_tag" "${vvp_repo_dir}/CHANGELOG.md" check-only "" || return 1
 
   check_readme_badge_parity "$vvp_tag" "${vvp_repo_dir}/README.md" || return 1
+  check_security_supported_versions "$vvp_tag" "${vvp_repo_dir}/SECURITY.md" || return 1
 
   if [ "$vvp_has_binary" -eq 1 ]; then
     verify_binary_version_and_caps "$vvp_binary" "$vvp_expected_ver" || return 1
@@ -1302,11 +1454,13 @@ run_live_repo_check() {
 
   require_regular_file "LICENSE" "LICENSE" || return 1
   require_regular_file "README.md" "README.md" || return 1
+  require_regular_file "SECURITY.md" "SECURITY.md" || return 1
   check_changelog_baseline "CHANGELOG.md" || return 1
   check_release_workflow ".github/workflows/release.yml" || return 1
 
   src_ver="$(extract_source_version "VandVCore/Version.lean")" || return 1
   if [ "$src_ver" = "0.0.0-dev" ]; then
+    check_security_supported_versions "pre-release" "${repo_root}/SECURITY.md" || return 1
     rlrc_mode="pre-release"
     rlrc_dry_tag="v0.0.0"
   else
@@ -1350,9 +1504,9 @@ run_live_repo_check() {
   fi
 
   if [ "$rlrc_mode" = "pre-release" ]; then
-    echo "check-release-contract: OK (pre-release toolVersion=${src_ver}, workflow and baseline contract verified)"
+    echo "check-release-contract: OK (pre-release toolVersion=${src_ver}, workflow, SECURITY.md, and baseline contract verified)"
   else
-    echo "check-release-contract: OK (release toolVersion=${src_ver}, CHANGELOG/README/workflow contract verified)"
+    echo "check-release-contract: OK (release toolVersion=${src_ver}, CHANGELOG/README/SECURITY/workflow contract verified)"
   fi
 }
 
@@ -1410,6 +1564,17 @@ EOF
 # vandv
 
 Plain-English overview.
+EOF
+    cat <<'EOF' > "${mfr_dir}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| Latest `0.x` release / `main` | Yes |
+
+Security fixes land on `main`.
 EOF
     cat <<'EOF' > "${mfr_dir}/CHANGELOG.md"
 # Changelog
@@ -1661,6 +1826,218 @@ EOF
     >> "${st_badge_pre}/README.md"
   expect_fail "prerelease-readme-badge" "README.md static release badge does not match v0.1.0" \
     "$self_script" --verify-version v0.1.0 --repo-dir "$st_badge_pre"
+
+  # 4b. SECURITY.md Supported Versions positive & negative probes.
+  st_sec_ok="${st_root}/repo-sec-ok"
+  make_fixture_repo "$st_sec_ok" "0.2.0"
+  cat <<'EOF' > "${st_sec_ok}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+## [0.2.0] - 2027-01-01
+
+- Minor release.
+EOF
+  # Version-agnostic Latest 0.x release / main passes on 0.2.0 (live and --verify-version).
+  ( cd "$st_sec_ok" && "$self_script" ) >/dev/null
+  "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_ok"
+
+  # Matching pinned minor 0.2.x with older unsupported 0.1.x and < 0.2.0 passes.
+  cat <<'EOF' > "${st_sec_ok}/SECURITY.md"
+# Security Policy
+
+```markdown
+## Supported Versions
+| `0.0.1` | Yes |
+```
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.2.x` / `main` | Yes |
+| `0.1.x` | No |
+| `< 0.2.0` | No |
+EOF
+  ( cd "$st_sec_ok" && "$self_script" ) >/dev/null
+  "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_ok"
+
+  # Matching pinned patch v0.2.0 passes.
+  cat <<'EOF' > "${st_sec_ok}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `v0.2.0` / `main` | Yes |
+EOF
+  "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_ok"
+
+  # Stale pinned minor 0.1.x fails closed on v0.2.0 (live and --verify-version).
+  st_sec_stale="${st_root}/repo-sec-stale"
+  cp -R -- "$st_sec_ok" "$st_sec_stale"
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` / `main` | Yes |
+EOF
+  expect_fail_in_repo "live-stale-security-minor" "$st_sec_stale" "does not match v0.2.0" \
+    "$self_script"
+  expect_fail "verify-stale-security-minor" "does not match v0.2.0" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  # Stale pinned patch v0.1.0 fails closed on v0.2.0.
+  sed 's/0\.1\.x/v0.1.0/' "${st_sec_stale}/SECURITY.md" > "${st_sec_stale}/sec.tmp"
+  mv -- "${st_sec_stale}/sec.tmp" "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-stale-security-patch" "does not match v0.2.0" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  # Stale major wildcard 0.x fails closed on v1.0.0.
+  st_sec_maj="${st_root}/repo-sec-major"
+  make_fixture_repo "$st_sec_maj" "1.0.0"
+  cat <<'EOF' > "${st_sec_maj}/CHANGELOG.md"
+# Changelog
+
+## [Unreleased]
+
+## [1.0.0] - 2027-01-01
+
+- Major release.
+EOF
+  expect_fail "verify-stale-security-major" "does not match v1.0.0" \
+    "$self_script" --verify-version v1.0.0 --repo-dir "$st_sec_maj"
+
+  # Prerelease pin in SECURITY.md fails closed.
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `v0.2.0-rc.1` | Yes |
+EOF
+  expect_fail "verify-security-prerelease" "prerelease version token" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  # Prose stale version under Supported Versions fails closed.
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| Latest `0.x` release / `main` | Yes |
+
+Only `0.1.x` receives fixes.
+EOF
+  expect_fail "verify-security-prose-drift" "does not match v0.2.0" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  # No-row marking current release unsupported (exact, <=, or < 0.3.0) fails closed.
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| Latest `0.x` release / `main` | Yes |
+| `0.2.x` | No |
+EOF
+  expect_fail "verify-security-no-current-minor" "marks current release v0.2.0 unsupported" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  sed 's/0\.2\.x/<= 0.2.0/' "${st_sec_stale}/SECURITY.md" > "${st_sec_stale}/sec.tmp"
+  mv -- "${st_sec_stale}/sec.tmp" "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-no-le-current" "marks current release v0.2.0 unsupported" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  sed 's/<= 0\.2\.0/< 0.3.0/' "${st_sec_stale}/SECURITY.md" > "${st_sec_stale}/sec.tmp"
+  mv -- "${st_sec_stale}/sec.tmp" "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-no-lt-higher" "marks current release v0.2.0 unsupported" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  # Zero Yes rows, missing section, duplicate section, malformed heading, invalid UTF-8, symlink, missing file, and pre-release pin all fail closed.
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` | No |
+EOF
+  expect_fail "verify-security-no-yes-row" "must include at least one supported (Yes) row" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  printf '# Security Policy\n\nNo versions section here.\n' > "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-missing-section" "missing SECURITY.md section" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+##  Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| Latest `0.x` release | Yes |
+EOF
+  expect_fail "verify-security-malformed-heading" "malformed SECURITY.md heading" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  cat <<'EOF' > "${st_sec_stale}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| Latest `0.x` release | Yes |
+
+## Supported Versions
+
+| Latest `0.x` release | Yes |
+EOF
+  expect_fail "verify-security-dup-section" "duplicate SECURITY.md section" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  printf '# Security Policy\n\n## Supported Versions\n\n\377\376\n' > "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-invalid-utf8" "SECURITY.md is not valid UTF-8" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  mv -- "${st_sec_stale}/SECURITY.md" "${st_root}/external-security.md"
+  ln -s "${st_root}/external-security.md" "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-symlink" "refusing symlink SECURITY.md" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+  expect_fail_in_repo "live-security-symlink" "$st_sec_stale" "refusing symlink SECURITY.md" \
+    "$self_script"
+
+  rm -f -- "${st_sec_stale}/SECURITY.md"
+  expect_fail "verify-security-missing" "missing or non-regular SECURITY.md" \
+    "$self_script" --verify-version v0.2.0 --repo-dir "$st_sec_stale"
+
+  st_sec_dev_pin="${st_root}/repo-sec-dev-pin"
+  make_fixture_repo "$st_sec_dev_pin" "0.0.0-dev"
+  cat <<'EOF' > "${st_sec_dev_pin}/SECURITY.md"
+# Security Policy
+
+## Supported Versions
+
+| Version | Supported |
+| :--- | :--- |
+| `0.1.x` / `main` | Yes |
+EOF
+  expect_fail_in_repo "live-dev-security-pinned" "$st_sec_dev_pin" "pins concrete version" \
+    "$self_script"
 
   # 5. --extract-notes positive & negative probes.
   st_notes="${st_root}/extracted-notes.md"
