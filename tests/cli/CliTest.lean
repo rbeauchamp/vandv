@@ -2688,7 +2688,6 @@ def testSuite12AuthorResweepEndToEnd (ce : CliEnv) : IO Unit := do
 
   IO.println "CliTest Suite 12 (author re-sweep end-to-end, FV metrics & reserved-pause fail-closed): OK"
 
-<<<<<<< HEAD
 def assertStatusAllEntryShape
     (label : String)
     (entryVal : JsonValue) : IO (List (String × JsonValue)) := do
