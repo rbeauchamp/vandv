@@ -344,7 +344,7 @@ Inspect lifetime plus rolling 7-day and 30-day per-Change FV telemetry (cold rea
 vandv stats --fv --repo . --remote origin --json
 ```
 
-Archive and reap provably harmless clean, unlocked orphaned runs (uniform across `human_only_governance: true`, preserving `s.ledger`/`SM1`/FV telemetry and archiving `submittedHead` under `refs/vandv/archive/...` before removing any internal pipeline worktree) and reclaim expired terminal run lock files and confined run artifacts safely under `gc.lock` (never unlinks `branch-*.lock`, `repo-*.lock`, or live/non-terminal `run-*.lock`; bare `vandv gc` outside a repository stays offline-safe and skips branch-deletion reaping fail-closed, while Fork 4 TTY remains strictly required for real Owner judgments and aborting active-branch, live-locked, or dirty/moved runs):
+Archive and reap provably harmless clean, unlocked orphaned runs (uniform across `human_only_governance: true`, preserving `s.ledger`/`SM1`/FV telemetry, archiving `submittedHead` under `refs/vandv/archive/...`, committing `.aborted` first, and removing any clean internal pipeline worktree only after the SQLite commit succeeds) and reclaim expired terminal run lock files and confined run artifacts safely under `gc.lock` (never unlinks `branch-*.lock`, `repo-*.lock`, or live/non-terminal `run-*.lock`; bare `vandv gc` outside a repository stays offline-safe and skips branch-deletion reaping fail-closed, while Fork 4 TTY remains strictly required for real Owner judgments and aborting active-branch parked, live-locked, or dirty/moved runs):
 
 ```sh
 vandv gc --retention-ms 604800000 --repo . --remote origin --json

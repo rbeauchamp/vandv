@@ -112,11 +112,13 @@ Track lifetime plus rolling 7-day and 30-day defects, rework, and gate escapes p
 vandv stats --fv --repo . --json
 ```
 
-Periodically reclaim expired terminal run lock files and step logs (default retention `7` days; never touches live or non-terminal runs):
+Periodically archive-before-reap provably orphaned runs and reclaim expired terminal run lock files and confined run artifacts (default `--retention-ms` `7` days):
 
 ```sh
 vandv gc --json
 ```
+
+Inside a Git repository, `vandv gc --json` auto-detects the enclosing repository (override with `--repo <path>` and `--remote <name>`) and archive-before-reaps unlocked, strictly clean (`curHead == submittedHead`) non-terminal runs whose source branch is verified absent both locally and on the configured remote — archiving `submittedHead` under `refs/vandv/archive/...`, committing an audit-preserving `.aborted` transition (leaving `s.ledger`/`SM1`/FV telemetry unchanged), and removing any clean internal pipeline worktree only after the SQLite commit succeeds — and (even outside a repository, where branch deletion checks fail closed offline) reaps unlocked, clean crashed `dead` non-terminal runs at least `--retention-ms` old (failing closed on negative clock skew), before reclaiming expired terminal `run-*.lock` files and confined run artifacts. It never unlinks live or non-terminal run lock files and never touches live-locked, active-branch parked, dirty, moved, mid-push, stranded, or unverifiable parked/within-retention runs (see [CLI Reference](../reference/cli.md#vandv-gc)).
 
 ## Next Steps
 
