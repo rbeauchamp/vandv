@@ -4,18 +4,21 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '30 6 * * 1'
   workflow_call:
   workflow_dispatch:
 
 permissions: {}
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   verify:
     name: verify (${{ matrix.os }})
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     permissions:
@@ -89,43 +92,51 @@ jobs:
           LEAN_BIN: ${{ steps.install-lean.outputs.bin-dir }}
         run: |
           set -euo pipefail
-          test -d "$LEAN_BIN" && test -x "${LEAN_BIN}/lean" && test -x "${LEAN_BIN}/lake"
+          if [ ! -d "$LEAN_BIN" ] || [ ! -x "${LEAN_BIN}/lean" ] || [ ! -x "${LEAN_BIN}/lake" ]; then
+            echo "installed Lean toolchain missing or non-executable in ${LEAN_BIN}" >&2
+            exit 1
+          fi
           printf '%s\n' "$LEAN_BIN" >> "$GITHUB_PATH"
+
+      - name: Configure Java 17+ on PATH for TLA+/TLC
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "${JAVA_HOME_17_X64}/bin/java" ]; then
+            printf '%s\n' "${JAVA_HOME_17_X64}/bin" >> "$GITHUB_PATH"
+          elif [ -n "${JAVA_HOME_17_ARM64:-}" ] && [ -x "${JAVA_HOME_17_ARM64}/bin/java" ]; then
+            printf '%s\n' "${JAVA_HOME_17_ARM64}/bin" >> "$GITHUB_PATH"
+          elif [ -n "${JAVA_HOME_21_X64:-}" ] && [ -x "${JAVA_HOME_21_X64}/bin/java" ]; then
+            printf '%s\n' "${JAVA_HOME_21_X64}/bin" >> "$GITHUB_PATH"
+          elif [ -n "${JAVA_HOME_21_ARM64:-}" ] && [ -x "${JAVA_HOME_21_ARM64}/bin/java" ]; then
+            printf '%s\n' "${JAVA_HOME_21_ARM64}/bin" >> "$GITHUB_PATH"
+          elif [ "$(uname -s)" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
+            JAVA_HOME_MAC="$(/usr/libexec/java_home -v 17+ 2>/dev/null || true)"
+            if [ -n "$JAVA_HOME_MAC" ] && [ -x "${JAVA_HOME_MAC}/bin/java" ]; then
+              printf '%s\n' "${JAVA_HOME_MAC}/bin" >> "$GITHUB_PATH"
+            fi
+          fi
 
       - name: Prepare hostile TMPDIR
         id: hostile-tmpdir
         shell: bash
         run: ./scripts/ci-hostile-tmpdir prepare
 
-      - name: Build, lint, audit, smoke-test, shell/CLI/E2E/migrate/supervisor/install tests, pin, boundary, skill-drift, and release-contract checks
-        timeout-minutes: 45
+      - name: Build all targets, audit, smoke-test, latency-sensitive tests, and install checks
+        timeout-minutes: 25
         shell: bash
         env:
           TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
         run: |
           set -euo pipefail
-          make build
-          make lint
-          make audit
+          make build-all
+          lake env ./.lake/build/bin/vandv-audit --self-test
+          lake env ./.lake/build/bin/vandv-audit
           make smoke
-          make test-ffi
-          make test-core-smoke
-          make test-admit
-          make test-agent
-          make test-git
-          make test-forge
-          make test-store
-          make test-locks
-          make test-driver
-          make test-cli
-          make test-e2e
-          make test-migrate
-          make test-supervisor
+          ./tests/forge/run-forge-tests.sh --no-build
+          ./tests/admit/run-admit-tests.sh --no-build
+          VANDV_BIN="./.lake/build/bin/vandv" ./tests/supervisor/run-supervisor-tests.sh
           make test-install
-          make check-sqlite-pin
-          make check-shell-boundaries
-          make check-skill-drift
-          make check-release-contract
 
       - name: Run NFR benchmark harness (footprint, latency, WAL, liveness)
         timeout-minutes: 10
@@ -141,51 +152,133 @@ jobs:
           ./scripts/bench-nfr.sh --require-audit --out-json "${nfr_dir}/nfr.json"
           cat -- "${nfr_dir}/nfr.json"
 
-      - name: Build and verify isolated specification sub-package
-        timeout-minutes: 15
+      - name: Run heavy functional tests, platform checks, and TLA+/TLC in parallel lanes
+        timeout-minutes: 25
         shell: bash
         env:
           TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+          MATRIX_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          make check-specification
+          tmp_base="${TMPDIR:-/tmp}"
+          tmp_base="${tmp_base%/}"
+          lane_dir="$(mktemp -d -- "${tmp_base}/vandv-ci-lanes-XXXXXX")"
+          lane_pids=()
+          cleanup_lanes() {
+            local lp
+            for lp in "${lane_pids[@]+"${lane_pids[@]}"}"; do
+              kill "$lp" 2>/dev/null || true
+            done
+            for lp in "${lane_pids[@]+"${lane_pids[@]}"}"; do
+              wait "$lp" 2>/dev/null || true
+            done
+            rm -rf -- "$lane_dir"
+          }
+          trap cleanup_lanes EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
 
-      - name: Check zero Lean comments
-        timeout-minutes: 10
-        shell: bash
-        env:
-          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
-        run: |
-          set -euo pipefail
-          make check-comments
-
-      - name: Run TLA+/TLC specification check (when present)
-        timeout-minutes: 15
-        shell: bash
-        env:
-          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
-        run: |
-          set -euo pipefail
-          if [ ! -f spec/check.sh ]; then
-            echo "spec/check.sh not present yet; skipping TLA+/TLC check."
-            exit 0
-          fi
-          if [ -n "${JAVA_HOME_17_X64:-}" ] && [ -x "${JAVA_HOME_17_X64}/bin/java" ]; then
-            export PATH="${JAVA_HOME_17_X64}/bin:$PATH"
-          elif [ -n "${JAVA_HOME_17_ARM64:-}" ] && [ -x "${JAVA_HOME_17_ARM64}/bin/java" ]; then
-            export PATH="${JAVA_HOME_17_ARM64}/bin:$PATH"
-          elif [ -n "${JAVA_HOME_21_X64:-}" ] && [ -x "${JAVA_HOME_21_X64}/bin/java" ]; then
-            export PATH="${JAVA_HOME_21_X64}/bin:$PATH"
-          elif [ -n "${JAVA_HOME_21_ARM64:-}" ] && [ -x "${JAVA_HOME_21_ARM64}/bin/java" ]; then
-            export PATH="${JAVA_HOME_21_ARM64}/bin:$PATH"
-          elif [ "$(uname -s)" = "Darwin" ] && [ -x /usr/libexec/java_home ]; then
-            JAVA_HOME_MAC="$(/usr/libexec/java_home -v 17+ 2>/dev/null || true)"
-            if [ -n "$JAVA_HOME_MAC" ] && [ -x "${JAVA_HOME_MAC}/bin/java" ]; then
-              export PATH="${JAVA_HOME_MAC}/bin:$PATH"
+          run_tla() {
+            if [ ! -f spec/check.sh ]; then
+              echo "spec/check.sh not present yet; skipping TLA+/TLC check."
+              return 0
             fi
+            java -version
+            bash spec/check.sh
+          }
+
+          if [ "$MATRIX_OS" = "ubuntu-24.04" ]; then
+            (
+              ./tests/driver/run-driver-tests.sh --no-build
+            ) >"${lane_dir}/lane1.log" 2>&1 &
+            lane_pids+=("$!")
+
+            (
+              ./tests/e2e/run-e2e-tests.sh --no-build
+            ) >"${lane_dir}/lane2.log" 2>&1 &
+            lane_pids+=("$!")
+
+            (
+              ./tests/cli/run-cli-tests.sh --no-build
+              ./tests/store/run-store-tests.sh --no-build
+              ./tests/migrate/run-migrate-tests.sh --no-build
+            ) >"${lane_dir}/lane3.log" 2>&1 &
+            lane_pids+=("$!")
+
+            (
+              ./tests/git/run-git-tests.sh --no-build
+              ./tests/ffi/run-posix-tests.sh --no-build
+              ./tests/agent/run-agent-tests.sh --no-build
+              ./tests/locks/run-locks-tests.sh --no-build
+              ./.lake/build/bin/vandv-core-smoke
+              make check-skill-drift
+              ./scripts/check-release-contract.sh --binary ./.lake/build/bin/vandv
+              run_tla
+            ) >"${lane_dir}/lane4.log" 2>&1 &
+            lane_pids+=("$!")
+          else
+            (
+              ./tests/driver/run-driver-tests.sh --no-build
+            ) >"${lane_dir}/lane1.log" 2>&1 &
+            lane_pids+=("$!")
+
+            (
+              ./tests/e2e/run-e2e-tests.sh --no-build
+              ./tests/store/run-store-tests.sh --no-build
+              ./tests/migrate/run-migrate-tests.sh --no-build
+            ) >"${lane_dir}/lane2.log" 2>&1 &
+            lane_pids+=("$!")
+
+            (
+              ./tests/cli/run-cli-tests.sh --no-build
+              ./tests/git/run-git-tests.sh --no-build
+              ./tests/ffi/run-posix-tests.sh --no-build
+              ./tests/agent/run-agent-tests.sh --no-build
+              ./tests/locks/run-locks-tests.sh --no-build
+              ./.lake/build/bin/vandv-core-smoke
+              make check-sqlite-pin
+              make check-shell-boundaries
+              make check-skill-drift
+              make check-release-contract
+              run_tla
+            ) >"${lane_dir}/lane3.log" 2>&1 &
+            lane_pids+=("$!")
           fi
-          java -version
-          bash spec/check.sh
+
+          lane_rcs=()
+          for lp in "${lane_pids[@]}"; do
+            rc=0
+            wait "$lp" || rc=$?
+            lane_rcs+=("$rc")
+          done
+          lane_pids=()
+
+          failed=0
+          idx=1
+          for rc in "${lane_rcs[@]}"; do
+            echo "=== Parallel verify lane ${idx} (exit ${rc}) ==="
+            cat -- "${lane_dir}/lane${idx}.log"
+            if [ "$rc" -ne 0 ]; then
+              failed="$rc"
+            fi
+            idx=$((idx + 1))
+          done
+          if [ "$failed" -ne 0 ]; then
+            exit "$failed"
+          fi
+
+      - name: Run Regula lint, isolated specification gate, and zero-comment check
+        if: ${{ matrix.os == 'ubuntu-24.04' }}
+        timeout-minutes: 20
+        shell: bash
+        env:
+          TMPDIR: ${{ steps.hostile-tmpdir.outputs.tmpdir }}
+        run: |
+          set -euo pipefail
+          make lint
+          make check-specification
+          make check-comments
 
       - name: Clean up hostile TMPDIR
         if: always() && steps.hostile-tmpdir.outputs.repo != ''
@@ -287,6 +380,7 @@ jobs:
           set -euo pipefail
           ./scripts/check-hygiene.sh --self-test
           ./scripts/ci-hostile-tmpdir --self-test
+          ./scripts/build-sqlite-asan.sh --self-test
           ./scripts/bench-nfr.sh --self-test
           ./scripts/check-shell-boundaries.sh --self-test
           ./scripts/check-release-contract.sh --self-test

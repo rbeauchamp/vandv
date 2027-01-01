@@ -1049,7 +1049,14 @@ run_self_tests() {
   fi
 
   st_root="$(mk_tmp_dir)"
+  batch_pids=""
   st_cleanup() {
+    for bp in $batch_pids; do
+      kill "$bp" 2>/dev/null || true
+    done
+    for bp in $batch_pids; do
+      wait "$bp" 2>/dev/null || true
+    done
     rm -rf -- "$st_root"
   }
   trap st_cleanup EXIT
@@ -1068,7 +1075,8 @@ run_self_tests() {
     efc_label="$1"
     efc_dir="$2"
     efc_expect="$3"
-    efc_log="${st_root}/probe.log"
+    efc_key="$(printf '%s' "$efc_label" | tr '/ ' '__')"
+    efc_log="${st_root}/probe-${efc_key}.log"
     efc_rc=0
     VANDV_BIN="$live_bin" \
     VANDV_DRIFT_ROOT="$efc_dir" \
@@ -1103,7 +1111,10 @@ run_self_tests() {
 
   bt="$(printf '\140')"
   fence="${bt}${bt}${bt}"
+  dlr="$(printf '\044')"
+  fence4="${fence}${bt}"
 
+  run_st_batch_1() {
   # Negative 1: unknown subcommand
   st_case="${st_root}/case-unknown-subcmd"
   make_fixture_dir "$st_case"
@@ -1208,6 +1219,9 @@ run_self_tests() {
   ln -s "${st_case}/real-skill.md" "${st_case}/skills/vandv/SKILL.md"
   expect_fail_case "symlink-skill" "$st_case" "SKILL.md missing, symlinked, or non-regular"
 
+  }
+
+  run_st_batch_2() {
   # Negative 13: admit --json without status and admit status --memory refused
   st_case="${st_root}/case-admit-json-without-status"
   make_fixture_dir "$st_case"
@@ -1268,7 +1282,6 @@ run_self_tests() {
   expect_fail_case "short-flag-inline" "$st_case" "unknown or retired flag '-x' for 'vandv status'"
 
   # Negative 20: double-quoted $(...), nested $(...), and backtick command substitutions
-  dlr="$(printf '\044')"
   st_case="${st_root}/case-dq-cmd-subst"
   make_fixture_dir "$st_case"
   printf '\n%ssh\nout="%s(vandv bogus-subst --json)"\n%s\n' "$fence" "$dlr" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
@@ -1323,6 +1336,9 @@ run_self_tests() {
     expect_fail_case "backtick-retired-${ret_bt}" "$st_case" "forbidden backticked retired command/flag token"
   done
 
+  }
+
+  run_st_batch_3() {
   for bad_fl in --dry_run ---bad --foo.bar --=bad -_; do
     st_case="${st_root}/case-bad-flag-${bad_fl}"
     make_fixture_dir "$st_case"
@@ -1350,7 +1366,6 @@ run_self_tests() {
   printf '\nPass %s%s--bogus-double-bt%s%s.\n' "$bt" "$bt" "$bt" "$bt" >> "${st_case}/skills/vandv/SKILL.md"
   expect_fail_case "standalone-double-bt" "$st_case" "standalone flag '--bogus-double-bt'"
 
-  fence4="${fence}${bt}"
   st_case="${st_root}/case-four-backtick-fence"
   make_fixture_dir "$st_case"
   printf '\n%ssh\n%s\nvandv run --bogus-four-bt --intent "probe"\n%s\n' "$fence4" "$fence" "$fence4" >> "${st_case}/skills/vandv/SKILL.md"
@@ -1433,14 +1448,17 @@ run_self_tests() {
   mv "${st_case}/ex.tmp" "${st_case}/examples/vandv-lean-proved.yaml"
   expect_fail_case "reordered-example-yaml" "$st_case" "differs from canonical VandVCore YAML output"
 
+  }
+
+  run_st_batch_4() {
   st_case="${st_root}/case-symlink-example"
   make_fixture_dir "$st_case"
   mv "${st_case}/examples/vandv-lean-proved.yaml" "${st_case}/real-lean.yaml"
   ln -s "${st_case}/real-lean.yaml" "${st_case}/examples/vandv-lean-proved.yaml"
   expect_fail_case "symlink-example" "$st_case" "refusing symlink in examples/"
-  if ! grep -Fq -- "refusing symlink example config" "${st_root}/probe.log"; then
+  if ! grep -Fq -- "refusing symlink example config" "${st_root}/probe-symlink-example.log"; then
     echo "check-skill-drift --self-test FAILED (symlink-example): expected 'refusing symlink example config'" >&2
-    cat "${st_root}/probe.log" >&2
+    cat "${st_root}/probe-symlink-example.log" >&2
     exit 1
   fi
 
@@ -1455,10 +1473,10 @@ exec "${live_bin}" "\$@"
 EOF
   chmod 0755 "$dirty_ro_bin"
   st_ro_rc=0
-  VANDV_BIN="$dirty_ro_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >"${st_root}/probe.log" 2>&1 || st_ro_rc=$?
-  if [ "$st_ro_rc" -eq 0 ] || ! grep -Fq -- "cold-RO probe unexpectedly created VANDV_HOME" "${st_root}/probe.log"; then
+  VANDV_BIN="$dirty_ro_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >"${st_root}/probe-cold-ro-violation.log" 2>&1 || st_ro_rc=$?
+  if [ "$st_ro_rc" -eq 0 ] || ! grep -Fq -- "cold-RO probe unexpectedly created VANDV_HOME" "${st_root}/probe-cold-ro-violation.log"; then
     echo "check-skill-drift --self-test FAILED (cold-ro-violation): expected cold-RO VANDV_HOME failure" >&2
-    cat "${st_root}/probe.log" >&2
+    cat "${st_root}/probe-cold-ro-violation.log" >&2
     exit 1
   fi
 
@@ -1467,10 +1485,10 @@ EOF
   printf '\n%ssh\nvandv frobnicate\n%s\n' "$fence" "$fence" >> "${st_case}/skills/vandv/SKILL.md"
   st_sf_rc=0
   VANDV_SKILL_FILE="${repo_root}/skills/vandv/SKILL.md" VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" \
-    "$self_script" >"${st_root}/probe.log" 2>&1 || st_sf_rc=$?
-  if [ "$st_sf_rc" -eq 0 ] || ! grep -Fq -- "unknown or retired subcommand 'vandv frobnicate'" "${st_root}/probe.log"; then
+    "$self_script" >"${st_root}/probe-ignore-ambient-skill-file.log" 2>&1 || st_sf_rc=$?
+  if [ "$st_sf_rc" -eq 0 ] || ! grep -Fq -- "unknown or retired subcommand 'vandv frobnicate'" "${st_root}/probe-ignore-ambient-skill-file.log"; then
     echo "check-skill-drift --self-test FAILED (ignore-ambient-skill-file): ambient VANDV_SKILL_FILE hijacked drift_root" >&2
-    cat "${st_root}/probe.log" >&2
+    cat "${st_root}/probe-ignore-ambient-skill-file.log" >&2
     exit 1
   fi
 
@@ -1534,6 +1552,34 @@ EOF
   if ! VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" >/dev/null 2>&1; then
     echo "check-skill-drift --self-test FAILED (positive-run-human-only-optin): opt-in vandv run --human-only and standalone prose rejected" >&2
     VANDV_BIN="$live_bin" VANDV_DRIFT_ROOT="$st_case" "$self_script" || true
+    exit 1
+  fi
+  }
+
+  run_st_batch_1 >"${st_root}/batch-1.log" 2>&1 &
+  b1_pid=$!
+  run_st_batch_2 >"${st_root}/batch-2.log" 2>&1 &
+  b2_pid=$!
+  run_st_batch_3 >"${st_root}/batch-3.log" 2>&1 &
+  b3_pid=$!
+  run_st_batch_4 >"${st_root}/batch-4.log" 2>&1 &
+  b4_pid=$!
+  batch_pids="$b1_pid $b2_pid $b3_pid $b4_pid"
+
+  st_failed=0
+  b_idx=1
+  for bp in $batch_pids; do
+    b_rc=0
+    wait "$bp" || b_rc=$?
+    if [ "$b_rc" -ne 0 ]; then
+      cat "${st_root}/batch-${b_idx}.log" >&2
+      st_failed=1
+    fi
+    b_idx=$((b_idx + 1))
+  done
+  batch_pids=""
+
+  if [ "$st_failed" -ne 0 ]; then
     exit 1
   fi
 

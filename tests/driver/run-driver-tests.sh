@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -18,9 +35,15 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-lake build --wfail vandv-driver-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv-driver-test
+fi
 
 driver_bin="${repo_root}/.lake/build/bin/vandv-driver-test"
+if [ -L "$driver_bin" ] || [ ! -f "$driver_bin" ] || [ ! -x "$driver_bin" ]; then
+  echo "run-driver-tests: compiled vandv-driver-test binary missing, symlinked, or non-executable: ${driver_bin}" >&2
+  exit 1
+fi
 fake_agy="${repo_root}/tests/driver/fake-driver-agy.sh"
 fake_driver_gh="${repo_root}/tests/driver/fake-driver-gh.sh"
 fake_base_gh="${repo_root}/tests/forge/fake-gh.sh"

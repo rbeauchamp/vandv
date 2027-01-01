@@ -1,10 +1,13 @@
-.PHONY: build build-tests lint audit smoke install uninstall bench-nfr test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene check
+.PHONY: build build-tests build-all lint audit smoke install uninstall bench-nfr test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate test-supervisor test-install check-sqlite-pin check-specification check-comments check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene check
 
 build:
 	lake build --wfail
 
 build-tests:
 	lake build --wfail vandv-audit vandv-core-smoke vandv-posix-test vandv-admit-test vandv-agent-test vandv-git-test vandv-forge-test vandv-store-test vandv-locks-test vandv-driver-test vandv-cli-test vandv-e2e-test vandv-migrate-test
+
+build-all:
+	lake build --wfail VandVCore VandVShell VandVCLI vandv vandv-audit vandv-core-smoke vandv-posix-test vandv-admit-test vandv-agent-test vandv-git-test vandv-forge-test vandv-store-test vandv-locks-test vandv-driver-test vandv-cli-test vandv-e2e-test vandv-migrate-test
 
 lint:
 	env -u REGULA_FULL lake lint
@@ -17,12 +20,19 @@ audit:
 smoke:
 	@set -eu; \
 	bin="./.lake/build/bin/vandv"; \
-	test ! -L "$$bin" && test -f "$$bin" && test -x "$$bin"; \
+	if [ -L "$$bin" ] || [ ! -f "$$bin" ] || [ ! -x "$$bin" ]; then \
+		echo "smoke: compiled vandv binary missing, symlinked, or non-executable: $${bin}" >&2; \
+		exit 1; \
+	fi; \
 	"$$bin" --version; \
 	"$$bin" --help >/dev/null; \
 	caps_json="$$("$$bin" capabilities --json)"; \
 	printf '%s\n' "$$caps_json"; \
-	[ -n "$$caps_json" ] && printf '%s\n' "$$caps_json" | jq empty; \
+	if [ -z "$$caps_json" ]; then \
+		echo "smoke: vandv capabilities --json produced empty output" >&2; \
+		exit 1; \
+	fi; \
+	printf '%s\n' "$$caps_json" | jq empty; \
 	size_bytes="$$(wc -c < "$$bin" | tr -d '[:space:]')"; \
 	max_bytes=10485760; \
 	headroom_bytes=$$((max_bytes - size_bytes)); \
@@ -109,7 +119,10 @@ check-release-contract:
 
 check-comments:
 	@set -eu; \
-	test -f no-comments.pin && test ! -L no-comments.pin; \
+	if [ -L no-comments.pin ] || [ ! -f no-comments.pin ]; then \
+		echo "check-comments: no-comments.pin missing, symlinked, or non-regular" >&2; \
+		exit 1; \
+	fi; \
 	nc_ver=""; \
 	nc_darwin_sha=""; \
 	nc_linux_sha=""; \
@@ -193,13 +206,12 @@ check-comments:
 		nc_base_ref="$$(git rev-parse --verify 'HEAD^{commit}')"; \
 	fi; \
 	if git cat-file -e "$${nc_base_ref}:comment-ratchet.json" 2>/dev/null; then \
-		"$$nc_bin" check --base-ref "$$nc_base_ref"; \
+		chk_out="$$("$$nc_bin" check --base-ref "$$nc_base_ref")"; \
 	else \
-		"$$nc_bin" check --base-ref "$$nc_base_ref" --bootstrap; \
+		chk_out="$$("$$nc_bin" check --base-ref "$$nc_base_ref" --bootstrap)"; \
 	fi; \
-	inv_out="$$("$$nc_bin" inventory)"; \
-	printf '%s\n' "$$inv_out"; \
-	printf '%s\n' "$$inv_out" | grep -Eq '^0/[1-9][0-9]* files with comments, 0 comment\(s\), 0 line\(s\)$$'
+	printf '%s\n' "$$chk_out"; \
+	printf '%s\n' "$$chk_out" | grep -Eq '^ok: [1-9][0-9]* file\(s\) checked, 0 comment\(s\), 0 line\(s\), merge-base [0-9a-f]+( \[bootstrap: .*\])?$$'
 
 check-spec:
 	@set -eu; \
@@ -210,38 +222,51 @@ check-spec:
 check-hygiene:
 	./scripts/check-hygiene.sh --self-test
 	./scripts/ci-hostile-tmpdir --self-test
+	./scripts/build-sqlite-asan.sh --self-test
 	./scripts/bench-nfr.sh --self-test
 	./scripts/check-hygiene.sh
 
-check: build lint build-tests audit smoke test-supervisor test-install
+check: build-all lint
+	lake env ./.lake/build/bin/vandv-audit --self-test
+	lake env ./.lake/build/bin/vandv-audit
+	@$(MAKE) --no-print-directory smoke
+	./tests/forge/run-forge-tests.sh --no-build
+	./tests/admit/run-admit-tests.sh --no-build
+	VANDV_BIN="./.lake/build/bin/vandv" ./tests/supervisor/run-supervisor-tests.sh
+	@$(MAKE) --no-print-directory test-install
 	@set -eu; \
 	tmp_dir="$${TMPDIR:-/tmp}"; \
 	tmp_dir="$${tmp_dir%/}"; \
-	static_log="$$(mktemp "$${tmp_dir}/vandv-check-static.XXXXXX")"; \
-	static_pid=""; \
+	lane_dir="$$(mktemp -d "$${tmp_dir}/vandv-check-lanes.XXXXXX")"; \
+	lane_pids=""; \
 	cleanup_check() { \
-		cleanup_pid="$$static_pid"; \
-		static_pid=""; \
-		if [ -n "$$cleanup_pid" ]; then \
-			kill "$$cleanup_pid" 2>/dev/null || true; \
-			wait "$$cleanup_pid" 2>/dev/null || true; \
-		fi; \
-		rm -f -- "$$static_log"; \
+		for lp in $$lane_pids; do \
+			kill "$$lp" 2>/dev/null || true; \
+		done; \
+		for lp in $$lane_pids; do \
+			wait "$$lp" 2>/dev/null || true; \
+		done; \
+		rm -rf -- "$$lane_dir"; \
 	}; \
 	trap cleanup_check EXIT; \
 	trap 'exit 129' HUP; \
 	trap 'exit 130' INT; \
 	trap 'exit 143' TERM; \
-	$(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene >"$$static_log" 2>&1 & \
-	static_pid=$$!; \
-	tests_rc=0; \
-	$(MAKE) --no-print-directory test-ffi test-core-smoke test-admit test-agent test-git test-forge test-store test-locks test-driver test-cli test-e2e test-migrate || tests_rc=$$?; \
-	static_rc=0; \
-	wait "$$static_pid" || static_rc=$$?; \
-	static_pid=""; \
-	cat "$$static_log"; \
-	rm -f -- "$$static_log"; \
+	( ./tests/driver/run-driver-tests.sh --no-build ) >"$${lane_dir}/lane1.log" 2>&1 & \
+	p1=$$!; \
+	( ./tests/e2e/run-e2e-tests.sh --no-build && ./tests/store/run-store-tests.sh --no-build && ./tests/migrate/run-migrate-tests.sh --no-build && ./tests/ffi/run-posix-tests.sh --no-build ) >"$${lane_dir}/lane2.log" 2>&1 & \
+	p2=$$!; \
+	( ./tests/cli/run-cli-tests.sh --no-build && ./tests/git/run-git-tests.sh --no-build && ./tests/agent/run-agent-tests.sh --no-build && ./tests/locks/run-locks-tests.sh --no-build && ./.lake/build/bin/vandv-core-smoke && $(MAKE) --no-print-directory check-sqlite-pin check-shell-boundaries check-skill-drift check-release-contract check-spec check-hygiene ) >"$${lane_dir}/lane3.log" 2>&1 & \
+	p3=$$!; \
+	lane_pids="$$p1 $$p2 $$p3"; \
+	rc1=0; wait "$$p1" || rc1=$$?; \
+	rc2=0; wait "$$p2" || rc2=$$?; \
+	rc3=0; wait "$$p3" || rc3=$$?; \
+	lane_pids=""; \
+	cat "$${lane_dir}/lane1.log" "$${lane_dir}/lane2.log" "$${lane_dir}/lane3.log"; \
+	rm -rf -- "$$lane_dir"; \
 	trap - EXIT HUP INT TERM; \
-	if [ "$$tests_rc" -ne 0 ]; then exit "$$tests_rc"; fi; \
-	if [ "$$static_rc" -ne 0 ]; then exit "$$static_rc"; fi
+	if [ "$$rc1" -ne 0 ]; then exit "$$rc1"; fi; \
+	if [ "$$rc2" -ne 0 ]; then exit "$$rc2"; fi; \
+	if [ "$$rc3" -ne 0 ]; then exit "$$rc3"; fi
 	@$(MAKE) --no-print-directory check-specification check-comments

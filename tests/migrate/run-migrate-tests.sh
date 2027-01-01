@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -16,7 +33,7 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-sqlite_obj="${work_dir}/sqlite3_asan.o"
+sqlite_obj="$(./scripts/build-sqlite-asan.sh)"
 fixture_bin="${work_dir}/mk_v1_fixtures"
 pty_runner="${work_dir}/pty_runner"
 fixtures_dir="${work_dir}/fixtures"
@@ -33,26 +50,6 @@ mkdir -p "$fixtures_dir" "$run_dir"
   -o "$pty_runner" \
   "${repo_root}/tests/cli/pty_runner.c"
 chmod 0755 "$pty_runner"
-
-"$cc_bin" \
-  -O1 \
-  -g \
-  -fno-omit-frame-pointer \
-  -fPIC \
-  -fsanitize=address,undefined \
-  -DSQLITE_DISABLE_LFS \
-  -DSQLITE_DQS=0 \
-  -DSQLITE_DEFAULT_MEMSTATUS=0 \
-  -DSQLITE_DEFAULT_FILE_PERMISSIONS=0600 \
-  -DSQLITE_OMIT_LOAD_EXTENSION \
-  -DSQLITE_OMIT_DEPRECATED \
-  -DSQLITE_THREADSAFE=1 \
-  -DSQLITE_USE_URI=0 \
-  -DSQLITE_TEMP_STORE=2 \
-  -I "${repo_root}/csrc/sqlite3" \
-  -c \
-  -o "$sqlite_obj" \
-  "${repo_root}/csrc/sqlite3/sqlite3.c"
 
 "$cc_bin" \
   -std=c11 \
@@ -84,7 +81,19 @@ ASAN_OPTIONS="$asan_opts" \
 UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   "$fixture_bin" "$fixtures_dir"
 
-lake build --wfail vandv vandv-migrate-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv vandv-migrate-test
+fi
+vandv_bin="${repo_root}/.lake/build/bin/vandv"
+test_bin="${repo_root}/.lake/build/bin/vandv-migrate-test"
+if [ -L "$vandv_bin" ] || [ ! -f "$vandv_bin" ] || [ ! -x "$vandv_bin" ]; then
+  echo "run-migrate-tests: compiled vandv binary missing, symlinked, or non-executable: ${vandv_bin}" >&2
+  exit 1
+fi
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-migrate-tests: compiled vandv-migrate-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 
 env \
   -u VANDV_HOME \
@@ -101,8 +110,8 @@ env \
   -u GIT_ALTERNATE_OBJECT_DIRECTORIES \
   "$pty_runner" \
     --detach \
-    ./.lake/build/bin/vandv-migrate-test \
-      "${repo_root}/.lake/build/bin/vandv" \
+    "$test_bin" \
+      "$vandv_bin" \
       "$fixtures_dir" \
       "$run_dir" \
       "$repo_root" \

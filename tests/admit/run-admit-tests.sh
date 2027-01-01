@@ -1,12 +1,34 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
-lake build --wfail vandv-admit-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv-admit-test
+fi
 bin="${repo_root}/.lake/build/bin/vandv-admit-test"
-test ! -L "$bin" && test -f "$bin" && test -x "$bin"
+if [ -L "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then
+  echo "run-admit-tests: compiled vandv-admit-test binary missing, symlinked, or non-executable: ${bin}" >&2
+  exit 1
+fi
 
 tmp_base="${TMPDIR:-/tmp}"
 tmp_base="${tmp_base%/}"

@@ -1,6 +1,23 @@
 #!/bin/sh
 set -eu
 
+skip_build=0
+case "$#" in
+  0) ;;
+  1)
+    if [ "$1" = "--no-build" ]; then
+      skip_build=1
+    else
+      echo "usage: $0 [--no-build]" >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "usage: $0 [--no-build]" >&2
+    exit 2
+    ;;
+esac
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
@@ -135,10 +152,20 @@ else
   mkdir -p "$hostile_tmp"
 fi
 
-lake build --wfail vandv vandv-e2e-test
+if [ "$skip_build" -eq 0 ]; then
+  lake build --wfail vandv vandv-e2e-test
+fi
 
 vandv_bin="${repo_root}/.lake/build/bin/vandv"
 test_bin="${repo_root}/.lake/build/bin/vandv-e2e-test"
+if [ -L "$vandv_bin" ] || [ ! -f "$vandv_bin" ] || [ ! -x "$vandv_bin" ]; then
+  echo "run-e2e-tests: compiled vandv binary missing, symlinked, or non-executable: ${vandv_bin}" >&2
+  exit 1
+fi
+if [ -L "$test_bin" ] || [ ! -f "$test_bin" ] || [ ! -x "$test_bin" ]; then
+  echo "run-e2e-tests: compiled vandv-e2e-test binary missing, symlinked, or non-executable: ${test_bin}" >&2
+  exit 1
+fi
 fake_agy="${repo_root}/tests/e2e/fake-e2e-agy.sh"
 fake_gh="${repo_root}/tests/e2e/fake-e2e-gh.sh"
 fake_git="${repo_root}/tests/e2e/fake-e2e-git.sh"

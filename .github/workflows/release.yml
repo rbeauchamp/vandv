@@ -135,7 +135,10 @@ jobs:
           LEAN_BIN: ${{ steps.install-lean.outputs.bin-dir }}
         run: |
           set -euo pipefail
-          test -d "$LEAN_BIN" && test -x "${LEAN_BIN}/lean" && test -x "${LEAN_BIN}/lake"
+          if [ ! -d "$LEAN_BIN" ] || [ ! -x "${LEAN_BIN}/lean" ] || [ ! -x "${LEAN_BIN}/lake" ]; then
+            echo "installed Lean toolchain missing or non-executable in ${LEAN_BIN}" >&2
+            exit 1
+          fi
           printf '%s\n' "$LEAN_BIN" >> "$GITHUB_PATH"
 
       - name: Build vandv and verify binary contract
@@ -146,7 +149,6 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          make build
           make audit
           make smoke
           ./scripts/check-release-contract.sh --verify-binary ./.lake/build/bin/vandv "$RELEASE_TARGET" "$TAG"
@@ -403,7 +405,10 @@ jobs:
           CHECKSUMS_PATH: ${{ steps.prepare.outputs.checksums_path }}
         run: |
           set -euo pipefail
-          test -f "$NOTES_PATH" && test ! -L "$NOTES_PATH" && test -s "$NOTES_PATH"
+          if [ -L "$NOTES_PATH" ] || [ ! -f "$NOTES_PATH" ] || [ ! -s "$NOTES_PATH" ]; then
+            echo "release notes file missing, symlinked, or empty: ${NOTES_PATH}" >&2
+            exit 1
+          fi
           gh release create "$TAG" \
             "$DARWIN_ARCHIVE" \
             "$LINUX_ARCHIVE" \
