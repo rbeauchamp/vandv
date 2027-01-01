@@ -661,6 +661,88 @@ def AuthorResweepFailClosed : Prop :=
     step s1 t2 (.effectCompleted pend.idempotencyKey (.resweepWorktreePrepared newHead .clean true [])) = .ok (.appended s2 cmds2) ∧
     s2.ledger.totalFixReworkRounds = s.ledger.totalFixReworkRounds + 1)
 
+def OrphanReapFailClosed : Prop :=
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest),
+    req.lockState = .held →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    findBranchRunByRunId? s req.runId = some br →
+    orphanRunKindOfPhase br.phase = none →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    findBranchRunByRunId? s req.runId = some br →
+    (currentHeadOfRun br ≠ br.submittedHead ∨
+      isOrphanCleanPersistedCustody br.custody br.submittedHead = false) →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    findBranchRunByRunId? s req.runId = some br →
+    ((∃ h cl, req.worktreeState = .presentUnclean h cl) ∨
+      (∃ det, req.worktreeState = .unreadable det) ∨
+      (∃ h a, req.worktreeState = .presentClean h a ∧ (h ≠ br.submittedHead ∨ isValidArchiveRef a = false)) ∨
+      (∃ a, req.worktreeState = .absent (some a) ∧ isValidArchiveRef a = false) ∨
+      (req.worktreeState = .absent none ∧ custodyRequiresOrphanArchiveRef br.custody = true)) →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    findBranchRunByRunId? s req.runId = some br →
+    orphanRunKindOfPhase br.phase = some .parked →
+    req.branchState ≠ .verifiedAbsentLocallyAndRemote →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest) (br : BranchRunState),
+    findBranchRunByRunId? s req.runId = some br →
+    orphanRunKindOfPhase br.phase = some .dead →
+    req.branchState ≠ .verifiedAbsentLocallyAndRemote →
+    (nowMs < br.lastActivityAtMs ∨ nowMs - br.lastActivityAtMs < req.retentionMs) →
+    ∃ rej, step s nowMs (.reapOrphanRun req) = .error rej) ∧
+  (∀ (ownership : RepoOwnership) (s : KernelState) (nowMs : Nat)
+    (req : OrphanReapRequest) (br : BranchRunState) (disp : StepJournalDisposition),
+    Reachable ownership s →
+    findBranchRunByRunId? s req.runId = some br →
+    step s nowMs (.reapOrphanRun req) = .ok disp →
+    ∃ s' kind archRef?,
+      disp = .appended s' [] ∧
+      req.lockState = .unlockedOrMissing ∧
+      orphanRunKindOfPhase br.phase = some kind ∧
+      currentHeadOfRun br = br.submittedHead ∧
+      isOrphanCleanPersistedCustody br.custody br.submittedHead = true ∧
+      (req.branchState = .verifiedAbsentLocallyAndRemote ∨
+        (kind = .dead ∧ nowMs ≥ br.lastActivityAtMs ∧ nowMs - br.lastActivityAtMs ≥ req.retentionMs)) ∧
+      (∀ h a, req.worktreeState = .presentClean h a →
+        h = br.submittedHead ∧ isValidArchiveRef a = true ∧ archRef? = some a) ∧
+      (custodyRequiresOrphanArchiveRef br.custody = true →
+        ∃ a, archRef? = some a ∧ isValidArchiveRef a = true) ∧
+      (∀ a, archRef? = some a → isValidArchiveRef a = true) ∧
+      s'.ledger = s.ledger ∧
+      ∃ br', findBranchRunByRunId? s' req.runId = some br' ∧
+        br'.phase = .aborted (trimStr req.reason) br.submittedHead ∧
+        br'.stagedClosures = [] ∧
+        br'.defects = br.defects ∧
+        br'.custody = some (.custodyReturned br.submittedHead archRef?)) ∧
+  (∃ (ownership1 ownership2 : RepoOwnership)
+    (s1 s1' s2 s2' : KernelState) (t1 t2 : Nat)
+    (req1 req2 : OrphanReapRequest) (br1 br1' br2 br2' : BranchRunState) (arch1 : String),
+    ownership1.humanOnlyGovernance = true ∧
+    NonOwnerReachable ownership1 s1 ∧
+    findBranchRunByRunId? s1 req1.runId = some br1 ∧
+    orphanRunKindOfPhase br1.phase = some .parked ∧
+    req1.branchState = .verifiedAbsentLocallyAndRemote ∧
+    req1.worktreeState = .presentClean br1.submittedHead arch1 ∧
+    isValidArchiveRef arch1 = true ∧
+    step s1 t1 (.reapOrphanRun req1) = .ok (.appended s1' []) ∧
+    s1'.ledger = s1.ledger ∧
+    findBranchRunByRunId? s1' req1.runId = some br1' ∧
+    br1'.phase = .aborted (trimStr req1.reason) br1.submittedHead ∧
+    br1'.custody = some (.custodyReturned br1.submittedHead (some arch1)) ∧
+    NonOwnerReachable ownership2 s2 ∧
+    findBranchRunByRunId? s2 req2.runId = some br2 ∧
+    orphanRunKindOfPhase br2.phase = some .dead ∧
+    req2.branchState = .unverifiable ∧
+    t2 ≥ br2.lastActivityAtMs ∧
+    t2 - br2.lastActivityAtMs ≥ req2.retentionMs ∧
+    step s2 t2 (.reapOrphanRun req2) = .ok (.appended s2' []) ∧
+    s2'.ledger = s2.ledger ∧
+    findBranchRunByRunId? s2' req2.runId = some br2' ∧
+    br2'.phase = .aborted (trimStr req2.reason) br2.submittedHead)
+
 end
 
 end VandVCore.Obligations

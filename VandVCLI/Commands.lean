@@ -800,8 +800,29 @@ def runGcCmd (opts : GcOptions) (nofileLimit? : Option UInt64) : IO UInt32 := do
     | .ok h => pure h
     | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
   let nowMs ← Context.currentWallClockMs
+  let repoRoot? ← match ← Context.findRepoRoot opts.repoPath with
+    | .ok v => pure v
+    | .error msg => return ← Format.emitError opts.json nofileLimit? exitFailed msg
+  let repoCtx? ←
+    match repoRoot? with
+    | none => pure none
+    | some root =>
+      match ← Context.resolveRepoContextFast root opts.remote with
+      | .ok ctx =>
+        pure (some
+          { repoId := ctx.repoId
+            repoDir := ctx.layout.repoDir
+            remoteName := ctx.remoteName
+            remoteConfigured := ctx.remoteUrl.isSome
+            transports := ctx.transports })
+      | .error msg =>
+        if opts.repoPath.isSome then
+          return ← Format.emitError opts.json nofileLimit? exitFailed msg
+        else
+          pure none
   let gcCfg : GC.GCConfig :=
-    { retentionMs := opts.retentionMs.getD GC.defaultRetentionMs }
+    { retentionMs := opts.retentionMs.getD GC.defaultRetentionMs
+      repoContext := repoCtx? }
   match ← GC.runGC vandvHome nowMs gcCfg with
   | .error e => return ← Format.emitError opts.json nofileLimit? exitFailed s!"gc failed: {reprStr e}"
   | .ok receipt =>

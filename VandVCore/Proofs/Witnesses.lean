@@ -603,6 +603,157 @@ noncomputable def resweepSettlePair :=
   (nextStateOf (step resweepPair.1 8
     (.effectCompleted resweepPend.idempotencyKey (.resweepWorktreePrepared wShaB .clean true [])))).get resweepSettle_ok
 
+noncomputable def wOwnershipHumanOnly : RepoOwnership :=
+  { wOwnership with humanOnlyGovernance := true }
+
+noncomputable def wEntryHumanOnly : GateEntryRequest :=
+  { wEntry1 with ownership := wOwnershipHumanOnly }
+
+noncomputable def trToHumanOnlyParked : List (Nat × InputEvent) :=
+  enterToReviewEvents wEntryHumanOnly wPolicyZeroReviewAutoFix 0 1 ++
+  [ (5, .reviewStepReported wRun1 (wRevWith wShaA
+      [.confirmedDefect (wFinding wFind1 wRun1 wChg1 "k1")]))
+  , (6, .submitClosureProposals wRun1 (NonEmptyList.singleton defProposalDefer)) ]
+
+theorem sHumanOnlyParked_ok : (applyTrace (init wOwnershipHumanOnly) trToHumanOnlyParked).isSome = true := by decide
+noncomputable def sHumanOnlyParked : KernelState :=
+  (applyTrace (init wOwnershipHumanOnly) trToHumanOnlyParked).get sHumanOnlyParked_ok
+theorem brHumanOnlyParked_ok : (findBranchRunByRunId? sHumanOnlyParked wRun1).isSome = true := by decide
+noncomputable def brHumanOnlyParked : BranchRunState :=
+  (findBranchRunByRunId? sHumanOnlyParked wRun1).get brHumanOnlyParked_ok
+
+noncomputable def trToDeadRun : List (Nat × InputEvent) :=
+  enterToReviewEvents wEntry1 wPolicyAllow 0 1
+
+theorem sDeadRun_ok : (applyTrace (init wOwnership) trToDeadRun).isSome = true := by decide
+noncomputable def sDeadRun : KernelState :=
+  (applyTrace (init wOwnership) trToDeadRun).get sDeadRun_ok
+theorem brDeadRun_ok : (findBranchRunByRunId? sDeadRun wRun1).isSome = true := by decide
+noncomputable def brDeadRun : BranchRunState :=
+  (findBranchRunByRunId? sDeadRun wRun1).get brDeadRun_ok
+
+noncomputable def wOrphanReq1 : OrphanReapRequest :=
+  { runId := wRun1
+    lockState := .unlockedOrMissing
+    branchState := .verifiedAbsentLocallyAndRemote
+    worktreeState := .presentClean wShaA "refs/vandv/archive/run"
+    retentionMs := 604800000
+    reason := "orphan-gc-branch-deleted" }
+
+noncomputable def wOrphanReq2 : OrphanReapRequest :=
+  { runId := wRun1
+    lockState := .unlockedOrMissing
+    branchState := .unverifiable
+    worktreeState := .presentClean wShaA "refs/vandv/archive/run"
+    retentionMs := 1000
+    reason := "orphan-gc-dead-past-retention" }
+
+noncomputable def brOrphan1After : BranchRunState :=
+  { brHumanOnlyParked with
+    stagedClosures := []
+    custody := some (.custodyReturned wShaA (some "refs/vandv/archive/run"))
+    phase := .aborted "orphan-gc-branch-deleted" wShaA
+    reconcileAttempts := 0
+    stepResumeAttempts := 0
+    ciPollAttempts := 0
+    stepStartedAtMs := 7
+    lastActivityAtMs := 7 }
+
+noncomputable def sOrphan1After : KernelState :=
+  { ledger := sHumanOnlyParked.ledger
+    seqNo := sHumanOnlyParked.seqNo + 1
+    lastTimestampMs := 7
+    branchRuns := upsertBranchRun sHumanOnlyParked.branchRuns brOrphan1After }
+
+noncomputable def brOrphan2After : BranchRunState :=
+  { brDeadRun with
+    stagedClosures := []
+    custody := some (.custodyReturned wShaA (some "refs/vandv/archive/run"))
+    phase := .aborted "orphan-gc-dead-past-retention" wShaA
+    reconcileAttempts := 0
+    stepResumeAttempts := 0
+    ciPollAttempts := 0
+    stepStartedAtMs := 2000
+    lastActivityAtMs := 2000 }
+
+noncomputable def sOrphan2After : KernelState :=
+  { ledger := sDeadRun.ledger
+    seqNo := sDeadRun.seqNo + 1
+    lastTimestampMs := 2000
+    branchRuns := upsertBranchRun sDeadRun.branchRuns brOrphan2After }
+
+theorem orphanReap1_step_eq :
+    step sHumanOnlyParked 7 (.reapOrphanRun wOrphanReq1) = .ok (.appended sOrphan1After []) := by
+  have hTs : ¬ (7 < sHumanOnlyParked.lastTimestampMs) := by decide
+  have hFind : findBranchRunByRunId? sHumanOnlyParked wRun1 = some brHumanOnlyParked :=
+    option_get_eq_some brHumanOnlyParked_ok
+  have hReq : requireBranchRun sHumanOnlyParked wRun1 = .ok brHumanOnlyParked := by
+    unfold requireBranchRun; rw [hFind]
+  have hKind : orphanRunKindOfPhase brHumanOnlyParked.phase = some .parked := by decide
+  have hSub : brHumanOnlyParked.submittedHead = wShaA := by decide
+  have hCustOk : (currentHeadOfRun brHumanOnlyParked != brHumanOnlyParked.submittedHead ||
+      !isOrphanCleanPersistedCustody brHumanOnlyParked.custody brHumanOnlyParked.submittedHead) = false := by
+    decide
+  have hWtOk : orphanWorktreeArchiveRef? brHumanOnlyParked.custody brHumanOnlyParked.submittedHead
+      wOrphanReq1.worktreeState = .ok (some "refs/vandv/archive/run") := by
+    unfold orphanWorktreeArchiveRef? wOrphanReq1
+    simp [hSub, wArchiveRun_valid]
+  have hTrig : orphanReapTrigger? .parked wOrphanReq1.branchState brHumanOnlyParked.lastActivityAtMs 7
+      wOrphanReq1.retentionMs = some .branchDeleted := by decide
+  have hTrim : trimStr wOrphanReq1.reason = "orphan-gc-branch-deleted" := by decide
+  have hCtrl : hasForbiddenControl wOrphanReq1.reason false = false := by decide
+  unfold step eraseToPersistedEvent stepPersisted
+  simp only [hTs, ↓reduceIte]
+  unfold handleReapOrphanRun
+  simp only [wOrphanReq1, hReq, hKind, hCustOk, Bool.false_eq_true, ↓reduceIte]
+  rw [show orphanWorktreeArchiveRef? brHumanOnlyParked.custody brHumanOnlyParked.submittedHead
+      (.presentClean wShaA "refs/vandv/archive/run") = .ok (some "refs/vandv/archive/run") from hWtOk]
+  dsimp only
+  rw [show orphanReapTrigger? .parked .verifiedAbsentLocallyAndRemote brHumanOnlyParked.lastActivityAtMs 7 604800000 =
+      some .branchDeleted from hTrig]
+  dsimp only
+  have hTrim' : trimStr "orphan-gc-branch-deleted" = "orphan-gc-branch-deleted" := hTrim
+  have hEmpty' : ("orphan-gc-branch-deleted" : String).isEmpty = false := by decide
+  have hCtrl' : hasForbiddenControl "orphan-gc-branch-deleted" false = false := hCtrl
+  simp only [hTrim', hEmpty', hCtrl', Bool.false_eq_true, ↓reduceIte, finalizeTransition,
+    sOrphan1After, brOrphan1After, hSub]
+
+theorem orphanReap2_step_eq :
+    step sDeadRun 2000 (.reapOrphanRun wOrphanReq2) = .ok (.appended sOrphan2After []) := by
+  have hTs : ¬ (2000 < sDeadRun.lastTimestampMs) := by decide
+  have hFind : findBranchRunByRunId? sDeadRun wRun1 = some brDeadRun :=
+    option_get_eq_some brDeadRun_ok
+  have hReq : requireBranchRun sDeadRun wRun1 = .ok brDeadRun := by
+    unfold requireBranchRun; rw [hFind]
+  have hKind : orphanRunKindOfPhase brDeadRun.phase = some .dead := by decide
+  have hSub : brDeadRun.submittedHead = wShaA := by decide
+  have hCustOk : (currentHeadOfRun brDeadRun != brDeadRun.submittedHead ||
+      !isOrphanCleanPersistedCustody brDeadRun.custody brDeadRun.submittedHead) = false := by
+    decide
+  have hWtOk : orphanWorktreeArchiveRef? brDeadRun.custody brDeadRun.submittedHead
+      wOrphanReq2.worktreeState = .ok (some "refs/vandv/archive/run") := by
+    unfold orphanWorktreeArchiveRef? wOrphanReq2
+    simp [hSub, wArchiveRun_valid]
+  have hTrig : orphanReapTrigger? .dead wOrphanReq2.branchState brDeadRun.lastActivityAtMs 2000
+      wOrphanReq2.retentionMs = some .deadPastRetention := by decide
+  have hTrim : trimStr wOrphanReq2.reason = "orphan-gc-dead-past-retention" := by decide
+  have hCtrl : hasForbiddenControl wOrphanReq2.reason false = false := by decide
+  unfold step eraseToPersistedEvent stepPersisted
+  simp only [hTs, ↓reduceIte]
+  unfold handleReapOrphanRun
+  simp only [wOrphanReq2, hReq, hKind, hCustOk, Bool.false_eq_true, ↓reduceIte]
+  rw [show orphanWorktreeArchiveRef? brDeadRun.custody brDeadRun.submittedHead
+      (.presentClean wShaA "refs/vandv/archive/run") = .ok (some "refs/vandv/archive/run") from hWtOk]
+  dsimp only
+  rw [show orphanReapTrigger? .dead .unverifiable brDeadRun.lastActivityAtMs 2000 1000 =
+      some .deadPastRetention from hTrig]
+  dsimp only
+  have hTrim' : trimStr "orphan-gc-dead-past-retention" = "orphan-gc-dead-past-retention" := hTrim
+  have hEmpty' : ("orphan-gc-dead-past-retention" : String).isEmpty = false := by decide
+  have hCtrl' : hasForbiddenControl "orphan-gc-dead-past-retention" false = false := hCtrl
+  simp only [hTrim', hEmpty', hCtrl', Bool.false_eq_true, ↓reduceIte, finalizeTransition,
+    sOrphan2After, brOrphan2After, hSub]
+
 public section
 
 theorem witness_o1 :
@@ -930,6 +1081,71 @@ theorem witness_authorResweep :
     option_get_eq_some brAutoFixResweepWait_ok,
     by decide,
     step_eq_of_nextStateOf_isSome resweepSettle_ok,
+    by decide⟩
+
+theorem witness_orphanReap :
+    ∃ (ownership1 ownership2 : RepoOwnership)
+      (s1 s1' s2 s2' : KernelState) (t1 t2 : Nat)
+      (req1 req2 : OrphanReapRequest) (br1 br1' br2 br2' : BranchRunState) (arch1 : String),
+      ownership1.humanOnlyGovernance = true ∧
+      NonOwnerReachable ownership1 s1 ∧
+      findBranchRunByRunId? s1 req1.runId = some br1 ∧
+      orphanRunKindOfPhase br1.phase = some .parked ∧
+      req1.branchState = .verifiedAbsentLocallyAndRemote ∧
+      req1.worktreeState = .presentClean br1.submittedHead arch1 ∧
+      isValidArchiveRef arch1 = true ∧
+      step s1 t1 (.reapOrphanRun req1) = .ok (.appended s1' []) ∧
+      s1'.ledger = s1.ledger ∧
+      findBranchRunByRunId? s1' req1.runId = some br1' ∧
+      br1'.phase = .aborted (trimStr req1.reason) br1.submittedHead ∧
+      br1'.custody = some (.custodyReturned br1.submittedHead (some arch1)) ∧
+      NonOwnerReachable ownership2 s2 ∧
+      findBranchRunByRunId? s2 req2.runId = some br2 ∧
+      orphanRunKindOfPhase br2.phase = some .dead ∧
+      req2.branchState = .unverifiable ∧
+      t2 ≥ br2.lastActivityAtMs ∧
+      t2 - br2.lastActivityAtMs ≥ req2.retentionMs ∧
+      step s2 t2 (.reapOrphanRun req2) = .ok (.appended s2' []) ∧
+      s2'.ledger = s2.ledger ∧
+      findBranchRunByRunId? s2' req2.runId = some br2' ∧
+      br2'.phase = .aborted (trimStr req2.reason) br2.submittedHead :=
+  ⟨wOwnershipHumanOnly, wOwnership,
+    sHumanOnlyParked, sOrphan1After, sDeadRun, sOrphan2After,
+    7, 2000, wOrphanReq1, wOrphanReq2,
+    brHumanOnlyParked, brOrphan1After, brDeadRun, brOrphan2After,
+    "refs/vandv/archive/run",
+    rfl,
+    nonOwnerReachable_of_applyTrace trToHumanOnlyParked .init (by
+      intro p hp
+      simp only [trToHumanOnlyParked, enterToReviewEvents, List.mem_append, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with h1 | h2
+      · rcases h1 with rfl | rfl | rfl | rfl <;> exact trivial
+      · rcases h2 with rfl | rfl
+        · exact trivial
+        · unfold isNonOwnerEvent; decide) (option_get_eq_some sHumanOnlyParked_ok),
+    option_get_eq_some brHumanOnlyParked_ok,
+    by decide,
+    rfl,
+    by have hSub : brHumanOnlyParked.submittedHead = wShaA := by decide
+       rw [hSub]; rfl,
+    wArchiveRun_valid,
+    orphanReap1_step_eq,
+    rfl,
+    by decide,
+    by decide,
+    by decide,
+    nonOwnerReachable_of_applyTrace trToDeadRun .init (by
+      intro p hp
+      simp only [trToDeadRun, enterToReviewEvents, List.mem_cons, List.not_mem_nil, or_false] at hp
+      rcases hp with rfl | rfl | rfl | rfl <;> exact trivial) (option_get_eq_some sDeadRun_ok),
+    option_get_eq_some brDeadRun_ok,
+    by decide,
+    rfl,
+    by decide,
+    by decide,
+    orphanReap2_step_eq,
+    rfl,
+    by decide,
     by decide⟩
 
 end

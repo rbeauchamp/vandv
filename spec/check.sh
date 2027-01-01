@@ -7,7 +7,7 @@ set -euo pipefail
 #    nested `(* ... *)` comments) and rejects symlinks/non-regular `.cfg` files.
 # 3. Runs all 3 deadlock-free TLC baselines (`BaselineFailFast.cfg`, `BaselineRebaseRecovery.cfg`,
 #    `BaselineStatusProbe.cfg`) with isolated `-Djava.io.tmpdir` and `-workers 1`.
-# 4. Runs all 8 deliberate fault-injection TLC falsifications asserting exact expected exit codes
+# 4. Runs all 9 deliberate fault-injection TLC falsifications asserting exact expected exit codes
 #    (`11` for deadlock, `12` for invariant violation) and exact expected violation names.
 # 5. Enforces exact executed-`.cfg` completeness against `spec/tla/*.cfg` on disk and runs
 #    disposable-temp negative probes verifying every guard fails closed.
@@ -538,10 +538,11 @@ verify_baseline "$SHELL_SPEC_FILE" "BaselineFailFast.cfg"
 verify_baseline "$REBASE_SPEC_FILE" "BaselineRebaseRecovery.cfg"
 verify_baseline "$STATUS_SPEC_FILE" "BaselineStatusProbe.cfg"
 
-echo "==> 3. Running deliberate fault-injection TLC falsifications (8 configs)"
+echo "==> 3. Running deliberate fault-injection TLC falsifications (9 configs)"
 verify_fault_injection "$SHELL_SPEC_FILE" "Fault403LockUnlink.cfg" "NoSplitLockOrOrphanLease"
 verify_deadlock_fault "$SHELL_SPEC_FILE" "Fault408SiblingCollision.cfg"
 verify_fault_injection "$SHELL_SPEC_FILE" "Fault409GlobalVerdictKey.cfg" "NoVerdictSM1Pollution"
+verify_fault_injection "$SHELL_SPEC_FILE" "Fault90UnsafeOrphanReap.cfg" "NoUnsafeOrphanReap"
 verify_fault_injection "$SHELL_SPEC_FILE" "FaultRT08ParkedPreemption.cfg" "SingleNonTerminalRunPerBranch"
 verify_fault_injection "$SHELL_SPEC_FILE" "FaultRT08CrashedPreemption.cfg" "NoNewRunOverCrashedPendingEffect"
 verify_fault_injection "$SHELL_SPEC_FILE" "FaultRT08PushedRunStranded.cfg" "NoPushedRunStrandedBySibling"

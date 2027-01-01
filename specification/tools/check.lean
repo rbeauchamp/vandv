@@ -204,6 +204,14 @@ def expectedRequired : List (Name × Name × List Name) :=
       , ``blind_case113_118_custody_and_prepush_attestation_safety
       , ``blind_case120_failfast_same_branch_contention
       , ``blind_case126_idempotent_effect_settlement
+      , ``blind_case90_01_63_orphan_reap_clean_branch_deleted_and_human_only
+      , ``blind_case90_05_post_publish_cleanup_rejected
+      , ``blind_case90_11_15_held_lock_rejected
+      , ``blind_case90_16_23_dirty_moved_or_unreadable_worktree_rejected
+      , ``blind_case90_28_29_push_in_progress_rejected
+      , ``blind_case90_35_42_unverifiable_or_active_branch_parked_rejected
+      , ``blind_case90_47_49_54_young_or_clock_skew_dead_rejected
+      , ``blind_case90_55_60_archive_required_for_worktree_or_pipeline_owned
       , ``kernelStep_not_o5_eq
       , ``kernelStep_rejectAll_fails
       , ``kernelStep_idempAll_fails
@@ -214,6 +222,7 @@ def expectedRequired : List (Name × Name × List Name) :=
       , ``kernelStep_idempotent_effect_noop
       , ``kernelStep_clean_set_bypasses_reserved_debt
       , ``kernelStep_author_resweep_rejects_non_resweepable
+      , ``kernelStep_orphan_reap_rejects_held_lock
       , ``impl_o2_noUnattendedOwnerAuthority
       , ``impl_o3_authorFixerSeparation
       , ``impl_o4_irreversibleDeferralExpiry
@@ -230,6 +239,7 @@ def expectedRequired : List (Name × Name × List Name) :=
       , ``impl_o15_noPrematureSM1Mutation
       , ``impl_o16_multiChangeBatchRecurrence
       , ``impl_o17_authorResweepFailClosed
+      , ``impl_o18_orphanReapFailClosed
       , ``kernelStep_meets, ``kernelStep_fulfilled, ``kernelStep_refines ])
   , (``VandVSpecification.Required.replaySnapshotRequired,
       ``VandVSpecification.Deliverables.replaySnapshotDeliverable,

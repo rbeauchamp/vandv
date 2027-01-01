@@ -5,7 +5,7 @@ description: >-
   foreground gate runs, Two-Part Closure and reserved Owner pause responses (Fork 4 PTY and
   Fork 5a non-self-certification), cold-RO watchdog status probing, Git custody recovery,
   flock memory admission, v1 DB and config migration, stage-and-prompt pre-receive hook setup,
-  per-Change FV telemetry, terminal-only GC, and zero-drain atomic upgrades.
+  per-Change FV telemetry, archive-before-reap orphan and terminal-only GC, and zero-drain atomic upgrades.
 ---
 
 # `vandv` Local Verification & Validation Gate
@@ -344,10 +344,10 @@ Inspect lifetime plus rolling 7-day and 30-day per-Change FV telemetry (cold rea
 vandv stats --fv --repo . --remote origin --json
 ```
 
-Reclaim expired terminal run lock files and confined run artifacts safely (strictly terminal-only under `gc.lock`; never unlinks `branch-*.lock`, `repo-*.lock`, or live/non-terminal `run-*.lock`):
+Archive and reap provably harmless clean, unlocked orphaned runs (uniform across `human_only_governance: true`, preserving `s.ledger`/`SM1`/FV telemetry, archiving `submittedHead` under `refs/vandv/archive/...`, committing `.aborted` first, and removing any clean internal pipeline worktree only after the SQLite commit succeeds) and reclaim expired terminal run lock files and confined run artifacts safely under `gc.lock` (never unlinks `branch-*.lock`, `repo-*.lock`, or live/non-terminal `run-*.lock`; bare `vandv gc` outside a repository stays offline-safe and skips branch-deletion reaping fail-closed, while Fork 4 TTY remains strictly required for real Owner judgments and aborting active-branch parked, live-locked, or dirty/moved runs):
 
 ```sh
-vandv gc --retention-ms 604800000 --json
+vandv gc --retention-ms 604800000 --repo . --remote origin --json
 ```
 
 ## 7. Local Installation & Zero-Drain Atomic Upgrade

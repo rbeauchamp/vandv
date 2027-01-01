@@ -324,14 +324,16 @@ vandv admit --memory <size> --limit <policy> [--timeout-ms <ms> | --timeout <dur
 
 ### `vandv gc`
 
-Reclaim expired terminal `run-<sha256>.lock` files and confined run artifacts under `gc.lock` (cold read-only when `VANDV_HOME` is absent; never unlinks `branch-*`, `repo-*`, `gc.lock`, `migrate.lock`, or non-terminal/live run locks).
+Archive and reap clean, unlocked orphaned runs (non-destructive, uniform across `human_only_governance: true`, leaving `s.ledger`/`SM1`/FV telemetry unchanged) and reclaim expired terminal `run-<sha256>.lock` files and confined run artifacts under `gc.lock` (cold read-only `0`-file creation when `VANDV_HOME` is absent; never unlinks `branch-*`, `repo-*`, `gc.lock`, `migrate.lock`, or live/non-terminal run locks).
 
 ```sh
-vandv gc [--retention-ms <ms>] [--json]
+vandv gc [--retention-ms <ms>] [--repo <path>] [--remote <name>] [--json]
 ```
 
 - Default `--retention-ms`: `604800000` (`7` days).
-- JSON fields: `skipped_contended`, `cold_missing_home`, `scanned_keys`, `reaped_lock_files`, `reaped_artifacts`, `skipped_live_held`, `skipped_non_terminal`, `skipped_within_retention`, `skipped_unknown`, `skipped_unsafe`.
+- Optional `--repo <path>` and `--remote <name>` (default `origin`; auto-detected from the enclosing Git repository when `--repo` is omitted): resolves repository context used both to verify source-branch absence locally and on the configured remote (failing closed when offline, unreachable, unconfigured, or outside a repository) and, for matching candidates with no internal worktree on disk when `$VANDV_HOME/repos/<repo-key>.git` is absent or fails archiving, as the fallback archive repository (`fallbackRepoDir?`) to write `refs/vandv/archive/<branch>/gc-<runKey>/<submittedHead>` via `Custody.ensureArchiveRef`. Passing an explicit empty, invalid, or non-repository `--repo <path>` fails closed with exit `1`, whereas bare `vandv gc` outside a Git repository (or when implicit CWD repository resolution fails) degrades offline (`repoContext = none`), skipping branch-deletion reaping fail-closed while still reaping unlocked, clean crashed `dead` runs at least `--retention-ms` old (without negative clock skew) and expired terminal locks/artifacts.
+- Non-terminal orphan reaping runs only when `lock_state != held`, persisted and on-disk custody are strictly clean at `curHead == submittedHead` (never reaping dirty, moved, unreadable, stranded, or mid-push runs), and either (a) the run's source branch is verified absent locally and on the configured remote or (b) the run is crashed `dead` and at least `--retention-ms` old (failing closed on negative clock skew); under `repo.lock`, GC re-validates custody and cleanliness, archives `submittedHead` under `refs/vandv/archive/...` (required whenever a worktree exists on disk or custody is `pipelineOwned`), commits the journaled `.aborted` transition via `VandVCore.step` first, and removes any clean internal pipeline worktree only after the SQLite commit succeeds. Aborting active-branch parked, live-locked, or dirty/moved runs and all real Owner judgments remain strictly Fork 4 interactive TTY.
+- JSON fields: `skipped_contended`, `cold_missing_home`, `scanned_keys`, `reaped_lock_files`, `reaped_artifacts`, `reaped_orphan_runs[{repo,run_id,branch,trigger,reason,archive_ref,worktree_removed}]`, `skipped_live_held`, `skipped_non_terminal`, `skipped_active_branch`, `skipped_unverifiable`, `skipped_dirty_or_moved`, `skipped_within_retention`, `skipped_unknown`, `skipped_unsafe`.
 
 ---
 

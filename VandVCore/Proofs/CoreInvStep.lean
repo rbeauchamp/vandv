@@ -1593,6 +1593,37 @@ theorem handleAuthorResweep_disp_spec
         | _ => cases h
       | _ => rw [hPh] at h; cases h
 
+theorem handleReapOrphanRun_disp_spec
+    {s : KernelState} {nowMs : Nat} {req : OrphanReapRequest}
+    {disp : StepJournalDisposition}
+    (h : handleReapOrphanRun s nowMs req = .ok disp) :
+    ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
+  unfold handleReapOrphanRun at h
+  cases hReq : requireBranchRun s req.runId with
+  | error _ => rw [hReq] at h; cases h
+  | ok br =>
+    rw [hReq] at h; dsimp only at h
+    cases hLock : req.lockState with
+    | held => rw [hLock] at h; cases h
+    | unlockedOrMissing =>
+      rw [hLock] at h; dsimp only at h
+      cases hKind : orphanRunKindOfPhase br.phase with
+      | none => rw [hKind] at h; cases h
+      | some kind =>
+        rw [hKind] at h; dsimp only at h
+        replace h := ite_error_eq_ok h
+        cases hWt : orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+        | error _ => rw [hWt] at h; cases h
+        | ok archivedRef? =>
+          rw [hWt] at h; dsimp only at h
+          cases hTrig : orphanReapTrigger? kind req.branchState br.lastActivityAtMs nowMs req.retentionMs with
+          | none => rw [hTrig] at h; cases h
+          | some _ =>
+            rw [hTrig] at h; dsimp only at h
+            replace h := ite_error_eq_ok h
+            replace h := ite_error_eq_ok h
+            exact ok_finalize_disp_spec h noPushCmd_nil
+
 theorem stepPersisted_preserves_disp
     {ownership : RepoOwnership} {s : KernelState} {nowMs : Nat}
     {ev : PersistedEvent} {disp : StepJournalDisposition}
@@ -1620,6 +1651,11 @@ theorem stepPersisted_preserves_disp
     · cases hStep
     · obtain ⟨s', cmds, rfl, _, _⟩ := handleAuthorResweep_disp_spec hStep
       exact handleAuthorResweep_preserves hInv hStep
+  | reapOrphanRun req =>
+    dsimp only at hStep; split at hStep
+    · cases hStep
+    · obtain ⟨s', cmds, rfl, _, _⟩ := handleReapOrphanRun_disp_spec hStep
+      exact handleReapOrphanRun_preserves hInv hStep
   | cleanStepCompleted runId step headSha =>
     dsimp only at hStep; split at hStep
     · cases hStep
@@ -2122,6 +2158,10 @@ theorem stepPersisted_seqNo
     dsimp only at h; split at h
     · cases h
     · obtain ⟨_, _, hEq, hSeq, _⟩ := handleAuthorResweep_disp_spec h; cases hEq; exact hSeq
+  | reapOrphanRun req =>
+    dsimp only at h; split at h
+    · cases h
+    · obtain ⟨_, _, hEq, hSeq, _⟩ := handleReapOrphanRun_disp_spec h; cases hEq; exact hSeq
   | cleanStepCompleted runId st head =>
     dsimp only at h; split at h
     · cases h
@@ -2838,6 +2878,10 @@ theorem stepPersisted_pushWithSafety_O14
     dsimp only at hStep; split at hStep
     · cases hStep
     · obtain ⟨_, _, hEq, _, hNo⟩ := handleAuthorResweep_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)
+  | reapOrphanRun req =>
+    dsimp only at hStep; split at hStep
+    · cases hStep
+    · obtain ⟨_, _, hEq, _, hNo⟩ := handleReapOrphanRun_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)
   | cleanStepCompleted runId st head =>
     dsimp only at hStep; split at hStep
     · cases hStep

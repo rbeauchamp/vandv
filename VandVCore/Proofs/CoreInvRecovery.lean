@@ -3182,6 +3182,68 @@ theorem handleAuthorResweep_preserves
         | _ => cases hStep
       | _ => rw [hPh] at hStep; cases hStep
 
+theorem handleReapOrphanRun_preserves
+    {ownership : RepoOwnership} {s s' : KernelState} {nowMs : Nat} {req : OrphanReapRequest}
+    {cmds : List EffectCommand}
+    (hInv : CoreInv ownership s)
+    (hStep : handleReapOrphanRun s nowMs req = .ok (.appended s' cmds)) :
+    StepPost ownership s s' cmds := by
+  unfold handleReapOrphanRun at hStep
+  cases hReq : requireBranchRun s req.runId with
+  | error _ => rw [hReq] at hStep; cases hStep
+  | ok br =>
+    have hbr : br ∈ s.branchRuns := requireBranchRun_mem hReq
+    have hBrVal := hInv.branchRunsValid br hbr
+    rw [hReq] at hStep; dsimp only at hStep
+    cases hLock : req.lockState with
+    | held => rw [hLock] at hStep; cases hStep
+    | unlockedOrMissing =>
+      rw [hLock] at hStep; dsimp only at hStep
+      cases hKind : orphanRunKindOfPhase br.phase with
+      | none => rw [hKind] at hStep; cases hStep
+      | some kind =>
+        rw [hKind] at hStep; dsimp only at hStep
+        replace hStep := ite_error_eq_ok hStep
+        cases hWt : orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+        | error _ => rw [hWt] at hStep; cases hStep
+        | ok archivedRef? =>
+          rw [hWt] at hStep; dsimp only at hStep
+          cases hTrig : orphanReapTrigger? kind req.branchState br.lastActivityAtMs nowMs req.retentionMs with
+          | none => rw [hTrig] at hStep; cases hStep
+          | some trig =>
+            rw [hTrig] at hStep; dsimp only at hStep
+            replace hStep := ite_error_eq_ok hStep
+            replace hStep := ite_error_eq_ok hStep
+            let br' : BranchRunState :=
+              { br with
+                stagedClosures := []
+                custody := some (.custodyReturned br.submittedHead archivedRef?)
+                phase := .aborted (trimStr req.reason) br.submittedHead
+                reconcileAttempts := 0
+                stepResumeAttempts := 0
+                ciPollAttempts := 0
+                stepStartedAtMs := nowMs }
+            have hCore' : CoreInv ownership (match finalizeTransition s s.ledger br' nowMs [] with
+                | .appended s1 _ => s1 | .idempotentNoOp s1 => s1) :=
+              coreInv_finalize_sameBranch_meta hInv hbr (br' := br') (nowMs := nowMs) (cmds := [])
+                rfl rfl rfl rfl rfl rfl (fun h => by cases h)
+                hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 (fun _ _ h => by cases h)
+                (fun h => absurd rfl h) hBrVal.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
+                ⟨(fun _ _ _ h => by cases h), trivial⟩
+                (fun _ _ h => by cases h)
+                ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                ⟨(fun h => by cases h), (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                (fun k hk => Nat.le_succ_of_le (hInv.settledSeqLe br hbr k hk))
+                (fun _ _ h => by cases h)
+                rfl
+            injection hStep with hEq
+            dsimp only [br'] at hCore'
+            rw [hEq] at hCore'
+            injection hEq with hS hC
+            subst hS; subst hC
+            exact ⟨hCore', rfl, sm1StepMono_refl _ hInv.sm1SourcesNodup,
+              cmdsAgentSafe_nil _, cmdsPublishSafe_nil _, cmdsPushSafe_nil _⟩
+
 end
 
 end VandVCore.Proofs

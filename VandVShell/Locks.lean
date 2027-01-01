@@ -488,6 +488,12 @@ def withGcLease {α : Type}
     finally
       releaseLockFd fd
 
+def withRepoCommitLeaseOnGc {α : Type}
+    (gcLease : GcLease)
+    (repo : RepoId)
+    (action : RepoCommitLease → IO (Except LockError α)) : IO (Except LockError α) :=
+  withRepoCommitLeaseOnRoot gcLease.root repo action
+
 def inspectReadOnlyHome (vandvHome : String) : IO (Except LockError (Option String)) := do
   match validateVandvHome vandvHome with
   | .error e => return .error e
@@ -588,6 +594,50 @@ def probeLockFileReadOnly
             | .error e =>
               let _ ← closeFd fd
               return .error (.posix e)
+
+def withGcBranchAndOptionalRunLock {α : Type}
+    (gcLease : GcLease)
+    (repo : RepoId)
+    (branchName : String)
+    (runId : RunId)
+    (action : IO (Except LockError α)) : IO (Except LockError (Option α)) := do
+  let normBranch ← match normalizeAndValidateBranch branchName with
+    | .ok b => pure b
+    | .error e => return .error e
+  let branchFile ← match branchLockFileName repo normBranch with
+    | .ok f => pure f
+    | .error e => return .error e
+  let runFile ← match runLockFileName repo runId with
+    | .ok f => pure f
+    | .error e => return .error e
+  match ← acquireExclusiveFd gcLease.root branchFile true with
+  | .error (.posix .wouldBlock) => return .ok none
+  | .error e => return .error e
+  | .ok (bfd, _) =>
+    try
+      match ← probeLockFileReadOnly gcLease.root.vandvHome runFile with
+      | .error e => return .error e
+      | .ok .wouldBlock => return .ok none
+      | .ok .notFound =>
+        match ← action with
+        | .ok v => return .ok (some v)
+        | .error e => return .error e
+      | .ok (.acquiredSh rfd rpath) =>
+        try
+          match ← flockFd rfd .exclusive true with
+          | .error .wouldBlock => return .ok none
+          | .error e => return .error (.posix e)
+          | .ok () =>
+            match ← verifyRegularFileInode rfd rpath with
+            | .error e => return .error e
+            | .ok () =>
+              match ← action with
+              | .ok v => return .ok (some v)
+              | .error e => return .error e
+        finally
+          releaseLockFd rfd
+    finally
+      releaseLockFd bfd
 
 def classifyObservedLiveness
     (view? : Option RunStatusView)

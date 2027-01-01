@@ -291,6 +291,105 @@ def hasUnfixedStagedAtHead
     | some d => d.detectedAtHead == newHead
     | none => false
 
+def currentHeadOfRun (br : BranchRunState) : CommitSha :=
+  match br.phase with
+  | .sweeping _ _ h => h
+  | .firstPrinciplesRCA _ _ h => h
+  | .awaitingCI h _ => h
+  | .cleanPass h _ => h
+  | .passedWithClosure h _ _ => h
+  | .aborted _ h => h
+  | .awaitingEffect _ (.afterResweepWorktree h _ _ _) => h
+  | .awaitingEffect _ (.afterRebase h _) => h
+  | .awaitingEffect _ (.afterRepairCommit h _ _) => h
+  | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ h _) => h
+  | .awaitingEffect _ (.afterPublishFacts h) => h
+  | .awaitingEffect _ (.afterPrePushAttestation plan _ _) => plan.proposedHead
+  | .awaitingEffect _ (.afterPush h _ _) => h
+  | .awaitingEffect _ (.afterPublishPR h) => h
+  | .awaitingEffect _ (.afterCleanup out) => out.headSha
+  | .parkedForOwner _ (.clearVerifyNoSurface h _) => h
+  | .parkedForOwner _ (.resumeWorktreePrepare h) => h
+  | .parkedForOwner _ (.resumeResweepPrepare h _ _ _) => h
+  | .parkedForOwner _ (.resumeTwoPartClosure h _) => h
+  | .parkedForOwner _ (.resumeSweepStep _ h _) => h
+  | .parkedForOwner _ (.resumePublish h) => h
+  | .parkedForOwner _ (.resumeCI h _) => h
+  | .parkedForOwner _ (.resumeCleanup out) => out.headSha
+  | .awaitingEffect _ .afterPolicyLoad | .awaitingEffect _ .afterWorktreePrepare =>
+    match br.custody with
+    | some (.pipelineOwned _ _ h _) => h
+    | some (.pushInProgress _ h _ _) => h
+    | some (.userOwned h) => h
+    | some (.custodyReturned h _) => h
+    | some (.strandedRecoverable _ h _ _) => h
+    | none => br.submittedHead
+
+def orphanRunKindOfPhase : SM2Phase → Option OrphanRunKind
+  | .cleanPass _ _ | .passedWithClosure _ _ _ | .aborted _ _ => none
+  | .awaitingEffect _ (.afterCleanup out) =>
+    if out.isPublishedPass then none else some .dead
+  | .parkedForOwner _ (.resumeCleanup out) =>
+    if out.isPublishedPass then none else some .parked
+  | .awaitingEffect _ _ | .sweeping _ _ _ | .firstPrinciplesRCA _ _ _ | .awaitingCI _ _ =>
+    some .dead
+  | .parkedForOwner _ _ =>
+    some .parked
+
+def isOrphanCleanPersistedCustody
+    (custody : Option WorktreeCustodyState)
+    (submittedHead : CommitSha) : Bool :=
+  match custody with
+  | some (.userOwned localHead) => localHead == submittedHead
+  | some (.pipelineOwned _ subHead curHead .clean) =>
+    subHead == submittedHead && curHead == submittedHead
+  | _ => false
+
+def custodyRequiresOrphanArchiveRef (custody : Option WorktreeCustodyState) : Bool :=
+  match custody with
+  | some (.pipelineOwned _ _ _ _) => true
+  | _ => false
+
+def orphanWorktreeArchiveRef?
+    (custody : Option WorktreeCustodyState)
+    (submittedHead : CommitSha)
+    (obs : OrphanWorktreeObservation) : Except DomainRejection (Option String) :=
+  match obs with
+  | .presentUnclean _ _ =>
+    .error (.ownerAuthorityRequired "dirty or unclean worktree cannot be orphan-reaped; use interactive owner abort")
+  | .unreadable detail =>
+    .error (.ownerAuthorityRequired s!"unreadable worktree custody cannot be orphan-reaped: {detail}")
+  | .presentClean obsHead archiveRef =>
+    if obsHead != submittedHead then
+      .error (.ownerAuthorityRequired "worktree HEAD moved off submittedHead; use interactive owner abort")
+    else if !isValidArchiveRef archiveRef then
+      .error (.incompatibleEffectOutcome "valid refs/vandv/archive/... ref required before removing pipeline worktree")
+    else
+      .ok (some archiveRef)
+  | .absent archiveRef? =>
+    match archiveRef? with
+    | some a =>
+      if !isValidArchiveRef a then
+        .error (.incompatibleEffectOutcome "invalid archive ref for orphan reap")
+      else
+        .ok (some a)
+    | none =>
+      if custodyRequiresOrphanArchiveRef custody then
+        .error (.incompatibleEffectOutcome "valid refs/vandv/archive/... ref required before reaping pipeline-owned run")
+      else
+        .ok none
+
+def orphanReapTrigger?
+    (kind : OrphanRunKind)
+    (branchState : OrphanBranchObservation)
+    (lastActivityAtMs nowMs retentionMs : Nat) : Option OrphanReapTrigger :=
+  if branchState == .verifiedAbsentLocallyAndRemote then
+    some .branchDeleted
+  else if kind == .dead && nowMs >= lastActivityAtMs && nowMs - lastActivityAtMs >= retentionMs then
+    some .deadPastRetention
+  else
+    none
+
 end
 
 end VandVCore

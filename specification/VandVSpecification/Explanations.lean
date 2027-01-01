@@ -88,6 +88,16 @@ theorem kernelStep_author_resweep_rejects_non_resweepable :
     (by simp [kernelStepRecord])
   exact hc.1
 
+theorem kernelStep_orphan_reap_rejects_held_lock :
+    ∀ f : KernelStepFn, kernelStepRecord.Meets f →
+      ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest),
+        req.lockState = .held →
+        ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej := by
+  intro f hf
+  have hc := hf.2 ⟨"o18_orphan_reap_fail_closed", SpecOrphanReapFailClosed⟩
+    (by simp [kernelStepRecord])
+  exact hc.1
+
 def kernelStepExplained : Explanation kernelStepRecord where
   shape :=
     { requires := "kernelStep is a total pure transition function KernelState -> Nat -> InputEvent -> Except DomainRejection StepJournalDisposition."
@@ -159,7 +169,11 @@ def kernelStepExplained : Explanation kernelStepRecord where
     , { requires := "O17: Author re-sweep strictly rejects non-resweepable or reserved Owner reasons, unchanged headSha, reserved SM1 defects, waiving staged closures, unfixed staged heads, and unclean custody, emits write-ahead prepareResweepWorktree before disk checkout, parks cleanly without bumping rework on unsafe checkout, never emits cleanupWorktree on abortRun from resumeResweepPrepare, degrades custody cleanliness off clean on effectFailed for afterResweepWorktree, preserves observed head/cleanliness on resweepWorktreeObserved reconciliation, and on clean settlement preserves ChangeIds and SM1 while incrementing totalFixReworkRounds and forcing CheckStep.allCore re-sweep, with a 2-step non-owner reachable witness."
         rulesOut := "Bypassing reserved Owner pauses, pre-journal worktree mutation, re-sweeping unchanged HEAD, waiving closures or reserved SM1 without Owner authority, automatic force-cleanup over ambiguous or head-mismatched resweep worktrees, stale clean custody after failed or reconciled resweep preparation, or fabricating new Changes and SM1 recurrences on local author rework."
         allows := "Write-ahead durable local author rework on non-reserved autoFixBudgetExhausted or boundedEffortExhausted parks."
-        freedom := "Diagnostic rejection constructors and auxiliary metadata." } ]
+        freedom := "Diagnostic rejection constructors and auxiliary metadata." }
+    , { requires := "O18: Non-owner reapOrphanRun rejects live-held locks, terminal runs, published-pass cleanup, dirty/moved/pushInProgress/strandedRecoverable/custodyReturned/missing persisted custody (curHead != submittedHead), unclean/moved/unreadable on-disk worktrees, invalid or missing valid refs/vandv/archive/... refs whenever a worktree exists on disk or persisted custody is pipelineOwned, active or unverifiable branches on parked runs regardless of age, and dead runs on active or unverifiable branches with negative clock skew (nowMs < lastActivityAtMs) or elapsed time below retentionMs; on valid transitions it appends zero commands, preserves s.ledger (SM1, defects, watermarks, FV telemetry) unchanged, transitions br'.phase to aborted at submittedHead with stagedClosures cleared, br'.defects preserved, and custodyReturned carrying the validated archive ref (if any), and applies uniformly across humanOnlyGovernance=true and false with dual non-owner reachability witnesses."
+        rulesOut := "Reaping live-locked, active-branch parked, dirty, head-moved, pushInProgress, stranded, returned/missing-custody, unreadable, unarchived pipeline/present-worktree, or young/negative-clock-skew dead runs, mutating SM1/FV telemetry during GC, or refusing archive-before-reap orphan cleanup under human_only_governance."
+        allows := "Non-destructive archive-first orphan cleanup for provably orphaned unlocked clean runs under vandv gc."
+        freedom := "Diagnostic rejection constructors and valid archive ref path segment formatting within refs/vandv/archive/." } ]
   vocab :=
     [ { requires := "IsInitState relates RepoOwnership to its canonical empty initial KernelState."
         rulesOut := "Non-empty initial ledgers or non-zero initial seqNo."
@@ -259,6 +273,17 @@ def kernelStepExplained : Explanation kernelStepRecord where
         gloss :=
           { requires := "authorResweep fails closed whenever any parking reason is outside the closed isAuthorResweepable allowlist."
             rulesOut := "Bypassing reserved Owner pauses or non-resweepable parks via authorResweep."
+            allows := "Typed DomainRejection refusal."
+            freedom := "Any DomainRejection constructor." }
+        settled := .unsettled }
+    , { consequence := ⟨"orphan GC reap fails closed when lockState is held", .entailment,
+          fun f => ∀ (s : KernelState) (nowMs : Nat) (req : OrphanReapRequest),
+            req.lockState = .held →
+            ∃ rej, f s nowMs (.reapOrphanRun req) = .error rej⟩
+        holds := kernelStep_orphan_reap_rejects_held_lock
+        gloss :=
+          { requires := "reapOrphanRun always fails closed whenever a live writer process holds the lock lease."
+            rulesOut := "Preempting or aborting a live-locked run via orphan GC."
             allows := "Typed DomainRejection refusal."
             freedom := "Any DomainRejection constructor." }
         settled := .unsettled } ]

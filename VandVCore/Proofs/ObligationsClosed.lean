@@ -2759,6 +2759,291 @@ theorem o17_authorResweepFailClosed : AuthorResweepFailClosed := by
                     verifiedUpstreamCommits := []
                     stepResumeAttempts := 0 }) hStep rfl rfl rfl hTargetInNext
 
+theorem o18_orphanReapFailClosed : OrphanReapFailClosed := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, witness_orphanReap⟩
+  · intro s nowMs req hHeld
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun
+      cases hReq : requireBranchRun s req.runId with
+      | error e => exact ⟨e, rfl⟩
+      | ok br =>
+        dsimp only
+        rw [hHeld]
+        exact ⟨_, rfl⟩
+  · intro s nowMs req br hFind hNone
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun requireBranchRun
+      rw [hFind]; dsimp only
+      cases req.lockState with
+      | held => exact ⟨_, rfl⟩
+      | unlockedOrMissing =>
+        dsimp only
+        rw [hNone]
+        exact ⟨_, rfl⟩
+  · intro s nowMs req br hFind hBadCust
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun requireBranchRun
+      rw [hFind]; dsimp only
+      cases req.lockState with
+      | held => exact ⟨_, rfl⟩
+      | unlockedOrMissing =>
+        dsimp only
+        cases orphanRunKindOfPhase br.phase with
+        | none => exact ⟨_, rfl⟩
+        | some kind =>
+          dsimp only
+          have hTrue : (currentHeadOfRun br != br.submittedHead ||
+              !isOrphanCleanPersistedCustody br.custody br.submittedHead) = true := by
+            rcases hBadCust with hNe | hFalse
+            · have : (currentHeadOfRun br != br.submittedHead) = true := bne_iff_ne.mpr hNe
+              simp [this]
+            · simp [hFalse]
+          simp only [hTrue, ↓reduceIte]
+          exact ⟨_, rfl⟩
+  · intro s nowMs req br hFind hBadWt
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun requireBranchRun
+      rw [hFind]; dsimp only
+      cases req.lockState with
+      | held => exact ⟨_, rfl⟩
+      | unlockedOrMissing =>
+        dsimp only
+        cases orphanRunKindOfPhase br.phase with
+        | none => exact ⟨_, rfl⟩
+        | some kind =>
+          dsimp only
+          cases hC : (currentHeadOfRun br != br.submittedHead ||
+              !isOrphanCleanPersistedCustody br.custody br.submittedHead) with
+          | true => simp only [↓reduceIte]; exact ⟨_, rfl⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            unfold orphanWorktreeArchiveRef?
+            rcases hBadWt with ⟨h, cl, hEq⟩ | ⟨det, hEq⟩ | ⟨h, a, hEq, hBad⟩ | ⟨a, hEq, hBad⟩ | ⟨hEq, hReqArch⟩
+            · rw [hEq]; exact ⟨_, rfl⟩
+            · rw [hEq]; exact ⟨_, rfl⟩
+            · rw [hEq]; dsimp only
+              rcases hBad with hNe | hArchFalse
+              · have hBne : (h != br.submittedHead) = true := bne_iff_ne.mpr hNe
+                simp only [hBne, ↓reduceIte]; exact ⟨_, rfl⟩
+              · by_cases hBne : (h != br.submittedHead) = true
+                · simp only [hBne, ↓reduceIte]; exact ⟨_, rfl⟩
+                · simp only [hBne, Bool.false_eq_true, hArchFalse, Bool.not_false, ↓reduceIte]; exact ⟨_, rfl⟩
+            · rw [hEq]; dsimp only
+              simp only [hBad, Bool.not_false, ↓reduceIte]; exact ⟨_, rfl⟩
+            · rw [hEq]; dsimp only
+              simp only [hReqArch, ↓reduceIte]; exact ⟨_, rfl⟩
+  · intro s nowMs req br hFind hParked hNotAbsent
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun requireBranchRun
+      rw [hFind]; dsimp only
+      cases req.lockState with
+      | held => exact ⟨_, rfl⟩
+      | unlockedOrMissing =>
+        dsimp only
+        rw [hParked]; dsimp only
+        cases hC : (currentHeadOfRun br != br.submittedHead ||
+            !isOrphanCleanPersistedCustody br.custody br.submittedHead) with
+        | true => simp only [↓reduceIte]; exact ⟨_, rfl⟩
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+          | error e => exact ⟨e, rfl⟩
+          | ok _ =>
+            dsimp only
+            have hTrigNone : orphanReapTrigger? .parked req.branchState br.lastActivityAtMs nowMs req.retentionMs = none := by
+              unfold orphanReapTrigger?
+              have hNe : (req.branchState == .verifiedAbsentLocallyAndRemote) = false := beq_false_of_ne hNotAbsent
+              simp [hNe]
+            rw [hTrigNone]
+            exact ⟨_, rfl⟩
+  · intro s nowMs req br hFind hDead hNotAbsent hYoung
+    unfold step eraseToPersistedEvent stepPersisted
+    dsimp only
+    by_cases hTs : nowMs < s.lastTimestampMs
+    · simp only [hTs, ↓reduceIte]; exact ⟨_, rfl⟩
+    · simp only [hTs, ↓reduceIte]
+      unfold handleReapOrphanRun requireBranchRun
+      rw [hFind]; dsimp only
+      cases req.lockState with
+      | held => exact ⟨_, rfl⟩
+      | unlockedOrMissing =>
+        dsimp only
+        rw [hDead]; dsimp only
+        cases hC : (currentHeadOfRun br != br.submittedHead ||
+            !isOrphanCleanPersistedCustody br.custody br.submittedHead) with
+        | true => simp only [↓reduceIte]; exact ⟨_, rfl⟩
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          cases orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+          | error e => exact ⟨e, rfl⟩
+          | ok _ =>
+            dsimp only
+            have hTrigNone : orphanReapTrigger? .dead req.branchState br.lastActivityAtMs nowMs req.retentionMs = none := by
+              unfold orphanReapTrigger?
+              have hNe : (req.branchState == .verifiedAbsentLocallyAndRemote) = false := beq_false_of_ne hNotAbsent
+              simp only [hNe, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true, Bool.true_and]
+              rcases hYoung with hLt | hAge
+              · have h1 : decide (nowMs ≥ br.lastActivityAtMs) = false := decide_eq_false (Nat.not_le.mpr hLt)
+                simp [h1]
+              · have h2 : decide (nowMs - br.lastActivityAtMs ≥ req.retentionMs) = false := decide_eq_false (Nat.not_le.mpr hAge)
+                simp [h2]
+            rw [hTrigNone]
+            exact ⟨_, rfl⟩
+  · intro ownership s nowMs req br disp hReach hFind hStep
+    have hInv := coreInv_of_reachable hReach
+    have hStepCopy := hStep
+    unfold step eraseToPersistedEvent stepPersisted at hStep
+    dsimp only at hStep
+    split at hStep
+    · cases hStep
+    · unfold handleReapOrphanRun at hStep
+      have hReq : requireBranchRun s req.runId = .ok br := by unfold requireBranchRun; rw [hFind]
+      have hBrRid : br.runId = req.runId := requireBranchRun_runId hReq
+      rw [hReq] at hStep; dsimp only at hStep
+      cases hLock : req.lockState with
+      | held => rw [hLock] at hStep; cases hStep
+      | unlockedOrMissing =>
+        rw [hLock] at hStep; dsimp only at hStep
+        cases hKind : orphanRunKindOfPhase br.phase with
+        | none => rw [hKind] at hStep; cases hStep
+        | some kind =>
+          rw [hKind] at hStep; dsimp only at hStep
+          cases hC : (currentHeadOfRun br != br.submittedHead ||
+              !isOrphanCleanPersistedCustody br.custody br.submittedHead) with
+          | true => simp only [hC, ↓reduceIte] at hStep; cases hStep
+          | false =>
+            simp only [hC, Bool.false_eq_true, ↓reduceIte] at hStep
+            have hHeadEq : currentHeadOfRun br = br.submittedHead := by
+              have h1 : (currentHeadOfRun br != br.submittedHead) = false := (Bool.or_eq_false_iff.mp hC).1
+              simpa [bne_iff_ne] using h1
+            have hCustClean : isOrphanCleanPersistedCustody br.custody br.submittedHead = true := by
+              have h2 : (!isOrphanCleanPersistedCustody br.custody br.submittedHead) = false := (Bool.or_eq_false_iff.mp hC).2
+              simpa using h2
+            cases hWt : orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+            | error _ => rw [hWt] at hStep; cases hStep
+            | ok archivedRef? =>
+              rw [hWt] at hStep; dsimp only at hStep
+              cases hTrig : orphanReapTrigger? kind req.branchState br.lastActivityAtMs nowMs req.retentionMs with
+              | none => rw [hTrig] at hStep; cases hStep
+              | some trig =>
+                rw [hTrig] at hStep; dsimp only at hStep
+                split at hStep
+                · cases hStep
+                · split at hStep
+                  · cases hStep
+                  · cases hStep
+                    have hPost := step_preserves hInv hStepCopy
+                    have hTrigCond : req.branchState = .verifiedAbsentLocallyAndRemote ∨
+                        (kind = .dead ∧ nowMs ≥ br.lastActivityAtMs ∧ nowMs - br.lastActivityAtMs ≥ req.retentionMs) := by
+                      unfold orphanReapTrigger? at hTrig
+                      by_cases hAb : (req.branchState == .verifiedAbsentLocallyAndRemote) = true
+                      · exact .inl (beq_iff_eq.mp hAb)
+                      · simp only [hAb, Bool.false_eq_true, ↓reduceIte] at hTrig
+                        split at hTrig
+                        · rename_i hCond
+                          simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hCond
+                          exact .inr ⟨hCond.1.1, hCond.1.2, hCond.2⟩
+                        · cases hTrig
+                    have hPresentClean : ∀ h a, req.worktreeState = .presentClean h a →
+                        h = br.submittedHead ∧ isValidArchiveRef a = true ∧ archivedRef? = some a := by
+                      intro h a hEq
+                      unfold orphanWorktreeArchiveRef? at hWt
+                      rw [hEq] at hWt; dsimp only at hWt
+                      split at hWt
+                      · cases hWt
+                      · split at hWt
+                        · cases hWt
+                        · cases hWt
+                          rename_i h1 h2
+                          exact ⟨by simpa [bne_iff_ne] using h1, by simpa using h2, rfl⟩
+                    have hReqArch : custodyRequiresOrphanArchiveRef br.custody = true →
+                        ∃ a, archivedRef? = some a ∧ isValidArchiveRef a = true := by
+                      intro hNeed
+                      unfold orphanWorktreeArchiveRef? at hWt
+                      cases hWs : req.worktreeState with
+                      | presentUnclean _ _ => rw [hWs] at hWt; cases hWt
+                      | unreadable _ => rw [hWs] at hWt; cases hWt
+                      | presentClean h a =>
+                        rw [hWs] at hWt; dsimp only at hWt
+                        split at hWt
+                        · cases hWt
+                        · split at hWt
+                          · cases hWt
+                          · cases hWt; rename_i _ h2; exact ⟨a, rfl, by simpa using h2⟩
+                      | absent optA =>
+                        rw [hWs] at hWt; dsimp only at hWt
+                        cases optA with
+                        | some a =>
+                          dsimp only at hWt
+                          split at hWt
+                          · cases hWt
+                          · cases hWt; rename_i h2; exact ⟨a, rfl, by simpa using h2⟩
+                        | none =>
+                          dsimp only at hWt
+                          simp only [hNeed, ↓reduceIte] at hWt
+                          cases hWt
+                    have hAllArchValid : ∀ a, archivedRef? = some a → isValidArchiveRef a = true := by
+                      intro a hEq
+                      unfold orphanWorktreeArchiveRef? at hWt
+                      cases hWs : req.worktreeState with
+                      | presentUnclean _ _ => rw [hWs] at hWt; cases hWt
+                      | unreadable _ => rw [hWs] at hWt; cases hWt
+                      | presentClean h a0 =>
+                        rw [hWs] at hWt; dsimp only at hWt
+                        split at hWt
+                        · cases hWt
+                        · split at hWt
+                          · cases hWt
+                          · cases hWt; cases hEq; rename_i _ h2; simpa using h2
+                      | absent optA =>
+                        rw [hWs] at hWt; dsimp only at hWt
+                        cases optA with
+                        | some a0 =>
+                          dsimp only at hWt
+                          split at hWt
+                          · cases hWt
+                          · cases hWt; cases hEq; rename_i h2; simpa using h2
+                        | none =>
+                          dsimp only at hWt
+                          split at hWt
+                          · cases hWt
+                          · cases hWt; cases hEq
+                    let brOut : BranchRunState :=
+                      { br with
+                        stagedClosures := []
+                        custody := some (.custodyReturned br.submittedHead archivedRef?)
+                        phase := .aborted (trimStr req.reason) br.submittedHead
+                        reconcileAttempts := 0
+                        stepResumeAttempts := 0
+                        ciPollAttempts := 0
+                        stepStartedAtMs := nowMs
+                        lastActivityAtMs := nowMs }
+                    refine ⟨_, kind, archivedRef?, rfl, rfl, rfl, hHeadEq, hCustClean, hTrigCond,
+                      hPresentClean, hReqArch, hAllArchValid, rfl, brOut, ?_, rfl, rfl, rfl, rfl⟩
+                    have hOutRid : brOut.runId = req.runId := hBrRid
+                    rw [← hOutRid]
+                    exact findBranchRunByRunId?_of_mem_coreInv hPost.inv (self_mem_upsertBranchRun _ _)
+
 end
 
 end VandVCore.Proofs

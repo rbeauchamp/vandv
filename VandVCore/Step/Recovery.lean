@@ -743,6 +743,49 @@ def handleAuthorResweep
                   stepStartedAtMs := nowMs } nowMs [pend.command])
       | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
+def handleReapOrphanRun
+    (s : KernelState)
+    (nowMs : Nat)
+    (req : OrphanReapRequest) : Except DomainRejection StepJournalDisposition :=
+  match requireBranchRun s req.runId with
+  | .error err => .error err
+  | .ok br =>
+    match req.lockState with
+    | .held =>
+      .error (.ownerAuthorityRequired "cannot orphan-reap a live-locked run; use interactive owner abort")
+    | .unlockedOrMissing =>
+      match orphanRunKindOfPhase br.phase with
+      | none =>
+        .error (.invalidPhase "non-terminal orphan-eligible phase" (reprStr br.phase))
+      | some kind =>
+        if currentHeadOfRun br != br.submittedHead ||
+            !isOrphanCleanPersistedCustody br.custody br.submittedHead then
+          .error (.ownerAuthorityRequired "dirty, stranded, or moved custody requires interactive owner abort")
+        else
+          match orphanWorktreeArchiveRef? br.custody br.submittedHead req.worktreeState with
+          | .error err => .error err
+          | .ok archivedRef? =>
+            match orphanReapTrigger? kind req.branchState br.lastActivityAtMs nowMs req.retentionMs with
+            | none =>
+              .error (.ownerAuthorityRequired "active, unverifiable, or within-retention run cannot be orphan-reaped")
+            | some _ =>
+              let cleanReason := trimStr req.reason
+              if cleanReason.isEmpty then
+                .error (.authorityRejected (.emptyValue "orphanReap.reason"))
+              else if hasForbiddenControl req.reason false then
+                .error (.authorityRejected (.controlCharacters "orphanReap.reason"))
+              else
+                let br' :=
+                  { br with
+                    stagedClosures := []
+                    custody := some (.custodyReturned br.submittedHead archivedRef?)
+                    phase := .aborted cleanReason br.submittedHead
+                    reconcileAttempts := 0
+                    stepResumeAttempts := 0
+                    ciPollAttempts := 0
+                    stepStartedAtMs := nowMs }
+                .ok (finalizeTransition s s.ledger br' nowMs [])
+
 end
 
 end VandVCore

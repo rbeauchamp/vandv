@@ -65,7 +65,7 @@ def cliUsageText : String :=
   "  vandv doctor [--repo <path>] [--json]\n" ++
   "  vandv admit status [--json]\n" ++
   "  vandv admit --memory <size> --limit <policy> [--timeout-ms <ms> | --timeout <dur>] -- <cmd...>\n" ++
-  "  vandv gc [--retention-ms <ms>] [--json]\n" ++
+  "  vandv gc [--retention-ms <ms>] [--repo <path>] [--remote <name>] [--json]\n" ++
   "  vandv migrate db --from <v1-db> [--dry-run] [--owner <actor>]... [--as-of-ms <ms>] [--json]\n" ++
   "  vandv migrate config --from <repo-or-file> [--write] [--json]\n\n" ++
   "Ownership & Principal Notes:\n" ++
@@ -244,6 +244,8 @@ structure DoctorOptions where
 
 structure GcOptions where
   retentionMs : Option Nat := none
+  repoPath : Option String := none
+  remote : String := "origin"
   json : Bool := false
   deriving @[expose] DecidableEq
 
@@ -616,6 +618,8 @@ def classifyGcFlag : String → Option (FlagKind GcOptions)
       match parseStrictNatArg "--retention-ms" v with
       | .error e => .error e
       | .ok ms => .ok { o with retentionMs := some ms })
+  | "--repo" => some (.valueFlag "a path" fun o v => .ok { o with repoPath := some v })
+  | "--remote" => some (.valueFlag "a name" fun o v => .ok { o with remote := v })
   | _ => none
 
 def classifyMigrateDbFlag : String → Option (FlagKind MigrateDbOptions)
@@ -1003,5 +1007,12 @@ theorem wantsJsonOnError_status_all_conflict_detectsJson :
 
 theorem wantsJsonOnError_status_ignoresBranchValue :
     wantsJsonOnError ["status", "--branch", "--json", "--all"] = false := rfl
+
+theorem parseArgs_gc_repo_remote_ok :
+    parseArgs ["gc", "--retention-ms", "0", "--repo", ".", "--remote", "upstream", "--json"] =
+      .ok (.gc { retentionMs := some 0, repoPath := some ".", remote := "upstream", json := true }) := rfl
+
+theorem wantsJsonOnError_gc_ignoresOptionValues :
+    wantsJsonOnError ["gc", "--repo", "--json", "--remote", "--json", "--bad"] = false := rfl
 
 end VandVCLI

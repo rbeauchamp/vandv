@@ -15,40 +15,6 @@ def mkPendingEffectAtSeq
   { idempotencyKey := IdempotencyKey.derive repo runId nextSeq tag
     command := cmd }
 
-def currentHeadOfRun (br : BranchRunState) : CommitSha :=
-  match br.phase with
-  | .sweeping _ _ h => h
-  | .firstPrinciplesRCA _ _ h => h
-  | .awaitingCI h _ => h
-  | .cleanPass h _ => h
-  | .passedWithClosure h _ _ => h
-  | .aborted _ h => h
-  | .awaitingEffect _ (.afterResweepWorktree h _ _ _) => h
-  | .awaitingEffect _ (.afterRebase h _) => h
-  | .awaitingEffect _ (.afterRepairCommit h _ _) => h
-  | .awaitingEffect _ (.afterVerifyUpstreamCommit _ _ _ _ _ h _) => h
-  | .awaitingEffect _ (.afterPublishFacts h) => h
-  | .awaitingEffect _ (.afterPrePushAttestation plan _ _) => plan.proposedHead
-  | .awaitingEffect _ (.afterPush h _ _) => h
-  | .awaitingEffect _ (.afterPublishPR h) => h
-  | .awaitingEffect _ (.afterCleanup out) => out.headSha
-  | .parkedForOwner _ (.clearVerifyNoSurface h _) => h
-  | .parkedForOwner _ (.resumeWorktreePrepare h) => h
-  | .parkedForOwner _ (.resumeResweepPrepare h _ _ _) => h
-  | .parkedForOwner _ (.resumeTwoPartClosure h _) => h
-  | .parkedForOwner _ (.resumeSweepStep _ h _) => h
-  | .parkedForOwner _ (.resumePublish h) => h
-  | .parkedForOwner _ (.resumeCI h _) => h
-  | .parkedForOwner _ (.resumeCleanup out) => out.headSha
-  | .awaitingEffect _ .afterPolicyLoad | .awaitingEffect _ .afterWorktreePrepare =>
-    match br.custody with
-    | some (.pipelineOwned _ _ h _) => h
-    | some (.pushInProgress _ h _ _) => h
-    | some (.userOwned h) => h
-    | some (.custodyReturned h _) => h
-    | some (.strandedRecoverable _ h _ _) => h
-    | none => br.submittedHead
-
 def validateWorktreeId (wtId : String) : Except DomainRejection String :=
   let trimmed := trimStr wtId
   if trimmed.isEmpty then

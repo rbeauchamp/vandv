@@ -3104,6 +3104,284 @@ def testSuite13StatusAllNonTerminal (ce : CliEnv) : IO Unit := do
   requireTrue s!"suite13 warm status --all --json median {saMed}ms < 50ms" (saMed < 50)
   IO.println "CliTest Suite 13 (status --all cold-RO, single/multi-repo, working/parked/dead, TOCTOU, ownership parity, corrupt fail-closed): OK"
 
+def testSuite14OrphanGcArchiveBeforeReap (ce : CliEnv) : IO Unit := do
+  let yamlZeroAutoFix :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "  verify: 0\n" ++
+    "  lint: 0\n" ++
+    "  document: 0\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo CLI_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remDir, srcDir, _) ← initTestRepoPair ce.workDir "suite14-orphan-gc-repo" yamlZeroAutoFix
+  let coldHome := ce.workDir ++ "/suite14-cold-home"
+  let coldGc ← runVandv ce #["gc", "--repo", srcDir, "--remote", "origin", "--json"] coldHome (some ce.cleanDir)
+  requireTrue s!"suite14 cold gc --repo exit 0 (stderr={coldGc.stderr})" (coldGc.exitCode == 0)
+  let coldEs ← expectObj "suite14 cold gc" (← expectJson "suite14 cold gc" coldGc.stdout)
+  requireTrue "suite14 cold gc reports cold_missing_home=true" (← expectBoolField "suite14 cold gc" coldEs "cold_missing_home")
+  requireTrue "suite14 cold gc reports empty reaped_orphan_runs" ((← expectArrField "suite14 cold gc" coldEs "reaped_orphan_runs").isEmpty)
+  requireTrue "suite14 cold gc created 0 files in absent VANDV_HOME" (!(← pathExists coldHome))
+
+  let home := ce.workDir ++ "/suite14-home"
+  let agyDir := ce.workDir ++ "/suite14-agy"
+  let ghDir := ce.workDir ++ "/suite14-gh"
+  let binDir := ce.workDir ++ "/suite14-bin"
+  let initOut ← runVandv ce #["init", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 init exit 0 (stderr={initOut.stderr})" (initOut.exitCode == 0)
+  let pathVal ← setupFakeHarnessForHome ce home agyDir ghDir remDir binDir "review-defect-then-clean"
+  let envRun : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathVal)]
+
+  let hDel ← checkoutFeatureBranch srcDir "feat/cli-orphan-del" "src/app.txt" "orphan_del=1\n" "feat: parked branch to delete"
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "feat/cli-orphan-del"]
+  let runDel ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/cli-orphan-del",
+      "--intent", "Park cleanly on review defect to test archive-before-reap orphan GC",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    home (some ce.cleanDir) envRun
+  requireTrue s!"suite14 parked run exits 10 (got {runDel.exitCode}, out={runDel.stdout}, err={runDel.stderr})"
+    (runDel.exitCode == 10)
+  let runDelEs ← expectObj "suite14 runDel" (← expectJson "suite14 runDel" runDel.stdout)
+  let runDelId ← expectStrField "suite14 runDel" runDelEs "run_id"
+  let runDelWt ← expectStrField "suite14 runDel" runDelEs "worktree_dir"
+  requireTrue "suite14 parked worktree exists" (← pathExists runDelWt)
+
+  let stAllBefore ← runVandv ce #["status", "--all", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 status --all before reap exit 0 (stderr={stAllBefore.stderr})" (stAllBefore.exitCode == 0)
+  let stAllBeforeRuns ← expectArrField "suite14 status --all before" (← expectObj "suite14 status --all before" (← expectJson "suite14 status --all before" stAllBefore.stdout)) "runs"
+  requireTrue s!"suite14 status --all before lists 1 parked run (got {stAllBeforeRuns.length})" (stAllBeforeRuns.length == 1)
+  let stAllBeforeObj ← match stAllBeforeRuns.head? with
+    | some v => expectObj "suite14 status --all before[0]" v
+    | none => failTest "suite14 status --all before missing entry"
+  requireTrue "suite14 status --all before run_id matches runDelId"
+    ((← expectStrField "suite14 status --all before[0]" stAllBeforeObj "run_id") == runDelId)
+
+  let statsBeforeOut ← runVandv ce #["stats", "--fv", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue "suite14 stats before exit 0" (statsBeforeOut.exitCode == 0)
+  let statsBeforeJson ← expectJson "suite14 stats before" statsBeforeOut.stdout
+
+  let gcActive ← runVandv ce #["gc", "--repo", srcDir, "--remote", "origin", "--retention-ms", "0", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 gc active exit 0 (stderr={gcActive.stderr})" (gcActive.exitCode == 0)
+  let gcActiveEs ← expectObj "suite14 gc active" (← expectJson "suite14 gc active" gcActive.stdout)
+  requireTrue "suite14 active-branch parked run not reaped" ((← expectArrField "suite14 gc active" gcActiveEs "reaped_orphan_runs").isEmpty)
+  requireTrue "suite14 active-branch parked run reported in skipped_active_branch"
+    ((← expectArrField "suite14 gc active" gcActiveEs "skipped_active_branch").contains (.str runDelId))
+  requireTrue "suite14 active-branch worktree preserved" (← pathExists runDelWt)
+
+  let gcBare ← runVandv ce #["gc", "--retention-ms", "0", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 bare gc outside repo exit 0 (stderr={gcBare.stderr})" (gcBare.exitCode == 0)
+  let gcBareEs ← expectObj "suite14 bare gc" (← expectJson "suite14 bare gc" gcBare.stdout)
+  requireTrue "suite14 bare gc skips parked run fail-closed in skipped_unverifiable"
+    ((← expectArrField "suite14 bare gc" gcBareEs "skipped_unverifiable").contains (.str runDelId))
+
+  let _ ← runGitChecked srcDir #["checkout", "-q", "main"]
+  let _ ← runGitChecked srcDir #["branch", "-D", "feat/cli-orphan-del"]
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "--delete", "feat/cli-orphan-del"]
+
+  let gcBadRemote ← runVandv ce #["gc", "--repo", srcDir, "--remote", "offline-nonexistent", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 bad remote gc exit 0 (stderr={gcBadRemote.stderr})" (gcBadRemote.exitCode == 0)
+  let gcBadEs ← expectObj "suite14 bad remote gc" (← expectJson "suite14 bad remote gc" gcBadRemote.stdout)
+  requireTrue "suite14 unconfigured remote gc fails closed in skipped_unverifiable"
+    ((← expectArrField "suite14 bad remote gc" gcBadEs "skipped_unverifiable").contains (.str runDelId))
+
+  let _ ← runGitChecked srcDir #["remote", "add", "offline-broken", ce.workDir ++ "/nonexistent-offline-remote.git"]
+  let gcBrokenRemote ← runVandv ce #["gc", "--repo", srcDir, "--remote", "offline-broken", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 broken remote gc exit 0 (stderr={gcBrokenRemote.stderr})" (gcBrokenRemote.exitCode == 0)
+  let gcBrokenEs ← expectObj "suite14 broken remote gc" (← expectJson "suite14 broken remote gc" gcBrokenRemote.stdout)
+  requireTrue "suite14 unreachable remote gc fails closed in skipped_unverifiable"
+    ((← expectArrField "suite14 broken remote gc" gcBrokenEs "skipped_unverifiable").contains (.str runDelId))
+  let _ ← runGitChecked srcDir #["remote", "remove", "offline-broken"]
+
+  writeText (runDelWt ++ "/untracked-orphan.txt") "dirty file\n"
+  let gcDirty ← runVandv ce #["gc", "--repo", srcDir, "--remote", "origin", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 dirty gc exit 0 (stderr={gcDirty.stderr})" (gcDirty.exitCode == 0)
+  let gcDirtyEs ← expectObj "suite14 dirty gc" (← expectJson "suite14 dirty gc" gcDirty.stdout)
+  requireTrue "suite14 dirty worktree skipped in skipped_dirty_or_moved"
+    ((← expectArrField "suite14 dirty gc" gcDirtyEs "skipped_dirty_or_moved").contains (.str runDelId))
+  requireTrue "suite14 dirty worktree preserved on disk" (← pathExists runDelWt)
+
+  IO.FS.removeFile (System.FilePath.mk (runDelWt ++ "/untracked-orphan.txt"))
+  let gcReap ← runVandv ce #["gc", "--repo", srcDir, "--remote", "origin", "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 clean deleted-branch gc exit 0 (stderr={gcReap.stderr})" (gcReap.exitCode == 0)
+  let gcReapEs ← expectObj "suite14 gc reap" (← expectJson "suite14 gc reap" gcReap.stdout)
+  let reapedArr ← expectArrField "suite14 gc reap" gcReapEs "reaped_orphan_runs"
+  requireTrue s!"suite14 gc reap reaped 1 orphan run (got {reapedArr.length})" (reapedArr.length == 1)
+  let reapedObj ← match reapedArr.head? with
+    | some v => expectObj "suite14 reaped[0]" v
+    | none => failTest "suite14 missing reaped[0]"
+  requireTrue "suite14 reaped run_id matches" ((← expectStrField "suite14 reaped[0]" reapedObj "run_id") == runDelId)
+  requireTrue "suite14 reaped trigger=branch-deleted" ((← expectStrField "suite14 reaped[0]" reapedObj "trigger") == "branch-deleted")
+  requireTrue "suite14 reaped worktree_removed=true" (← expectBoolField "suite14 reaped[0]" reapedObj "worktree_removed")
+  let archRef ← expectStrField "suite14 reaped[0]" reapedObj "archive_ref"
+  requireTrue "suite14 archive_ref starts with refs/vandv/archive/" (archRef.startsWith "refs/vandv/archive/")
+  requireTrue "suite14 worktree removed from disk" (!(← pathExists runDelWt))
+
+  let ctx ← expectCliOk "suite14 ctx" (← VandVCLI.Context.resolveRepoContextFast srcDir "origin")
+  let repoKey ← expectCliOk "suite14 repoKey" (VandVShell.Locks.repoLockKey ctx.repoId)
+  let bareDir := home ++ "/repos/" ++ repoKey ++ ".git"
+  let archSha ← runGitChecked bareDir #["rev-parse", "--verify", archRef]
+  requireTrue s!"suite14 archive ref points to exact submittedHead ({archSha} vs {hDel})" (archSha == hDel)
+
+  let stAfter ← runVandv ce #["status", "--repo", srcDir, "--branch", "feat/cli-orphan-del", "--json"] home (some ce.cleanDir)
+  requireTrue "suite14 status after exit 0" (stAfter.exitCode == 0)
+  let stRun ← expectObj "suite14 status.run" (← expectField "suite14 status" (← expectObj "suite14 status" (← expectJson "suite14 status" stAfter.stdout)) "run")
+  requireTrue "suite14 reaped run is now terminal" ((← expectStrField "suite14 status.run" stRun "status") == "terminal")
+
+  let stAllAfter ← runVandv ce #["status", "--all", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue s!"suite14 status --all after reap exit 0 (stderr={stAllAfter.stderr})" (stAllAfter.exitCode == 0)
+  let stAllAfterRuns ← expectArrField "suite14 status --all after" (← expectObj "suite14 status --all after" (← expectJson "suite14 status --all after" stAllAfter.stdout)) "runs"
+  requireTrue s!"suite14 status --all excludes reaped orphan run (got {stAllAfterRuns.length})" stAllAfterRuns.isEmpty
+
+  let statsAfterOut ← runVandv ce #["stats", "--fv", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue "suite14 stats after exit 0" (statsAfterOut.exitCode == 0)
+  let statsAfterJson ← expectJson "suite14 stats after" statsAfterOut.stdout
+  requireTrue "suite14 FV stats & SM1 standing counts 100% unchanged after orphan GC" (statsAfterJson == statsBeforeJson)
+
+  let pathMoved ← setupFakeHarnessForHome ce home (ce.workDir ++ "/suite14-agy-moved") ghDir remDir (ce.workDir ++ "/suite14-bin-moved") "review-defect-then-clean"
+  let envMoved : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathMoved)]
+  let _ ← checkoutFeatureBranch srcDir "feat/cli-orphan-moved" "src/app.txt" "orphan_moved=1\n" "feat: parked branch with moved worktree"
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "feat/cli-orphan-moved"]
+  let runMoved ← runVandv ce
+    #["run", "--repo", srcDir, "--branch", "feat/cli-orphan-moved",
+      "--intent", "Park cleanly then commit inside worktree to verify moved HEAD skip",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    home (some ce.cleanDir) envMoved
+  requireTrue s!"suite14 moved run exits 10 (got {runMoved.exitCode})" (runMoved.exitCode == 10)
+  let runMovedEs ← expectObj "suite14 runMoved" (← expectJson "suite14 runMoved" runMoved.stdout)
+  let runMovedId ← expectStrField "suite14 runMoved" runMovedEs "run_id"
+  let runMovedWt ← expectStrField "suite14 runMoved" runMovedEs "worktree_dir"
+  writeText (runMovedWt ++ "/src/app.txt") "orphan_moved=2\n"
+  let _ ← runGitChecked runMovedWt #["add", "-A"]
+  let _ ← runGitChecked runMovedWt #["-c", "user.name=Fixer", "-c", "user.email=fixer@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fix: unpreserved commit"]
+  let _ ← runGitChecked srcDir #["checkout", "-q", "main"]
+  let _ ← runGitChecked srcDir #["branch", "-D", "feat/cli-orphan-moved"]
+  let _ ← runGitChecked srcDir #["push", "-q", "origin", "--delete", "feat/cli-orphan-moved"]
+  let gcMoved ← runVandv ce #["gc", "--repo", srcDir, "--remote", "origin", "--json"] home (some ce.cleanDir)
+  requireTrue "suite14 moved gc exit 0" (gcMoved.exitCode == 0)
+  let gcMovedEs ← expectObj "suite14 gcMoved" (← expectJson "suite14 gcMoved" gcMoved.stdout)
+  requireTrue "suite14 moved worktree skipped in skipped_dirty_or_moved"
+    ((← expectArrField "suite14 gcMoved" gcMovedEs "skipped_dirty_or_moved").contains (.str runMovedId))
+  requireTrue "suite14 moved worktree preserved on disk" (← pathExists runMovedWt)
+
+  let stAllMoved ← runVandv ce #["status", "--all", "--repo", srcDir, "--json"] home (some ce.cleanDir)
+  requireTrue "suite14 status --all after skipped moved run exit 0" (stAllMoved.exitCode == 0)
+  let stAllMovedRuns ← expectArrField "suite14 status --all moved" (← expectObj "suite14 status --all moved" (← expectJson "suite14 status --all moved" stAllMoved.stdout)) "runs"
+  requireTrue s!"suite14 status --all still shows 1 skipped moved run (got {stAllMovedRuns.length})" (stAllMovedRuns.length == 1)
+  let stAllMovedObj ← match stAllMovedRuns.head? with
+    | some v => expectObj "suite14 status --all moved[0]" v
+    | none => failTest "suite14 status --all moved missing entry"
+  requireTrue "suite14 status --all moved run_id matches runMovedId"
+    ((← expectStrField "suite14 status --all moved[0]" stAllMovedObj "run_id") == runMovedId)
+
+  let (remHo, srcHo, _) ← initTestRepoPair ce.workDir "suite14-ho-repo" yamlZeroAutoFix
+  let homeHo := ce.workDir ++ "/suite14-ho-home"
+  let agyHo := ce.workDir ++ "/suite14-ho-agy"
+  let ghHo := ce.workDir ++ "/suite14-ho-gh"
+  let binHo := ce.workDir ++ "/suite14-ho-bin"
+  let initHo ← runVandv ce #["init", "--repo", srcHo, "--json"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite14 ho init exit 0 (stderr={initHo.stderr})" (initHo.exitCode == 0)
+  let pathHo ← setupFakeHarnessForHome ce homeHo agyHo ghHo remHo binHo "review-defect-then-clean"
+  let envHo : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathHo)]
+  let hHo ← checkoutFeatureBranch srcHo "feat/cli-orphan-ho" "src/app.txt" "orphan_ho=1\n" "feat: human-only parked branch"
+  let _ ← runGitChecked srcHo #["push", "-q", "origin", "feat/cli-orphan-ho"]
+  let runHo ← runVandv ce
+    #["run", "--repo", srcHo, "--branch", "feat/cli-orphan-ho",
+      "--intent", "Verify uniform archive-before-reap orphan GC under human_only_governance",
+      "--owner", "owner-alice", "--human-only", "--author", "author-dev", "--json"]
+    homeHo (some ce.cleanDir) envHo
+  requireTrue s!"suite14 ho run exits 10 (got {runHo.exitCode}, out={runHo.stdout})" (runHo.exitCode == 10)
+  let runHoEs ← expectObj "suite14 runHo" (← expectJson "suite14 runHo" runHo.stdout)
+  let runHoId ← expectStrField "suite14 runHo" runHoEs "run_id"
+  let runHoWt ← expectStrField "suite14 runHo" runHoEs "worktree_dir"
+  let _ ← runGitChecked srcHo #["checkout", "-q", "main"]
+  let _ ← runGitChecked srcHo #["branch", "-D", "feat/cli-orphan-ho"]
+  let _ ← runGitChecked srcHo #["push", "-q", "origin", "--delete", "feat/cli-orphan-ho"]
+  let gcHoToon ← runVandv ce #["gc", "--repo", srcHo, "--remote", "origin"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite14 ho TOON gc exit 0 (stderr={gcHoToon.stderr})" (gcHoToon.exitCode == 0)
+  requireTrue s!"suite14 ho TOON renders reaped_orphan_runs table (got {gcHoToon.stdout})"
+    (hasSubstring gcHoToon.stdout "reaped_orphan_runs[1]{" &&
+     hasSubstring gcHoToon.stdout runHoId &&
+     hasSubstring gcHoToon.stdout "branch-deleted")
+  requireTrue "suite14 ho worktree removed" (!(← pathExists runHoWt))
+  let ctxHo ← expectCliOk "suite14 ho ctx" (← VandVCLI.Context.resolveRepoContextFast srcHo "origin")
+  let hoRepoKey ← expectCliOk "suite14 ho repoKey" (VandVShell.Locks.repoLockKey ctxHo.repoId)
+  let hoBare := homeHo ++ "/repos/" ++ hoRepoKey ++ ".git"
+  let hoArchRefs ← runGitChecked hoBare #["for-each-ref", "--format=%(objectname)", "refs/vandv/archive/"]
+  requireTrue s!"suite14 ho archive ref points to submittedHead (got {hoArchRefs}, want {hHo})"
+    (hasSubstring hoArchRefs hHo)
+
+  let hDead ← checkoutFeatureBranch srcHo "feat/cli-orphan-dead" "src/app.txt" "orphan_dead=1\n" "feat: dead run live-lock and retention GC check"
+  let _ ← runGitChecked srcHo #["push", "-q", "origin", "feat/cli-orphan-dead"]
+  let liveDeadEnv : Array (String × Option String) :=
+    #[("VANDV_HOME", some homeHo), ("TMPDIR", some ce.cleanDir), ("PATH", some pathHo)]
+  writeText (agyHo ++ "/pause_on_review") "1"
+  let deadChild ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcHo, "--branch", "feat/cli-orphan-dead",
+                "--intent", "Test live-locked skip and dead retention window orphan GC via compiled CLI",
+                "--author", "author-dev", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := liveDeadEnv
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let enteredDead ← waitForFile (agyHo ++ "/review_entered") 400
+  if !enteredDead then
+    try IO.FS.removeFile (System.FilePath.mk (agyHo ++ "/pause_on_review")) catch _ => pure ()
+    let _ ← deadChild.kill
+    let _ ← deadChild.wait
+    failTest "suite14 live/dead child never reached review_entered"
+  let gcLiveOut ← runVandv ce #["gc", "--repo", srcHo, "--remote", "origin", "--retention-ms", "0", "--json"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite14 live-locked gc exit 0 (stderr={gcLiveOut.stderr})" (gcLiveOut.exitCode == 0)
+  let gcLiveEs ← expectObj "suite14 gc live" (← expectJson "suite14 gc live" gcLiveOut.stdout)
+  requireTrue "suite14 live-locked run NOT reaped" ((← expectArrField "suite14 gc live" gcLiveEs "reaped_orphan_runs").isEmpty)
+  requireTrue "suite14 live-locked run reported in skipped_live_held" (!((← expectArrField "suite14 gc live" gcLiveEs "skipped_live_held").isEmpty))
+  let stAllLive ← runVandv ce #["status", "--all", "--repo", srcHo, "--json"] homeHo (some ce.cleanDir)
+  requireTrue "suite14 status --all while live-locked exit 0" (stAllLive.exitCode == 0)
+  let stAllLiveRuns ← expectArrField "suite14 status --all live" (← expectObj "suite14 status --all live" (← expectJson "suite14 status --all live" stAllLive.stdout)) "runs"
+  requireTrue "suite14 status --all still shows live-locked working run" (stAllLiveRuns.length == 1)
+  deadChild.kill
+  let _ ← deadChild.wait
+  try IO.FS.removeFile (System.FilePath.mk (agyHo ++ "/pause_on_review")) catch _ => pure ()
+  try IO.FS.removeFile (System.FilePath.mk (agyHo ++ "/review_entered")) catch _ => pure ()
+
+  let stDead ← runVandv ce #["status", "--repo", srcHo, "--branch", "feat/cli-orphan-dead", "--json"] homeHo (some ce.cleanDir)
+  let stDeadRun ← expectObj "suite14 stDead.run" (← expectField "suite14 stDead" (← expectObj "suite14 stDead" (← expectJson "suite14 stDead" stDead.stdout)) "run")
+  let deadRunId ← expectStrField "suite14 stDead.run" stDeadRun "id"
+  requireTrue "suite14 killed run is dead" ((← expectStrField "suite14 stDead.run" stDeadRun "status") == "dead")
+
+  let gcDeadYoung ← runVandv ce #["gc", "--repo", srcHo, "--remote", "origin", "--retention-ms", "604800000", "--json"] homeHo (some ce.cleanDir)
+  requireTrue "suite14 young dead gc exit 0" (gcDeadYoung.exitCode == 0)
+  let gcDeadYoungEs ← expectObj "suite14 gcDeadYoung" (← expectJson "suite14 gcDeadYoung" gcDeadYoung.stdout)
+  requireTrue "suite14 young dead on active branch NOT reaped" ((← expectArrField "suite14 gcDeadYoung" gcDeadYoungEs "reaped_orphan_runs").isEmpty)
+  requireTrue "suite14 young dead reported in skipped_active_branch"
+    ((← expectArrField "suite14 gcDeadYoung" gcDeadYoungEs "skipped_active_branch").contains (.str deadRunId))
+
+  let gcDeadAged ← runVandv ce #["gc", "--retention-ms", "0", "--json"] homeHo (some ce.cleanDir)
+  requireTrue s!"suite14 aged dead bare gc exit 0 (stderr={gcDeadAged.stderr})" (gcDeadAged.exitCode == 0)
+  let gcDeadAgedEs ← expectObj "suite14 gcDeadAged" (← expectJson "suite14 gcDeadAged" gcDeadAged.stdout)
+  let reapedDeadArr ← expectArrField "suite14 gcDeadAged" gcDeadAgedEs "reaped_orphan_runs"
+  requireTrue s!"suite14 aged dead reaped via bare gc --retention-ms 0 (got {reapedDeadArr.length})" (reapedDeadArr.length == 1)
+  let reapedDeadObj ← match reapedDeadArr.head? with
+    | some v => expectObj "suite14 reapedDead[0]" v
+    | none => failTest "suite14 missing reapedDead[0]"
+  requireTrue "suite14 aged dead run_id matches" ((← expectStrField "suite14 reapedDead[0]" reapedDeadObj "run_id") == deadRunId)
+  requireTrue "suite14 aged dead trigger=dead-past-retention" ((← expectStrField "suite14 reapedDead[0]" reapedDeadObj "trigger") == "dead-past-retention")
+  requireTrue "suite14 aged dead worktree_removed=true" (← expectBoolField "suite14 reapedDead[0]" reapedDeadObj "worktree_removed")
+  let deadArchRef ← expectStrField "suite14 reapedDead[0]" reapedDeadObj "archive_ref"
+  let deadArchSha ← runGitChecked hoBare #["rev-parse", "--verify", deadArchRef]
+  requireTrue s!"suite14 aged dead archive ref points to submittedHead ({deadArchSha} vs {hDead})" (deadArchSha == hDead)
+
+  let stAllHoAfter ← runVandv ce #["status", "--all", "--repo", srcHo, "--json"] homeHo (some ce.cleanDir)
+  requireTrue "suite14 status --all after dead reap exit 0" (stAllHoAfter.exitCode == 0)
+  let stAllHoAfterRuns ← expectArrField "suite14 status --all ho after" (← expectObj "suite14 status --all ho after" (← expectJson "suite14 status --all ho after" stAllHoAfter.stdout)) "runs"
+  requireTrue "suite14 status --all empty after aged dead orphan reaped" stAllHoAfterRuns.isEmpty
+
+  IO.println "CliTest Suite 14 (archive-before-reap orphan GC, cold-RO, status --all parity, live/dirty/moved/offline/active/dead-retention & human_only_governance): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -3122,7 +3400,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite11PRTitleOverrideAndSynthesis ce
     testSuite12AuthorResweepEndToEnd ce
     testSuite13StatusAllNonTerminal ce
-    IO.println "vandv-cli-test: all 13 black-box CLI suites passed"
+    testSuite14OrphanGcArchiveBeforeReap ce
+    IO.println "vandv-cli-test: all 14 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

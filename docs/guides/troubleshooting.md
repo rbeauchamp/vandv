@@ -36,6 +36,8 @@ Exit `11` occurs in four cases:
 vandv respond --run <run-id> --action retry --json
 ```
 
+If the run is provably orphaned (unlocked, strictly clean at `curHead == submittedHead`, and either its source branch has been deleted both locally and on the configured remote or it is a crashed `dead` run at least `--retention-ms` old, failing closed on negative clock skew), `vandv gc --repo . --remote origin --json` re-validates custody and cleanliness under `repo.lock`, archives `submittedHead` under `refs/vandv/archive/...`, commits an audit-preserving `.aborted` transition leaving `s.ledger`/`SM1`/FV telemetry unchanged, and removes any clean internal pipeline worktree only after the SQLite commit succeeds (uniform across `human_only_governance: true`, while keeping active-branch parked, live-locked, and dirty/moved runs strictly under Fork 4 interactive TTY `vandv abort`).
+
 4. **Live `vandv migrate db` contention:** An active gate run or GC holds locks in `VANDV_HOME/locks/`. Wait until `vandv status` shows no active runs and retry migration.
 
 ## 3. Fork 4 Owner Authentication & Fork 5a Self-Certification Errors
