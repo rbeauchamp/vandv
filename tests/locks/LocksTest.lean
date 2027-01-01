@@ -1164,6 +1164,253 @@ def testGcOrphanArchiveAndReap (base : String) : IO Unit := do
     | .error e => return .error e)
   requireTrue "human_only_governance=true ledger unchanged" (hoLedgerAfter == hoLedgerBefore)
 
+def setupAcceptedRiskAndDeadRunForRace
+    (root repoStr runIdStr branchName : String)
+    (tsDead : Nat) : IO (String × RepoId × GCRepoContext × RepoOwnership × DefectSource × String × String × CommitSha) := do
+  let (_, srcDir) ← mkGitTestPairForOrphanGc root
+  let home := root ++ "/home"
+  let repo ← expectOk s!"race-repo-{runIdStr}" (RepoId.parse repoStr)
+  let pol ← mkPolicy repoStr
+  let scope ← expectOk s!"race-scope-{runIdStr}" (SpecificScope.parseRepoFile "README.md" true)
+  let src ← expectOk s!"race-src-{runIdStr}" (DefectSource.construct pol.repo (some .unvalidatedBoundaryInput) (some scope))
+  let hSeed ← createBranchCommit srcDir "feat/race-seed" "seed.txt" "seed\n"
+  let ridSeed ← expectOk s!"race-seed-rid-{runIdStr}" (RunId.parse "run-race-seed")
+  let (_, wtIdSeed, _) ← setupBareAndWorktree home repo srcDir ridSeed hSeed
+  let seedEntry ← expectOk s!"race-seed-entry-{runIdStr}" <|
+    decodeGateEntryRequest
+      { repoId := repoStr
+        changeSetId := "cs-race-seed"
+        runId := "run-race-seed"
+        branch := "feat/race-seed"
+        defaultBranch := "main"
+        submittedHeadSha := hSeed.value
+        repoOwners := ["alice", "coord-1"]
+        humanOnlyGovernance := false
+        changes := [⟨"chg-race-seed", "Seed standing ownerAcceptedRisk for concurrent reopen race test", ["author-1"]⟩]
+        nestedGateContext := false
+        closingRefs := [] }
+  let own := seedEntry.ownership
+  let alice ← expectOk "race-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "race-author1" (ActorId.parse "author-1")
+  let checker ← expectOk "race-checker" (ActorId.parse "checker-1")
+  let ownerProof ← expectOk "race-owner-proof"
+    (AuthorityProof.mintOwner own alice .humanOwner .explicitInteractive [author1])
+  let chkProof ← expectOk "race-chk-proof"
+    (AuthorityProof.mintIndependentChecker own.repo checker .independentChecker .unattendedAutomation [author1])
+  let ratAccept ← expectOk "race-rat-accept" (NonVacuousRationale.parse "Accept risk on seed run to test concurrent reopen race")
+  let rc ← expectOk "race-rc" (RootCause.construct .spec "Race test defect source")
+  let store ← expectOk s!"race-store-{runIdStr}" (← openReadWrite home)
+  try
+    let s0 ← expectOk "race-s0" (← rehydrateRepoState store own)
+    let s1 ← stepAndCommit "race-seed-enter" store s0 100 (.enterChangeSet seedEntry)
+    let k1 ← getPendingKey "race-seed-k1" s1 ridSeed
+    let s2 ← stepAndCommit "race-seed-pol" store s1 101 (.effectCompleted k1 (.policyLoaded pol))
+    let k2 ← getPendingKey "race-seed-k2" s2 ridSeed
+    let s3 ← stepAndCommit "race-seed-wt" store s2 102 (.effectCompleted k2 (.worktreePrepared wtIdSeed hSeed .clean))
+    let k3 ← getPendingKey "race-seed-k3" s3 ridSeed
+    let s4 ← stepAndCommit "race-seed-reb" store s3 103 (.effectCompleted k3 (.rebaseCompleted hSeed .clean true true []))
+    let fidSeed ← expectOk "race-fid-seed" (FindingId.parse "f-race-seed")
+    let cidSeed ← expectOk "race-cid-seed" (ChangeId.parse "chg-race-seed")
+    let findSeed : ConfirmedDefectFinding :=
+      { findingId := fidSeed
+        runId := ridSeed
+        source := src
+        attributedChanges := OccurrenceKey.singleton cidSeed
+        rootCauses := NonEmptyList.singleton rc
+        contentKey := "race-seed-defect"
+        description := "Seed confirmed defect for ownerAcceptedRisk"
+        repairIntroduced := false }
+    let repSeed ← expectOk "race-rep-seed"
+      (ReviewStepReport.construct pol hSeed ["README.md"] ["README.md"] [.confirmedDefect findSeed])
+    let s5 ← stepAndCommit "race-seed-rev" store s4 104 (.reviewStepReported ridSeed repSeed)
+    let defSeedId ← match findBranchRunByRunId? s5 ridSeed with
+      | some br => match br.defects.head? with | some d => pure d.defectId | none => throw (IO.userError "missing seed defect")
+      | none => throw (IO.userError "missing seed br")
+    let propSeed : ClosureProposal :=
+      { defectId := defSeedId
+        instanceAction := .fixedBeforeLanding
+        systemicAction := .requestOwnerAcceptedRisk ratAccept
+        certifier := .independentChecker chkProof
+        fixerActor := none }
+    let s6 ← stepAndCommit "race-seed-prop" store s5 105 (.submitClosureProposals ridSeed (NonEmptyList.singleton propSeed))
+    let s7 ← stepAndCommit "race-seed-accept" store s6 106 (.ownerDecided (some ridSeed) (.acceptSystemicRisk ownerProof src ratAccept))
+    let s8 ← stepAndCommit "race-seed-abort" store s7 107 (.ownerDecided (some ridSeed) (.abortRun ownerProof "seed complete"))
+    let _ ← match findBranchRunByRunId? s8 ridSeed with
+      | some br =>
+        match br.phase with
+        | .awaitingEffect pend _ =>
+          let _ ← stepAndCommit "race-seed-clean" store s8 108 (.effectCompleted pend.idempotencyKey .worktreeCleaned)
+          pure ()
+        | _ => pure ()
+      | none => pure ()
+  finally
+    let _ ← store.close
+
+  let hRace ← createBranchCommit srcDir branchName "race.txt" s!"{runIdStr}\n"
+  let ridRace ← expectOk s!"race-rid-{runIdStr}" (RunId.parse runIdStr)
+  let (bareDir, wtIdRace, wtDirRace) ← setupBareAndWorktree home repo srcDir ridRace hRace
+  let raceEntry ← expectOk s!"race-entry-{runIdStr}" <|
+    decodeGateEntryRequest
+      { repoId := repoStr
+        changeSetId := "cs-" ++ runIdStr
+        runId := runIdStr
+        branch := branchName
+        defaultBranch := "main"
+        submittedHeadSha := hRace.value
+        repoOwners := ["alice", "coord-1"]
+        humanOnlyGovernance := false
+        changes := [⟨"chg-" ++ runIdStr, "Dead run referencing ownerAcceptedRisk source for GC race test", ["author-1"]⟩]
+        nestedGateContext := false
+        closingRefs := [] }
+  let store2 ← expectOk s!"race-store2-{runIdStr}" (← openReadWrite home)
+  try
+    let s0 ← expectOk "race2-s0" (← rehydrateRepoState store2 own)
+    let t0 := if tsDead < s0.lastTimestampMs then s0.lastTimestampMs + 1 else tsDead
+    let s1 ← stepAndCommit "race-enter" store2 s0 t0 (.enterChangeSet raceEntry)
+    let k1 ← getPendingKey "race-k1" s1 ridRace
+    let s2 ← stepAndCommit "race-pol" store2 s1 (t0 + 1) (.effectCompleted k1 (.policyLoaded pol))
+    let k2 ← getPendingKey "race-k2" s2 ridRace
+    let s3 ← stepAndCommit "race-wt" store2 s2 (t0 + 2) (.effectCompleted k2 (.worktreePrepared wtIdRace hRace .clean))
+    let k3 ← getPendingKey "race-k3" s3 ridRace
+    let s4 ← stepAndCommit "race-reb" store2 s3 (t0 + 3) (.effectCompleted k3 (.rebaseCompleted hRace .clean true true []))
+    let fidRace ← expectOk "race-fid" (FindingId.parse ("f-" ++ runIdStr))
+    let cidRace ← expectOk "race-cid" (ChangeId.parse ("chg-" ++ runIdStr))
+    let findRace : ConfirmedDefectFinding :=
+      { findingId := fidRace
+        runId := ridRace
+        source := src
+        attributedChanges := OccurrenceKey.singleton cidRace
+        rootCauses := NonEmptyList.singleton rc
+        contentKey := "race-defect-" ++ runIdStr
+        description := "Confirmed defect placing dead run in FirstPrinciplesRCA referencing src"
+        repairIntroduced := false }
+    let repRace ← expectOk "race-rep"
+      (ReviewStepReport.construct pol hRace ["README.md"] ["README.md"] [.confirmedDefect findRace])
+    let _ ← stepAndCommit "race-rev" store2 s4 (t0 + 4) (.reviewStepReported ridRace repRace)
+  finally
+    let _ ← store2.close
+  let gcCtx : GCRepoContext :=
+    { repoId := repo, repoDir := srcDir, remoteName := "origin", remoteConfigured := true, transports := [.file] }
+  pure (home, repo, gcCtx, own, src, bareDir, wtDirRace, hRace)
+
+def commitConcurrentReopen
+    (home : String)
+    (own : RepoOwnership)
+    (src : DefectSource)
+    (tsReopen : Nat) : IO Unit := do
+  let alice ← expectOk "reopen-alice" (ActorId.parse "alice")
+  let author1 ← expectOk "reopen-author1" (ActorId.parse "author-1")
+  let ownerProof ← expectOk "reopen-owner-proof"
+    (AuthorityProof.mintOwner own alice .humanOwner .explicitInteractive [author1])
+  let ratReopen ← expectOk "reopen-rat" (NonVacuousRationale.parse "Concurrent cross-branch reopenAcceptedRisk bumping lastActivityAtMs")
+  let store ← expectOk "reopen-store" (← openReadWrite home)
+  try
+    let s0 ← expectOk "reopen-s0" (← rehydrateRepoState store own)
+    let _ ← stepAndCommit "reopen-commit" store s0 tsReopen (.ownerDecided none (.reopenAcceptedRisk ownerProof src ratReopen))
+  finally
+    let _ ← store.close
+
+def testGcOrphanReapConcurrentReopenAndCommitSafety (base : String) : IO Unit := do
+  let (home1, repo1, gcCtx1, own1, src1, bare1, wt1, _) ←
+    setupAcceptedRiskAndDeadRunForRace (base ++ "/t9-skew") "owner/vandv-race-skew" "run-race-skew" "feat/race-skew" 2000
+  let ridSkew ← expectOk "t9-rid-skew" (RunId.parse "run-race-skew")
+  let fired1 ← IO.mkRef false
+  let hookSkew : IO Unit := do
+    if !(← fired1.get) then
+      fired1.set true
+      commitConcurrentReopen home1 own1 src1 10500
+  let recSkew ← expectOk "t9-gc-skew"
+    (← runGCWithBeforeOrphanCommitHook home1 10000 { retentionMs := 0, repoContext := some gcCtx1 } (some hookSkew))
+  requireTrue "t9 skew hook fired" (← fired1.get)
+  requireTrue "t9 concurrent reopen t_reopen > nowMs with retentionMs=0 NOT reaped" recSkew.reapedOrphanRuns.isEmpty
+  requireTrue "t9 concurrent reopen t_reopen > nowMs reported in skippedActiveBranch"
+    (recSkew.skippedActiveBranch.contains "run-race-skew")
+  requireTrue "t9 concurrent reopen skew worktree preserved untouched on disk" (← pathExists wt1)
+  let archSkew ← runGitOut bare1 #["for-each-ref", "refs/vandv/archive/"]
+  requireTrue "t9 concurrent reopen skew created zero archive refs" archSkew.isEmpty
+  let probeSkew ← expectOk "t9-probe-skew" (← probeRunLiveness home1 repo1 ridSkew)
+  requireTrue "t9 concurrent reopen skew run remains non-terminal dead in SQLite" (probeSkew.observed == .dead)
+
+  let (home2, repo2, gcCtx2, own2, src2, bare2, wt2, _) ←
+    setupAcceptedRiskAndDeadRunForRace (base ++ "/t9-ret") "owner/vandv-race-ret" "run-race-ret" "feat/race-ret" 2000
+  let ridRet ← expectOk "t9-rid-ret" (RunId.parse "run-race-ret")
+  let fired2 ← IO.mkRef false
+  let hookRet : IO Unit := do
+    if !(← fired2.get) then
+      fired2.set true
+      commitConcurrentReopen home2 own2 src2 9000
+  let recRet ← expectOk "t9-gc-ret"
+    (← runGCWithBeforeOrphanCommitHook home2 10000 { retentionMs := 5000, repoContext := some gcCtx2 } (some hookRet))
+  requireTrue "t9 ret hook fired" (← fired2.get)
+  requireTrue "t9 concurrent reopen refreshing retentionMs NOT reaped" recRet.reapedOrphanRuns.isEmpty
+  requireTrue "t9 concurrent reopen refreshing retentionMs reported in skippedActiveBranch"
+    (recRet.skippedActiveBranch.contains "run-race-ret")
+  requireTrue "t9 concurrent reopen retention worktree preserved untouched on disk" (← pathExists wt2)
+  let archRet ← runGitOut bare2 #["for-each-ref", "refs/vandv/archive/"]
+  requireTrue "t9 concurrent reopen retention created zero archive refs" archRet.isEmpty
+  let probeRet ← expectOk "t9-probe-ret" (← probeRunLiveness home2 repo2 ridRet)
+  requireTrue "t9 concurrent reopen retention run remains non-terminal dead in SQLite" (probeRet.observed == .dead)
+
+  let (home3, _, gcCtx3, _, _, bare3, wt3, _) ←
+    setupAcceptedRiskAndDeadRunForRace (base ++ "/t9-dirty") "owner/vandv-race-dirty" "run-race-dirty" "feat/race-dirty" 2000
+  let fired3 ← IO.mkRef false
+  let hookDirty : IO Unit := do
+    if !(← fired3.get) then
+      fired3.set true
+      touchMarker (wt3 ++ "/late-untracked.txt") "do not lose late edit\n"
+  let recDirty ← expectOk "t9-gc-dirty"
+    (← runGCWithBeforeOrphanCommitHook home3 10000 { retentionMs := 5000, repoContext := some gcCtx3 } (some hookDirty))
+  requireTrue "t9 dirty hook fired" (← fired3.get)
+  requireTrue "t9 late dirty worktree NOT reaped" recDirty.reapedOrphanRuns.isEmpty
+  requireTrue "t9 late dirty worktree reported in skippedDirtyOrMoved"
+    (recDirty.skippedDirtyOrMoved.contains "run-race-dirty")
+  requireTrue "t9 late dirty worktree preserved untouched on disk" (← pathExists wt3)
+  let archDirty ← runGitOut bare3 #["for-each-ref", "refs/vandv/archive/"]
+  requireTrue "t9 late dirty worktree created zero archive refs" archDirty.isEmpty
+
+  let (home4, repo4, gcCtx4, _, _, bare4, wt4, h4) ←
+    setupAcceptedRiskAndDeadRunForRace (base ++ "/t9-dbfail") "owner/vandv-race-dbfail" "run-race-dbfail" "feat/race-dbfail" 2000
+  let ridDbFail ← expectOk "t9-rid-dbfail" (RunId.parse "run-race-dbfail")
+  let dbPath4 := home4 ++ "/" ++ defaultDbFileName
+  let walPath4 := dbPath4 ++ "-wal"
+  let shmPath4 := dbPath4 ++ "-shm"
+  let fired4 ← IO.mkRef false
+  let hookDbFail : IO Unit := do
+    if !(← fired4.get) then
+      fired4.set true
+      runExternal "chmod" #["0400", dbPath4]
+      if ← pathExists walPath4 then
+        runExternal "chmod" #["0400", walPath4]
+      if ← pathExists shmPath4 then
+        runExternal "chmod" #["0400", shmPath4]
+  let dbFailRes ← runGCWithBeforeOrphanCommitHook home4 10000 { retentionMs := 5000, repoContext := some gcCtx4 } (some hookDbFail)
+  runExternal "chmod" #["0600", dbPath4]
+  if ← pathExists walPath4 then
+    runExternal "chmod" #["0600", walPath4]
+  if ← pathExists shmPath4 then
+    runExternal "chmod" #["0600", shmPath4]
+  requireTrue "t9 dbfail hook fired" (← fired4.get)
+  match dbFailRes with
+  | .error (.store _) => pure ()
+  | other => throw (IO.userError s!"t9 expected store error on read-only db, got {reprStr other}")
+  requireTrue "t9 worktree preserved untouched on disk when SQLite RW commit fails" (← pathExists wt4)
+  let probeDbFail ← expectOk "t9-probe-dbfail" (← probeRunLiveness home4 repo4 ridDbFail)
+  requireTrue "t9 run remains non-terminal dead when SQLite RW commit fails" (probeDbFail.observed == .dead)
+
+  let recRecovered ← expectOk "t9-gc-recovered"
+    (← runGC home4 10000 { retentionMs := 5000, repoContext := some gcCtx4 })
+  requireTrue "t9 run reaped cleanly after DB restored"
+    (recRecovered.reapedOrphanRuns.any fun r => r.runId == "run-race-dbfail" && r.trigger == "dead-past-retention" && r.worktreeRemoved)
+  requireTrue "t9 worktree removed after DB restored and commit succeeded" (!(← pathExists wt4))
+  match recRecovered.reapedOrphanRuns.find? (fun r => r.runId == "run-race-dbfail") with
+  | some r =>
+    match r.archiveRef with
+    | some ref =>
+      let target ← expectOk "t9-arch-target" (← VandVShell.Git.directRefTarget {} bare4 ref)
+      requireTrue "t9 recovered archive ref points to exact submittedHead" (target == some h4)
+    | none => throw (IO.userError "t9 recovered run missing archiveRef")
+  | none => throw (IO.userError "t9 recovered run missing")
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | "worker" :: rest => runWorker rest
@@ -1176,6 +1423,7 @@ public def main (args : List String) : IO UInt32 := do
     testSecurityKeysSymlinksAndTraversal base
     testZeroFalseDeadStartupAndRespond base
     testGcOrphanArchiveAndReap base
+    testGcOrphanReapConcurrentReopenAndCommitSafety base
     IO.println "vandv-locks-test (multi-process OS locks, O_RDONLY probes, archive-before-reap orphan & terminal GC): all checks passed"
     return 0
   | _ =>

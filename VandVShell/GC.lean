@@ -320,50 +320,34 @@ private def resolveConfinedBareGateDir? (resolvedHome : String) (repoKey : Strin
       | .error _ => return none
   | .error _ => return none
 
-private def archiveOrphanCommitUnderRepoLock
-    (gcLease : GcLease)
+private def ensureOrphanArchiveRefOnRepoLease
     (gitCfg : VandVShell.Git.GitExecConfig)
-    (repo : RepoId)
     (bareGateDir? : Option String)
     (fallbackRepoDir? : Option String)
     (archiveRef : String)
     (submittedHead : CommitSha) : IO (Except String Bool) := do
-  let resRef ← IO.mkRef (Except.ok false : Except String Bool)
-  match ← withRepoCommitLeaseOnGc gcLease repo (fun _ => do
-    match bareGateDir? with
-    | some bareDir =>
-      match ← VandVShell.Custody.ensureArchiveRef gitCfg bareDir archiveRef submittedHead with
-      | .ok () =>
-        resRef.set (.ok true)
-        return .ok ()
-      | .error errBare =>
-        match fallbackRepoDir? with
-        | some srcDir =>
-          match ← VandVShell.Custody.ensureArchiveRef gitCfg srcDir archiveRef submittedHead with
-          | .ok () =>
-            resRef.set (.ok true)
-            return .ok ()
-          | .error errSrc =>
-            resRef.set (.error s!"archive failed in bare ({reprStr errBare}) and repo ({reprStr errSrc})")
-            return .ok ()
-        | none =>
-          resRef.set (.error s!"archive failed in bare repo: {reprStr errBare}")
-          return .ok ()
-    | none =>
+  match bareGateDir? with
+  | some bareDir =>
+    match ← VandVShell.Custody.ensureArchiveRef gitCfg bareDir archiveRef submittedHead with
+    | .ok () => return .ok true
+    | .error errBare =>
       match fallbackRepoDir? with
       | some srcDir =>
         match ← VandVShell.Custody.ensureArchiveRef gitCfg srcDir archiveRef submittedHead with
-        | .ok () =>
-          resRef.set (.ok true)
-          return .ok ()
+        | .ok () => return .ok true
         | .error errSrc =>
-          resRef.set (.error s!"archive failed in repo: {reprStr errSrc}")
-          return .ok ()
+          return .error s!"archive failed in bare ({reprStr errBare}) and repo ({reprStr errSrc})"
       | none =>
-        resRef.set (.ok false)
-        return .ok ()) with
-  | .error e => return .error s!"repo lock error during archive: {reprStr e}"
-  | .ok () => resRef.get
+        return .error s!"archive failed in bare repo: {reprStr errBare}"
+  | none =>
+    match fallbackRepoDir? with
+    | some srcDir =>
+      match ← VandVShell.Custody.ensureArchiveRef gitCfg srcDir archiveRef submittedHead with
+      | .ok () => return .ok true
+      | .error errSrc =>
+        return .error s!"archive failed in repo: {reprStr errSrc}"
+    | none =>
+      return .ok false
 
 private def reapSingleOrphanCandidate
     (gcLease : GcLease)
@@ -371,7 +355,8 @@ private def reapSingleOrphanCandidate
     (runId : RunId)
     (branchName : String)
     (nowMs : Nat)
-    (config : GCConfig) : IO (Except GCError OrphanSingleOutcome) := do
+    (config : GCConfig)
+    (beforeCommitHook : Option (IO Unit) := none) : IO (Except GCError OrphanSingleOutcome) := do
   let resolvedHome := gcLease.root.vandvHome
   let repoKey ← match repoLockKey repo with
     | .ok k => pure k
@@ -389,7 +374,7 @@ private def reapSingleOrphanCandidate
         match ← rehydrateRepoStateReadOnly ro ownership with
         | .error e => return .error e
         | .ok state =>
-          return .ok (some (ownership, projectOrphanReapPrecheck state runId))
+          return .ok (some (projectOrphanReapPrecheck state runId))
     match precheckRes with
     | .error .notFound =>
       outcomeRef.set (.ok .ignored)
@@ -400,13 +385,13 @@ private def reapSingleOrphanCandidate
     | .ok none =>
       outcomeRef.set (.ok .ignored)
       return .ok ()
-    | .ok (some (_, .notEligibleTerminalOrPublished)) =>
+    | .ok (some .notEligibleTerminalOrPublished) =>
       outcomeRef.set (.ok .ignored)
       return .ok ()
-    | .ok (some (_, .dirtyOrMovedCustody)) =>
+    | .ok (some .dirtyOrMovedCustody) =>
       outcomeRef.set (.ok (.skippedDirtyOrMoved runId.value))
       return .ok ()
-    | .ok (some (ownership, .eligibleCandidate kind branch submittedHead wtId? reqArch lastActivityAtMs)) =>
+    | .ok (some (.eligibleCandidate kind branch submittedHead wtId? _ lastActivityAtMs)) =>
       let branchObs ← probeBranchForOrphanGC config.repoContext repo branch
       match orphanReapTrigger? kind branchObs lastActivityAtMs nowMs config.retentionMs with
       | none =>
@@ -415,69 +400,23 @@ private def reapSingleOrphanCandidate
         else
           outcomeRef.set (.ok (.skippedUnverifiable runId.value))
         return .ok ()
-      | some trigger =>
+      | some _ =>
         let gitCfg :=
           match config.repoContext with
           | some ctx => ctx.gitConfig
           | none => {}
         let diskProbe ← probeOrphanWorktreeOnDisk gitCfg resolvedHome repoKey runKey wtId?
-        let (wtOnDisk?, wtHeadOk) :=
+        let wtHeadOk :=
           match diskProbe with
-          | .absent => (none, true)
-          | .presentClean wtParent confinedWt obsHead =>
-            (some (wtParent, confinedWt), obsHead == submittedHead)
-          | .dirtyOrMovedOrUnreadable => (none, false)
+          | .absent => true
+          | .presentClean _ _ obsHead => obsHead == submittedHead
+          | .dirtyOrMovedOrUnreadable => false
         if !wtHeadOk then
           outcomeRef.set (.ok (.skippedDirtyOrMoved runId.value))
           return .ok ()
-        let scopeSeg := "gc-" ++ runKey
-        let archRef ← match VandVShell.Custody.mkArchiveRef branch scopeSeg submittedHead with
-          | .ok r => pure r
-          | .error _ =>
-            outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-            return .ok ()
-        let bareGateDir? ← resolveConfinedBareGateDir? resolvedHome repoKey
-        let fallbackRepoDir? :=
-          match config.repoContext with
-          | some ctx =>
-            if ctx.repoId == repo && wtOnDisk?.isNone then some ctx.repoDir else none
-          | none => none
-        let needArchive := wtOnDisk?.isSome || reqArch
-        let archivedRef? ←
-          match ← archiveOrphanCommitUnderRepoLock gcLease gitCfg repo bareGateDir? fallbackRepoDir? archRef submittedHead with
-          | .ok true => pure (some archRef)
-          | .ok false =>
-            if needArchive then
-              outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-              return .ok ()
-            else
-              pure none
-          | .error _ =>
-            if needArchive then
-              outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-              return .ok ()
-            else
-              pure none
-        let wtObs : OrphanWorktreeObservation ←
-          match wtOnDisk?, archivedRef? with
-          | some (wtParent, confinedWt), some validArch =>
-            match bareGateDir? with
-            | none =>
-              outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-              return .ok ()
-            | some bareDir =>
-              match ← VandVShell.Git.removeDetachedWorktree gitCfg bareDir wtParent confinedWt with
-              | .error _ =>
-                outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-                return .ok ()
-              | .ok () =>
-                pure (.presentClean submittedHead validArch)
-          | some _, none =>
-            outcomeRef.set (.ok (.skippedUnverifiable runId.value))
-            return .ok ()
-          | none, optArch =>
-            pure (.absent optArch)
-        let reason := orphanReapReason branch config.retentionMs trigger
+        match beforeCommitHook with
+        | some hook => hook
+        | none => pure ()
         let commitRes ← withRepoCommitLeaseOnGc gcLease repo (fun _ => do
           match ← VandVShell.Store.openReadWrite resolvedHome config.dbRelName {} with
           | .error e =>
@@ -485,38 +424,123 @@ private def reapSingleOrphanCandidate
             return .ok ()
           | .ok store =>
             try
-              match ← rehydrateRepoState store ownership with
+              match ← store.inferPersistedOwnership repo with
               | .error e =>
                 outcomeRef.set (.error (.store e))
                 return .ok ()
-              | .ok state2 =>
-                let stepNowMs := max nowMs state2.lastTimestampMs
-                let req : OrphanReapRequest :=
-                  { runId := runId
-                    lockState := .unlockedOrMissing
-                    branchState := branchObs
-                    worktreeState := wtObs
-                    retentionMs := config.retentionMs
-                    reason := reason }
-                match VandVCore.step state2 stepNowMs (.reapOrphanRun req) with
-                | .error _ =>
-                  outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+              | .ok none =>
+                outcomeRef.set (.ok .ignored)
+                return .ok ()
+              | .ok (some ownership2) =>
+                match ← rehydrateRepoState store ownership2 with
+                | .error e =>
+                  outcomeRef.set (.error (.store e))
                   return .ok ()
-                | .ok disp =>
-                  match ← commitStepDisposition store stepNowMs (.reapOrphanRun req) disp (some state2) with
-                  | .error e =>
-                    outcomeRef.set (.error (.store e))
+                | .ok state2 =>
+                  match projectOrphanReapPrecheck state2 runId with
+                  | .notEligibleTerminalOrPublished =>
+                    outcomeRef.set (.ok .ignored)
                     return .ok ()
-                  | .ok _ =>
-                    outcomeRef.set (.ok (.reaped
-                      { repo := repo.value
-                        runId := runId.value
-                        branch := branch.branch
-                        trigger := orphanTriggerWire trigger
-                        reason := reason
-                        archiveRef := archivedRef?
-                        worktreeRemoved := wtOnDisk?.isSome }))
+                  | .dirtyOrMovedCustody =>
+                    outcomeRef.set (.ok (.skippedDirtyOrMoved runId.value))
                     return .ok ()
+                  | .eligibleCandidate kind2 branch2 submittedHead2 wtId2? reqArch2 lastActivityAtMs2 =>
+                    if branch2 != branch then
+                      outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                      return .ok ()
+                    match orphanReapTrigger? kind2 branchObs lastActivityAtMs2 nowMs config.retentionMs with
+                    | none =>
+                      if branchObs == .present then
+                        outcomeRef.set (.ok (.skippedActive runId.value))
+                      else
+                        outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                      return .ok ()
+                    | some trigger2 =>
+                      let diskProbe2 ← probeOrphanWorktreeOnDisk gitCfg resolvedHome repoKey runKey wtId2?
+                      let (wtOnDisk2?, wtHeadOk2) :=
+                        match diskProbe2 with
+                        | .absent => (none, true)
+                        | .presentClean wtParent confinedWt obsHead =>
+                          (some (wtParent, confinedWt), obsHead == submittedHead2)
+                        | .dirtyOrMovedOrUnreadable => (none, false)
+                      if !wtHeadOk2 then
+                        outcomeRef.set (.ok (.skippedDirtyOrMoved runId.value))
+                        return .ok ()
+                      let scopeSeg := "gc-" ++ runKey
+                      let archRef ← match VandVShell.Custody.mkArchiveRef branch2 scopeSeg submittedHead2 with
+                        | .ok r => pure r
+                        | .error _ =>
+                          outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                          return .ok ()
+                      let bareGateDir? ← resolveConfinedBareGateDir? resolvedHome repoKey
+                      if wtOnDisk2?.isSome && bareGateDir?.isNone then
+                        outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                        return .ok ()
+                      let fallbackRepoDir? :=
+                        match config.repoContext with
+                        | some ctx =>
+                          if ctx.repoId == repo && wtOnDisk2?.isNone then some ctx.repoDir else none
+                        | none => none
+                      let needArchive := wtOnDisk2?.isSome || reqArch2
+                      let archivedRef? ←
+                        match ← ensureOrphanArchiveRefOnRepoLease gitCfg bareGateDir? fallbackRepoDir? archRef submittedHead2 with
+                        | .ok true => pure (some archRef)
+                        | .ok false =>
+                          if needArchive then
+                            outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                            return .ok ()
+                          else
+                            pure none
+                        | .error _ =>
+                          if needArchive then
+                            outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                            return .ok ()
+                          else
+                            pure none
+                      let wtObs : OrphanWorktreeObservation ←
+                        match wtOnDisk2?, archivedRef? with
+                        | some _, some validArch =>
+                          pure (.presentClean submittedHead2 validArch)
+                        | some _, none =>
+                          outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                          return .ok ()
+                        | none, optArch =>
+                          pure (.absent optArch)
+                      let reason := orphanReapReason branch2 config.retentionMs trigger2
+                      let stepNowMs := max nowMs state2.lastTimestampMs
+                      let req : OrphanReapRequest :=
+                        { runId := runId
+                          lockState := .unlockedOrMissing
+                          branchState := branchObs
+                          worktreeState := wtObs
+                          retentionMs := config.retentionMs
+                          reason := reason }
+                      match VandVCore.step state2 stepNowMs (.reapOrphanRun req) with
+                      | .error _ =>
+                        outcomeRef.set (.ok (.skippedUnverifiable runId.value))
+                        return .ok ()
+                      | .ok disp =>
+                        match ← commitStepDisposition store stepNowMs (.reapOrphanRun req) disp (some state2) with
+                        | .error e =>
+                          outcomeRef.set (.error (.store e))
+                          return .ok ()
+                        | .ok _ =>
+                          let wtRemoved ←
+                            match wtOnDisk2?, bareGateDir? with
+                            | some (wtParent, confinedWt), some bareDir =>
+                              match ← VandVShell.Git.removeDetachedWorktree gitCfg bareDir wtParent confinedWt with
+                              | .ok () => pure true
+                              | .error _ => pure false
+                            | _, _ => pure false
+                          outcomeRef.set (.ok (.reaped
+                            { repo := repo.value
+                              runId := runId.value
+                              branch := branch2.branch
+                              trigger := orphanTriggerWire trigger2
+                              reason := reason
+                              archiveRef := archivedRef?
+                              worktreeRemoved := wtRemoved }))
+                          return .ok ()
             finally
               let _ ← store.close)
         match commitRes with
@@ -530,7 +554,8 @@ private def reapSingleOrphanCandidate
 private def runOrphanReapPass
     (gcLease : GcLease)
     (nowMs : Nat)
-    (config : GCConfig) : IO (Except GCError OrphanPassSummary) := do
+    (config : GCConfig)
+    (beforeCommitHook : Option (IO Unit) := none) : IO (Except GCError OrphanPassSummary) := do
   let nonTermRes ← withReadOnlyStore gcLease.root.vandvHome config.dbRelName fun ro =>
     ro.listNonTerminalRuns none
   let nonTermRuns ← match nonTermRes with
@@ -539,7 +564,7 @@ private def runOrphanReapPass
     | .ok rs => pure rs
   let mut summary : OrphanPassSummary := {}
   for row in nonTermRuns do
-    match ← reapSingleOrphanCandidate gcLease row.repo row.runId row.branchName nowMs config with
+    match ← reapSingleOrphanCandidate gcLease row.repo row.runId row.branchName nowMs config beforeCommitHook with
     | .error e => return .error e
     | .ok .ignored => pure ()
     | .ok (.reaped rec) =>
@@ -768,10 +793,11 @@ def processCandidatesUnderGcLease
     (gcLease : GcLease)
     (resolvedArtifactsDir? : Option String)
     (nowMs : Nat)
-    (config : GCConfig) : IO (Except GCError GCReceipt) := do
+    (config : GCConfig)
+    (beforeOrphanCommitHook : Option (IO Unit) := none) : IO (Except GCError GCReceipt) := do
   let resolvedHome := gcLease.root.vandvHome
   let resolvedLocksDir := gcLease.root.locksDir
-  let orphanSummary ← match ← runOrphanReapPass gcLease nowMs config with
+  let orphanSummary ← match ← runOrphanReapPass gcLease nowMs config beforeOrphanCommitHook with
     | .ok s => pure s
     | .error e => return .error e
   let (cands, unsafeEntries) ← match ← collectCandidates resolvedLocksDir resolvedArtifactsDir? with
@@ -869,10 +895,11 @@ def processCandidatesUnderGcLease
     | some ro => let _ ← ro.close
     | none => pure ()
 
-def runGC
+def runGCWithBeforeOrphanCommitHook
     (vandvHome : String)
     (nowMs : Nat)
-    (config : GCConfig := {}) : IO (Except GCError GCReceipt) := do
+    (config : GCConfig := {})
+    (beforeOrphanCommitHook : Option (IO Unit) := none) : IO (Except GCError GCReceipt) := do
   if !isSafeRelFileName config.dbRelName then
     return .error (.lock (.invalidPath s!"invalid dbRelName '{config.dbRelName}'"))
   match ← inspectReadOnlyHome vandvHome with
@@ -894,11 +921,17 @@ def runGC
       return .ok (emptyReceipt false false)
     let innerRef ← IO.mkRef (Except.ok (emptyReceipt false false) : Except GCError GCReceipt)
     match ← withGcLease resolvedHome (fun gcLease => do
-      let res ← processCandidatesUnderGcLease gcLease artifactsDir? nowMs config
+      let res ← processCandidatesUnderGcLease gcLease artifactsDir? nowMs config beforeOrphanCommitHook
       innerRef.set res
       return .ok ()) with
     | .error e => return .error (.lock e)
     | .ok none => return .ok (emptyReceipt true false)
     | .ok (some ()) => innerRef.get
+
+def runGC
+    (vandvHome : String)
+    (nowMs : Nat)
+    (config : GCConfig := {}) : IO (Except GCError GCReceipt) :=
+  runGCWithBeforeOrphanCommitHook vandvHome nowMs config none
 
 end VandVShell.GC

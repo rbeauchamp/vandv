@@ -1047,6 +1047,10 @@ def ReadOnlyStore.inferPersistedOwnership (ro : ReadOnlyStore) (repo : RepoId) :
     IO (Except StoreError (Option RepoOwnership)) :=
   withReadTx ro.db (inferPersistedOwnershipFromDb ro.db repo)
 
+def StoreHandle.inferPersistedOwnership (s : StoreHandle) (repo : RepoId) :
+    IO (Except StoreError (Option RepoOwnership)) :=
+  withReadTx s.db (inferPersistedOwnershipFromDb s.db repo)
+
 def withReadOnlyStore {α : Type}
     (vandvHome : String)
     (dbRelName : String := defaultDbFileName)
