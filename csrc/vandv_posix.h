@@ -85,5 +85,13 @@ int vv_proc_info_bounded(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_
                          char **out_argv, size_t *out_argv_len, size_t max_argv_bytes, int *out_errno);
 int vv_ambient_env(char **out_buf, size_t *out_len, size_t *out_count, int *out_errno);
 void vv_free_buf(char *buf, size_t len);
+size_t vv_utf8_char_len(const uint8_t *s, size_t rem);
+int vv_is_valid_utf8(const char *s, size_t n);
+int vv_sanitize_utf8_lossy(const char *s, size_t n, char **out_buf, size_t *out_len, int *out_errno);
+int vv_parse_proc_stat_buf(const char *buf, size_t buf_len, char *out_state, uint32_t *out_ppid,
+                           const char **out_comm, size_t *out_comm_len, int *out_errno);
+int vv_parse_mac_procargs2_buf(const char *raw, size_t raw_len, char *comm_buf, size_t comm_cap,
+                               char **out_argv, size_t *out_argv_len, size_t max_argv_bytes,
+                               int *out_errno);
 
 #endif
