@@ -826,8 +826,78 @@ static char *alloc_exact_copy(const void *src, size_t len) {
   return p;
 }
 
+/* Independent RFC 3629 scalar-value decoder used as an external oracle for UTF-8 tests. */
+static size_t ref_utf8_scalar_len(const uint8_t *b, size_t rem, uint32_t *out_cp) {
+  if (!b || rem == 0u) return 0u;
+  uint32_t b0 = b[0];
+  uint32_t cp = 0u;
+  uint32_t min_cp = 0u;
+  size_t need = 0u;
+  if ((b0 & 0x80u) == 0u) {
+    cp = b0;
+    need = 1u;
+    min_cp = 0u;
+  } else if ((b0 & 0xE0u) == 0xC0u) {
+    cp = b0 & 0x1Fu;
+    need = 2u;
+    min_cp = 0x80u;
+  } else if ((b0 & 0xF0u) == 0xE0u) {
+    cp = b0 & 0x0Fu;
+    need = 3u;
+    min_cp = 0x800u;
+  } else if ((b0 & 0xF8u) == 0xF0u) {
+    cp = b0 & 0x07u;
+    need = 4u;
+    min_cp = 0x10000u;
+  } else {
+    return 0u;
+  }
+  if (rem < need) return 0u;
+  for (size_t k = 1u; k < need; k++) {
+    uint32_t ck = b[k];
+    if (ck < 0x80u || ck > 0xBFu) return 0u;
+    cp = (cp << 6) | (ck & 0x3Fu);
+  }
+  if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0u;
+  if (out_cp) *out_cp = cp;
+  return need;
+}
+
+static int ref_is_valid_utf8(const char *s, size_t n) {
+  if (n == 0u) return 1;
+  if (!s) return 0;
+  const uint8_t *b = (const uint8_t *)s;
+  size_t i = 0u;
+  while (i < n) {
+    size_t step = ref_utf8_scalar_len(b + i, n - i, NULL);
+    if (step == 0u) return 0;
+    i += step;
+  }
+  return 1;
+}
+
+static int ref_matches_lossy_utf8(const char *in, size_t n, const char *san, size_t san_len) {
+  if (san_len != n) return 0;
+  if (n == 0u) return san == NULL;
+  if (!in || !san || san[san_len] != '\0') return 0;
+  const uint8_t *b = (const uint8_t *)in;
+  size_t i = 0u;
+  while (i < n) {
+    size_t step = ref_utf8_scalar_len(b + i, n - i, NULL);
+    if (step > 0u) {
+      if (memcmp(san + i, in + i, step) != 0) return 0;
+      i += step;
+    } else {
+      if (san[i] != '?') return 0;
+      i++;
+    }
+  }
+  return 1;
+}
+
 static void check_utf8_valid_seq(const uint8_t *seq, size_t len) {
   char *exact = alloc_exact_copy(seq, len);
+  CHECK(ref_utf8_scalar_len((const uint8_t *)exact, len, NULL) == len);
   CHECK(vv_utf8_char_len((const uint8_t *)exact, len) == len);
   CHECK(vv_is_valid_utf8(exact, len) == 1);
   char *san = NULL;
@@ -836,20 +906,23 @@ static void check_utf8_valid_seq(const uint8_t *seq, size_t len) {
   CHECK(vv_sanitize_utf8_lossy(exact, len, &san, &san_len, &e) == VV_OK);
   CHECK(e == 0 && san != NULL && san_len == len && san[san_len] == '\0');
   CHECK(memcmp(san, exact, len) == 0);
-  CHECK(vv_is_valid_utf8(san, san_len) == 1);
+  CHECK(ref_is_valid_utf8(san, san_len) == 1);
+  CHECK(ref_matches_lossy_utf8(exact, len, san, san_len) == 1);
   vv_free_buf(san, san_len);
   free(exact);
 }
 
 static void check_utf8_invalid_seq(const uint8_t *seq, size_t len, const char *want_san, size_t want_len) {
   char *exact = alloc_exact_copy(seq, len);
+  CHECK(ref_is_valid_utf8(exact, len) == 0);
   CHECK(vv_is_valid_utf8(exact, len) == 0);
   char *san = NULL;
   size_t san_len = 99u;
   int e = -1;
   CHECK(vv_sanitize_utf8_lossy(exact, len, &san, &san_len, &e) == VV_OK);
   CHECK(e == 0 && san != NULL && san_len == want_len && san[san_len] == '\0');
-  CHECK(vv_is_valid_utf8(san, san_len) == 1);
+  CHECK(ref_is_valid_utf8(san, san_len) == 1);
+  CHECK(ref_matches_lossy_utf8(exact, len, san, san_len) == 1);
   if (want_san != NULL) {
     CHECK(memcmp(san, want_san, want_len) == 0);
   }
@@ -969,7 +1042,7 @@ static void test_utf8_validation_and_sanitization(void) {
     check_utf8_invalid_seq(seq, 4u, "????", 4u);
   }
 
-  /* Truncated multi-byte sequences and invalid continuation bytes. */
+  /* Truncated multi-byte sequences and two-sided (< 0x80 and >= 0xC0) invalid continuation bytes at every position. */
   {
     const uint8_t trunc2[] = { 0xC2u };
     const uint8_t trunc3a[] = { 0xE2u };
@@ -977,11 +1050,6 @@ static void test_utf8_validation_and_sanitization(void) {
     const uint8_t trunc4a[] = { 0xF0u };
     const uint8_t trunc4b[] = { 0xF0u, 0x9Fu };
     const uint8_t trunc4c[] = { 0xF0u, 0x9Fu, 0x98u };
-    const uint8_t bad_c2[] = { 0xC2u, 0x41u };
-    const uint8_t bad_c3a[] = { 0xE2u, 0x41u, 0x80u };
-    const uint8_t bad_c3b[] = { 0xE2u, 0x82u, 0x41u };
-    const uint8_t bad_c4a[] = { 0xF0u, 0x90u, 0x41u, 0x80u };
-    const uint8_t bad_c4b[] = { 0xF0u, 0x90u, 0x80u, 0xC0u };
     const uint8_t mixed[] = { 'o', 'k', 0xEDu, 0xA0u, 0x80u, 0xC3u, 0xA9u, 0xFFu, '!' };
     const uint8_t mixed_want[] = { 'o', 'k', '?', '?', '?', 0xC3u, 0xA9u, '?', '!' };
     check_utf8_invalid_seq(trunc2, sizeof(trunc2), "?", 1u);
@@ -990,12 +1058,60 @@ static void test_utf8_validation_and_sanitization(void) {
     check_utf8_invalid_seq(trunc4a, sizeof(trunc4a), "?", 1u);
     check_utf8_invalid_seq(trunc4b, sizeof(trunc4b), "??", 2u);
     check_utf8_invalid_seq(trunc4c, sizeof(trunc4c), "???", 3u);
-    check_utf8_invalid_seq(bad_c2, sizeof(bad_c2), "?A", 2u);
-    check_utf8_invalid_seq(bad_c3a, sizeof(bad_c3a), "?A?", 3u);
-    check_utf8_invalid_seq(bad_c3b, sizeof(bad_c3b), "??A", 3u);
-    check_utf8_invalid_seq(bad_c4a, sizeof(bad_c4a), "??A?", 4u);
-    check_utf8_invalid_seq(bad_c4b, sizeof(bad_c4b), "????", 4u);
     check_utf8_invalid_seq(mixed, sizeof(mixed), (const char *)mixed_want, sizeof(mixed_want));
+
+    static const uint8_t bad_conts[] = { 0x00u, 0x41u, 0x7Fu, 0xC0u, 0xC2u, 0xFFu };
+    static const uint8_t leads2[] = { 0xC2u, 0xDFu };
+    for (size_t li = 0u; li < sizeof(leads2); li++) {
+      for (size_t bi = 0u; bi < sizeof(bad_conts); bi++) {
+        uint8_t seq[2] = { leads2[li], bad_conts[bi] };
+        CHECK(vv_utf8_char_len(seq, 2u) == 0u);
+        check_utf8_invalid_seq(seq, 2u, NULL, 2u);
+      }
+    }
+    static const uint8_t leads3[] = { 0xE0u, 0xE2u, 0xEDu, 0xEFu };
+    for (size_t li = 0u; li < sizeof(leads3); li++) {
+      uint8_t valid_b1 = (leads3[li] == 0xE0u) ? 0xA0u : 0x80u;
+      for (size_t bi = 0u; bi < sizeof(bad_conts); bi++) {
+        uint8_t s_pos1[3] = { leads3[li], bad_conts[bi], 0x80u };
+        uint8_t s_pos2[3] = { leads3[li], valid_b1, bad_conts[bi] };
+        CHECK(vv_utf8_char_len(s_pos1, 3u) == 0u);
+        CHECK(vv_utf8_char_len(s_pos2, 3u) == 0u);
+        check_utf8_invalid_seq(s_pos1, 3u, NULL, 3u);
+        check_utf8_invalid_seq(s_pos2, 3u, NULL, 3u);
+      }
+    }
+    static const uint8_t leads4[] = { 0xF0u, 0xF1u, 0xF3u, 0xF4u };
+    for (size_t li = 0u; li < sizeof(leads4); li++) {
+      uint8_t valid_b1 = (leads4[li] == 0xF0u) ? 0x90u : 0x80u;
+      for (size_t bi = 0u; bi < sizeof(bad_conts); bi++) {
+        uint8_t s_pos1[4] = { leads4[li], bad_conts[bi], 0x80u, 0x80u };
+        uint8_t s_pos2[4] = { leads4[li], valid_b1, bad_conts[bi], 0x80u };
+        uint8_t s_pos3[4] = { leads4[li], valid_b1, 0x80u, bad_conts[bi] };
+        CHECK(vv_utf8_char_len(s_pos1, 4u) == 0u);
+        CHECK(vv_utf8_char_len(s_pos2, 4u) == 0u);
+        CHECK(vv_utf8_char_len(s_pos3, 4u) == 0u);
+        check_utf8_invalid_seq(s_pos1, 4u, NULL, 4u);
+        check_utf8_invalid_seq(s_pos2, 4u, NULL, 4u);
+        check_utf8_invalid_seq(s_pos3, 4u, NULL, 4u);
+      }
+    }
+
+    /* Exact resync sanitization checks for ASCII embedded after invalid lead. */
+    {
+      const uint8_t r2[] = { 0xC2u, 0x41u };
+      const uint8_t r3a[] = { 0xE2u, 0x41u, 0x80u };
+      const uint8_t r3b[] = { 0xE2u, 0x82u, 0x41u };
+      const uint8_t r4a[] = { 0xF1u, 0x41u, 0x80u, 0x80u };
+      const uint8_t r4b[] = { 0xF0u, 0x90u, 0x41u, 0x80u };
+      const uint8_t r4c[] = { 0xF0u, 0x90u, 0x80u, 0x41u };
+      check_utf8_invalid_seq(r2, sizeof(r2), "?A", 2u);
+      check_utf8_invalid_seq(r3a, sizeof(r3a), "?A?", 3u);
+      check_utf8_invalid_seq(r3b, sizeof(r3b), "??A", 3u);
+      check_utf8_invalid_seq(r4a, sizeof(r4a), "?A??", 4u);
+      check_utf8_invalid_seq(r4b, sizeof(r4b), "??A?", 4u);
+      check_utf8_invalid_seq(r4c, sizeof(r4c), "???A", 4u);
+    }
   }
 }
 
@@ -1064,6 +1180,7 @@ static void test_proc_stat_buf_parser(void) {
       "(",
       ")",
       ") (",
+      ") S 42 (",
       "123 no_parens S 1\n",
       "123 (unclosed S 1\n",
       "123 (a)",
@@ -1072,7 +1189,10 @@ static void test_proc_stat_buf_parser(void) {
       "123 (a) S ",
       "123 (a) S42",
       "123 (a) S\n42",
+      "123 (a) S\t42",
       "123 (a) SS 42",
+      "123 (a) \n 42",
+      "123 (a) \n 42 0\n",
       "123 (a) \n S 42",
       "123 (a) S \n42",
       "123 (a) S -1",
@@ -1286,6 +1406,58 @@ static void test_mac_procargs2_buf_parser(void) {
     CHECK(vv_parse_mac_procargs2_buf(raw, raw_len, comm, sizeof(comm), &argv_out, &argv_len, 64u, &e) == VV_ERR_OS);
     CHECK(e == EOVERFLOW && argv_out == NULL && argv_len == 0u && comm[0] == '\0');
     free(base);
+
+    /* Multi-arg cumulative max_argv_bytes overflow ("ab\0cd\0" == 6 bytes: 6 succeeds, 5 fails). */
+    {
+      const char *const av_cum[] = { "ab", "cd" };
+      raw = build_procargs2_buf(2, "/bin/cum", 1, av_cum, 2u, NULL, 0u, 0u, &raw_len, &base);
+      comm[0] = '\0';
+      CHECK(vv_parse_mac_procargs2_buf(raw, raw_len, comm, sizeof(comm), &argv_out, &argv_len, 6u, &e) == VV_OK);
+      CHECK(argv_len == 6u && strcmp(comm, "/bin/cum") == 0);
+      vv_free_buf(argv_out, argv_len);
+      comm[0] = '\0';
+      CHECK(vv_parse_mac_procargs2_buf(raw, raw_len, comm, sizeof(comm), &argv_out, &argv_len, 5u, &e) == VV_ERR_OS);
+      CHECK(e == EOVERFLOW && argv_out == NULL && argv_len == 0u && comm[0] == '\0');
+      free(base);
+    }
+
+    /* argc > max_argv_bytes with enough NUL bytes in buffer; empty exec_path; mid-padding truncation; partial padding. */
+    {
+      const char *const av5_empty[] = { "", "", "", "", "" };
+      raw = build_procargs2_buf(5, "", 1, av5_empty, 5u, NULL, 0u, 0u, &raw_len, &base);
+      comm[0] = '\0';
+      CHECK(vv_parse_mac_procargs2_buf(raw, raw_len, comm, sizeof(comm), &argv_out, &argv_len, 4u, &e) == VV_ERR_OS);
+      CHECK(e == EOVERFLOW && argv_out == NULL && argv_len == 0u && comm[0] == '\0');
+      CHECK(vv_parse_mac_procargs2_buf(raw, raw_len, comm, sizeof(comm), &argv_out, &argv_len, 5u, &e) == VV_OK);
+      CHECK(argv_len == 5u && count_nul_tokens(argv_out, argv_len) == 5u && comm[0] == '\0');
+      vv_free_buf(argv_out, argv_len);
+      free(base);
+
+      /* Buffer ending mid-padding after exec_path ("abcd\0\0\0") with argc=1 fails closed. */
+      {
+        uint8_t mid_pad[11] = { 1u, 0u, 0u, 0u, 'a', 'b', 'c', 'd', 0u, 0u, 0u };
+        int32_t one = 1;
+        memcpy(mid_pad, &one, sizeof(one));
+        char *exact = alloc_exact_copy(mid_pad, sizeof(mid_pad));
+        comm[0] = '\0';
+        CHECK(vv_parse_mac_procargs2_buf(exact, sizeof(mid_pad), comm, sizeof(comm), &argv_out, &argv_len, 64u, &e) == VV_ERR_OS);
+        CHECK(e == EOVERFLOW && argv_out == NULL && argv_len == 0u && comm[0] == '\0');
+        free(exact);
+      }
+
+      /* Partial NUL padding (1 NUL instead of 3) followed immediately by argv[0] parses argv[0]. */
+      {
+        uint8_t part_pad[13] = { 0u, 0u, 0u, 0u, 'a', 'b', 'c', 'd', 0u, 0u, 'a', '0', 0u };
+        int32_t one = 1;
+        memcpy(part_pad, &one, sizeof(one));
+        char *exact = alloc_exact_copy(part_pad, sizeof(part_pad));
+        comm[0] = '\0';
+        CHECK(vv_parse_mac_procargs2_buf(exact, sizeof(part_pad), comm, sizeof(comm), &argv_out, &argv_len, 64u, &e) == VV_OK);
+        CHECK(strcmp(comm, "abcd") == 0 && argv_len == 3u && nul_token_equals(argv_out, argv_len, 0u, "a0") == 1);
+        vv_free_buf(argv_out, argv_len);
+        free(exact);
+      }
+    }
   }
 }
 
@@ -1364,9 +1536,10 @@ static void test_seeded_adversarial_corpus(void) {
       }
     }
 
+    int ref_valid = ref_is_valid_utf8(exact, len);
     int valid = vv_is_valid_utf8(exact, len);
-    CHECK(valid == 0 || valid == 1);
-    if (valid == 1) { utf8_valid_hits++; } else { utf8_invalid_hits++; }
+    CHECK(valid == ref_valid);
+    if (ref_valid == 1) { utf8_valid_hits++; } else { utf8_invalid_hits++; }
     char *san = &sentinel;
     size_t san_len = 99u;
     int e = -1;
@@ -1376,8 +1549,9 @@ static void test_seeded_adversarial_corpus(void) {
       CHECK(san == NULL && san_len == 0u);
     } else {
       CHECK(san != NULL && san_len == len && san[san_len] == '\0');
-      CHECK(vv_is_valid_utf8(san, san_len) == 1);
-      if (valid == 1) {
+      CHECK(ref_is_valid_utf8(san, san_len) == 1);
+      CHECK(ref_matches_lossy_utf8(exact, len, san, san_len) == 1);
+      if (ref_valid == 1) {
         CHECK(memcmp(san, exact, len) == 0);
       } else {
         CHECK(memcmp(san, exact, len) != 0);
@@ -1447,6 +1621,26 @@ static void test_seeded_adversarial_corpus(void) {
       CHECK(comm != NULL && comm > exact && comm <= exact + len);
       CHECK(comm_len <= (size_t)((exact + len) - comm));
       CHECK(comm[-1] == '(' && comm + comm_len < exact + len && comm[comm_len] == ')');
+      CHECK((const char *)memchr(exact, '(', len) == comm - 1);
+      {
+        const char *after_rp = comm + comm_len + 1;
+        size_t rem_after = (size_t)((exact + len) - after_rp);
+        CHECK(memchr(after_rp, ')', rem_after) == NULL);
+        size_t sp = 0u;
+        while (sp < rem_after && after_rp[sp] == ' ') sp++;
+        CHECK(sp + 2u <= rem_after && after_rp[sp] == state && after_rp[sp + 1u] == ' ');
+        sp += 2u;
+        while (sp < rem_after && after_rp[sp] == ' ') sp++;
+        CHECK(sp < rem_after && after_rp[sp] >= '0' && after_rp[sp] <= '9');
+        uint64_t check_pp = 0u;
+        while (sp < rem_after && after_rp[sp] >= '0' && after_rp[sp] <= '9') {
+          check_pp = check_pp * 10u + (uint64_t)(unsigned char)(after_rp[sp] - '0');
+          CHECK(check_pp <= (uint64_t)INT_MAX);
+          sp++;
+        }
+        CHECK(check_pp == (uint64_t)ppid);
+        CHECK(sp == rem_after || after_rp[sp] == ' ' || after_rp[sp] == '\n');
+      }
     } else {
       stat_err_hits++;
       CHECK(e == EINVAL && state == '\0' && ppid == 0u && comm == NULL && comm_len == 0u);
