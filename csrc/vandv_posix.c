@@ -250,6 +250,163 @@ int vv_ambient_env(char **out_buf, size_t *out_len, size_t *out_count, int *oe) 
   *out_buf = buf; *out_len = pos; if (out_count) { *out_count = copied; }
   return vv_err(VV_OK, 0, oe);
 }
+size_t vv_utf8_char_len(const uint8_t *s, size_t rem) {
+  if (!s || rem == 0u) return 0u;
+  uint8_t b0 = s[0];
+  if (b0 < 0x80u) return 1u;
+  if (b0 >= 0xC2u && b0 <= 0xDFu) return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
+  if (b0 >= 0xE0u && b0 <= 0xEFu) {
+    if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0u;
+    if ((b0 == 0xE0u && s[1] < 0xA0u) || (b0 == 0xEDu && s[1] >= 0xA0u)) return 0u;
+    return 3u;
+  }
+  if (b0 >= 0xF0u && b0 <= 0xF4u) {
+    if (rem < 4u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0u;
+    if ((b0 == 0xF0u && s[1] < 0x90u) || (b0 == 0xF4u && s[1] >= 0x90u)) return 0u;
+    return 4u;
+  }
+  return 0u;
+}
+int vv_is_valid_utf8(const char *s, size_t n) {
+  if (n == 0u) return 1;
+  if (!s) return 0;
+  const uint8_t *b = (const uint8_t *)s;
+  size_t i = 0u;
+  while (i < n) {
+    size_t cl = vv_utf8_char_len(b + i, n - i);
+    if (cl == 0u) return 0;
+    i += cl;
+  }
+  return 1;
+}
+int vv_sanitize_utf8_lossy(const char *s, size_t n, char **out_buf, size_t *out_len, int *oe) {
+  if (!out_buf || !out_len) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  *out_buf = NULL;
+  *out_len = 0u;
+  if (n > 0u && !s) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  if (n == 0u) return vv_err(VV_OK, 0, oe);
+  if (n == SIZE_MAX) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+  char *tmp = (char *)malloc(n + 1u);
+  if (!tmp) return vv_err(VV_ERR_OS, ENOMEM, oe);
+  const uint8_t *b = (const uint8_t *)s;
+  size_t i = 0u, out = 0u;
+  while (i < n) {
+    size_t cl = vv_utf8_char_len(b + i, n - i);
+    if (cl > 0u) {
+      memcpy(tmp + out, s + i, cl);
+      out += cl;
+      i += cl;
+    } else {
+      tmp[out++] = '?';
+      i++;
+    }
+  }
+  tmp[out] = '\0';
+  *out_buf = tmp;
+  *out_len = out;
+  return vv_err(VV_OK, 0, oe);
+}
+int vv_parse_proc_stat_buf(const char *buf, size_t buf_len, char *out_state, uint32_t *out_ppid,
+                           const char **out_comm, size_t *out_comm_len, int *oe) {
+  if (out_state) { *out_state = '\0'; }
+  if (out_ppid) { *out_ppid = 0u; }
+  if (out_comm) { *out_comm = NULL; }
+  if (out_comm_len) { *out_comm_len = 0u; }
+  if (!buf && buf_len > 0u) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  if (buf_len == 0u) return vv_err(VV_ERR_OS, EINVAL, oe);
+  if (memchr(buf, '\0', buf_len) != NULL) return vv_err(VV_ERR_OS, EINVAL, oe);
+  const char *lp = (const char *)memchr(buf, '(', buf_len);
+  if (!lp) return vv_err(VV_ERR_OS, EINVAL, oe);
+  const char *end = buf + buf_len;
+  const char *rp = NULL;
+  for (size_t i = buf_len; i > 0u; i--) {
+    if (buf[i - 1u] == ')') {
+      rp = buf + (i - 1u);
+      break;
+    }
+  }
+  if (!rp || rp <= lp) return vv_err(VV_ERR_OS, EINVAL, oe);
+  const char *p = rp + 1;
+  while (p < end && *p == ' ') { p++; }
+  if (p >= end || *p == '\n' || (size_t)(end - p) < 2u || p[1] != ' ') {
+    return vv_err(VV_ERR_OS, EINVAL, oe);
+  }
+  char state = *p;
+  p += 2;
+  while (p < end && *p == ' ') { p++; }
+  if (p >= end || *p < '0' || *p > '9') return vv_err(VV_ERR_OS, EINVAL, oe);
+  uint64_t pp = 0u;
+  while (p < end && *p >= '0' && *p <= '9') {
+    pp = pp * 10u + (uint64_t)(unsigned char)(*p - '0');
+    if (pp > (uint64_t)INT_MAX) return vv_err(VV_ERR_OS, EINVAL, oe);
+    p++;
+  }
+  if (p < end && *p != ' ' && *p != '\n') return vv_err(VV_ERR_OS, EINVAL, oe);
+  if (out_state) { *out_state = state; }
+  if (out_ppid) { *out_ppid = (uint32_t)pp; }
+  if (out_comm) { *out_comm = lp + 1; }
+  if (out_comm_len) { *out_comm_len = (size_t)(rp - lp - 1); }
+  return vv_err(VV_OK, 0, oe);
+}
+int vv_parse_mac_procargs2_buf(const char *raw, size_t raw_len, char *comm_buf, size_t comm_cap,
+                               char **out_argv, size_t *out_argv_len, size_t max_argv_bytes,
+                               int *oe) {
+  if (!out_argv || !out_argv_len) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  *out_argv = NULL;
+  *out_argv_len = 0u;
+  if ((!comm_buf && comm_cap > 0u) || (!raw && raw_len > 0u) ||
+      max_argv_bytes == 0u || max_argv_bytes > (size_t)VV_PROC_ARGV_MAX_CAP) {
+    return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  }
+  if (raw_len < sizeof(int32_t)) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+  int32_t argc = 0;
+  memcpy(&argc, raw, sizeof(argc));
+  if (argc < 0) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+  const char *exe_start = raw + sizeof(int32_t);
+  const char *end = raw + raw_len;
+  if (exe_start >= end) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+  const char *nul = (const char *)memchr(exe_start, '\0', (size_t)(end - exe_start));
+  if (!nul) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+  if (argc > 0) {
+    const size_t align = sizeof(void *);
+    size_t exe_field = (size_t)(nul - exe_start) + 1u;
+    size_t rem = exe_field % align;
+    size_t pad = rem == 0u ? 0u : (align - rem);
+    const char *p = nul + 1;
+    while (pad > 0u && p < end && *p == '\0') { p++; pad--; }
+    size_t argc_u = (size_t)(uint32_t)argc;
+    if (argc_u > (size_t)(end - p) || argc_u > max_argv_bytes) {
+      return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+    }
+    const char *argv_start = p;
+    size_t needed = 0u;
+    for (size_t i = 0u; i < argc_u; i++) {
+      if (p >= end) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+      const char *aend = (const char *)memchr(p, '\0', (size_t)(end - p));
+      if (!aend) return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+      size_t slen = (size_t)(aend - p);
+      if (slen >= max_argv_bytes || needed > max_argv_bytes - (slen + 1u)) {
+        return vv_err(VV_ERR_OS, EOVERFLOW, oe);
+      }
+      needed += slen + 1u;
+      p = aend + 1;
+    }
+    if (needed > 0u) {
+      char *copy = (char *)malloc(needed);
+      if (!copy) return vv_err(VV_ERR_OS, ENOMEM, oe);
+      memcpy(copy, argv_start, needed);
+      *out_argv = copy;
+      *out_argv_len = needed;
+    }
+  }
+  if (comm_buf && comm_cap > 0u && comm_buf[0] == '\0' && nul > exe_start) {
+    size_t el = (size_t)(nul - exe_start);
+    if (el >= comm_cap) el = comm_cap - 1u;
+    if (el > 0u) memcpy(comm_buf, exe_start, el);
+    comm_buf[el] = '\0';
+  }
+  return vv_err(VV_OK, 0, oe);
+}
 #if defined(__APPLE__)
 static int vv_mac_proc_exiting_or_zombie(const struct kinfo_proc *kp) {
   return kp->kp_proc.p_stat == SZOMB || (kp->kp_proc.p_flag & P_WEXIT) != 0;
@@ -300,7 +457,7 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
   size_t alen = sizeof(argmax_val);
   size_t argmax = 1048576u;
   const size_t max_cap = (size_t)VV_PROC_ARGV_MAX_CAP;
-  if (sysctl(amib, 2, &argmax_val, &alen, NULL, 0) == 0 && argmax_val > (int)sizeof(int)) {
+  if (sysctl(amib, 2, &argmax_val, &alen, NULL, 0) == 0 && argmax_val > (int)sizeof(int32_t)) {
     argmax = (size_t)argmax_val;
   }
   if (argmax > max_cap) argmax = max_cap;
@@ -312,7 +469,7 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
     } else {
       return vv_mac_procargs_err(pid, kp, e, oe);
     }
-  } else if (raw_cap < sizeof(int)) {
+  } else if (raw_cap < sizeof(int32_t)) {
     raw_cap = argmax;
   } else {
     raw_cap = raw_cap <= max_cap - 4096u ? raw_cap + 4096u : max_cap;
@@ -350,82 +507,26 @@ static int vv_mac_proc_argv(uint32_t pid, const struct kinfo_proc *kp,
     }
     return vv_mac_procargs_err(pid, kp, e, oe);
   }
-  if (!raw || got_len < sizeof(int)) {
+  if (!raw || got_len < sizeof(int32_t)) {
     vv_free_buf(raw, alloc_len);
     if (vv_mac_proc_reprobe_gone(pid, kp)) {
       return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
     }
     return vv_err(VV_ERR_OS, EOVERFLOW, oe);
   }
-  int argc = 0;
-  memcpy(&argc, raw, sizeof(argc));
-  if (argc < 0) {
-    vv_free_buf(raw, alloc_len);
-    return vv_err(VV_ERR_OS, EOVERFLOW, oe);
-  }
-  const char *p = raw + sizeof(int);
-  const char *end = raw + got_len;
-  const char *nul = (const char *)memchr(p, '\0', (size_t)(end - p));
-  if (!nul) {
-    vv_free_buf(raw, alloc_len);
-    return vv_err(VV_ERR_OS, EOVERFLOW, oe);
-  }
-  if (comm_buf && comm_cap > 0u && comm_buf[0] == '\0' && nul > p) {
-    size_t el = (size_t)(nul - p);
-    if (el >= comm_cap) el = comm_cap - 1u;
-    memcpy(comm_buf, p, el);
-    comm_buf[el] = '\0';
-  }
-  if (argc == 0) {
-    vv_free_buf(raw, alloc_len);
-    return vv_err(VV_OK, 0, oe);
-  }
-  const size_t align = sizeof(void *);
-  size_t exe_field = (size_t)(nul - p) + 1u;
-  size_t rem = exe_field % align;
-  size_t pad = rem == 0u ? 0u : (align - rem);
-  p = nul + 1;
-  while (pad > 0u && p < end && *p == '\0') { p++; pad--; }
-  const char *argv_start = p;
-  size_t needed = 0u;
-  for (int i = 0; i < argc; i++) {
-    if (p >= end) {
-      vv_free_buf(raw, alloc_len);
-      return vv_err(VV_ERR_OS, EOVERFLOW, oe);
-    }
-    const char *aend = (const char *)memchr(p, '\0', (size_t)(end - p));
-    if (!aend) {
-      vv_free_buf(raw, alloc_len);
-      return vv_err(VV_ERR_OS, EOVERFLOW, oe);
-    }
-    size_t slen = (size_t)(aend - p);
-    if (slen >= max_argv_bytes || needed > max_argv_bytes - (slen + 1u)) {
-      vv_free_buf(raw, alloc_len);
-      return vv_err(VV_ERR_OS, EOVERFLOW, oe);
-    }
-    needed += slen + 1u;
-    p = aend + 1;
-  }
-  if (needed > 0u) {
-    char *copy = (char *)malloc(needed);
-    if (!copy) {
-      vv_free_buf(raw, alloc_len);
-      return vv_err(VV_ERR_OS, ENOMEM, oe);
-    }
-    memcpy(copy, argv_start, needed);
-    *out_argv = copy;
-    *out_argv_len = needed;
-  }
+  int rc = vv_parse_mac_procargs2_buf(raw, got_len, comm_buf, comm_cap,
+                                      out_argv, out_argv_len, max_argv_bytes, oe);
   vv_free_buf(raw, alloc_len);
-  return vv_err(VV_OK, 0, oe);
+  return rc;
 }
 #elif defined(__linux__)
 static int vv_linux_is_zombie_state(char st) {
   return st == 'Z' || st == 'X' || st == 'x';
 }
-static int vv_read_proc_stat(uint32_t pid, char *buf, size_t cap, int *oe) {
+static int vv_read_proc_stat(uint32_t pid, char *buf, size_t cap, size_t *out_len, int *oe) {
   char p[64]; int fd, e = 0; size_t total = 0u; ssize_t n = 0;
-  if (cap < 2u) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  if (cap < 2u || !out_len) return vv_err(VV_ERR_INVALID, EINVAL, oe);
+  *out_len = 0u;
   snprintf(p, sizeof(p), "/proc/%u/stat", pid);
   if ((fd = vv_open_r(p, O_RDONLY | O_CLOEXEC, 0)) < 0) {
     e = errno;
@@ -452,40 +553,18 @@ static int vv_read_proc_stat(uint32_t pid, char *buf, size_t cap, int *oe) {
   close(fd);
   if (total == 0u) return vv_err(VV_ERR_OS, EIO, oe);
   buf[total] = '\0';
-  return vv_err(VV_OK, 0, oe);
-}
-static int vv_parse_proc_stat(const char *buf, char *out_state, uint32_t *out_ppid,
-                              const char **out_comm, size_t *out_comm_len, int *oe) {
-  const char *lp = strchr(buf, '(');
-  const char *rp = strrchr(buf, ')');
-  const char *p;
-  char state;
-  uint64_t pp = 0u;
-  if (!lp || !rp || rp <= lp) return vv_err(VV_ERR_OS, EINVAL, oe);
-  for (p = rp + 1; *p == ' '; p++) {}
-  if (!*p || *p == '\n' || p[1] != ' ') return vv_err(VV_ERR_OS, EINVAL, oe);
-  state = *p;
-  for (p += 2; *p == ' '; p++) {}
-  if (*p < '0' || *p > '9') return vv_err(VV_ERR_OS, EINVAL, oe);
-  for (; *p >= '0' && *p <= '9'; p++) {
-    pp = pp * 10u + (uint64_t)(*p - '0');
-    if (pp > (uint64_t)INT_MAX) return vv_err(VV_ERR_OS, EINVAL, oe);
-  }
-  if (*p && *p != ' ' && *p != '\n') return vv_err(VV_ERR_OS, EINVAL, oe);
-  if (out_state) { *out_state = state; }
-  if (out_ppid) { *out_ppid = (uint32_t)pp; }
-  if (out_comm) { *out_comm = lp + 1; }
-  if (out_comm_len) { *out_comm_len = (size_t)(rp - lp - 1); }
+  *out_len = total;
   return vv_err(VV_OK, 0, oe);
 }
 static int vv_linux_reprobe_not_live(uint32_t pid, int *oe) {
   char sbuf[4096];
+  size_t slen = 0u;
   char state = '\0';
   int se = 0;
-  int src = vv_read_proc_stat(pid, sbuf, sizeof(sbuf), &se);
+  int src = vv_read_proc_stat(pid, sbuf, sizeof(sbuf), &slen, &se);
   if (src == VV_ERR_NOT_FOUND) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
   if (src != VV_OK) return vv_err(src, se, oe);
-  src = vv_parse_proc_stat(sbuf, &state, NULL, NULL, NULL, &se);
+  src = vv_parse_proc_stat_buf(sbuf, slen, &state, NULL, NULL, NULL, &se);
   if (src != VV_OK) return vv_err(src, se, oe);
   if (vv_linux_is_zombie_state(state)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
   return vv_err(VV_OK, 0, oe);
@@ -591,10 +670,10 @@ int vv_proc_info_bounded(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_
       }
     } }
 #elif defined(__linux__)
-  { char buf[4096], exe_p[64], state = '\0'; const char *comm_ptr = NULL; size_t comm_len = 0u;
+  { char buf[4096], exe_p[64], state = '\0'; const char *comm_ptr = NULL; size_t stat_len = 0u, comm_len = 0u;
     ssize_t en; uint32_t pp = 0u; int rc;
-    if ((rc = vv_read_proc_stat(pid, buf, sizeof(buf), oe)) != VV_OK) return rc;
-    if ((rc = vv_parse_proc_stat(buf, &state, &pp, &comm_ptr, &comm_len, oe)) != VV_OK) return rc;
+    if ((rc = vv_read_proc_stat(pid, buf, sizeof(buf), &stat_len, oe)) != VV_OK) return rc;
+    if ((rc = vv_parse_proc_stat_buf(buf, stat_len, &state, &pp, &comm_ptr, &comm_len, oe)) != VV_OK) return rc;
     if (vv_linux_is_zombie_state(state)) return vv_err(VV_ERR_NOT_FOUND, ESRCH, oe);
     *out_ppid = pp;
     snprintf(exe_p, sizeof(exe_p), "/proc/%u/exe", pid);
@@ -603,7 +682,7 @@ int vv_proc_info_bounded(uint32_t pid, uint32_t *out_ppid, char *comm_buf, size_
     } else {
       size_t cl = comm_len;
       if (cl >= comm_cap) { cl = comm_cap - 1u; }
-      memcpy(comm_buf, comm_ptr, cl);
+      if (cl > 0u) { memcpy(comm_buf, comm_ptr, cl); }
       comm_buf[cl] = '\0';
     }
     if (out_argv && out_argv_len) {
@@ -632,40 +711,13 @@ static lean_obj_res vv_pair(lean_obj_arg a, lean_obj_arg b) { lean_object *p = l
 static lean_obj_res vv_ok_c(int rc, int e) { return lean_io_result_mk_ok(lean_box_uint64(vv_pk(rc, e))); }
 static lean_obj_res vv_ok_p(int rc, int e, lean_obj_arg v) { return lean_io_result_mk_ok(vv_pair(lean_box_uint64(vv_pk(rc, e)), v)); }
 static lean_obj_res vv_lpath(b_lean_obj_arg p, int (*fn)(const char *, int *)) { const char *s; int e = 0; int rc = vv_lstr(p, &s) ? fn(s, &e) : vv_err(VV_ERR_INVALID, EINVAL, &e); return vv_ok_c(rc, e); }
-static size_t vv_utf8_char_len(const uint8_t *s, size_t rem) {
-  if (rem == 0u) return 0u;
-  uint8_t b0 = s[0];
-  if (b0 < 0x80u) return 1u;
-  if (b0 >= 0xC2u && b0 <= 0xDFu) return (rem >= 2u && (s[1] & 0xC0u) == 0x80u) ? 2u : 0u;
-  if (b0 >= 0xE0u && b0 <= 0xEFu) {
-    if (rem < 3u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u) return 0u;
-    if ((b0 == 0xE0u && s[1] < 0xA0u) || (b0 == 0xEDu && s[1] >= 0xA0u)) return 0u;
-    return 3u;
-  }
-  if (b0 >= 0xF0u && b0 <= 0xF4u) {
-    if (rem < 4u || (s[1] & 0xC0u) != 0x80u || (s[2] & 0xC0u) != 0x80u || (s[3] & 0xC0u) != 0x80u) return 0u;
-    if ((b0 == 0xF0u && s[1] < 0x90u) || (b0 == 0xF4u && s[1] >= 0x90u)) return 0u;
-    return 4u;
-  }
-  return 0u;
-}
-static int vv_is_valid_utf8(const char *s, size_t n) {
-  const uint8_t *b = (const uint8_t *)s;
-  size_t i = 0u;
-  while (i < n) { size_t cl = vv_utf8_char_len(b + i, n - i); if (cl == 0u) return 0; i += cl; }
-  return 1;
-}
 static lean_obj_res vv_mk_str_lossy(const char *s, size_t n) {
+  if (n == 0u) return lean_mk_string("");
   if (vv_is_valid_utf8(s, n)) return lean_mk_string_from_bytes(s, n);
-  char *tmp = (char *)malloc(n + 1u);
-  if (!tmp) return lean_mk_string("");
-  const uint8_t *b = (const uint8_t *)s;
-  size_t i = 0u, out = 0u;
-  while (i < n) {
-    size_t cl = vv_utf8_char_len(b + i, n - i);
-    if (cl > 0u) { memcpy(tmp + out, s + i, cl); out += cl; i += cl; }
-    else { tmp[out++] = '?'; i++; }
-  }
+  char *tmp = NULL;
+  size_t out = 0u;
+  int e = 0;
+  if (vv_sanitize_utf8_lossy(s, n, &tmp, &out, &e) != VV_OK || !tmp) return lean_mk_string("");
   lean_obj_res res = lean_mk_string_from_bytes(tmp, out);
   vv_free_buf(tmp, out);
   return res;
