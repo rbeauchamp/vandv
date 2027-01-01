@@ -51,7 +51,7 @@ make test-agent       # multi-process agent harness, env scrubbing, and Fork 4 O
 make test-git         # hostile-repo GitEffect isolation, trusted-ref reads, and custody-safe push/sync tests
 make test-forge       # forge-neutral Host port and GitHub gh PR, attestation, and foreground CI tests
 make test-store       # C ASan/UBSan (+LSan on Linux) and Lean SQLite 3.55.0 WAL store and replay tests
-make test-locks             # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and terminal-only GC tests
+make test-locks             # multi-process FailFast branch/run/commit leases, O_RDONLY probes, and archive-before-reap orphan & terminal-only GC tests
 make test-driver            # end-to-end zero-logic Driver tests (clean pass, Two-Part Closure, Owner auth, crash recovery)
 make test-cli               # black-box compiled-binary CLI tests (cold-RO 0-file, hook, watchdog JSON/TOON, PTY respond/abort/eject, sync, admit, gc)
 make test-e2e               # end-to-end compiled-binary hostile-repo, SIGKILL crash-recovery, Owner triggers, Case 108, and legacy regression suite

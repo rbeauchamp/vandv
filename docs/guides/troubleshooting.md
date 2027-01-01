@@ -36,7 +36,7 @@ Exit `11` occurs in four cases:
 vandv respond --run <run-id> --action retry --json
 ```
 
-If the run is provably orphaned (unlocked, strictly clean at `curHead == submittedHead`, and either its source branch has been deleted both locally and on the configured remote or it is a crashed `dead` run older than `--retention-ms`), `vandv gc --repo . --remote origin --json` archives `submittedHead` under `refs/vandv/archive/...`, removes any clean internal pipeline worktree, and appends an audit-preserving `.aborted` transition leaving `s.ledger`/`SM1` unchanged (uniform across `human_only_governance: true`, while keeping active-branch, live-locked, and dirty/moved runs strictly under Fork 4 interactive TTY `vandv abort`).
+If the run is provably orphaned (unlocked, strictly clean at `curHead == submittedHead`, and either its source branch has been deleted both locally and on the configured remote or it is a crashed `dead` run at least `--retention-ms` old), `vandv gc --repo . --remote origin --json` archives `submittedHead` under `refs/vandv/archive/...`, removes any clean internal pipeline worktree, and appends an audit-preserving `.aborted` transition leaving `s.ledger`/`SM1` unchanged (uniform across `human_only_governance: true`, while keeping active-branch, live-locked, and dirty/moved runs strictly under Fork 4 interactive TTY `vandv abort`).
 
 4. **Live `vandv migrate db` contention:** An active gate run or GC holds locks in `VANDV_HOME/locks/`. Wait until `vandv status` shows no active runs and retry migration.
 
