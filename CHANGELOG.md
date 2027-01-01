@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2027-01-01
+
+### Added
+
+- **Archive-Before-Reap Orphan Cleanup in `vandv gc` (`#90`, `#98`):** Added fail-closed, non-destructive orphan cleanup inside `vandv gc` proved by core obligation `O18` (`OrphanReapFailClosed` / `o18_orphanReapFailClosed`) and reachability witness `witness_orphanReap` in `VandVCore`, backed by the isolated `#90` `75`-case blind formalization comparison (`29` mechanized blind-case theorems in `specification/VandVSpecification/BlindComparison.lean`) and `12/12` TLA+/TLC shell-protocol configs (`3` deadlock-free baselines and `9` fault-injection models including `Fault90UnsafeOrphanReap.cfg`). Strictly follows global lock order (`gc.lock -> branch.lock -> run.lock -> repo.lock`), re-validates `projectOrphanReapPrecheck`, `orphanReapTrigger?` against real `nowMs`, and on-disk worktree cleanliness under `repo.lock`, archives `submittedHead` to `refs/vandv/archive/` before committing the journaled `.aborted` transition in SQLite via `VandVCore.step` before removing any clean internal pipeline worktree (leaving `s.ledger`/SM1/FV telemetry unchanged and applying uniformly under `human_only_governance: true`), with race and CLI regression coverage in `LocksTest`, `StoreTest`, and `CliTest` Suite 14.
+- **Cold Read-Only `vandv status --all` (`#89`, `#93`):** Added strictly cold read-only `vandv status --all` (mutually exclusive with `--branch` and `--run`, creating `0` files when `VANDV_HOME` is absent) to enumerate all non-terminal runs (`working`, `parked`, and `flock`-probed crashed `dead` runs) for a target repository or across every repository in `VANDV_HOME`, with full `#91` `ownership` object parity and coverage in `CliTest` Suite 13 and `tests/supervisor/run-supervisor-tests.sh`.
+- **Top-Level `ownership` in `vandv status` & Ownership Diagnostics (`#87`, `#91`):** Exposed a cold read-only top-level `ownership` field (`{"owners": [...], "human_only_governance": bool}` or `null` when cold/uninitialized) on `vandv status`, enriched `validatePersistedSnapshot` expected-vs-persisted ownership mismatch diagnostics in `VandVCore/Decoders.lean` (`DecoderProps`), documented `--run` and `--actor` `$USER` default pitfalls in [skills/vandv/SKILL.md](skills/vandv/SKILL.md), and hardened `scripts/check-skill-drift.sh` (`CliTest`, `tests/supervisor/run-supervisor-tests.sh`).
+
+### Fixed
+
+- **macOS CI Timing Flake in `ForgeTest` `s5c` (`#88`, `#92`):** Eliminated the `250 ms` macOS CI timing flake in `ForgeTest` `s5c` (`tests/forge/ForgeTest.lean`, `tests/forge/fake-gh.sh`) by writing fake PR fixture JSON atomically via temp-file rename and raising the PGID timeout window from `250 ms` to `2000 ms` with explicit early-termination and pre-replay lookup assertions.
+
+### Changed
+
+- **Parallelized CI, Deduplicated Builds/Checks & Scheduled `main` Verify (`#94`):** Eliminated PR, merge, CI, and release pipeline waste with zero guarantee loss via a single parallel `make build-all` target, fail-closed `--no-build` executable guards across all `11` shell test runners, shared SHA-256 content-addressed ASan/UBSan `sqlite3.o` compilation in `scripts/build-sqlite-asan.sh`, `4`-batch parallel `scripts/check-skill-drift.sh --self-test`, an unloaded latency-sensitive phase followed by parallel heavy test and static lanes in [Makefile](Makefile) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (deduplicating OS-independent checks and dropping the redundant `no-comments inventory` parse and serial `make build` in [`.github/workflows/release.yml`](.github/workflows/release.yml)), and skipping redundant post-merge `verify` reruns on `push` to `main` in favor of weekly scheduled `main` verification (`cron: '30 6 * * 1'`) while keeping full `verify` on pull requests, signed-tag releases, and manual dispatches.
+- **OpenSSF Scorecard Cadence & Vendored SQLite Attribute Pattern (`#86`):** Updated [`.github/workflows/scorecard.yml`](.github/workflows/scorecard.yml) to run daily (`cron: '15 6 * * *'`) and on `branch_protection_rule` updates, and narrowed the `linguist-vendored` pattern in [`.gitattributes`](.gitattributes) to `csrc/sqlite3/*`.
+
 ## [0.1.1] - 2026-12-30
 
 ### Added
@@ -38,6 +55,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Cross-Platform Hardened CI & Signed Release Pipeline:** Added [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (`ubuntu-24.04` and `macos-latest` verification under hostile `TMPDIR`, NFR benchmarks via `scripts/bench-nfr.sh --require-audit`, SHA-256-pinned `actionlint` `1.7.12`, `zizmor` `1.33.1`, `shellcheck` `v0.12.0`, and `gitleaks` `8.30.1`), SHA-256-verified [`.github/actions/install-lean/action.yml`](.github/actions/install-lean/action.yml), and signed-tag release automation ([`.github/workflows/release.yml`](.github/workflows/release.yml) + `scripts/check-release-contract.sh`) publishing deterministic `darwin-arm64` and `linux-x86_64` archives, `SHA256SUMS.txt`, and GitHub SLSA build provenance attestations.
 - **Documentation, Governance & Verification Evidence:** Authored [INTENT.md](INTENT.md), [docs/concepts/domain-model.md](docs/concepts/domain-model.md), [SPEC.md](SPEC.md), [spec/shell-contract.md](spec/shell-contract.md), [README.md](README.md), [AGENTS.md](AGENTS.md), [SECURITY.md](SECURITY.md), [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [SUPPORT.md](SUPPORT.md), newcomer/user/reference guides (`docs/start-here/`, `docs/guides/`, `docs/reference/`), GitHub governance and issue/PR templates (`.github/`), the cross-platform NFR and dogfood burn-in report ([docs/verification/burn-in-report.md](docs/verification/burn-in-report.md)), and the pre-public clean-room and adversarial security audit report ([docs/verification/pre-public-audit.md](docs/verification/pre-public-audit.md)).
 
-[Unreleased]: https://github.com/rbeauchamp/vandv/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/rbeauchamp/vandv/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/rbeauchamp/vandv/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/rbeauchamp/vandv/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/rbeauchamp/vandv/releases/tag/v0.1.0
