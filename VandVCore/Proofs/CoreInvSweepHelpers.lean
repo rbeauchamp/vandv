@@ -303,6 +303,36 @@ theorem upsertBranchRun_idem (runs : List BranchRunState) (br1 br2 : BranchRunSt
       simp [hne]
     rw [hMapId]
 
+theorem coreInv_finalize_of_br_state_seq_round
+    {ownership : RepoOwnership} {s : KernelState} {led' : RepoLedger} {br' : BranchRunState}
+    {seqMid nowMs roundMs : Nat}
+    (hSeqLe : seqMid ≤ s.seqNo + 1)
+    (hInv : CoreInv ownership { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' }) :
+    CoreInv ownership
+      { ledger := led'
+        seqNo := s.seqNo + 1
+        lastTimestampMs := nowMs
+        branchRuns := upsertBranchRun s.branchRuns
+          { br' with roundStartedAtMs := roundMs, lastActivityAtMs := nowMs } } := by
+  let s1 : KernelState := { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' }
+  have hbr1 : br' ∈ s1.branchRuns := self_mem_upsertBranchRun s.branchRuns br'
+  have hVal := hInv.branchRunsValid br' hbr1
+  have hUpd := coreInv_of_meta_update_seq (s := s1) (br := br')
+    (br' := { br' with roundStartedAtMs := roundMs, lastActivityAtMs := nowMs })
+    (seq' := s.seqNo + 1) hInv hbr1 hSeqLe rfl rfl rfl rfl rfl rfl (fun h => h)
+    hVal.2.2.1 hVal.2.2.2.2.2.1 hVal.2.2.2.2.2.2.1 hVal.2.2.2.2.2.2.2.1
+    hVal.2.2.2.2.2.2.2.2.1 hVal.2.2.2.2.2.2.2.2.2.1 hVal.2.2.2.2.2.2.2.2.2.2
+    (hInv.pendingAgentSafe br' hbr1) (hInv.prePushSafe br' hbr1) (hInv.recheckWF br' hbr1)
+    (fun k hk => Nat.le_trans (hInv.settledSeqLe br' hbr1 k hk) hSeqLe)
+    (fun p tgt hph =>
+      let pm := hInv.pendingMetaValid br' hbr1 p tgt hph
+      ⟨Nat.le_trans pm.1 hSeqLe, pm.2.1, pm.2.2.1, pm.2.2.2.1, pm.2.2.2.2⟩)
+    (hInv.custodyValid br' hbr1)
+  have hTs := coreInv_of_seq_ts (seq' := s.seqNo + 1) (ts' := nowMs) hUpd (Nat.le_refl _)
+  dsimp only [s1] at hTs ⊢
+  rw [upsertBranchRun_idem s.branchRuns br' { br' with roundStartedAtMs := roundMs, lastActivityAtMs := nowMs } rfl] at hTs
+  exact hTs
+
 theorem coreInv_finalize_of_br_state_seq
     {ownership : RepoOwnership} {s : KernelState} {led' : RepoLedger} {br' : BranchRunState}
     {seqMid nowMs : Nat} {cmds : List EffectCommand}
@@ -741,6 +771,59 @@ theorem applyImmediateOwnerProposals_preserves
       · obtain ⟨hL', hB', hI', hM', hSh', hSn'⟩ := ih hLed1 hBr1 hInv1 (hShape1.trans hDefShape) hSeen1S happ
         exact ⟨hL', hB', hI', sm1PastDeferMono_trans hMono1 hM', hSh', hSn'⟩
 
+theorem stepPost_finalize_seq_round
+    {ownership : RepoOwnership} {s : KernelState} {led' : RepoLedger}
+    {br' : BranchRunState} {seqMid nowMs roundMs : Nat} {cmds : List EffectCommand}
+    (hSeqLe : seqMid ≤ s.seqNo + 1)
+    (hInv : CoreInv ownership { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' })
+    (hMono : sm1StepMono s.ledger.sm1 led'.sm1)
+    (hAg : cmdsAgentSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds)
+    (hPub : cmdsPublishSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds)
+    (hPush : cmdsPushSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds) :
+    StepPost ownership s
+      { ledger := led'
+        seqNo := s.seqNo + 1
+        lastTimestampMs := nowMs
+        branchRuns := upsertBranchRun s.branchRuns
+          { br' with roundStartedAtMs := roundMs, lastActivityAtMs := nowMs } } cmds := by
+  let sMid : KernelState := { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' }
+  let brFin : BranchRunState := { br' with roundStartedAtMs := roundMs, lastActivityAtMs := nowMs }
+  let sFin : KernelState :=
+    { ledger := led', seqNo := s.seqNo + 1, lastTimestampMs := nowMs,
+      branchRuns := upsertBranchRun s.branchRuns brFin }
+  have hBrMid : br' ∈ sMid.branchRuns := self_mem_upsertBranchRun s.branchRuns br'
+  have hUpFin : sFin.branchRuns = upsertBranchRun sMid.branchRuns brFin :=
+    (upsertBranchRun_idem s.branchRuns br' brFin rfl).symm
+  have hMapBr : ∀ b ∈ sMid.branchRuns, ∃ b' ∈ sFin.branchRuns,
+      b'.runId = b.runId ∧ b'.policy = b.policy ∧ b'.defects = b.defects ∧
+      b'.custody = b.custody ∧ b'.settledEffects = b.settledEffects := by
+    intro b hb
+    by_cases hbb : b.branch.branch = br'.branch.branch
+    · have heq := mem_eq_of_map_nodup hInv.branchNamesNodup hb hBrMid hbb; subst heq
+      exact ⟨brFin, self_mem_upsertBranchRun s.branchRuns brFin, rfl, rfl, rfl, rfl, rfl⟩
+    · refine ⟨b, ?_, rfl, rfl, rfl, rfl, rfl⟩
+      rw [hUpFin]
+      exact (mem_upsertBranchRun_replace_iff hBrMid hInv.branchNamesNodup (br' := brFin) rfl b).mpr
+        (.inr ⟨hb, fun heq => hbb (congrArg (fun x => x.branch.branch) heq)⟩)
+  refine
+    { inv := coreInv_finalize_of_br_state_seq_round hSeqLe hInv
+      seqEq := rfl
+      sm1Mono := hMono
+      agentSafe := fun spec hm => by
+        obtain ⟨b, hb, hr, hp⟩ := hAg spec hm
+        obtain ⟨b', hb', hr', hp', _, _, _⟩ := hMapBr b hb
+        exact ⟨b', hb', hr.trans hr'.symm, fun st fx htk => hp' ▸ hp st fx htk⟩
+      publishSafe := fun rid hm => by
+        obtain ⟨b, hb, hr, hdefs⟩ := hPub rid hm
+        obtain ⟨b', hb', hr', _, hd', _, _⟩ := hMapBr b hb
+        exact ⟨b', hb', hr'.trans hr, fun d hd => hdefs d (hd' ▸ hd)⟩
+      pushSafe := fun rid w hm => by
+        obtain ⟨h1, h2, h3⟩ := hPush rid w hm
+        refine ⟨h1, h2, fun prRef hpr => ?_⟩
+        obtain ⟨ha, b, hb, hr, hc, hs⟩ := h3 prRef hpr
+        obtain ⟨b', hb', hr', _, _, hc', hs'⟩ := hMapBr b hb
+        exact ⟨ha, b', hb', hr'.trans hr, hc' ▸ hc, hs' ▸ hs⟩ }
+
 theorem stepPost_finalize_seq
     {ownership : RepoOwnership} {s : KernelState} {led' : RepoLedger}
     {br' : BranchRunState} {seqMid nowMs : Nat} {cmds : List EffectCommand}
@@ -807,6 +890,26 @@ theorem stepPost_finalize
         lastTimestampMs := nowMs
         branchRuns := upsertBranchRun s.branchRuns { br' with lastActivityAtMs := nowMs } } cmds :=
   stepPost_finalize_seq (seqMid := s.seqNo) (Nat.le_succ s.seqNo) hInv hMono hAg hPub hPush
+
+theorem stepPost_finalize_seq_resetRound
+    {ownership : RepoOwnership} {s : KernelState} {led' : RepoLedger}
+    {br' : BranchRunState} {seqMid nowMs : Nat} {cmds : List EffectCommand}
+    (hSeqLe : seqMid ≤ s.seqNo + 1)
+    (hInv : CoreInv ownership { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' })
+    (hMono : sm1StepMono s.ledger.sm1 led'.sm1)
+    (hAg : cmdsAgentSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds)
+    (hPub : cmdsPublishSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds)
+    (hPush : cmdsPushSafe { s with seqNo := seqMid, ledger := led', branchRuns := upsertBranchRun s.branchRuns br' } cmds) :
+    StepPost ownership s
+      { ledger := led'
+        seqNo := s.seqNo + 1
+        lastTimestampMs := nowMs
+        branchRuns := upsertBranchRun s.branchRuns
+          { resetRoundIfWorking nowMs br' with lastActivityAtMs := nowMs } } cmds := by
+  unfold resetRoundIfWorking
+  split
+  · exact stepPost_finalize_seq_round (br' := br') (roundMs := nowMs) hSeqLe hInv hMono hAg hPub hPush
+  · exact stepPost_finalize_seq hSeqLe hInv hMono hAg hPub hPush
 
 theorem evaluateSingleProposal_upsert_self_eq
     {runs : List BranchRunState} {ledger : RepoLedger} {br0 br : BranchRunState} {sweptHead : CommitSha}

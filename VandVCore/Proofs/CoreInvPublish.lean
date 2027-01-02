@@ -815,7 +815,8 @@ theorem brClean_coreInv
 theorem scheduleCleanupOrParkForSafety_ne_idempotentNoOp
     {P : Prop} {s s0 : KernelState} {nowMs nextSeq : Nat}
     {br : BranchRunState} {headSha : CommitSha} {termOutcome : TerminalOutcomeKind}
-    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome = .ok (.idempotentNoOp s0)) : P := by
+    {resetRound : Bool}
+    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome resetRound = .ok (.idempotentNoOp s0)) : P := by
   unfold scheduleCleanupOrParkForSafety at h
   cases hC : br.custody with
   | none => rw [hC] at h; cases h
@@ -841,7 +842,7 @@ theorem scheduleCleanupOrParkForSafety_ne_idempotentNoOp
 theorem scheduleCleanupOrParkForSafety_preserves
     {ownership : RepoOwnership} {s s' : KernelState} {br br0 : BranchRunState}
     {headSha : CommitSha} {termOutcome : TerminalOutcomeKind}
-    {nowMs : Nat} {cmds : List EffectCommand}
+    {nowMs : Nat} {resetRound : Bool} {cmds : List EffectCommand}
     (hInv : CoreInv ownership s) (hbr : br ∈ s.branchRuns)
     (hbb : br0.branch.branch = br.branch.branch) (hrid : br0.runId = br.runId)
     (hch : br0.changes = br.changes) (hej : br0.ejectedChanges = br.ejectedChanges)
@@ -859,7 +860,7 @@ theorem scheduleCleanupOrParkForSafety_preserves
       | .passedWithClosure _ _ pOv => (br0.defects ≠ [] ∨ hasBranchRunOverride br0 = true) ∧ pOv = hasBranchRunOverride br0
       | .aborted _ _ => True)
     (hcust : validateSnapshotCustody br0.custody = .ok ())
-    (hStep : scheduleCleanupOrParkForSafety s nowMs (s.seqNo + 1) br0 headSha termOutcome = .ok (.appended s' cmds)) :
+    (hStep : scheduleCleanupOrParkForSafety s nowMs (s.seqNo + 1) br0 headSha termOutcome resetRound = .ok (.appended s' cmds)) :
     StepPost ownership s s' cmds := by
   have hParkCase : ∀ (reason : ParkingReason),
       let brNew : BranchRunState :=
@@ -893,7 +894,8 @@ theorem scheduleCleanupOrParkForSafety_preserves
           phase := .awaitingEffect pend (.afterCleanup termOutcome)
           ciPollAttempts := 0
           reconcileAttempts := 0
-          stepStartedAtMs := nowMs }
+          stepStartedAtMs := nowMs
+          roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs }
       StepPost ownership s
         { ledger := s.ledger, seqNo := s.seqNo + 1, lastTimestampMs := nowMs,
           branchRuns := upsertBranchRun s.branchRuns { brNew with lastActivityAtMs := nowMs } } [pend.command] := by
@@ -972,12 +974,14 @@ theorem scheduleCleanupOrParkForSafety_preserves
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } : BranchRunState) =
               { br0 with
                 phase := .awaitingEffect (mkPendingEffectAtSeq s.ledger.repo br0.runId (s.seqNo + 1) .cleanupWorktree (.cleanupWorktree br0.runId cleanWtId)) (.afterCleanup termOutcome)
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } := by
             cases br0; dsimp only at hC ⊢; rw [hC]
           rw [hBrEq]; exact hFin
@@ -1021,12 +1025,14 @@ theorem scheduleCleanupOrParkForSafety_preserves
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } : BranchRunState) =
               { br0 with
                 phase := .awaitingEffect (mkPendingEffectAtSeq s.ledger.repo br0.runId (s.seqNo + 1) .cleanupWorktree (.cleanupWorktree br0.runId cleanWtId)) (.afterCleanup termOutcome)
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } := by
             cases br0; dsimp only at hC ⊢; rw [hC]
           rw [hBrEq]; exact hFin
@@ -1070,12 +1076,14 @@ theorem scheduleCleanupOrParkForSafety_preserves
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } : BranchRunState) =
               { br0 with
                 phase := .awaitingEffect (mkPendingEffectAtSeq s.ledger.repo br0.runId (s.seqNo + 1) .cleanupWorktree (.cleanupWorktree br0.runId cleanWtId)) (.afterCleanup termOutcome)
                 ciPollAttempts := 0
                 reconcileAttempts := 0
                 stepStartedAtMs := nowMs
+                roundStartedAtMs := if resetRound then nowMs else br0.roundStartedAtMs
                 lastActivityAtMs := nowMs } := by
             cases br0; dsimp only at hC ⊢; rw [hC]
           rw [hBrEq]; exact hFin
@@ -1395,7 +1403,7 @@ theorem applyResweepWorktreePrepared_preserves
                 else
                   match enterSweepStep s.branchRuns led1 (s.seqNo + 1) brCust CheckStep.allCore targetHead nowMs with
                   | .error err => .error err
-                  | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)) = .ok (.appended s' cmds)) →
+                  | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)) = .ok (.appended s' cmds)) →
             StepPost ownership s s' cmds := by
           intro brCust hCustEq hTail
           let brCustClean : BranchRunState := { brCust with phase := .sweeping .review [] br.submittedHead }
@@ -1501,7 +1509,7 @@ theorem applyResweepWorktreePrepared_preserves
                 have hUp : upsertBranchRun sCust.branchRuns br' = upsertBranchRun s.branchRuns br' :=
                   upsertBranchRun_idem s.branchRuns brCustClean br' hbb'.symm
                 dsimp only [sCust, s1] at hCore hAg hPub hPush; rw [hUp] at hCore hAg hPub hPush
-                exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono2 hAg hPub hPush
+                exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono2 hAg hPub hPush
         cases repairStep with
         | verify => exact hWithCust _ (.inl rfl) hStep
         | rebase | review | document | lint => exact hWithCust _ (.inr rfl) hStep

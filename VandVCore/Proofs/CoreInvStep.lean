@@ -178,8 +178,9 @@ theorem emitRepairCommitEffect_noPush
 
 theorem scheduleCleanupOrParkForSafety_disp_spec
     {s : KernelState} {nowMs nextSeq : Nat} {br : BranchRunState}
-    {headSha : CommitSha} {termOutcome : TerminalOutcomeKind} {disp : StepJournalDisposition}
-    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome = .ok disp) :
+    {headSha : CommitSha} {termOutcome : TerminalOutcomeKind} {resetRound : Bool}
+    {disp : StepJournalDisposition}
+    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome resetRound = .ok disp) :
     ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
   unfold scheduleCleanupOrParkForSafety at h
   cases hcust : br.custody with
@@ -838,7 +839,7 @@ theorem handleSubmitClosureProposals_disp_spec
   | error _ => rw [hReq] at h; cases h
   | ok br =>
     rw [hReq] at h; dsimp only at h
-    have hSubBody : ∀ (priorReasons : List ParkingReason) (pendingRecheck : List CheckStep) (sweptHead : CommitSha),
+    have hSubBody : ∀ (wasParked : Bool) (priorReasons : List ParkingReason) (pendingRecheck : List CheckStep) (sweptHead : CommitSha),
         (let propIds := props.toList.map (·.defectId)
         (if propIds.eraseDups.length != propIds.length then
           .error (.duplicateDefectProposal "duplicate defectId within submitClosureProposals batch")
@@ -904,7 +905,8 @@ theorem handleSubmitClosureProposals_disp_spec
                             stagedClosures := nextStaged
                             phase := .awaitingEffect pend tgt
                             reconcileAttempts := 0
-                            stepStartedAtMs := nowMs } nowMs [pend.command])
+                            stepStartedAtMs := nowMs
+                            roundStartedAtMs := if wasParked then nowMs else curBr.roundStartedAtMs } nowMs [pend.command])
                   | none =>
                     if !acc.repairDefectIds.isEmpty then
                       dispatchSubmitRepair s br sweptHead pendingRecheck nextSeq nowMs acc nextStaged
@@ -919,10 +921,12 @@ theorem handleSubmitClosureProposals_disp_spec
                         let nextRecheck := if needsFullRecheck then CheckStep.allCore else pendingRecheck
                         match enterSweepStep s.branchRuns curLed nextSeq brWithStaged nextRecheck sweptHead nowMs with
                         | .error err => .error err
-                        | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds))
+                        | .ok (led', br', cmds) =>
+                          let brFinal := if wasParked then resetRoundIfWorking nowMs br' else br'
+                          .ok (finalizeTransition s led' brFinal nowMs cmds))
           : Except DomainRejection StepJournalDisposition) = .ok disp →
         ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
-      intro priorReasons pendingRecheck sweptHead hb
+      intro wasParked priorReasons pendingRecheck sweptHead hb
       dsimp only at hb
       split at hb
       · cases hb
@@ -990,11 +994,11 @@ theorem handleSubmitClosureProposals_disp_spec
                         rw [he] at hb; dsimp only at hb; rcases res2 with ⟨l', b', cs⟩
                         exact ok_finalize_disp_spec hb (enterSweepStep_noPush he)
     cases hph : br.phase with
-    | firstPrinciplesRCA _ rem sh => rw [hph] at h; dsimp only at h; exact hSubBody [] rem sh h
+    | firstPrinciplesRCA _ rem sh => rw [hph] at h; dsimp only at h; exact hSubBody false [] rem sh h
     | parkedForOwner rs tgt =>
       rw [hph] at h
       cases tgt with
-      | resumeTwoPartClosure sh rem => dsimp only at h; exact hSubBody rs.toList rem sh h
+      | resumeTwoPartClosure sh rem => dsimp only at h; exact hSubBody true rs.toList rem sh h
       | _ => dsimp only at h; cases h
     | _ => rw [hph] at h; dsimp only at h; cases h
 

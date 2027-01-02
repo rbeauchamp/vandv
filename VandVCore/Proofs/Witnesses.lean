@@ -602,6 +602,13 @@ theorem resweepSettle_ok :
 noncomputable def resweepSettlePair :=
   (nextStateOf (step resweepPair.1 8
     (.effectCompleted resweepPend.idempotencyKey (.resweepWorktreePrepared wShaB .clean true [])))).get resweepSettle_ok
+theorem brAutoFixResweepSettled_ok : (findBranchRunByRunId? resweepSettlePair.1 wRun1).isSome = true := by decide
+noncomputable def brAutoFixResweepSettled : BranchRunState :=
+  (findBranchRunByRunId? resweepSettlePair.1 wRun1).get brAutoFixResweepSettled_ok
+theorem o8Br_ok : (findBranchRunByRunId? o8Pair.1 wRun1).isSome = true := by decide
+noncomputable def brO8 : BranchRunState := (findBranchRunByRunId? o8Pair.1 wRun1).get o8Br_ok
+theorem sDeferLint_br_ok : (findBranchRunByRunId? sDeferLint wRun1).isSome = true := by decide
+noncomputable def brDeferLint : BranchRunState := (findBranchRunByRunId? sDeferLint wRun1).get sDeferLint_br_ok
 
 noncomputable def wOwnershipHumanOnly : RepoOwnership :=
   { wOwnership with humanOnlyGovernance := true }
@@ -1147,6 +1154,72 @@ theorem witness_orphanReap :
     rfl,
     by decide,
     by decide⟩
+
+theorem witness_roundTimer :
+    (∃ (ownership : RepoOwnership) (s s1 s2 : KernelState) (t1 t2 : Nat) (runId : RunId)
+      (br br1 br2 : BranchRunState) (newHead : CommitSha)
+      (actors : NonEmptyList ActorId) (pend : PendingEffect)
+      (cmds1 cmds2 : List EffectCommand),
+      Reachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase.isParked = true ∧
+      br.roundStartedAtMs < t1 ∧
+      t1 < t2 ∧
+      step s t1 (.authorResweep runId newHead actors) = .ok (.appended s1 cmds1) ∧
+      findBranchRunByRunId? s1 runId = some br1 ∧
+      br1.phase.isWorking = true ∧
+      br1.roundStartedAtMs = t1 ∧
+      step s1 t2 (.effectCompleted pend.idempotencyKey (.resweepWorktreePrepared newHead .clean true [])) =
+        .ok (.appended s2 cmds2) ∧
+      findBranchRunByRunId? s2 runId = some br2 ∧
+      br2.phase.isWorking = true ∧
+      br2.roundStartedAtMs = t2) ∧
+    (∃ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (runId : RunId)
+      (br br' : BranchRunState) (owner : OwnerAuthorityProof) (cmds : List EffectCommand),
+      Reachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase.isParked = true ∧
+      br.roundStartedAtMs < nowMs ∧
+      step s nowMs (.ownerDecided (some runId) (.approveCleanNoSurface owner)) = .ok (.appended s' cmds) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase.isWorking = true ∧
+      br'.roundStartedAtMs = nowMs) ∧
+    (∃ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (runId : RunId)
+      (br br' : BranchRunState) (headSha : CommitSha) (cmds : List EffectCommand),
+      Reachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      br.phase = .sweeping .lint [.lint] headSha ∧
+      br.roundStartedAtMs < nowMs ∧
+      step s nowMs (.cleanStepCompleted runId .lint headSha) = .ok (.appended s' cmds) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase.isWorking = true ∧
+      br'.roundStartedAtMs = br.roundStartedAtMs) :=
+  ⟨⟨wOwnership, sAutoFixParked, resweepPair.1, resweepSettlePair.1, 7, 8, wRun1,
+      brAutoFixParked, brAutoFixResweepWait, brAutoFixResweepSettled, wShaB,
+      NonEmptyList.singleton wAuthor, resweepPend, resweepPair.2, resweepSettlePair.2,
+      reachable_of_applyTrace trToAutoFixExhausted .init (option_get_eq_some sAutoFixParked_ok),
+      option_get_eq_some brAutoFixParked_ok,
+      by decide, by decide, by decide,
+      step_eq_of_nextStateOf_isSome resweepStep_ok,
+      option_get_eq_some brAutoFixResweepWait_ok,
+      by decide, by decide,
+      step_eq_of_nextStateOf_isSome resweepSettle_ok,
+      option_get_eq_some brAutoFixResweepSettled_ok,
+      by decide, by decide⟩,
+    ⟨wOwnership, sNoSurf, o8Pair.1, 8, wRun1, brNoSurf, brO8, wOwnerProof, o8Pair.2,
+      reachable_of_applyTrace trToNoSurf .init (option_get_eq_some trToNoSurf_ok),
+      option_get_eq_some sNoSurf_br_ok,
+      by decide, by decide,
+      step_eq_of_nextStateOf_isSome o8Step_ok,
+      option_get_eq_some o8Br_ok,
+      by decide, by decide⟩,
+    ⟨wOwnership, sDeferLint, o13Pair.1, 12, wRun1, brDeferLint, brO13, wShaB, o13Pair.2,
+      reachable_of_applyTrace traceDeferToLint .init (option_get_eq_some sDeferLint_ok),
+      option_get_eq_some sDeferLint_br_ok,
+      by decide, by decide,
+      step_eq_of_nextStateOf_isSome o13Step_ok,
+      option_get_eq_some o13Br_ok,
+      by decide, by decide⟩⟩
 
 end
 

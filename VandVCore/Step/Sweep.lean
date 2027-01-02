@@ -243,6 +243,9 @@ def inferRepairStep (rem : List CheckStep) : CheckStep :=
   | st :: _ => st
   | [] => .review
 
+def resetRoundIfWorking (nowMs : Nat) (br : BranchRunState) : BranchRunState :=
+  if br.phase.isWorking then { br with roundStartedAtMs := nowMs } else br
+
 def finalizeTransition
     (s : KernelState)
     (ledger' : RepoLedger)
@@ -990,6 +993,7 @@ def handleSubmitClosureProposals
     match phaseInfo with
     | .error err => .error err
     | .ok (priorReasons, pendingRecheck, sweptHead) =>
+      let wasParked : Bool := br.phase.isParked
       let propIds := proposals.toList.map (·.defectId)
       if propIds.eraseDups.length != propIds.length then
         .error (.duplicateDefectProposal "duplicate defectId within submitClosureProposals batch")
@@ -1055,7 +1059,8 @@ def handleSubmitClosureProposals
                           stagedClosures := nextStaged
                           phase := .awaitingEffect pend tgt
                           reconcileAttempts := 0
-                          stepStartedAtMs := nowMs } nowMs [pend.command])
+                          stepStartedAtMs := nowMs
+                          roundStartedAtMs := if wasParked then nowMs else curBr.roundStartedAtMs } nowMs [pend.command])
                 | none =>
                   if !acc.repairDefectIds.isEmpty then
                     dispatchSubmitRepair s br sweptHead pendingRecheck nextSeq nowMs acc nextStaged
@@ -1070,7 +1075,9 @@ def handleSubmitClosureProposals
                       let nextRecheck := if needsFullRecheck then CheckStep.allCore else pendingRecheck
                       match enterSweepStep s.branchRuns curLed nextSeq brWithStaged nextRecheck sweptHead nowMs with
                       | .error err => .error err
-                      | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+                      | .ok (led', br', cmds) =>
+                        let brFinal := if wasParked then resetRoundIfWorking nowMs br' else br'
+                        .ok (finalizeTransition s led' brFinal nowMs cmds)
 
 end
 

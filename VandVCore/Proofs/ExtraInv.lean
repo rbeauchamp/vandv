@@ -47,6 +47,26 @@ theorem extraInv_of_upsert {s : KernelState} {br' : BranchRunState}
 theorem extraBranchInv_with_lastActivity {br : BranchRunState} {nowMs : Nat}
     (h : ExtraBranchInv br) : ExtraBranchInv { br with lastActivityAtMs := nowMs } := h
 
+theorem extraBranchInv_resetRoundIfWorking {br : BranchRunState} {nowMs : Nat}
+    (h : ExtraBranchInv br) : ExtraBranchInv (resetRoundIfWorking nowMs br) := by
+  unfold resetRoundIfWorking; split <;> exact h
+
+theorem finalize_extra_resetRound {s s' : KernelState} {led' : RepoLedger} {br' : BranchRunState}
+    {nowMs : Nat} {cmds cmds' : List EffectCommand}
+    (h : (Except.ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds) :
+      Except DomainRejection StepJournalDisposition) = .ok (.appended s' cmds'))
+    (hE : ExtraInv s) (hBr : ExtraBranchInv br')
+    (hPub : ∀ rid, cmds.any (isPublishCmdFor rid) = true → br'.runId = rid ∧ br'.stagedClosures = []) :
+    ExtraInv s' ∧ publishStagedEmpty s' cmds' := by
+  injection h with hEq; unfold finalizeTransition at hEq
+  injection hEq with hS hC; subst hS; subst hC
+  refine ⟨extraInv_of_upsert hE (extraBranchInv_with_lastActivity (extraBranchInv_resetRoundIfWorking hBr)),
+    fun rid hm => ?_⟩
+  obtain ⟨hrid, hstg⟩ := hPub rid hm
+  refine ⟨{ resetRoundIfWorking nowMs br' with lastActivityAtMs := nowMs }, self_mem_upsertBranchRun _ _, ?_, ?_⟩
+  · unfold resetRoundIfWorking; split <;> exact hrid
+  · unfold resetRoundIfWorking; split <;> exact hstg
+
 theorem reviewRecheckWF_allCore_rem (p : SM2Phase)
     (h1 : phasePendingRecheck p = CheckStep.allCore)
     (h2 : ∀ st rem h, p ≠ .sweeping st rem h) :
@@ -601,9 +621,10 @@ theorem extraInv_stepPersisted_aux_retryOrPark
 
 theorem scheduleCleanupOrParkForSafety_extra
     {s s' : KernelState} {nowMs nextSeq : Nat} {br : BranchRunState}
-    {headSha : CommitSha} {termOutcome : TerminalOutcomeKind} {cmds : List EffectCommand}
+    {headSha : CommitSha} {termOutcome : TerminalOutcomeKind} {resetRound : Bool}
+    {cmds : List EffectCommand}
     (hE : ExtraInv s)
-    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome = .ok (.appended s' cmds)) :
+    (h : scheduleCleanupOrParkForSafety s nowMs nextSeq br headSha termOutcome resetRound = .ok (.appended s' cmds)) :
     ExtraInv s' ∧ publishStagedEmpty s' cmds := by
   unfold scheduleCleanupOrParkForSafety at h
   cases hcust : br.custody with
@@ -728,7 +749,7 @@ theorem extraInv_stepPersisted_effectCompleted
                            · cases h
                            · rename_i l' b' cs he
                              obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
-                             exact finalize_extra h hE hEb hPub)
+                             exact finalize_extra_resetRound h hE hEb hPub)
               | effectFailed detail =>
                 cases h
                 exact ⟨extraInv_of_upsert hE ⟨reviewRecheckWF_nonSweep _ (normalizeCheckSteps_contains_review_lint rem hRemBr)
@@ -1200,7 +1221,7 @@ theorem extraInv_stepPersisted_owner
               · cases h
               · rename_i l' b' cs ha
                 obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem (fun hc => by cases hc) (fun hc => by cases hc) ha
-                exact finalize_extra h hE hEb hPub
+                exact finalize_extra_resetRound h hE hEb hPub
             | _ => cases h
           | _ => rw [hPh] at h; dsimp only at h; cases h
   | approveScopedShippedException ownerRec did rat =>
@@ -1230,7 +1251,7 @@ theorem extraInv_stepPersisted_owner
                 · cases h
                 · rename_i l' b' cs hr
                   obtain ⟨hEb, hPub⟩ := resumeAfterTwoPartUpdate_extra hRem hr
-                  exact finalize_extra h hE hEb hPub
+                  exact finalize_extra_resetRound h hE hEb hPub
           | _ => cases h
         | _ => rw [hPh] at h; dsimp only at h; cases h
   | acceptSystemicRisk ownerRec src rat =>
@@ -1266,7 +1287,7 @@ theorem extraInv_stepPersisted_owner
                       · cases h
                       · rename_i l' b' cs hr
                         obtain ⟨hEb, hPub⟩ := resumeAfterTwoPartUpdate_extra hRem hr
-                        exact finalize_extra h hE hEb hPub
+                        exact finalize_extra_resetRound h hE hEb hPub
           | _ => cases h
         | _ => rw [hPh] at h; dsimp only at h; cases h
   | certifyOwnerElimination ownerRec src forms ls ca =>
@@ -1370,7 +1391,7 @@ theorem extraInv_stepPersisted_owner
                               · cases h
                               · rename_i l' b' cs he
                                 obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
-                                exact finalize_extra h hE hEb hPub
+                                exact finalize_extra_resetRound h hE hEb hPub
               | _ => rw [hPh] at h; dsimp only at h; cases h
   | retryParkedStep ownerRec =>
     dsimp only at h
@@ -1418,7 +1439,7 @@ theorem extraInv_stepPersisted_owner
                    · cases h
                    · rename_i l' b' cs he
                      obtain ⟨hEb, hPub⟩ := enterSweepStep_extra hEff he
-                     exact finalize_extra h hE hEb hPub)
+                     exact finalize_extra_resetRound h hE hEb hPub)
             | clearVerifyNoSurface hSha rem =>
               have hRem : rem.contains .review = true → rem.contains .lint = true := by
                 have := hBrE.1.1; rw [hPh] at this; exact this
@@ -1430,7 +1451,7 @@ theorem extraInv_stepPersisted_owner
                  · cases h
                  · rename_i l' b' cs he
                    obtain ⟨hEb, hPub⟩ := enterSweepStep_extra hRem he
-                   exact finalize_extra h hE hEb hPub)
+                   exact finalize_extra_resetRound h hE hEb hPub)
             | resumePublish hSha =>
               dsimp only at h
               split at h
@@ -1532,7 +1553,7 @@ theorem extraInv_stepPersisted_owner
                 · cases h
                 · rename_i l' b' cs he
                   obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (ite_allCore_review_lint rem.isEmpty hRem) he
-                  exact finalize_extra h hE hEb hPub
+                  exact finalize_extra_resetRound h hE hEb hPub
             | _ => cases h
           | _ => rw [hPh] at h; dsimp only at h; cases h
   | abortRun ownerRec reason =>
@@ -2274,7 +2295,11 @@ theorem extraInv_stepPersisted
                           · cases h
                           · rename_i l' b' cs he
                             obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (ite_allCore_review_lint _ hRem) he
-                            exact finalize_extra h hE hEb hPub
+                            by_cases hPk : br.phase.isParked = true
+                            · simp only [hPk, ↓reduceIte] at h
+                              exact finalize_extra_resetRound h hE hEb hPub
+                            · simp only [hPk, Bool.false_eq_true, ↓reduceIte] at h
+                              exact finalize_extra h hE hEb hPub
   | forgeCIReported rid ci =>
     dsimp only at h
     split at h
@@ -2368,7 +2393,7 @@ theorem extraInv_stepPersisted
                   · cases h
                   · rename_i l' b' cs hr
                     obtain ⟨hEb, hPub⟩ := resumeAfterTwoPartUpdate_extra hRem hr
-                    exact finalize_extra h hE hEb hPub
+                    exact finalize_extra_resetRound h hE hEb hPub
           | clearVerifyNoSurface hSha rem =>
             dsimp +zetaHave only at h
             split at h

@@ -9,19 +9,31 @@ if [ -z "$base_agy" ] || [ ! -x "$base_agy" ]; then
   exit 94
 fi
 
-if [ -n "$fake_dir" ] && [ -f "${fake_dir}/pause_on_review" ]; then
+if [ -n "$fake_dir" ] && { [ -f "${fake_dir}/pause_on_review" ] || [ -f "${fake_dir}/pause_on_document" ]; }; then
   last_arg=""
   for a in "$@"; do
     last_arg="$a"
   done
   case "$last_arg" in
     *"Verification and Validation review"*)
-      : > "${fake_dir}/review_entered"
-      wait_s=0
-      while [ -f "${fake_dir}/pause_on_review" ] && [ "$wait_s" -lt 30 ]; do
-        sleep 1
-        wait_s=$((wait_s + 1))
-      done
+      if [ -f "${fake_dir}/pause_on_review" ]; then
+        : > "${fake_dir}/review_entered"
+        wait_s=0
+        while [ -f "${fake_dir}/pause_on_review" ] && [ "$wait_s" -lt 30 ]; do
+          sleep 1
+          wait_s=$((wait_s + 1))
+        done
+      fi
+      ;;
+    *"factual documentation check"*)
+      if [ -f "${fake_dir}/pause_on_document" ]; then
+        : > "${fake_dir}/document_entered"
+        wait_s=0
+        while [ -f "${fake_dir}/pause_on_document" ] && [ "$wait_s" -lt 30 ]; do
+          sleep 1
+          wait_s=$((wait_s + 1))
+        done
+      fi
       ;;
   esac
 fi

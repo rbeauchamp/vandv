@@ -88,7 +88,7 @@ def handleApproveCleanNoSurface
     | .parkedForOwner _ (.clearVerifyNoSurface headSha pendingRecheck) =>
       match advanceAfterCleanStep s.branchRuns s.ledger nextSeq br .verify pendingRecheck headSha nowMs with
       | .error err => .error err
-      | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+      | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
     | other => .error (.invalidPhase "parkedForOwner(clearVerifyNoSurface)" (reprStr other))
 
 def handleApproveScopedShippedException
@@ -114,7 +114,7 @@ def handleApproveScopedShippedException
         let br1 := { br with defects := defects', stagedClosures := staged', passedWithOverride := true }
         match resumeAfterTwoPartUpdate s s.ledger nextSeq br1 headSha rem nowMs [] true with
         | .error err => .error err
-        | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+        | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
   | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
 def handleAcceptSystemicRisk
@@ -148,7 +148,7 @@ def handleAcceptSystemicRisk
               let br1 := { br with defects := defects', stagedClosures := staged' }
               match resumeAfterTwoPartUpdate s led1 nextSeq br1 headSha rem nowMs [] true with
               | .error err => .error err
-              | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+              | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
   | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
 def handleCertifyOwnerElimination
@@ -182,7 +182,8 @@ def handleCertifyOwnerElimination
               { br with
                 phase := .awaitingEffect pend tgt
                 reconcileAttempts := 0
-                stepStartedAtMs := nowMs } nowMs [pend.command])
+                stepStartedAtMs := nowMs
+                roundStartedAtMs := nowMs } nowMs [pend.command])
   | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
 def prePublishParkedHead? : ParkedResumeTarget → Option CommitSha
@@ -296,7 +297,7 @@ def handleResumeAfterExternalFix
                     | none =>
                       match enterSweepStep s.branchRuns led1 nextSeq brCust CheckStep.allCore newHead nowMs with
                       | .error err => .error err
-                      | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+                      | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
         | other => .error (.invalidPhase "parkedForOwner" (reprStr other))
 
 def handleRetryParkedStep
@@ -320,7 +321,8 @@ def handleRetryParkedStep
         { br with
           phase := .awaitingEffect pend .afterWorktreePrepare
           reconcileAttempts := 0
-          stepStartedAtMs := nowMs } nowMs [pend.command])
+          stepStartedAtMs := nowMs
+          roundStartedAtMs := nowMs } nowMs [pend.command])
     | .parkedForOwner _ (.resumeResweepPrepare parkedHead targetHead rem repairStep) =>
       let cmd := EffectCommand.prepareResweepWorktree br.runId s.ledger.repo br.branch parkedHead targetHead
       let pend := mkPendingEffectAtSeq s.ledger.repo br.runId nextSeq .prepareResweep cmd
@@ -328,7 +330,8 @@ def handleRetryParkedStep
         { br with
           phase := .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead (normalizeCheckSteps rem) repairStep)
           reconcileAttempts := 0
-          stepStartedAtMs := nowMs } nowMs [pend.command])
+          stepStartedAtMs := nowMs
+          roundStartedAtMs := nowMs } nowMs [pend.command])
     | .parkedForOwner reasons (.resumeSweepStep step headSha rem) =>
       if reasons.toList.any (fun | .protectedPathModified _ => true | _ => false) then
         .error (.invalidPhase "use approveProtectedPathModification for protectedPathModified" (reprStr reasons.toList))
@@ -340,14 +343,14 @@ def handleRetryParkedStep
         else
           match enterSweepStep s.branchRuns s.ledger nextSeq br effRem headSha nowMs with
           | .error err => .error err
-          | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+          | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
     | .parkedForOwner _ (.clearVerifyNoSurface headSha rem) =>
       if !isCleanCustody then
         .error (.authorityRejected (.worktreeNotClean "cannot retry verify no-surface on unclean worktree"))
       else
         match enterSweepStep s.branchRuns s.ledger nextSeq br rem headSha nowMs with
         | .error err => .error err
-        | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+        | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
     | .parkedForOwner _ (.resumePublish headSha) =>
       if !br.stagedClosures.isEmpty then
         .error (.openOrUnclosedDefectsRemain br.stagedClosures.length)
@@ -366,13 +369,15 @@ def handleRetryParkedStep
             { br with
               phase := .awaitingEffect pend (.afterPublishFacts headSha)
               reconcileAttempts := 0
-              stepStartedAtMs := nowMs } nowMs [pend.command])
+              stepStartedAtMs := nowMs
+              roundStartedAtMs := nowMs } nowMs [pend.command])
     | .parkedForOwner _ (.resumeCI headSha prRef) =>
       .ok (finalizeTransition s s.ledger
         { br with
           phase := .awaitingCI headSha prRef
           ciPollAttempts := 0
-          stepStartedAtMs := nowMs } nowMs [.pollForgeCI br.runId prRef headSha])
+          stepStartedAtMs := nowMs
+          roundStartedAtMs := nowMs } nowMs [.pollForgeCI br.runId prRef headSha])
     | .parkedForOwner _ (.resumeTwoPartClosure _ _)
     | .parkedForOwner _ (.resumeCleanup _) =>
       .error (.invalidPhase "parkedForOwner(retryable target)" (reprStr br.phase))
@@ -398,7 +403,8 @@ def handleRetryCleanup
           { br with
             phase := .awaitingEffect pend (.afterCleanup termOutcome)
             reconcileAttempts := 0
-            stepStartedAtMs := nowMs } nowMs [pend.command])
+            stepStartedAtMs := nowMs
+            roundStartedAtMs := nowMs } nowMs [pend.command])
     | other => .error (.invalidPhase "parkedForOwner(resumeCleanup)" (reprStr other))
 
 def handleOverrideBlockingCI
@@ -421,7 +427,7 @@ def handleOverrideBlockingCI
             ciOverrideRationale := some rat
             passedWithOverride := true }
         let termOutcome := TerminalOutcomeKind.passedWithClosure headSha (some prRef) true
-        scheduleCleanupOrParkForSafety s nowMs nextSeq brOv headSha termOutcome
+        scheduleCleanupOrParkForSafety s nowMs nextSeq brOv headSha termOutcome true
     | other => .error (.invalidPhase "parkedForOwner(resumeCI)" (reprStr other))
 
 def handleApproveProtectedPathModification
@@ -441,7 +447,7 @@ def handleApproveProtectedPathModification
         let effRem := if rem.isEmpty then CheckStep.allCore else rem
         match enterSweepStep s.branchRuns s.ledger nextSeq br effRem headSha nowMs with
         | .error err => .error err
-        | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+        | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
     | other => .error (.invalidPhase "parkedForOwner(protectedPathModified)" (reprStr other))
 
 def handleAbortRun
@@ -492,11 +498,13 @@ def handleAbortRun
         | .ok cleanWtId =>
           let pend := mkPendingEffectAtSeq s.ledger.repo br1.runId nextSeq .cleanupWorktree
             (.cleanupWorktree br1.runId cleanWtId)
+          let nextRoundStart := if br1.phase.isParked then nowMs else br1.roundStartedAtMs
           .ok (finalizeTransition s s.ledger
             { br1 with
               phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead))
               reconcileAttempts := 0
-              stepStartedAtMs := nowMs } nowMs [pend.command])
+              stepStartedAtMs := nowMs
+              roundStartedAtMs := nextRoundStart } nowMs [pend.command])
       match br1.custody with
       | some (.pipelineOwned wtId subHead curHead .clean) =>
         if curHead == heldHead && curHead == subHead && curHead == br1.submittedHead then

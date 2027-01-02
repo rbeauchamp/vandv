@@ -865,7 +865,7 @@ theorem handleApproveCleanNoSurface_preserves
           obtain ⟨hCore, _, hMono, hAg, hPub, hPush⟩ :=
             advanceAfterCleanStep_preserves_self hInv hbr (by rw [hPh]; rfl) (Nat.lt_succ_self s.seqNo) hRwf
               (fun h => by cases h) (fun h => by cases h) hAdv
-          exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+          exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
       | _ => rw [hPh] at hStep; cases hStep
     | _ => rw [hPh] at hStep; cases hStep
 
@@ -1198,7 +1198,7 @@ theorem handleApproveScopedShippedException_preserves
             have hUp : upsertBranchRun s1.branchRuns br' = upsertBranchRun s.branchRuns br' :=
               upsertBranchRun_idem s.branchRuns br1 br' hbb'.symm
             dsimp only [s1] at hCore hAg hPub hPush; rw [hUp] at hCore hAg hPub hPush
-            exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+            exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
     | _ => rw [hPh] at hStep; cases hStep
   | _ => rw [hPh] at hStep; cases hStep
 
@@ -2445,7 +2445,7 @@ theorem handleAcceptSystemicRisk_preserves
                   have hUp : upsertBranchRun s1.branchRuns br' = upsertBranchRun s.branchRuns br' :=
                     upsertBranchRun_idem s.branchRuns br1 br' hbb'.symm
                   dsimp only [s1] at hCore hAg hPub hPush; rw [hUp] at hCore hAg hPub hPush
-                  exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMonoAll hAg hPub hPush
+                  exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMonoAll hAg hPub hPush
     | _ => rw [hPh] at hStep; cases hStep
   | _ => rw [hPh] at hStep; cases hStep
 
@@ -2487,7 +2487,7 @@ theorem handleCertifyOwnerElimination_preserves
               let pend := mkPendingEffectAtSeq s.ledger.repo br.runId (s.seqNo + 1) .verifyUpstreamCommit cmd
               let tgtNew := EffectResumeTarget.afterVerifyUpstreamCommit src forms landedSha ownerRec churnAck headSha CheckStep.allCore
               let brNew : BranchRunState :=
-                { br with phase := .awaitingEffect pend tgtNew, reconcileAttempts := 0, stepStartedAtMs := nowMs }
+                { br with phase := .awaitingEffect pend tgtNew, reconcileAttempts := 0, stepStartedAtMs := nowMs, roundStartedAtMs := nowMs }
               let sNew : KernelState := { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew }
               have hSmMem := List.mem_of_find?_eq_some hFind
               have hSmSrc : sm.source = src := beq_iff_eq.mp (List.find?_some (p := fun r : SM1Record => r.source == src) hFind)
@@ -2778,7 +2778,7 @@ theorem handleResumeAfterExternalFix_preserves
                           let ⟨r', hr', hsr', hst'⟩ := hPres0 r hr
                           ⟨fun ⟨pb, trig, hst⟩ => ⟨r', hr', hsr', pb, trig, hst'.trans hst⟩,
                            fun ⟨pf, fl, hst⟩ => ⟨r', hr', hsr', pf, fl, hst'.trans hst⟩⟩)
-                      exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMonoAll hAg hPub hPush
+                      exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMonoAll hAg hPub hPush
         | _ => rw [hPh] at hStep; cases hStep
 
 theorem handleRetryParkedStep_preserves
@@ -2810,7 +2810,7 @@ theorem handleRetryParkedStep_preserves
             have hm := (list_contains_eq_true_iff _ _).mp hc
             exact absurd (hInv.settledSeqLe br hbr _ hm) (Nat.not_le.mpr (Nat.lt_succ_self s.seqNo))
         let brNew : BranchRunState :=
-          { br with phase := .awaitingEffect pend .afterWorktreePrepare, reconcileAttempts := 0, stepStartedAtMs := nowMs }
+          { br with phase := .awaitingEffect pend .afterWorktreePrepare, reconcileAttempts := 0, stepStartedAtMs := nowMs, roundStartedAtMs := nowMs }
         have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
           coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
             rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
@@ -2856,7 +2856,8 @@ theorem handleRetryParkedStep_preserves
           { br with
             phase := .awaitingEffect pend (.afterResweepWorktree parkedHead targetHead (normalizeCheckSteps rem) repairStep)
             reconcileAttempts := 0
-            stepStartedAtMs := nowMs }
+            stepStartedAtMs := nowMs
+            roundStartedAtMs := nowMs }
         have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
           coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
             rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
@@ -2904,7 +2905,7 @@ theorem handleRetryParkedStep_preserves
           injection hEq with hS hC; subst hS; subst hC
           obtain ⟨hCore, _, hMono, hAg, hPub, hPush⟩ :=
             enterSweepStep_preserves_self hInv hbr (by rw [hPh]; rfl) (Nat.lt_succ_self s.seqNo) hRwf hSw
-          exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+          exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
       | clearVerifyNoSurface headSha rem =>
         rw [hPh] at hStep; dsimp only at hStep
         replace hStep := ite_error_eq_ok hStep
@@ -2917,7 +2918,7 @@ theorem handleRetryParkedStep_preserves
           injection hEq with hS hC; subst hS; subst hC
           obtain ⟨hCore, _, hMono, hAg, hPub, hPush⟩ :=
             enterSweepStep_preserves_self hInv hbr (by rw [hPh]; rfl) (Nat.lt_succ_self s.seqNo) hRwf hSw
-          exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+          exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
       | resumePublish headSha =>
         rw [hPh] at hStep; dsimp only at hStep
         cases hSE : (!br.stagedClosures.isEmpty) with
@@ -2960,7 +2961,7 @@ theorem handleRetryParkedStep_preserves
                 have hm := (list_contains_eq_true_iff _ _).mp hc
                 exact absurd (hInv.settledSeqLe br hbr _ hm) (Nat.not_le.mpr (Nat.lt_succ_self s.seqNo))
             let brNew : BranchRunState :=
-              { br with phase := .awaitingEffect pend (.afterPublishFacts headSha), reconcileAttempts := 0, stepStartedAtMs := nowMs }
+              { br with phase := .awaitingEffect pend (.afterPublishFacts headSha), reconcileAttempts := 0, stepStartedAtMs := nowMs, roundStartedAtMs := nowMs }
             have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
               coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
                 rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
@@ -2999,7 +3000,7 @@ theorem handleRetryParkedStep_preserves
         injection hEq with hS hC; subst hS; subst hC
         have hClosed := hBrVal.2.2.2.2.2.2.2.2.2.1 (by rw [hPh]; rfl)
         let brNew : BranchRunState :=
-          { br with phase := .awaitingCI headSha prRef, ciPollAttempts := 0, stepStartedAtMs := nowMs }
+          { br with phase := .awaitingCI headSha prRef, ciPollAttempts := 0, stepStartedAtMs := nowMs, roundStartedAtMs := nowMs }
         have hCore1 : CoreInv ownership { s with branchRuns := upsertBranchRun s.branchRuns brNew } :=
           coreInv_of_meta_update hInv hbr (br' := brNew) rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
             hBrVal.2.2.1 hBrVal.2.2.2.2.2.1 (fun _ _ h => by cases h) (fun hne => absurd hClosed.1 hne)
@@ -3045,7 +3046,7 @@ theorem handleRetryCleanup_preserves
               have hm := (list_contains_eq_true_iff _ _).mp hc
               exact absurd (hInv.settledSeqLe br hbr _ hm) (Nat.not_le.mpr (Nat.lt_succ_self s.seqNo))
           let brNew : BranchRunState :=
-            { br with phase := .awaitingEffect pend (.afterCleanup termOutcome), reconcileAttempts := 0, stepStartedAtMs := nowMs }
+            { br with phase := .awaitingEffect pend (.afterCleanup termOutcome), reconcileAttempts := 0, stepStartedAtMs := nowMs, roundStartedAtMs := nowMs }
           have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
             coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
               rfl rfl rfl rfl rfl rfl (fun _ => by rw [hPh]; rfl)
@@ -3143,7 +3144,7 @@ theorem handleApproveProtectedPathModification_preserves
           injection hEq with hS hC; subst hS; subst hC
           obtain ⟨hCore, _, hMono, hAg, hPub, hPush⟩ :=
             enterSweepStep_preserves_self hInv hbr (by rw [hPh]; rfl) (Nat.lt_succ_self s.seqNo) hRwf hSw
-          exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+          exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
       | _ => rw [hPh] at hStep; cases hStep
     | _ => rw [hPh] at hStep; cases hStep
 
@@ -3156,7 +3157,7 @@ theorem handleAbortRun_preserves
     StepPost ownership s s' cmds := by
   unfold handleAbortRun at hStep
   have hBrVal := hInv.branchRunsValid br hbr
-  have hCleanCase : br.phase.isTerminal = false → ∀ (heldHead : CommitSha) (wtId : String),
+  have hCleanCase : br.phase.isTerminal = false → ∀ (heldHead : CommitSha) (wtId : String) (nextRoundStart : Nat),
       ((match validateWorktreeId wtId with
         | .error err => .error err
         | .ok cleanWtId =>
@@ -3165,10 +3166,11 @@ theorem handleAbortRun_preserves
           .ok (finalizeTransition s s.ledger
             { br with
               stagedClosures := [], phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead)),
-              reconcileAttempts := 0, stepStartedAtMs := nowMs } nowMs [pend.command])) :
+              reconcileAttempts := 0, stepStartedAtMs := nowMs,
+              roundStartedAtMs := nextRoundStart } nowMs [pend.command])) :
         Except DomainRejection StepJournalDisposition) = .ok (.appended s' cmds) →
       StepPost ownership s s' cmds := by
-    intro hnt heldHead wtId hBody
+    intro hnt heldHead wtId nextRoundStart hBody
     cases hW : validateWorktreeId wtId with
     | error _ => rw [hW] at hBody; cases hBody
     | ok cleanWtId =>
@@ -3185,7 +3187,8 @@ theorem handleAbortRun_preserves
       let brNew : BranchRunState :=
         { br with
           stagedClosures := [], phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead)),
-          reconcileAttempts := 0, stepStartedAtMs := nowMs }
+          reconcileAttempts := 0, stepStartedAtMs := nowMs,
+          roundStartedAtMs := nextRoundStart }
       have hCore1 : CoreInv ownership { s with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun s.branchRuns brNew } :=
         coreInv_of_meta_update_seq hInv hbr (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
           rfl rfl rfl rfl rfl rfl (fun _ => hnt)
@@ -3233,7 +3236,7 @@ theorem handleAbortRun_preserves
         (hInv.settledSeqLe br hbr) (fun _ _ h => by cases h) (hInv.custodyValid br hbr)
     exact stepPost_finalize hCore1 (sm1StepMono_refl _ hInv.sm1SourcesNodup)
       (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
-  have hAbortCore : br.phase.isTerminal = false → ∀ (heldHead : CommitSha),
+  have hAbortCore : br.phase.isTerminal = false → ∀ (heldHead : CommitSha) (nextRoundStart : Nat),
       (let br1 := { br with stagedClosures := [] }
        let abortWithoutCleanup : Except DomainRejection StepJournalDisposition :=
          .ok (finalizeTransition s s.ledger
@@ -3248,7 +3251,8 @@ theorem handleAbortRun_preserves
              { br1 with
                phase := .awaitingEffect pend (.afterCleanup (.aborted reason heldHead))
                reconcileAttempts := 0
-               stepStartedAtMs := nowMs } nowMs [pend.command])
+               stepStartedAtMs := nowMs
+               roundStartedAtMs := nextRoundStart } nowMs [pend.command])
        match br1.custody with
        | some (.pipelineOwned wtId subHead curHead .clean) =>
          if curHead == heldHead && curHead == subHead && curHead == br1.submittedHead then
@@ -3272,17 +3276,17 @@ theorem handleAbortRun_preserves
        | none =>
          abortWithoutCleanup) = .ok (.appended s' cmds) →
       StepPost ownership s s' cmds := by
-    intro hnt heldHead hBody
+    intro hnt heldHead nextRoundStart hBody
     dsimp only at hBody
     split at hBody
     · split at hBody
-      · exact hCleanCase hnt heldHead _ hBody
+      · exact hCleanCase hnt heldHead _ nextRoundStart hBody
       · exact hDirCase heldHead hBody
     · split at hBody
-      · exact hCleanCase hnt heldHead _ hBody
+      · exact hCleanCase hnt heldHead _ nextRoundStart hBody
       · exact hDirCase heldHead hBody
     · split at hBody
-      · exact hCleanCase hnt heldHead _ hBody
+      · exact hCleanCase hnt heldHead _ nextRoundStart hBody
       · exact hDirCase heldHead hBody
     · exact hDirCase heldHead hBody
     · exact hDirCase heldHead hBody
@@ -3330,14 +3334,14 @@ theorem handleAbortRun_preserves
       | error _ => rw [hAuth] at hStep; cases hStep
       | ok _ =>
         rw [hAuth] at hStep; dsimp only at hStep
-        exact hAbortCore (by rw [hPh]; rfl) (currentHeadOfRun br) hStep
+        exact hAbortCore (by rw [hPh]; rfl) (currentHeadOfRun br) nowMs hStep
   | sweeping _ _ _ | firstPrinciplesRCA _ _ _ | awaitingCI _ _ =>
     rw [hPh] at hStep; dsimp only at hStep
     cases hAuth : validatePersistedAuthorityRecord s.ledger.ownership ownerRec true allAuthors false with
     | error _ => rw [hAuth] at hStep; cases hStep
     | ok _ =>
       rw [hAuth] at hStep; dsimp only at hStep
-      exact hAbortCore (by rw [hPh]; rfl) (currentHeadOfRun br) hStep
+      exact hAbortCore (by rw [hPh]; rfl) (currentHeadOfRun br) br.roundStartedAtMs hStep
 
 theorem handleOwnerDecided_preserves
     {ownership : RepoOwnership} {s s' : KernelState} {nowMs : Nat}

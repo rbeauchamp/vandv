@@ -2830,7 +2830,7 @@ theorem handleEjectChange_preserves
                   | _ => false
               match resumeAfterTwoPartUpdate s led1 (s.seqNo + 1) br1 headSha rem nowMs preservedEffort true with
               | .error err => .error err
-              | .ok (led', br', cmds0) => .ok (finalizeTransition s led' br' nowMs cmds0)
+              | .ok (led', br', cmds0) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds0)
             | _ => .ok (finalizeTransition s led1 br1 nowMs [])
     have hEjectBody : ejectBody = .ok (.appended s' cmds) → StepPost ownership s s' cmds := by
       intro hBody
@@ -2938,7 +2938,7 @@ theorem handleEjectChange_preserves
                   have hUp : upsertBranchRun s1.branchRuns br' = upsertBranchRun s.branchRuns br' :=
                     upsertBranchRun_idem s.branchRuns br1 br' hbb'.symm
                   dsimp only [s1] at hCore hAg hPub hPush; rw [hUp] at hCore hAg hPub hPush
-                  exact stepPost_finalize_seq (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
+                  exact stepPost_finalize_seq_resetRound (seqMid := s.seqNo + 1) (Nat.le_refl _) hCore hMono hAg hPub hPush
               | clearVerifyNoSurface _ _ | resumeWorktreePrepare _ | resumeResweepPrepare _ _ _ _ | resumeSweepStep _ _ _ | resumePublish _ | resumeCI _ _ | resumeCleanup _ =>
                 rw [hPh1] at hBody; dsimp only at hBody
                 injection hBody with hEq; unfold finalizeTransition at hEq; injection hEq with hS hC; subst hS; subst hC
@@ -3144,7 +3144,8 @@ theorem handleAuthorResweep_preserves
                 { br1 with
                   phase := .awaitingEffect pend (.afterResweepWorktree parkedHead newHead normRem repairStep)
                   reconcileAttempts := 0
-                  stepStartedAtMs := nowMs }
+                  stepStartedAtMs := nowMs
+                  roundStartedAtMs := nowMs }
               have hCore1 : CoreInv ownership { sFix with seqNo := s.seqNo + 1, branchRuns := upsertBranchRun sFix.branchRuns brNew } :=
                 coreInv_of_meta_update_seq hCoreFix hBr1In (br' := brNew) (seq' := s.seqNo + 1) (Nat.le_succ s.seqNo)
                   rfl rfl rfl rfl rfl rfl (fun _ => rfl)
