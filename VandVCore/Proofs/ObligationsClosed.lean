@@ -692,11 +692,13 @@ private theorem o8_part1_approveCleanNoSurface :
               · cases hAdv
               · cases hAdv
                 exact ⟨rfl, hNoVer, fun _ _ _ hc => by cases hc⟩
-          refine ⟨{ br' with lastActivityAtMs := nowMs }, ?_, hAdvProps.2.1, hAdvProps.2.2⟩
-          have hRid' : ({ br' with lastActivityAtMs := nowMs } : BranchRunState).runId = runId :=
-            hAdvProps.1.trans hBrRid
-          rw [← hRid']
-          exact findBranchRunByRunId?_of_mem_coreInv hPost.inv (self_mem_upsertBranchRun _ _)
+          refine ⟨{ resetRoundIfWorking nowMs br' with lastActivityAtMs := nowMs }, ?_, ?_, ?_⟩
+          · have hRid' : ({ resetRoundIfWorking nowMs br' with lastActivityAtMs := nowMs } : BranchRunState).runId = runId := by
+              unfold resetRoundIfWorking; split <;> exact hAdvProps.1.trans hBrRid
+            rw [← hRid']
+            exact findBranchRunByRunId?_of_mem_coreInv hPost.inv (self_mem_upsertBranchRun _ _)
+          · unfold resetRoundIfWorking; split <;> exact hAdvProps.2.1
+          · unfold resetRoundIfWorking; split <;> exact hAdvProps.2.2
 
 private theorem o11_part1_cleanSetImmunity :
     ∀ (ownership : RepoOwnership) (s : KernelState) (br : BranchRunState) (pol : TrustedPolicySnapshot)
@@ -1039,7 +1041,7 @@ private theorem o15_part1_noPrematureSM1 :
       have hNt : br.phase.isTerminal = false := by
         rcases hPhOr with ⟨_, hPh⟩ | ⟨_, hPh⟩ <;> rw [hPh] <;> rfl
       rw [hReq] at hStep; dsimp only at hStep
-      have hPhStep : ∀ (priorReasons : List ParkingReason),
+      have hPhStep : ∀ (wasParked : Bool) (priorReasons : List ParkingReason),
           ((let persistedProps : NonEmptyList PersistedClosureProposal := props.map eraseClosureProposal
            let propIds := persistedProps.toList.map (·.defectId)
            if propIds.eraseDups.length != propIds.length then
@@ -1106,7 +1108,8 @@ private theorem o15_part1_noPrematureSM1 :
                                stagedClosures := nextStaged
                                phase := .awaitingEffect pend tgt
                                reconcileAttempts := 0
-                               stepStartedAtMs := nowMs } nowMs [pend.command])
+                               stepStartedAtMs := nowMs
+                               roundStartedAtMs := if wasParked then nowMs else curBr.roundStartedAtMs } nowMs [pend.command])
                      | none =>
                        if !acc.repairDefectIds.isEmpty then
                          dispatchSubmitRepair s br headSha rem (s.seqNo + 1) nowMs acc nextStaged
@@ -1121,10 +1124,12 @@ private theorem o15_part1_noPrematureSM1 :
                            let nextRecheck := if needsFullRecheck then CheckStep.allCore else rem
                            match enterSweepStep s.branchRuns curLed (s.seqNo + 1) brWithStaged nextRecheck headSha nowMs with
                            | .error err => .error err
-                           | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)) :
+                           | .ok (led', br', cmds) =>
+                             let brFinal := if wasParked then resetRoundIfWorking nowMs br' else br'
+                             .ok (finalizeTransition s led' brFinal nowMs cmds)) :
             Except DomainRejection StepJournalDisposition) =
           .ok (.appended s' cmds) → notElimOrDefer r'.state := by
-        intro priorReasons hStep
+        intro wasParked priorReasons hStep
         dsimp +zetaHave only at hStep
         let persistedProps : NonEmptyList PersistedClosureProposal := props.map eraseClosureProposal
         let propIds := persistedProps.toList.map (·.defectId)
@@ -1323,8 +1328,8 @@ private theorem o15_part1_noPrematureSM1 :
                                           · cases hCom; exact hExp2 r' hR'Mem hSrcEq.symm
                                           · cases hCom; exact hSm2 r' hR'Mem hSrcEq.symm
       rcases hPhOr with ⟨ids, hPh⟩ | ⟨rs, hPh⟩
-      · rw [hPh] at hStep; exact hPhStep [] hStep
-      · rw [hPh] at hStep; exact hPhStep rs.toList hStep
+      · rw [hPh] at hStep; exact hPhStep false [] hStep
+      · rw [hPh] at hStep; exact hPhStep true rs.toList hStep
 
 private theorem sm1ObserveOccurrence_notCovered_ge2
     {sm1s : List SM1Record} {r0 : SM1Record} {occ : OccurrenceKey}
@@ -2113,7 +2118,7 @@ theorem reconcileResweepObserved_recordsCustody
                           match enterSweepStep s.branchRuns { s.ledger with totalFixReworkRounds := s.ledger.totalFixReworkRounds + 1 }
                               (s.seqNo + 1) brCust CheckStep.allCore obsHead nowMs with
                           | .error err => .error err
-                          | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)) = .ok (.appended s' cmds)) →
+                          | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)) = .ok (.appended s' cmds)) →
                     ∃ br', findBranchRunByRunId? s' key.runId = some br' ∧
                       ∀ wtId sub cur cl', br'.custody = some (.pipelineOwned wtId sub cur cl') →
                         cur = obsHead ∧ cl' = .clean := by
@@ -2164,6 +2169,7 @@ theorem reconcileResweepObserved_recordsCustody
                           reconcileAttempts := 0
                           stepResumeAttempts := 0
                           stepStartedAtMs := nowMs
+                          roundStartedAtMs := nowMs
                           lastActivityAtMs := nowMs }
                       refine ⟨brOut, ?_, fun wtId sub cur cl' hC => updateCustodyHead_pipeline_eq (hCCust ▸ hC)⟩
                       have hOutRid : brOut.runId = key.runId := hCRid
@@ -2525,6 +2531,7 @@ theorem o17_authorResweepFailClosed : AuthorResweepFailClosed := by
                               phase := .awaitingEffect pend (.afterResweepWorktree parkedHead newHead normRem repairStep)
                               reconcileAttempts := 0
                               stepStartedAtMs := nowMs
+                              roundStartedAtMs := nowMs
                               lastActivityAtMs := nowMs }
                           refine ⟨_, _, rfl, reasons, parkedHead, rem, rfl, hAllOk, hHeadNe, hSubNe, hNotPrev, rfl, rfl, rfl,
                             hCleanCust, hSm1, hKeys, brOut, pend, normRem, repairStep, ?_, hChIds, hRsh1, ?_, rfl, rfl, ?_⟩
@@ -2638,7 +2645,7 @@ theorem o17_authorResweepFailClosed : AuthorResweepFailClosed := by
                       else
                         match enterSweepStep s.branchRuns led1 (s.seqNo + 1) brCust CheckStep.allCore targetHead nowMs with
                         | .error err => .error err
-                        | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)) = .ok (.appended s' cmds)) →
+                        | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)) = .ok (.appended s' cmds)) →
                   brCust.changes = br.changes → brCust.runId = br.runId → brCust.policy = br.policy →
                   brCust.allSubmittedHeads.contains targetHead = true →
                   obsHead = targetHead ∧
@@ -2732,6 +2739,7 @@ theorem o17_authorResweepFailClosed : AuthorResweepFailClosed := by
                         reconcileAttempts := 0
                         stepResumeAttempts := 0
                         stepStartedAtMs := nowMs
+                        roundStartedAtMs := nowMs
                         lastActivityAtMs := nowMs }
                     refine ⟨hObsEq, rfl, rfl, rfl, brOut, ?_, hCCh, hCSub, rfl, ?_⟩
                     · have hOutRid : brOut.runId = key.runId := hCRid.trans hBrRid

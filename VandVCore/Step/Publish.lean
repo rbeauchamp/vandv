@@ -120,7 +120,7 @@ def applyResweepWorktreePrepared
         else
           match enterSweepStep s.branchRuns led1 nextSeq brCust CheckStep.allCore targetHead nowMs with
           | .error err => .error err
-          | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+          | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
 
 def applyRebaseCompleted
     (s : KernelState)
@@ -534,7 +534,8 @@ def scheduleCleanupOrParkForSafety
     (nowMs nextSeq : Nat)
     (br : BranchRunState)
     (headSha : CommitSha)
-    (termOutcome : TerminalOutcomeKind) : Except DomainRejection StepJournalDisposition :=
+    (termOutcome : TerminalOutcomeKind)
+    (resetRound : Bool := false) : Except DomainRejection StepJournalDisposition :=
   match br.custody with
   | some (.pipelineOwned wtId _ curHead cl) =>
     match validateWorktreeId wtId with
@@ -557,7 +558,8 @@ def scheduleCleanupOrParkForSafety
             phase := .awaitingEffect pend (.afterCleanup termOutcome)
             ciPollAttempts := 0
             reconcileAttempts := 0
-            stepStartedAtMs := nowMs } nowMs [pend.command])
+            stepStartedAtMs := nowMs
+            roundStartedAtMs := if resetRound then nowMs else br.roundStartedAtMs } nowMs [pend.command])
   | some (.pushInProgress wtId curHead _ _)
   | some (.strandedRecoverable wtId curHead _ _) =>
     match validateWorktreeId wtId with
@@ -580,7 +582,8 @@ def scheduleCleanupOrParkForSafety
             phase := .awaitingEffect pend (.afterCleanup termOutcome)
             ciPollAttempts := 0
             reconcileAttempts := 0
-            stepStartedAtMs := nowMs } nowMs [pend.command])
+            stepStartedAtMs := nowMs
+            roundStartedAtMs := if resetRound then nowMs else br.roundStartedAtMs } nowMs [pend.command])
   | some (.userOwned _) | some (.custodyReturned _ _) | none =>
     .error (.internalInvariantViolation "missing active pipeline worktreeId in custody state")
 

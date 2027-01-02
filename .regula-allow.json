@@ -129,6 +129,12 @@
     },
     {
       "rule": "RG3010",
+      "module": "VandVCore",
+      "imported": "VandVCore.Proofs.RoundTimer",
+      "reason": "Top-level VandVCore library barrel intentionally re-exports VandVCore.Proofs.RoundTimer for downstream Lean importers."
+    },
+    {
+      "rule": "RG3010",
       "module": "VandVShell",
       "imported": "VandVShell.Runtime",
       "reason": "Top-level VandVShell library barrel intentionally re-exports VandVShell.Runtime for downstream Lean importers."

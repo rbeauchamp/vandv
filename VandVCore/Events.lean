@@ -358,6 +358,14 @@ def isGatePassed : SM2Phase → Bool
   | .cleanPass _ _ | .passedWithClosure _ _ _ => true
   | _ => false
 
+def isWorking : SM2Phase → Bool
+  | .awaitingEffect _ _ | .sweeping _ _ _ | .firstPrinciplesRCA _ _ _ | .awaitingCI _ _ => true
+  | .parkedForOwner _ _ | .cleanPass _ _ | .passedWithClosure _ _ _ | .aborted _ _ => false
+
+def isParked : SM2Phase → Bool
+  | .parkedForOwner _ _ => true
+  | _ => false
+
 end SM2Phase
 
 inductive InstanceProposal where

@@ -3382,6 +3382,206 @@ def testSuite14OrphanGcArchiveBeforeReap (ce : CliEnv) : IO Unit := do
 
   IO.println "CliTest Suite 14 (archive-before-reap orphan GC, cold-RO, status --all parity, live/dirty/moved/offline/active/dead-retention & human_only_governance): OK"
 
+def testSuite15RoundActiveSecondsReset (ce : CliEnv) : IO Unit := do
+  let yamlZeroAutoFix :=
+    "allow_repo_commands: true\n" ++
+    "disable_project_settings: false\n" ++
+    "no_ci: true\n" ++
+    "auto_fix:\n" ++
+    "  review: 0\n" ++
+    "commands:\n" ++
+    "  verify: \"sh -c 'test -f src/app.txt && echo CLI_ROUND_TIMER_VERIFY_OK'\"\n" ++
+    "  lint: \"true\"\n"
+  let (remoteRes, srcRes, _) ← initTestRepoPair ce.workDir "suite15-resweep-repo" yamlZeroAutoFix
+  let homeRes := ce.workDir ++ "/suite15-resweep-home"
+  let agyRes := ce.workDir ++ "/suite15-resweep-agy"
+  let ghRes := ce.workDir ++ "/suite15-resweep-gh"
+  let binRes := ce.workDir ++ "/suite15-resweep-bin"
+  let initRes ← runVandv ce #["init", "--repo", srcRes, "--json"] homeRes (some ce.cleanDir)
+  requireTrue s!"suite15 resweep init exit 0 (stderr={initRes.stderr})" (initRes.exitCode == 0)
+  let pathRes ← setupFakeHarnessForHome ce homeRes agyRes ghRes remoteRes binRes "review-defect-then-clean"
+  let envRes : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathRes)]
+
+  let h1 ← checkoutFeatureBranch srcRes "feat/round-timer-resweep" "src/app.txt" "timer_bug=true\n" "feat: trigger O17 park for round timer check"
+  let run1 ← runVandv ce
+    #["run", "--repo", srcRes, "--branch", "feat/round-timer-resweep",
+      "--intent", "Verify round_active_seconds resets on O17 author resweep and persists across intra-round steps",
+      "--owner", "owner-alice", "--author", "author-dev", "--json"]
+    homeRes (some ce.cleanDir) envRes
+  requireTrue s!"suite15 O17 run 1 exits 10 parked (got {run1.exitCode}, out={run1.stdout}, err={run1.stderr})"
+    (run1.exitCode == 10)
+  let tParkedResMs ← IO.monoMsNow
+
+  IO.sleep 4200
+
+  writeText (srcRes ++ "/src/app.txt") "timer_bug=false\nfixed=true\n"
+  let _ ← runGitChecked srcRes #["add", "-A"]
+  let _ ← runGitChecked srcRes #["commit", "-q", "-m", "fix: advance HEAD for O17 author resweep"]
+  let h2 ← runGitChecked srcRes #["rev-parse", "HEAD"]
+  requireTrue "suite15 resweep HEAD advanced" (h2 != h1)
+
+  try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/review_entered")) catch _ => pure ()
+  try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/document_entered")) catch _ => pure ()
+  writeText (agyRes ++ "/pause_on_review") "1"
+  writeText (agyRes ++ "/pause_on_document") "1"
+  let tResweepLaunchMs ← IO.monoMsNow
+  let resChild ← IO.Process.spawn
+    { cmd := ce.vandvBin
+      args := #["run", "--repo", srcRes, "--branch", "feat/round-timer-resweep",
+                "--intent", "Verify round_active_seconds resets on O17 author resweep and persists across intra-round steps",
+                "--owner", "owner-alice", "--author", "author-dev", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := #[("VANDV_HOME", some homeRes), ("TMPDIR", some ce.cleanDir), ("PATH", some pathRes)]
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let revEntered ← waitForFile (agyRes ++ "/review_entered") 400
+  if !revEntered then
+    try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/pause_on_review")) catch _ => pure ()
+    try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/pause_on_document")) catch _ => pure ()
+    let _ ← resChild.kill
+    let _ ← resChild.wait
+    failTest "suite15 resweep run never reached review_entered"
+
+  let stRevOut ← runVandv ce #["status", "--repo", srcRes, "--branch", "feat/round-timer-resweep", "--json"]
+    homeRes (some ce.cleanDir)
+  let tProbeRevMs ← IO.monoMsNow
+  let stAllRevOut ← runVandv ce #["status", "--all", "--repo", srcRes, "--json"]
+    homeRes (some ce.cleanDir)
+
+  IO.sleep 3000
+  try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/pause_on_review")) catch _ => pure ()
+  let docEntered ← waitForFile (agyRes ++ "/document_entered") 400
+  if !docEntered then
+    try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/pause_on_document")) catch _ => pure ()
+    let _ ← resChild.kill
+    let _ ← resChild.wait
+    failTest "suite15 resweep run never reached document_entered"
+
+  let stDocOut ← runVandv ce #["status", "--repo", srcRes, "--branch", "feat/round-timer-resweep", "--json"]
+    homeRes (some ce.cleanDir)
+  let tProbeDocMs ← IO.monoMsNow
+  try IO.FS.removeFile (System.FilePath.mk (agyRes ++ "/pause_on_document")) catch _ => pure ()
+  let resStdout ← resChild.stdout.readToEnd
+  let resStderr ← resChild.stderr.readToEnd
+  let resExit ← resChild.wait
+  requireTrue s!"suite15 O17 resweep run exits 0 (got {resExit}, out={resStdout}, err={resStderr})" (resExit == 0)
+
+  requireTrue s!"suite15 review status exit 0 (stderr={stRevOut.stderr})" (stRevOut.exitCode == 0)
+  let stRevRunEs ← expectObj "suite15 stRev.run"
+    (← expectField "suite15 stRev" (← expectObj "suite15 stRev" (← expectJson "suite15 stRev" stRevOut.stdout)) "run")
+  assertWatchdogRunShape "suite15-resweep-review" stRevRunEs
+  requireTrue "suite15 resweep review liveness=working" ((← expectStrField "suite15-resweep-review" stRevRunEs "liveness") == "working")
+  let revSteps ← expectArrField "suite15-resweep-review" stRevRunEs "active_steps"
+  requireTrue "suite15 resweep review has 1 active step" (revSteps.length == 1)
+  let revStepEs ← expectObj "suite15-resweep-review.step" (revSteps.head?.getD .null)
+  requireTrue "suite15 resweep review step=review" ((← expectStrField "suite15-resweep-review.step" revStepEs "step") == "review")
+  let rSecRev ← expectNatField "suite15-resweep-review.step" revStepEs "round_active_seconds"
+  let elapsedSinceParkRevSec := (tProbeRevMs - tParkedResMs) / 1000
+  let sinceResweepSec := (tProbeRevMs - tResweepLaunchMs) / 1000
+  requireTrue s!"suite15 O17 resweep reset round_active_seconds (round_active={rSecRev}s, since_resweep={sinceResweepSec}s, since_park={elapsedSinceParkRevSec}s)"
+    (rSecRev <= sinceResweepSec + 1 && rSecRev + 3 <= elapsedSinceParkRevSec)
+
+  requireTrue s!"suite15 status --all review exit 0 (stderr={stAllRevOut.stderr})" (stAllRevOut.exitCode == 0)
+  let stAllRuns ← expectArrField "suite15 stAll" (← expectObj "suite15 stAll" (← expectJson "suite15 stAll" stAllRevOut.stdout)) "runs"
+  requireTrue "suite15 status --all lists 1 working run" (stAllRuns.length == 1)
+  let stAllSteps ← expectArrField "suite15 stAll[0]" (← expectObj "suite15 stAll[0]" (stAllRuns.head?.getD .null)) "active_steps"
+  requireTrue "suite15 status --all has 1 active step" (stAllSteps.length == 1)
+  let rSecAllRev ← expectNatField "suite15 stAll[0].step" (← expectObj "suite15 stAll[0].step" (stAllSteps.head?.getD .null)) "round_active_seconds"
+  requireTrue s!"suite15 status --all also reports reset round_active_seconds (got {rSecAllRev}s, since_park={elapsedSinceParkRevSec}s)"
+    (rSecAllRev + 3 <= elapsedSinceParkRevSec)
+
+  requireTrue s!"suite15 document status exit 0 (stderr={stDocOut.stderr})" (stDocOut.exitCode == 0)
+  let stDocRunEs ← expectObj "suite15 stDoc.run"
+    (← expectField "suite15 stDoc" (← expectObj "suite15 stDoc" (← expectJson "suite15 stDoc" stDocOut.stdout)) "run")
+  assertWatchdogRunShape "suite15-resweep-doc" stDocRunEs
+  let docSteps ← expectArrField "suite15-resweep-doc" stDocRunEs "active_steps"
+  requireTrue "suite15 resweep doc has 1 active step" (docSteps.length == 1)
+  let docStepEs ← expectObj "suite15-resweep-doc.step" (docSteps.head?.getD .null)
+  requireTrue "suite15 resweep doc step=document" ((← expectStrField "suite15-resweep-doc.step" docStepEs "step") == "document")
+  let aSecDoc ← expectNatField "suite15-resweep-doc.step" docStepEs "active_seconds"
+  let rSecDoc ← expectNatField "suite15-resweep-doc.step" docStepEs "round_active_seconds"
+  let elapsedSinceParkDocSec := (tProbeDocMs - tParkedResMs) / 1000
+  requireTrue s!"suite15 intra-round review->document preserves round_active_seconds (round_active={rSecDoc}s, step_active={aSecDoc}s, since_park={elapsedSinceParkDocSec}s)"
+    (rSecDoc >= 3 && rSecDoc >= aSecDoc + 2 && rSecDoc + 3 <= elapsedSinceParkDocSec)
+
+  let (remoteOwn, srcOwn, _) ← initTestRepoPair ce.workDir "suite15-owner-repo" defaultRepoYaml
+  let homeOwn := ce.workDir ++ "/suite15-owner-home"
+  let agyOwn := ce.workDir ++ "/suite15-owner-agy"
+  let ghOwn := ce.workDir ++ "/suite15-owner-gh"
+  let binOwn := ce.workDir ++ "/suite15-owner-bin"
+  let initOwn ← runVandv ce #["init", "--repo", srcOwn, "--json"] homeOwn (some ce.cleanDir)
+  requireTrue s!"suite15 owner init exit 0 (stderr={initOwn.stderr})" (initOwn.exitCode == 0)
+  let pathOwn ← setupFakeHarnessForHome ce homeOwn agyOwn ghOwn remoteOwn binOwn "rca-blind-keep-standing-on-detected"
+  let envOwn : Array (String × Option String) := #[("TMPDIR", some ce.cleanDir), ("PATH", some pathOwn)]
+
+  let _ ← checkoutFeatureBranch srcOwn "feat/round-timer-owner" "src/app.txt" "owner_timer_bug=1\n" "feat: trigger parkedForOwner for round timer check"
+  let parkOwn ← runVandv ce
+    #["run", "--repo", srcOwn, "--branch", "feat/round-timer-owner",
+      "--intent", "Verify round_active_seconds resets on Owner resume from parkedForOwner",
+      "--author", "author-carol", "--owner", "owner-alice", "--json"]
+    homeOwn (some ce.cleanDir) envOwn
+  requireTrue s!"suite15 owner run 1 exits 10 parked (got {parkOwn.exitCode}, out={parkOwn.stdout}, err={parkOwn.stderr})"
+    (parkOwn.exitCode == 10)
+  let parkOwnEs ← expectObj "suite15 parkOwn" (← expectJson "suite15 parkOwn" parkOwn.stdout)
+  let ownWtDir ← expectStrField "suite15 parkOwn" parkOwnEs "worktree_dir"
+  let tParkedOwnMs ← IO.monoMsNow
+
+  IO.sleep 4200
+
+  writeText (ownWtDir ++ "/src/app.txt") "owner_timer_bug=0\nvalidated_boundary=true\n"
+  let _ ← runGitChecked ownWtDir #["add", "-A"]
+  let _ ← runGitChecked ownWtDir
+    #["-c", "user.name=Test Owner", "-c", "user.email=owner@example.invalid",
+      "-c", "commit.gpgsign=false", "commit", "-q", "-m", "fix: apply external fix for owner resume round timer"]
+
+  try IO.FS.removeFile (System.FilePath.mk (agyOwn ++ "/review_entered")) catch _ => pure ()
+  writeText (agyOwn ++ "/pause_on_review") "1"
+  let tRespondLaunchMs ← IO.monoMsNow
+  let ownChild ← IO.Process.spawn
+    { cmd := ce.ptyRunner
+      args := #[ce.vandvBin, "respond", "--repo", srcOwn, "--branch", "feat/round-timer-owner",
+                "--action", "fix", "--external", "--actor", "owner-alice", "--owner", "owner-alice",
+                "--fixer", "owner-alice", "--reason", "Applied external fix in gate worktree", "--json"]
+      cwd := some (System.FilePath.mk ce.cleanDir)
+      env := #[("VANDV_HOME", some homeOwn), ("TMPDIR", some ce.cleanDir), ("PATH", some pathOwn)]
+      stdin := .null
+      stdout := .piped
+      stderr := .piped }
+  let ownRevEntered ← waitForFile (agyOwn ++ "/review_entered") 400
+  if !ownRevEntered then
+    try IO.FS.removeFile (System.FilePath.mk (agyOwn ++ "/pause_on_review")) catch _ => pure ()
+    let _ ← ownChild.kill
+    let _ ← ownChild.wait
+    failTest "suite15 owner resume never reached review_entered"
+
+  let stOwnOut ← runVandv ce #["status", "--repo", srcOwn, "--branch", "feat/round-timer-owner", "--json"]
+    homeOwn (some ce.cleanDir)
+  let tProbeOwnMs ← IO.monoMsNow
+  try IO.FS.removeFile (System.FilePath.mk (agyOwn ++ "/pause_on_review")) catch _ => pure ()
+  let ownStdout ← ownChild.stdout.readToEnd
+  let ownStderr ← ownChild.stderr.readToEnd
+  let ownExit ← ownChild.wait
+  requireTrue s!"suite15 PTY owner respond finishes cleanly (got {ownExit}, out={ownStdout}, err={ownStderr})"
+    (ownExit == 10 && hasSubstring ownStdout "missingTwoPartClosure")
+
+  requireTrue s!"suite15 owner resume status exit 0 (stderr={stOwnOut.stderr})" (stOwnOut.exitCode == 0)
+  let stOwnRunEs ← expectObj "suite15 stOwn.run"
+    (← expectField "suite15 stOwn" (← expectObj "suite15 stOwn" (← expectJson "suite15 stOwn" stOwnOut.stdout)) "run")
+  assertWatchdogRunShape "suite15-owner-resume" stOwnRunEs
+  requireTrue "suite15 owner resume liveness=working" ((← expectStrField "suite15-owner-resume" stOwnRunEs "liveness") == "working")
+  let ownSteps ← expectArrField "suite15-owner-resume" stOwnRunEs "active_steps"
+  requireTrue "suite15 owner resume has 1 active step" (ownSteps.length == 1)
+  let ownStepEs ← expectObj "suite15-owner-resume.step" (ownSteps.head?.getD .null)
+  requireTrue "suite15 owner resume step=review" ((← expectStrField "suite15-owner-resume.step" ownStepEs "step") == "review")
+  let rSecOwn ← expectNatField "suite15-owner-resume.step" ownStepEs "round_active_seconds"
+  let elapsedSinceParkOwnSec := (tProbeOwnMs - tParkedOwnMs) / 1000
+  let sinceRespondSec := (tProbeOwnMs - tRespondLaunchMs) / 1000
+  requireTrue s!"suite15 owner resume reset round_active_seconds (round_active={rSecOwn}s, since_respond={sinceRespondSec}s, since_park={elapsedSinceParkOwnSec}s)"
+    (rSecOwn <= sinceRespondSec + 1 && rSecOwn + 3 <= elapsedSinceParkOwnSec)
+
+  IO.println "CliTest Suite 15 (round_active_seconds reset on O17 authorResweep & Owner resume + intra-round preservation): OK"
+
 public def main (args : List String) : IO UInt32 := do
   match args with
   | [vandvBin, ptyRunner, workDir, cleanDir, hostileTmp, fakeCliAgy, fakeDriverGh, fakeBaseGh] =>
@@ -3401,7 +3601,8 @@ public def main (args : List String) : IO UInt32 := do
     testSuite12AuthorResweepEndToEnd ce
     testSuite13StatusAllNonTerminal ce
     testSuite14OrphanGcArchiveBeforeReap ce
-    IO.println "vandv-cli-test: all 14 black-box CLI suites passed"
+    testSuite15RoundActiveSecondsReset ce
+    IO.println "vandv-cli-test: all 15 black-box CLI suites passed"
     return 0
   | _ =>
     IO.eprintln "usage: vandv-cli-test <vandvBin> <ptyRunner> <workDir> <cleanDir> <hostileTmp> <fakeCliAgy> <fakeDriverGh> <fakeBaseGh>"

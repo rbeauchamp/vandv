@@ -3985,8 +3985,13 @@ theorem handleSubmitClosureProposals_preserves
                             stagedClosures := nextStaged
                             phase := .awaitingEffect pend (.afterVerifyUpstreamCommit src forms landedSha certRec churnAck sweptHead verifyRem)
                             reconcileAttempts := 0
-                            stepStartedAtMs := nowMs }
-                        have hBrOutEq : brOut = { brPh with reconcileAttempts := 0, stepStartedAtMs := nowMs } := by
+                            stepStartedAtMs := nowMs
+                            roundStartedAtMs := if br.phase.isParked then nowMs else curBr.roundStartedAtMs }
+                        have hBrOutEq : brOut =
+                            { brPh with
+                              reconcileAttempts := 0
+                              stepStartedAtMs := nowMs
+                              roundStartedAtMs := if br.phase.isParked then nowMs else curBr.roundStartedAtMs } := by
                           dsimp only [brOut, brPh]; rw [hBrC]
                         have hCoreFin : CoreInv ownership { sPh with branchRuns := upsertBranchRun sPh.branchRuns brOut } :=
                           coreInv_of_meta_update hCorePh hBrPhIn (br' := brOut)
@@ -4310,7 +4315,11 @@ theorem handleSubmitClosureProposals_preserves
                             · exact hRwf
                           obtain ⟨hCore, hMonoE, hAg, hPub, hPush⟩ :=
                             enterSweepStep_after_immOwner_preserves hInv hbr hnt hNextLt hLedC hBrC hInvC hShapeC hSrcsC hSeenC hSORC hNoRiskC hNdNext hStgNext hNRwf hEnt
-                          exact stepPost_finalize_seq hNextLe hCore (sm1StepMono_of_pastDeferMono (sm1PastDeferMono_trans hMonoC hMonoE)) hAg hPub hPush
+                          by_cases hPk : br.phase.isParked = true
+                          · simp only [hPk, ↓reduceIte]
+                            exact stepPost_finalize_seq_resetRound hNextLe hCore (sm1StepMono_of_pastDeferMono (sm1PastDeferMono_trans hMonoC hMonoE)) hAg hPub hPush
+                          · simp only [hPk, Bool.false_eq_true, ↓reduceIte]
+                            exact stepPost_finalize_seq hNextLe hCore (sm1StepMono_of_pastDeferMono (sm1PastDeferMono_trans hMonoC hMonoE)) hAg hPub hPush
 
 end
 

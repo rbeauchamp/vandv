@@ -659,7 +659,7 @@ def handleEjectChange
                   | _ => false
               match resumeAfterTwoPartUpdate s led1 nextSeq br1 headSha rem nowMs preservedEffort true with
               | .error err => .error err
-              | .ok (led', br', cmds) => .ok (finalizeTransition s led' br' nowMs cmds)
+              | .ok (led', br', cmds) => .ok (finalizeTransition s led' (resetRoundIfWorking nowMs br') nowMs cmds)
             | _ =>
               .ok (finalizeTransition s led1 br1 nowMs [])
     | .parkedForOwner _ (.resumePublish _)
@@ -740,7 +740,8 @@ def handleAuthorResweep
                 { br1 with
                   phase := .awaitingEffect pend (.afterResweepWorktree parkedHead newHead normRem repairStep)
                   reconcileAttempts := 0
-                  stepStartedAtMs := nowMs } nowMs [pend.command])
+                  stepStartedAtMs := nowMs
+                  roundStartedAtMs := nowMs } nowMs [pend.command])
       | other => .error (.invalidPhase "parkedForOwner(resumeTwoPartClosure)" (reprStr other))
 
 def handleReapOrphanRun
