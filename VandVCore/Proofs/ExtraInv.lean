@@ -1866,7 +1866,7 @@ theorem extraInv_stepPersisted
                   obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem (fun _ => hNoRev) (fun hc => by cases hc) ha
                   exact finalize_extra h hE hEb hPub
           | _ => rw [hPh] at h; dsimp only at h; cases h
-  | pass1AutoEditReported rid st kind hSha mods ed? df? =>
+  | pass1AutoEditReported rid st kind hSha mods ed? defs nonDefs =>
     dsimp only at h
     split at h
     · cases h
@@ -1910,15 +1910,24 @@ theorem extraInv_stepPersisted
                       | .error err => .error err
                       | .ok (brRca, cs) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cs)
                     | none =>
-                      if hSha != swept then
-                        let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
-                        match enterSweepStep sIng.branchRuns sIng.ledger (s.seqNo + 1) brNext CheckStep.allCore hSha nowMs with
-                        | .error err => .error err
-                        | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)
-                      else
-                        match advanceAfterCleanStep sIng.branchRuns sIng.ledger (s.seqNo + 1) br1 st0 rem hSha nowMs with
-                        | .error err => .error err
-                        | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)) :
+                      match (nonDefs.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+                      | some fsrc =>
+                        let flakeRecheck := if hSha != swept then CheckStep.allCore else normalizeCheckSteps rem
+                        .ok (finalizeTransition sIng sIng.ledger
+                          { br1 with
+                            phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st0 fsrc))
+                              (.resumeSweepStep st0 hSha flakeRecheck)
+                            stepStartedAtMs := nowMs } nowMs [])
+                      | none =>
+                        if hSha != swept then
+                          let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                          match enterSweepStep sIng.branchRuns sIng.ledger (s.seqNo + 1) brNext CheckStep.allCore hSha nowMs with
+                          | .error err => .error err
+                          | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)
+                        else
+                          match advanceAfterCleanStep sIng.branchRuns sIng.ledger (s.seqNo + 1) br1 st0 rem hSha nowMs with
+                          | .error err => .error err
+                          | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)) :
                   Except DomainRejection StepJournalDisposition) = .ok (.appended s' cmds) →
                 (st0 = .lint → rem.contains .review = false) →
                 ExtraInv sIng →
@@ -1943,57 +1952,59 @@ theorem extraInv_stepPersisted
                 | none =>
                   rw [hOpen] at ht; dsimp only at ht
                   split at ht
+                  · exact finalize_extra ht hEIng ⟨reviewRecheckWF_nonSweep _
+                      (ite_allCore_review_lint _ (normalizeCheckSteps_contains_review_lint rem hRem))
+                      (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
                   · split at ht
-                    · cases ht
-                    · rename_i l' b' cs he
-                      obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
-                      exact finalize_extra ht hEIng hEb hPub
-                  · split at ht
-                    · cases ht
-                    · rename_i l' b' cs ha
-                      obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem hNL (fun hc => by cases hc) ha
-                      exact finalize_extra ht hEIng hEb hPub
+                    · split at ht
+                      · cases ht
+                      · rename_i l' b' cs he
+                        obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
+                        exact finalize_extra ht hEIng hEb hPub
+                    · split at ht
+                      · cases ht
+                      · rename_i l' b' cs ha
+                        obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem hNL (fun hc => by cases hc) ha
+                        exact finalize_extra ht hEIng hEb hPub
             rcases hsk with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
             · rw [hPh] at h; dsimp only at h
+              replace h := ite_error_eq_ok h
               replace h := ite_error_eq_ok h
               replace h := ite_error_eq_ok h
               cases hed : ed? with
               | none =>
                 rw [hed] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
-                first
-                | (cases hdf : df? with
-                   | none => rw [hdf] at h; cases h
-                   | some f =>
-                     rw [hdf] at h; dsimp only at h
-                     split at h
-                     · cases h
-                     · rename_i sIng br1 openIds hIng
-                       exact hFinish (st0 := _) (emits := true) h hNotLint (ingestConfirmedDefects_extra hE hIng))
-                | (split at h
-                   · cases h
-                   · rename_i sIng br1 openIds hIng
-                     exact hFinish (st0 := _) (emits := false) h hNotLint
-                       (by simp only [Bool.not_false, ↓reduceIte] at hIng; cases hIng' : df?.isSome with | true => simp [hIng'] at hIng | false => simp [hIng'] at hIng; rw [← hIng.1]; exact hE))
+                split at h
+                · cases h
+                · rename_i sIng br1 openIds hIng
+                  first
+                  | (simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                     replace hIng := ite_error_eq_ok hIng
+                     have hEIng := ingestConfirmedDefects_extra (s := { s with ledger := recordNonDefectFindings s.ledger nonDefs }) hE hIng
+                     exact hFinish (st0 := _) (emits := true) h hNotLint hEIng)
+                  | (simp only [Bool.not_false, ite_true] at hIng
+                     replace hIng := ite_error_eq_ok hIng
+                     injection hIng with hp; injection hp with h1 _; subst h1
+                     exact hFinish (st0 := _) (emits := false) h hNotLint hE)
               | some ed =>
                 rw [hed] at h; dsimp only at h
-                cases hv : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
+                cases hv : validateActorsCompatibleWithExistingCertifiers
+                    { s with ledger := recordNonDefectFindings s.ledger nonDefs } (br.changes.map (·.changeId)) [ed] with
                 | error _ => rw [hv] at h; cases h
                 | ok _ =>
                   rw [hv] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
-                  first
-                  | (cases hdf : df? with
-                     | none => rw [hdf] at h; cases h
-                     | some f =>
-                       rw [hdf] at h; dsimp only at h
-                       split at h
-                       · cases h
-                       · rename_i sIng br1 openIds hIng
-                         exact hFinish (st0 := _) (emits := true) h hNotLint (ingestConfirmedDefects_extra hE hIng))
-                  | (split at h
-                     · cases h
-                     · rename_i sIng br1 openIds hIng
-                       exact hFinish (st0 := _) (emits := false) h hNotLint
-                         (by simp only [Bool.not_false, ↓reduceIte] at hIng; cases hIng' : df?.isSome with | true => simp [hIng'] at hIng | false => simp [hIng'] at hIng; rw [← hIng.1]; exact hE))
+                  split at h
+                  · cases h
+                  · rename_i sIng br1 openIds hIng
+                    first
+                    | (simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                       replace hIng := ite_error_eq_ok hIng
+                       have hEIng := ingestConfirmedDefects_extra (s := { s with ledger := recordNonDefectFindings s.ledger nonDefs }) hE hIng
+                       exact hFinish (st0 := _) (emits := true) h hNotLint hEIng)
+                    | (simp only [Bool.not_false, ite_true] at hIng
+                       replace hIng := ite_error_eq_ok hIng
+                       injection hIng with hp; injection hp with h1 _; subst h1
+                       exact hFinish (st0 := _) (emits := false) h hNotLint hE)
           cases st with
           | rebase | review | verify => cases h
           | document =>

@@ -1332,11 +1332,16 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let ghD2 ← mkSubDir env.workDir "scen-f2-doc-two-gh"
   resetFakeAgyDir env.fakeAgyDir "doc-two-defects"
   let cfgD2 ← mkTestDriverConfig env homeD2 srcD remD ghD2
-  let errD2 ← expectErr "scen-f2b document >1 confirmed defects rejected"
-    (← runGate cfgD2 (mkSimpleReq "f2-d2" "feat/f2-doc-two" shaD2 "Reject >1 document confirmed defects"))
-  match errD2 with
-  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "document_output.findings" _) (.schemaViolation "document_output.findings" _) _) => pure ()
-  | other => failTest s!"scen-f2b expected document_output.findings schemaViolation, got {other.describe}"
+  let resD2 ← expectOk "scen-f2b document >1 confirmed defects ingested in one pass"
+    (← runGate cfgD2 (mkSimpleReq "f2-d2" "feat/f2-doc-two" shaD2 "Ingest multiple document confirmed defects in one pass"))
+  requireTrue s!"scen-f2b parked on externalFixRequired with 2 open defects (open={resD2.status.openDefectCount}, reasons={reprStr resD2.status.parkingReasons})"
+    (resD2.status.parked && resD2.status.openDefectCount == 2 &&
+     resD2.status.parkingReasons.any fun | .externalFixRequired _ _ => true | _ => false)
+  let (stD2, _) ← loadRehydratedState homeD2 ownership
+  requireTrue "scen-f2b ledger recorded both document defects in one turn"
+    (stD2.ledger.totalConfirmedDefectsObserved == 2 &&
+     (← readCounterFile env.fakeAgyDir "document") == 1 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1)
 
   let yamlLintAgent :=
     "allow_repo_commands: true\n" ++
@@ -1363,11 +1368,16 @@ def scenarioF2_DocLintRcaCommandsAndPublishCleanup (env : TestHarnessEnv) : IO U
   let ghL2 ← mkSubDir env.workDir "scen-f2-lint-two-gh"
   resetFakeAgyDir env.fakeAgyDir "lint-two-defects"
   let cfgL2 ← mkTestDriverConfig env homeL2 srcLa remLa ghL2
-  let errL2 ← expectErr "scen-f2d lint >1 confirmed defects rejected"
-    (← runGate cfgL2 (mkSimpleReq "f2-l2" "feat/f2-lint-two" shaL2 "Reject >1 lint confirmed defects"))
-  match errL2 with
-  | .agentError (.malformedOutputAfterCorrection (.schemaViolation "lint_output.findings" _) (.schemaViolation "lint_output.findings" _) _) => pure ()
-  | other => failTest s!"scen-f2d expected lint_output.findings schemaViolation, got {other.describe}"
+  let resL2 ← expectOk "scen-f2d lint >1 confirmed defects ingested in one pass"
+    (← runGate cfgL2 (mkSimpleReq "f2-l2" "feat/f2-lint-two" shaL2 "Ingest multiple lint confirmed defects in one pass"))
+  requireTrue s!"scen-f2d parked on externalFixRequired with 2 open defects (open={resL2.status.openDefectCount}, reasons={reprStr resL2.status.parkingReasons})"
+    (resL2.status.parked && resL2.status.openDefectCount == 2 &&
+     resL2.status.parkingReasons.any fun | .externalFixRequired _ _ => true | _ => false)
+  let (stL2, _) ← loadRehydratedState homeL2 ownership
+  requireTrue "scen-f2d ledger recorded both lint defects in one turn"
+    (stL2.ledger.totalConfirmedDefectsObserved == 2 &&
+     (← readCounterFile env.fakeAgyDir "lint") == 1 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1)
 
   let shaRs ← checkoutNewBranchAndCommit srcD "feat/f2-rca-spoof"
     [("src/app.txt", "rca_spoof=true\n")] "feat: rca fixer_actor spoof test"
@@ -1843,12 +1853,12 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     [ "\"auto_edit_kind\": null, \"modified_paths\": []",
       "This is a read-only check and does NOT edit repository files",
       "always set \"auto_edit_kind\": null and \"modified_paths\": []",
-      "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding",
-      "emitting 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes to RCA and independent in-gate repair" ]
+      "Report ALL confirmed factual documentation defects found in this pass inside \"findings\" (0 if clean, or >= 1 \"confirmed-defect\" findings)",
+      "emitting >= 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes all defects to RCA and independent in-gate repair in one cycle" ]
   let lintRules : List String :=
-    [ "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\")",
+    [ "Report ALL confirmed defects found in this pass inside \"findings\" (>= 0 \"confirmed-defect\" findings when \"auto_edit_kind\" is null)",
       "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null",
-      "when \"auto_edit_kind\" is \"lint-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding" ]
+      "when \"auto_edit_kind\" is \"lint-factual-defect\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include >= 1 \"confirmed-defect\" finding" ]
 
   requirePromptContainsAll "scen-i review prompt" revPrompt (findingKeys ++ docScopeGuidance)
   requirePromptContainsAll "scen-i document prompt" docPrompt (findingKeys ++ docRules ++ docScopeGuidance)
@@ -2031,19 +2041,19 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
 
   let docNullTwoConfirmedPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
-    , ("findings", .arr [canonicalConfirmed, secondConfirmed])
+    , ("findings", .arr [canonicalConfirmed, secondConfirmed, canonicalObservation])
     , ("auto_edit_kind", .null)
     , ("modified_paths", .arr []) ])
-  let docNullTwoErr ← expectErr "scen-i doc null auto_edit_kind with 2 confirmed-defects rejected"
+  let docNullTwoDec ← expectOk "scen-i doc null auto_edit_kind with 2 confirmed-defects decodes"
     (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
-  match docNullTwoErr with
-  | .schemaViolation "document_output.findings" _ => pure ()
-  | other => failTest s!"scen-i expected document_output.findings schemaViolation, got {reprStr other}"
-  let lintNullTwoErr ← expectErr "scen-i lint null auto_edit_kind with 2 confirmed-defects rejected"
+  requireTrue "scen-i doc null auto_edit_kind decoded both confirmed defects and observation"
+    ((docNullTwoDec.findings.filter GateFinding.isConfirmedDefect).length == 2 &&
+     docNullTwoDec.findings.length == 3 && docNullTwoDec.autoEditKind.isNone && docNullTwoDec.modifiedPaths.isEmpty)
+  let lintNullTwoDec ← expectOk "scen-i lint null auto_edit_kind with 2 confirmed-defects decodes"
     (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content docNullTwoConfirmedPayload))
-  match lintNullTwoErr with
-  | .schemaViolation "lint_output.findings" _ => pure ()
-  | other => failTest s!"scen-i expected lint_output.findings schemaViolation, got {reprStr other}"
+  requireTrue "scen-i lint null auto_edit_kind decoded both confirmed defects"
+    ((lintNullTwoDec.findings.filter GateFinding.isConfirmedDefect).length == 2 &&
+     lintNullTwoDec.autoEditKind.isNone && lintNullTwoDec.modifiedPaths.isEmpty)
 
   let docEditPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -2060,11 +2070,12 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("findings", .arr [canonicalConfirmed, secondConfirmed])
     , ("auto_edit_kind", .str "document-factual-defect")
     , ("modified_paths", .arr [.str "docs/guide.md"]) ])
-  let docEditTwoErr ← expectErr "scen-i doc factual auto-edit with 2 confirmed-defects rejected"
+  let docEditTwoDec ← expectOk "scen-i doc factual auto-edit with 2 confirmed-defects decodes"
     (decodeReadOnlyDocOrLintOutput "document_output" policy headSha pathExists (.content docEditTwoConfirmedPayload))
-  match docEditTwoErr with
-  | .schemaViolation "document_output.findings" _ => pure ()
-  | other => failTest s!"scen-i expected document_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
+  requireTrue "scen-i doc factual auto-edit decoded both confirmed defects"
+    ((docEditTwoDec.findings.filter GateFinding.isConfirmedDefect).length == 2 &&
+     docEditTwoDec.autoEditKind == some .documentFactualDefect &&
+     docEditTwoDec.modifiedPaths == ["docs/guide.md"])
 
   let docBadModPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -2092,11 +2103,23 @@ def scenarioI_PromptSchemasAndDecoderContract : IO Unit := do
     , ("findings", .arr [canonicalConfirmed, secondConfirmed])
     , ("auto_edit_kind", .str "lint-factual-defect")
     , ("modified_paths", .arr [.str "src/app.txt"]) ])
-  let lintEditTwoErr ← expectErr "scen-i lint factual auto-edit with 2 confirmed-defects rejected"
+  let lintEditTwoDec ← expectOk "scen-i lint factual auto-edit with 2 confirmed-defects decodes"
     (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content lintEditTwoConfirmedPayload))
-  match lintEditTwoErr with
-  | .schemaViolation "lint_output.findings" _ => pure ()
-  | other => failTest s!"scen-i expected lint_output.findings schemaViolation for 2 confirmed-defects, got {reprStr other}"
+  requireTrue "scen-i lint factual auto-edit decoded both confirmed defects"
+    ((lintEditTwoDec.findings.filter GateFinding.isConfirmedDefect).length == 2 &&
+     lintEditTwoDec.autoEditKind == some .lintFactualDefect &&
+     lintEditTwoDec.modifiedPaths == ["src/app.txt"])
+
+  let fmtWithDefectPayload := renderJson (.obj
+    [ ("head_sha", .str headSha.value)
+    , ("findings", .arr [canonicalConfirmed])
+    , ("auto_edit_kind", .str "deterministic-mechanical-format")
+    , ("modified_paths", .arr [.str "src/app.txt"]) ])
+  let fmtWithDefectErr ← expectErr "scen-i deterministic-mechanical-format with confirmed defect rejected"
+    (decodeReadOnlyDocOrLintOutput "lint_output" policy headSha pathExists (.content fmtWithDefectPayload))
+  match fmtWithDefectErr with
+  | .schemaViolation "document_output" _ => pure ()
+  | other => failTest s!"scen-i expected document_output schemaViolation for deterministic-mechanical-format with defect, got {reprStr other}"
 
   let verPayload := renderJson (.obj
     [ ("head_sha", .str headSha.value)
@@ -2686,6 +2709,35 @@ def scenarioJ_RcaSm1GroundingAndAutoRepair (env : TestHarnessEnv) : IO Unit := d
   requirePromptContainsAll "scen-j2 rca prompt" rcaPromptJ2
     [ "unclassified@file:docs/guide.md"
     , "sm1_state=defect-detected forms=[] bounds=[] occurrences=1 churn=1/3 chronic_churn=false requires_owner_resolution=false" ]
+
+  let homeJ2b ← mkSubDir env.workDir "scen-j2b-home"
+  let shaJ2b ← checkoutNewBranchAndCommit srcDir "feat/j2b-readonly-doc-multi-defect"
+    [("docs/guide.md", "# Guide\ntwo read-only factual drifts\n")] "docs: two factual drifts caught in one read-only document pass"
+  let ghJ2b ← mkSubDir env.workDir "scen-j2b-gh"
+  resetFakeAgyDir env.fakeAgyDir "rca-grounded-readonly-doc-multi-defect"
+  let cfgJ2b ← mkTestDriverConfig env homeJ2b srcDir remoteDir ghJ2b
+  let resJ2b ← expectOk "scen-j2b multi-defect read-only document pass auto-repairs in one cycle"
+    (← runGate cfgJ2b (mkSimpleReq "j2b-doc-multi" "feat/j2b-readonly-doc-multi-defect" shaJ2b
+      "Verify multi-defect read-only document pass batches all confirmed defects and preserves observations"))
+  requireTrue s!"scen-j2b terminal checks-passed without override (liveness={resJ2b.status.liveness.wireName}, parked={resJ2b.status.parked}, reasons={reprStr resJ2b.status.parkingReasons})"
+    (resJ2b.status.liveness == .terminal && !resJ2b.status.parked && resJ2b.receipt.passed && !resJ2b.receipt.passedWithOverride)
+  requireTrue s!"scen-j2b single repair round resolved both defects (repairRounds={resJ2b.status.repairRounds})"
+    (resJ2b.status.repairRounds == 1)
+  requireTrue "scen-j2b review==2, document==2, rca==1, fixer==1, verify==1"
+    ((← readCounterFile env.fakeAgyDir "review") == 2 &&
+     (← readCounterFile env.fakeAgyDir "document") == 2 &&
+     (← readCounterFile env.fakeAgyDir "rca") == 1 &&
+     (← readCounterFile env.fakeAgyDir "fixer") == 1 &&
+     (← readCounterFile env.fakeAgyDir "verify") == 1)
+  let (stJ2b, entriesJ2b) ← loadRehydratedState homeJ2b ownership
+  requireTrue s!"scen-j2b ledger recorded 2 defects, 1 observation, 1 rework round (defs={stJ2b.ledger.totalConfirmedDefectsObserved}, obs={stJ2b.ledger.totalNonBlockingObservations}, rew={stJ2b.ledger.totalFixReworkRounds})"
+    (stJ2b.ledger.totalConfirmedDefectsObserved == 2 &&
+     stJ2b.ledger.totalNonBlockingObservations == 1 &&
+     stJ2b.ledger.totalFixReworkRounds == 1)
+  let docEdActorJ2b ← expectOk "scen-j2b docEd" (ActorId.parse "doc-editor-indep")
+  let hasPhantomDocEditorJ2b := stJ2b.ledger.changeAuthors.any fun (_, actors) => actors.contains docEdActorJ2b
+  requireTrue "scen-j2b read-only document pass did not record phantom docEditorActor" (!hasPhantomDocEditorJ2b)
+  assertConsecutiveJournal "scen-j2b" entriesJ2b resJ2b.finalSeqNo
 
   let homeJ3 ← mkSubDir env.workDir "scen-j3-home"
   let shaJ3 ← checkoutNewBranchAndCommit srcDir "feat/j3-blind-keep-standing"

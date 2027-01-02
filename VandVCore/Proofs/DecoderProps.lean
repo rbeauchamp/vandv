@@ -561,6 +561,68 @@ theorem documentOutputJson_rejects_factual_auto_edit_without_defect
   rw [hSha]
   rfl
 
+theorem documentOutput_rejects_deterministic_format_with_confirmed_defect
+    (policy : TrustedPolicySnapshot)
+    (headShaRaw : String) (sha : CommitSha)
+    (rf : RawGateFinding) (cf : ConfirmedDefectFinding) (rest : List RawGateFinding)
+    (restDecoded : List GateFinding)
+    (hSha : CommitSha.parse headShaRaw = .ok sha)
+    (hDec : mapExcept (decodeGateFinding policy.repo) (rf :: rest) = .ok (.confirmedDefect cf :: restDecoded)) :
+    decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings := rf :: rest
+        autoEditKind := some "deterministic-mechanical-format"
+        modifiedPaths := ["src/app.lean"] } =
+      .error (.schemaViolation "document_output"
+        "deterministic mechanical format cannot emit confirmed-defect findings") := by
+  unfold decodeDocumentOutput
+  rw [hSha]
+  dsimp only
+  rw [hDec]
+  rfl
+
+theorem documentOutput_accepts_multiple_confirmed_defects
+    (policy : TrustedPolicySnapshot)
+    (headShaRaw : String) (sha : CommitSha)
+    (rf1 rf2 : RawGateFinding) (cf1 cf2 : ConfirmedDefectFinding)
+    (hSha : CommitSha.parse headShaRaw = .ok sha)
+    (hDec : mapExcept (decodeGateFinding policy.repo) [rf1, rf2] = .ok [.confirmedDefect cf1, .confirmedDefect cf2]) :
+    decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings := [rf1, rf2]
+        autoEditKind := none
+        modifiedPaths := [] } =
+      .ok { headSha := sha
+            findings := [.confirmedDefect cf1, .confirmedDefect cf2]
+            autoEditKind := none
+            modifiedPaths := [] } ∧
+    decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings := [rf1, rf2]
+        autoEditKind := some "document-factual-defect"
+        modifiedPaths := ["README.md"] } =
+      .ok { headSha := sha
+            findings := [.confirmedDefect cf1, .confirmedDefect cf2]
+            autoEditKind := some .documentFactualDefect
+            modifiedPaths := ["README.md"] } ∧
+    decodeDocumentOutput policy
+      { readable := true
+        headSha := headShaRaw
+        findings := [rf1, rf2]
+        autoEditKind := some "lint-factual-defect"
+        modifiedPaths := ["src/app.lean"] } =
+      .ok { headSha := sha
+            findings := [.confirmedDefect cf1, .confirmedDefect cf2]
+            autoEditKind := some .lintFactualDefect
+            modifiedPaths := ["src/app.lean"] } := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold decodeDocumentOutput; rw [hSha]; dsimp only; rw [hDec]; rfl
+  · unfold decodeDocumentOutput; rw [hSha]; dsimp only; rw [hDec]; rfl
+  · unfold decodeDocumentOutput; rw [hSha]; dsimp only; rw [hDec]; rfl
+
 theorem forgeCIStatus_empty_checks_and_empty_app_safety
     (policy : TrustedPolicySnapshot) (headShaRaw : String) (sha : CommitSha)
     (hSha : CommitSha.parse headShaRaw = .ok sha) :

@@ -410,6 +410,74 @@ case "$turn" in
           auto_edit_kind: null,
           modified_paths: []
         }')"
+    elif [ "$scenario" = "rca-grounded-readonly-doc-multi-defect" ] && [ "$turn_n" -eq 1 ]; then
+      if grep -Fq '"auto_edit_kind": null, "modified_paths": []' "$prompt_file" && \
+         grep -Fq 'Report ALL confirmed factual documentation defects found in this pass' "$prompt_file" && \
+         ! grep -Fq 'at most 1 "confirmed-defect"' "$prompt_file"; then
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          --arg rid "$run_id" \
+          --arg cid "$first_cid" \
+          '{
+            head_sha: $sha,
+            findings: [
+              {
+                finding_id: "f-doc-ro-multi-1",
+                run_id: $rid,
+                category: "confirmed-defect",
+                description: "first factual documentation mismatch in docs/guide.md",
+                defect_class: null,
+                scope: {kind: "repo-file", value: "docs/guide.md"},
+                attributed_changes: [$cid],
+                root_causes: [{stage: "spec", summary: "guide omitted first contract detail"}],
+                content_key: "doc-ro-multi-1",
+                repair_introduced: false,
+                rule_fix_target_repo: null,
+                flake_source: null,
+                carries_risk_accept: false,
+                carries_closure: false
+              },
+              {
+                finding_id: "f-doc-ro-multi-2",
+                run_id: $rid,
+                category: "confirmed-defect",
+                description: "second factual documentation mismatch in docs/guide.md",
+                defect_class: null,
+                scope: {kind: "repo-file", value: "docs/guide.md"},
+                attributed_changes: [$cid],
+                root_causes: [{stage: "spec", summary: "guide omitted second contract detail"}],
+                content_key: "doc-ro-multi-2",
+                repair_introduced: false,
+                rule_fix_target_repo: null,
+                flake_source: null,
+                carries_risk_accept: false,
+                carries_closure: false
+              },
+              {
+                finding_id: "f-doc-ro-obs-1",
+                run_id: $rid,
+                category: "non-blocking-observation",
+                description: "optional prose clarity note",
+                defect_class: null,
+                scope: null,
+                attributed_changes: [],
+                root_causes: [],
+                content_key: null,
+                repair_introduced: false,
+                rule_fix_target_repo: null,
+                flake_source: null,
+                carries_risk_accept: false,
+                carries_closure: false
+              }
+            ],
+            auto_edit_kind: null,
+            modified_paths: []
+          }')"
+      else
+        payload="$(jq -cn \
+          --arg sha "$head_sha" \
+          '{head_sha: $sha, findings: [], auto_edit_kind: "invalid-prompt-regression", modified_paths: []}')"
+      fi
     elif [ "$scenario" = "rca-grounded-readonly-doc-auto-repair" ] && [ "$turn_n" -eq 1 ]; then
       if grep -Fq '"auto_edit_kind": null, "modified_paths": []' "$prompt_file" && \
          ! grep -Fq 'when "auto_edit_kind" is "document-factual-defect", "modified_paths" MUST be non-empty' "$prompt_file"; then
@@ -715,7 +783,7 @@ case "$turn" in
             fixer_actor: "fixer-indep"
           }))
         }')"
-    elif [ "$scenario" = "rca-grounded-review-auto-repair" ] || [ "$scenario" = "rca-grounded-readonly-doc-auto-repair" ]; then
+    elif [ "$scenario" = "rca-grounded-review-auto-repair" ] || [ "$scenario" = "rca-grounded-readonly-doc-auto-repair" ] || [ "$scenario" = "rca-grounded-readonly-doc-multi-defect" ]; then
       if grep -Fq 'sm1_state=defect-detected' "$prompt_file" && \
          grep -Fq 'requires_owner_resolution=false' "$prompt_file" && \
          grep -Fq '"pending-cross-repo-landing"' "$prompt_file" && \

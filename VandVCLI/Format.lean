@@ -469,12 +469,12 @@ def journalEventDetail (ev : PersistedEvent) : Option String :=
         some s!"verdict={vStr}"
       else
         some s!"verdict={vStr}; {confirmed.length} confirmed defect(s): {String.intercalate "; " confirmed}"
-    | .pass1AutoEditReported _ step kind _ _ _ defect? =>
-      match defect? with
-      | some f =>
-        some s!"{checkStepWireName step} ({formatPass1AutoEditBrief kind}): {formatConfirmedFindingBrief f}"
-      | none =>
+    | .pass1AutoEditReported _ step kind _ _ _ defects _ =>
+      if defects.isEmpty then
         some s!"{checkStepWireName step} ({formatPass1AutoEditBrief kind})"
+      else
+        let items := defects.map formatConfirmedFindingBrief
+        some s!"{checkStepWireName step} ({formatPass1AutoEditBrief kind}): {defects.length} confirmed defect(s): {String.intercalate "; " items}"
     | .cleanStepCompleted _ step _ =>
       some s!"{checkStepWireName step} clean"
     | .submitClosureProposals _ ps =>
@@ -590,8 +590,8 @@ def extractHistoricalDefectsFromEntries
           rep.findings.filterMap fun
             | .confirmedDefect f => some (rid, rep.headSha, f)
             | _ => none
-        | .pass1AutoEditReported rid _ kind headSha _ _ (some f) =>
-          if kind.emitsConfirmedDefect then [(rid, headSha, f)] else []
+        | .pass1AutoEditReported rid _ kind headSha _ _ defects _ =>
+          if kind.emitsConfirmedDefect then defects.map (fun f => (rid, headSha, f)) else []
         | _ => []
       let (seen', acc') :=
         pairs.foldl

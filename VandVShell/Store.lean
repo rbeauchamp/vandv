@@ -378,7 +378,7 @@ def eventRunId? : PersistedEvent → Option RunId
   | .enterChangeSet req => some req.runId
   | .reviewStepReported rid _ => some rid
   | .verifyStepReported rid _ => some rid
-  | .pass1AutoEditReported rid _ _ _ _ _ _ => some rid
+  | .pass1AutoEditReported rid _ _ _ _ _ _ _ => some rid
   | .cleanStepCompleted rid _ _ => some rid
   | .submitClosureProposals rid _ => some rid
   | .ownerDecided rid? _ => rid?
