@@ -29,8 +29,8 @@ def stepPersisted (s : KernelState) (nowMs : Nat) (ev : PersistedEvent) :
         handleReapOrphanRun s nowMs req
       | .cleanStepCompleted runId step headSha =>
         handleCleanStepCompleted s nowMs nextSeq runId step headSha
-      | .pass1AutoEditReported runId step kind headSha modifiedPaths editorActor? defectIfFactual =>
-        handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha modifiedPaths editorActor? defectIfFactual
+      | .pass1AutoEditReported runId step kind headSha modifiedPaths editorActor? defectsIfFactual nonDefectFindings =>
+        handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha modifiedPaths editorActor? defectsIfFactual nonDefectFindings
       | .reviewStepReported runId report =>
         handleReviewStepReported s nowMs nextSeq runId report
       | .verifyStepReported runId report =>

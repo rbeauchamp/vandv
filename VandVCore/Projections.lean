@@ -416,9 +416,9 @@ def entryConfirmedDefectKeys : PersistedEvent → List DefectDedupKey
     rep.findings.filterMap fun
       | .confirmedDefect f => some ⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩
       | _ => none
-  | .pass1AutoEditReported rid _ kind _ _ _ (some f) =>
+  | .pass1AutoEditReported rid _ kind _ _ _ defects _ =>
     if kind.emitsConfirmedDefect then
-      [⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩]
+      defects.map fun f => ⟨rid, f.source, f.attributedChanges, f.contentKey, f.repairIntroduced⟩
     else
       []
   | _ => []
@@ -489,7 +489,7 @@ def applyWindowHeadAndRework
     (upsertRunHead heads key.runId headSha, hasPreps, pendingResweeps, 0)
   | .reconcilePendingEffect key (.rebaseObserved newHead _ _ _ _) =>
     (upsertRunHead heads key.runId newHead, hasPreps, pendingResweeps, 0)
-  | .pass1AutoEditReported rid _ _ headSha _ _ _ => (upsertRunHead heads rid headSha, hasPreps, pendingResweeps, 0)
+  | .pass1AutoEditReported rid _ _ headSha _ _ _ _ => (upsertRunHead heads rid headSha, hasPreps, pendingResweeps, 0)
   | .resumeInterruptedStep rid observedHead _ => (upsertRunHead heads rid observedHead, hasPreps, pendingResweeps, 0)
   | .effectCompleted key (.repairCommitLanded newHead cleanliness _ _) =>
     let advanced :=

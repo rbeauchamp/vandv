@@ -1931,6 +1931,9 @@ def decodeDocumentOutput (policy : TrustedPolicySnapshot) (raw : RawDocumentOutp
               else if k.emitsConfirmedDefect && !findings.any GateFinding.isConfirmedDefect then
                 .error (.schemaViolation "document_output"
                   "factual pass-1 auto-edit must emit at least one confirmed-defect finding")
+              else if !k.emitsConfirmedDefect && findings.any GateFinding.isConfirmedDefect then
+                .error (.schemaViolation "document_output"
+                  "deterministic mechanical format cannot emit confirmed-defect findings")
               else
                 .ok { headSha := sha, findings := findings, autoEditKind := some k, modifiedPaths := normMods }
 

@@ -426,8 +426,9 @@ theorem handleCleanStepCompleted_disp_spec
 theorem handlePass1AutoEditReported_disp_spec
     {s : KernelState} {nowMs nextSeq : Nat} {runId : RunId} {step : CheckStep}
     {kind : Pass1AutoEditKind} {headSha : CommitSha} {mods : List String}
-    {ed? : Option ActorId} {df? : Option ConfirmedDefectFinding} {disp : StepJournalDisposition}
-    (h : handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha mods ed? df? = .ok disp) :
+    {ed? : Option ActorId} {defs : List ConfirmedDefectFinding}
+    {nonDefs : List GateFinding} {disp : StepJournalDisposition}
+    (h : handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha mods ed? defs nonDefs = .ok disp) :
     ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
   unfold handlePass1AutoEditReported at h
   cases hReq : requireBranchRun s runId with
@@ -501,45 +502,91 @@ theorem handlePass1AutoEditReported_disp_spec
                 · cases ht
                 · rename_i l' b' cs ha
                   exact ok_finalize_disp_spec_seq hSeq ht (advanceAfterCleanStep_noPush ha)
-        rcases hsk with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
+        rcases hsk with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
         · rw [hph] at h; dsimp only at h
+          replace h := ite_error_eq_ok h
           replace h := ite_error_eq_ok h
           replace h := ite_error_eq_ok h
           cases hed : ed? with
           | none =>
             rw [hed] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
-            first
-            | (cases hdf : df? with
-               | none => rw [hdf] at h; cases h
-               | some f =>
-                 rw [hdf] at h; dsimp only at h
-                 split at h
-                 · cases h
-                 · rename_i sIng br1 openIds hIng
-                   exact hFinish (st := _) (emits := true) h (ingestConfirmedDefects_seqNo hIng))
-            | (split at h
-               · cases h
-               · rename_i sIng br1 openIds hIng
-                 exact hFinish (st := _) (emits := false) h (by simp only [Bool.not_false, ↓reduceIte] at hIng; cases hIng' : df?.isSome with | true => simp [hIng'] at hIng | false => simp [hIng'] at hIng; rw [← hIng.1]))
+            split at h
+            · cases h
+            · rename_i sIng br1 openIds hIng
+              simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+              replace hIng := ite_error_eq_ok hIng
+              have hSeq := ingestConfirmedDefects_seqNo hIng
+              exact hFinish (st := .document) (emits := true) h hSeq
           | some ed =>
             rw [hed] at h; dsimp only at h
-            cases hv : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
+            cases hv : validateActorsCompatibleWithExistingCertifiers
+                { s with ledger := recordNonDefectFindings s.ledger nonDefs } (br.changes.map (·.changeId)) [ed] with
             | error _ => rw [hv] at h; cases h
             | ok _ =>
               rw [hv] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
-              first
-              | (cases hdf : df? with
-                 | none => rw [hdf] at h; cases h
-                 | some f =>
-                   rw [hdf] at h; dsimp only at h
-                   split at h
-                   · cases h
-                   · rename_i sIng br1 openIds hIng
-                     exact hFinish (st := _) (emits := true) h (ingestConfirmedDefects_seqNo hIng))
-              | (split at h
-                 · cases h
-                 · rename_i sIng br1 openIds hIng
-                   exact hFinish (st := _) (emits := false) h (by simp only [Bool.not_false, ↓reduceIte] at hIng; cases hIng' : df?.isSome with | true => simp [hIng'] at hIng | false => simp [hIng'] at hIng; rw [← hIng.1]))
+              split at h
+              · cases h
+              · rename_i sIng br1 openIds hIng
+                simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                replace hIng := ite_error_eq_ok hIng
+                have hSeq := ingestConfirmedDefects_seqNo hIng
+                exact hFinish (st := .document) (emits := true) h hSeq
+        · rw [hph] at h; dsimp only at h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          cases hed : ed? with
+          | none =>
+            rw [hed] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
+            split at h
+            · cases h
+            · rename_i sIng br1 openIds hIng
+              simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+              replace hIng := ite_error_eq_ok hIng
+              have hSeq := ingestConfirmedDefects_seqNo hIng
+              exact hFinish (st := .lint) (emits := true) h hSeq
+          | some ed =>
+            rw [hed] at h; dsimp only at h
+            cases hv : validateActorsCompatibleWithExistingCertifiers
+                { s with ledger := recordNonDefectFindings s.ledger nonDefs } (br.changes.map (·.changeId)) [ed] with
+            | error _ => rw [hv] at h; cases h
+            | ok _ =>
+              rw [hv] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
+              split at h
+              · cases h
+              · rename_i sIng br1 openIds hIng
+                simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                replace hIng := ite_error_eq_ok hIng
+                have hSeq := ingestConfirmedDefects_seqNo hIng
+                exact hFinish (st := .lint) (emits := true) h hSeq
+        · rw [hph] at h; dsimp only at h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          cases hed : ed? with
+          | none =>
+            rw [hed] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
+            split at h
+            · cases h
+            · rename_i sIng br1 openIds hIng
+              simp only [Bool.not_false, ite_true] at hIng
+              replace hIng := ite_error_eq_ok hIng
+              injection hIng with hp; injection hp with h1 _; subst h1
+              exact hFinish (st := .lint) (emits := false) h rfl
+          | some ed =>
+            rw [hed] at h; dsimp only at h
+            cases hv : validateActorsCompatibleWithExistingCertifiers
+                { s with ledger := recordNonDefectFindings s.ledger nonDefs } (br.changes.map (·.changeId)) [ed] with
+            | error _ => rw [hv] at h; cases h
+            | ok _ =>
+              rw [hv] at h; dsimp only [Pass1AutoEditKind.emitsConfirmedDefect] at h
+              split at h
+              · cases h
+              · rename_i sIng br1 openIds hIng
+                simp only [Bool.not_false, ite_true] at hIng
+                replace hIng := ite_error_eq_ok hIng
+                injection hIng with hp; injection hp with h1 _; subst h1
+                exact hFinish (st := .lint) (emits := false) h rfl
       cases step with
       | rebase | review | verify => cases h
       | document =>
@@ -1665,7 +1712,7 @@ theorem stepPersisted_preserves_disp
     · cases hStep
     · obtain ⟨s', cmds, rfl, _, _⟩ := handleCleanStepCompleted_disp_spec hStep
       exact handleCleanStepCompleted_preserves hInv rfl hStep
-  | pass1AutoEditReported runId step kind headSha modifiedPaths editorActor? defectIfFactual =>
+  | pass1AutoEditReported runId step kind headSha modifiedPaths editorActor? defectsIfFactual nonDefectFindings =>
     dsimp only at hStep; split at hStep
     · cases hStep
     · obtain ⟨s', cmds, rfl, _, _⟩ := handlePass1AutoEditReported_disp_spec hStep
@@ -2170,7 +2217,7 @@ theorem stepPersisted_seqNo
     dsimp only at h; split at h
     · cases h
     · obtain ⟨_, _, hEq, hSeq, _⟩ := handleCleanStepCompleted_disp_spec h; cases hEq; exact hSeq
-  | pass1AutoEditReported runId st kind head mods ed? df? =>
+  | pass1AutoEditReported runId st kind head mods ed? defs nonDefs =>
     dsimp only at h; split at h
     · cases h
     · obtain ⟨_, _, hEq, hSeq, _⟩ := handlePass1AutoEditReported_disp_spec h; cases hEq; exact hSeq
@@ -2890,7 +2937,7 @@ theorem stepPersisted_pushWithSafety_O14
     dsimp only at hStep; split at hStep
     · cases hStep
     · obtain ⟨_, _, hEq, _, hNo⟩ := handleCleanStepCompleted_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)
-  | pass1AutoEditReported runId st kind head mods ed? df? =>
+  | pass1AutoEditReported runId st kind head mods ed? defs nonDefs =>
     dsimp only at hStep; split at hStep
     · cases hStep
     · obtain ⟨_, _, hEq, _, hNo⟩ := handlePass1AutoEditReported_disp_spec hStep; cases hEq; exact absurd hMem (hNo rid w)

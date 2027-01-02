@@ -40,6 +40,9 @@ private def confirmedDefectsOf (findings : List GateFinding) : List ConfirmedDef
     | .confirmedDefect f => some f
     | _ => none
 
+private def nonDefectFindingsOf (findings : List GateFinding) : List GateFinding :=
+  findings.filter fun f => !f.isConfirmedDefect
+
 private def firstInfrastructureFlake? (findings : List GateFinding) : Option String :=
   findings.findSome? fun
     | .infrastructureFlake _ _ src _ => some src
@@ -55,10 +58,6 @@ def decodeReadOnlyDocOrLintOutput
   if report.headSha != expectedHead then
     throw (.schemaViolation s!"{boundary}.head_sha"
       s!"head_sha mismatch: expected {expectedHead.value}, got {report.headSha.value}")
-  let confirmed := confirmedDefectsOf report.findings
-  if confirmed.length > 1 then
-    throw (.schemaViolation s!"{boundary}.findings"
-      s!"expected at most 1 confirmed-defect finding per {boundary} report, got {confirmed.length}")
   .ok report
 
 def requireConfinedActiveWorktree
@@ -660,18 +659,18 @@ def execReadOnlyDocument
       | some .lintFactualDefect | some .deterministicMechanicalFormat =>
         return .error (.invalidConfig s!"document step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
       | none | some .documentFactualDefect =>
-        match confirmedDefectsOf decoded.report.findings with
-        | [defect] =>
-          return .ok (.pass1AutoEditReported spec.runId .document .documentFactualDefect
-            spec.headSha decoded.report.modifiedPaths (some cfg.docEditorActor) (some defect))
-        | [] =>
+        let confirmed := confirmedDefectsOf decoded.report.findings
+        let nonDefects := nonDefectFindingsOf decoded.report.findings
+        if confirmed.isEmpty then
           match firstInfrastructureFlake? decoded.report.findings with
           | some flakeSrc =>
             return .error (.invalidConfig s!"document step reported unresolved infrastructure flake: {flakeSrc}")
           | none =>
             return .ok (.cleanStepCompleted spec.runId .document spec.headSha)
-        | extra =>
-          return .error (.invalidConfig s!"document step emitted {extra.length} confirmed defects (max 1)")
+        else
+          let editor? := if decoded.report.modifiedPaths.isEmpty then none else some cfg.docEditorActor
+          return .ok (.pass1AutoEditReported spec.runId .document .documentFactualDefect
+            spec.headSha decoded.report.modifiedPaths editor? confirmed nonDefects)
 
 def execReadOnlyVerify
     (cfg : DriverConfig)
@@ -757,13 +756,9 @@ def execReadOnlyLintAgent
       | some .documentFactualDefect | some .deterministicMechanicalFormat =>
         return .error (.invalidConfig s!"lint step returned invalid auto_edit_kind: {reprStr decoded.report.autoEditKind}")
       | none | some .lintFactualDefect =>
-        match confirmedDefectsOf decoded.report.findings with
-        | [defect] =>
-          let modPaths :=
-            if overrideModifiedPaths.isEmpty then decoded.report.modifiedPaths else overrideModifiedPaths
-          return .ok (.pass1AutoEditReported spec.runId .lint .lintFactualDefect
-            effHead modPaths (some cfg.lintEditorActor) (some defect))
-        | [] =>
+        let confirmed := confirmedDefectsOf decoded.report.findings
+        let nonDefects := nonDefectFindingsOf decoded.report.findings
+        if confirmed.isEmpty then
           if requireDefect then
             return .error (.invalidConfig "trusted format/lint command failed, timed out, or modified files without emitting a confirmed defect")
           match firstInfrastructureFlake? decoded.report.findings with
@@ -771,8 +766,13 @@ def execReadOnlyLintAgent
             return .error (.invalidConfig s!"lint step reported unresolved infrastructure flake: {flakeSrc}")
           | none =>
             return .ok (.cleanStepCompleted spec.runId .lint effHead)
-        | extra =>
-          return .error (.invalidConfig s!"lint step emitted {extra.length} confirmed defects (max 1)")
+        else
+          let modPaths :=
+            if overrideModifiedPaths.isEmpty then decoded.report.modifiedPaths else overrideModifiedPaths
+          let didEdit := effHead != currentHeadOfRun br || !modPaths.isEmpty
+          let editor? := if didEdit then some cfg.lintEditorActor else none
+          return .ok (.pass1AutoEditReported spec.runId .lint .lintFactualDefect
+            effHead modPaths editor? confirmed nonDefects)
 
 def execLintTrustedCommand
     (cfg : DriverConfig)
@@ -818,7 +818,7 @@ def execLintTrustedCommand
       if newHead == headSha then
         return .error (.invalidConfig "mechanical format modified worktree without advancing commit head")
       return .ok (.pass1AutoEditReported runId .lint .deterministicMechanicalFormat
-        newHead mods (some cfg.formatterActor) none)
+        newHead mods (some cfg.formatterActor) [] [])
   if isFormatOnly then
     return .ok (.cleanStepCompleted runId .lint headSha)
   let lintRec ← match ← runTrustedRepoCommand cfg metaVal.resourceHints wtDir .lint "lint" cmdStr with

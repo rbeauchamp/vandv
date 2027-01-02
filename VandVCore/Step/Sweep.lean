@@ -526,7 +526,8 @@ def handlePass1AutoEditReported
     (headSha : CommitSha)
     (modifiedPaths : List String)
     (editorActor? : Option ActorId)
-    (defectIfFactual : Option ConfirmedDefectFinding) : Except DomainRejection StepJournalDisposition :=
+    (defectsIfFactual : List ConfirmedDefectFinding)
+    (nonDefectFindings : List GateFinding) : Except DomainRejection StepJournalDisposition :=
   match requireBranchRun s runId with
   | .error err => .error err
   | .ok br =>
@@ -541,16 +542,20 @@ def handlePass1AutoEditReported
         | .sweeping activeStep pendingRecheck sweptHead =>
           if activeStep != step then
             .error (.invalidPhase (reprStr activeStep) (reprStr step))
-          else if (kind.emitsConfirmedDefect || headSha != sweptHead) && editorActor?.isNone then
-            .error (.fixerActorRequired "pass1 auto-edit emitting a defect or advancing HEAD requires explicit editorActor")
+          else if nonDefectFindings.any GateFinding.isConfirmedDefect then
+            .error (.invalidPhase "nonDefectFindings without confirmedDefect" "confirmedDefect")
+          else if (headSha != sweptHead || !modifiedPaths.isEmpty) && editorActor?.isNone then
+            .error (.fixerActorRequired "pass1 auto-edit modifying paths or advancing HEAD requires explicit editorActor")
           else
+            let ledObs := recordNonDefectFindings s.ledger nonDefectFindings
+            let sObs : KernelState := { s with ledger := ledObs }
             let edRes : Except DomainRejection (RepoLedger × BranchRunState) :=
               match editorActor? with
               | some ed =>
-                match validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
+                match validateActorsCompatibleWithExistingCertifiers sObs (br.changes.map (·.changeId)) [ed] with
                 | .error err => .error err
-                | .ok () => .ok (recordFixerOnRun s.ledger br ed)
-              | none => .ok (s.ledger, br)
+                | .ok () => .ok (recordFixerOnRun ledObs br ed)
+              | none => .ok (ledObs, br)
             match edRes with
             | .error err => .error err
             | .ok (ledEd, brEd) =>
@@ -560,14 +565,15 @@ def handlePass1AutoEditReported
                   verifiedUpstreamCommits := if headSha != sweptHead then [] else brEd.verifiedUpstreamCommits }
               let ingRes : Except DomainRejection (KernelState × BranchRunState × List DefectId) :=
                 if !kind.emitsConfirmedDefect then
-                  if defectIfFactual.isSome then
-                    .error (.invalidPhase "deterministicMechanicalFormat without defect" "some ConfirmedDefectFinding")
+                  if !defectsIfFactual.isEmpty then
+                    .error (.invalidPhase "deterministicMechanicalFormat without defect" "non-empty ConfirmedDefectFinding list")
                   else
-                    .ok ({ s with ledger := ledEd }, br0, [])
+                    .ok ({ sObs with ledger := ledEd }, br0, [])
                 else
-                  match defectIfFactual with
-                  | none => .error .factualPass1MissingDefect
-                  | some f => ingestConfirmedDefects s ledEd br0 sweptHead [f]
+                  if defectsIfFactual.isEmpty then
+                    .error .factualPass1MissingDefect
+                  else
+                    ingestConfirmedDefects sObs ledEd br0 sweptHead defectsIfFactual
               match ingRes with
               | .error err => .error err
               | .ok (sIng, br1, openIds) =>

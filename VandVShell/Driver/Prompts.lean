@@ -162,12 +162,12 @@ private def formatQuotedAlternatives (vals : List String) : String :=
 def readOnlyDocumentRulesSpec : String :=
   "Rules: This is a read-only check and does NOT edit repository files; always set \"auto_edit_kind\": null and \"modified_paths\": [] " ++
   "(never claim non-empty \"modified_paths\" or \"auto_edit_kind\": \"document-factual-defect\" in a read-only turn). " ++
-  "\"findings\" MUST contain at most 1 \"confirmed-defect\" finding; emitting 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes to RCA and independent in-gate repair.\n"
+  "Report ALL confirmed factual documentation defects found in this pass inside \"findings\" (0 if clean, or >= 1 \"confirmed-defect\" findings); emitting >= 1 \"confirmed-defect\" with \"auto_edit_kind\": null and \"modified_paths\": [] cleanly routes all defects to RCA and independent in-gate repair in one cycle.\n"
 
 def docOrLintRulesSpec (editKind : String) : String :=
-  "Rules: \"findings\" MUST contain at most 1 \"confirmed-defect\" finding (for both null and non-null \"auto_edit_kind\"); " ++
+  "Rules: Report ALL confirmed defects found in this pass inside \"findings\" (>= 0 \"confirmed-defect\" findings when \"auto_edit_kind\" is null); " ++
   "\"modified_paths\" MUST be [] when \"auto_edit_kind\" is null; " ++
-  "when \"auto_edit_kind\" is \"" ++ editKind ++ "\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include exactly 1 \"confirmed-defect\" finding.\n"
+  "when \"auto_edit_kind\" is \"" ++ editKind ++ "\", \"modified_paths\" MUST be non-empty and \"findings\" MUST include >= 1 \"confirmed-defect\" finding.\n"
 
 def rcaProposalSchemaSpec : String :=
   let formVals := formatQuotedAlternatives (allEliminationForms.map EliminationForm.wireName)

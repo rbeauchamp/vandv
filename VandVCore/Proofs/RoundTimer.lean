@@ -1210,7 +1210,7 @@ theorem parked_to_working_resets_roundStartedAtMs
                     (by rw [(advanceAfterCleanStep_preserves_roundStartedAtMs ha).2]; exact hNe)
           | _ => rw [hPh] at hPers; cases hPers
         | rebase | review | verify => cases hPers
-  | pass1AutoEditReported targetId st kind headSha mods ed? def? =>
+  | pass1AutoEditReported targetId st kind headSha mods ed? defs nonDefs =>
     rw [hEv] at hPers; unfold stepPersisted at hPers; dsimp only at hPers
     split at hPers
     · cases hPers
@@ -1237,53 +1237,56 @@ theorem parked_to_working_resets_roundStartedAtMs
                 · cases hPers
                 · split at hPers
                   · cases hPers
-                  · rename_i ledEd brEd hEd
-                    have hEdRid : brEd.runId = brT.runId := by
-                      cases ed? with
-                      | none => cases hEd; rfl
-                      | some ed =>
-                        dsimp only at hEd
-                        split at hEd
-                        · cases hEd
-                        · cases hEd; rfl
-                    dsimp +zetaHave only [Pass1AutoEditKind.emitsConfirmedDefect] at hPers
-                    split at hPers
+                  · split at hPers
                     · cases hPers
-                    · rename_i sIng br1 openIds hIng
-                      have hP : br1.runId = brT.runId ∧
-                          ∀ b1 ∈ sIng.branchRuns, ∃ b0 ∈ s.branchRuns, b1.runId = b0.runId ∧ b1.phase = b0.phase ∧ b1.roundStartedAtMs = b0.roundStartedAtMs := by
-                        first
-                        | (cases def? with
-                           | none => cases hIng
-                           | some f =>
+                    · rename_i ledEd brEd hEd
+                      have hEdRid : brEd.runId = brT.runId := by
+                        cases ed? with
+                        | none => cases hEd; rfl
+                        | some ed =>
+                          dsimp only at hEd
+                          split at hEd
+                          · cases hEd
+                          · cases hEd; rfl
+                      dsimp +zetaHave only [Pass1AutoEditKind.emitsConfirmedDefect] at hPers
+                      split at hPers
+                      · cases hPers
+                      · rename_i sIng br1 openIds hIng
+                        have hP : br1.runId = brT.runId ∧
+                            ∀ b1 ∈ sIng.branchRuns, ∃ b0 ∈ s.branchRuns, b1.runId = b0.runId ∧ b1.phase = b0.phase ∧ b1.roundStartedAtMs = b0.roundStartedAtMs := by
+                          first
+                          | (simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                             replace hIng := ite_error_eq_ok hIng
                              have hp := ingestConfirmedDefects_preserves_phase_and_round hIng
                              exact ⟨hp.2.1.trans hEdRid, hp.2.2⟩)
-                        | (cases def? with
-                           | some _ => cases hIng
-                           | none => cases hIng; exact ⟨hEdRid, fun b hb => ⟨b, hb, rfl, rfl, rfl⟩⟩)
-                      split at hPers
-                      · exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                          (by rw [hP.1]; exact hNe)
-                      · split at hPers
-                        · split at hPers
-                          · cases hPers
-                          · rename_i brRca cs hRca
-                            exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                              (by rw [(enterFirstPrinciplesRCA_preserves_roundStartedAtMs hRca).2, hP.1]; exact hNe)
+                          | (simp only [Bool.not_false, ite_true] at hIng
+                             replace hIng := ite_error_eq_ok hIng
+                             injection hIng with hp; injection hp with h1 h2; injection h2 with h3 _
+                             subst h1; subst h3
+                             exact ⟨hEdRid, fun b hb => ⟨b, hb, rfl, rfl, rfl⟩⟩)
+                        split at hPers
+                        · exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                            (by rw [hP.1]; exact hNe)
                         · split at hPers
                           · split at hPers
                             · cases hPers
-                            · rename_i l' b' cs he
+                            · rename_i brRca cs hRca
                               exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                                (by
-                                  have hEr := (enterSweepStep_preserves_roundStartedAtMs he).2
-                                  simp only [Bool.false_eq_true, ↓reduceIte] at hEr
-                                  rw [hEr, hP.1]; exact hNe)
+                                (by rw [(enterFirstPrinciplesRCA_preserves_roundStartedAtMs hRca).2, hP.1]; exact hNe)
                           · split at hPers
-                            · cases hPers
-                            · rename_i l' b' cs ha
-                              exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                                (by rw [(advanceAfterCleanStep_preserves_roundStartedAtMs ha).2, hP.1]; exact hNe)
+                            · split at hPers
+                              · cases hPers
+                              · rename_i l' b' cs he
+                                exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                                  (by
+                                    have hEr := (enterSweepStep_preserves_roundStartedAtMs he).2
+                                    simp only [Bool.false_eq_true, ↓reduceIte] at hEr
+                                    rw [hEr, hP.1]; exact hNe)
+                            · split at hPers
+                              · cases hPers
+                              · rename_i l' b' cs ha
+                                exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                                  (by rw [(advanceAfterCleanStep_preserves_roundStartedAtMs ha).2, hP.1]; exact hNe)
             | _ => rw [hPh] at hPers; cases hPers
   | reviewStepReported targetId report =>
     rw [hEv] at hPers; unfold stepPersisted at hPers; dsimp only at hPers
@@ -2331,7 +2334,7 @@ def isIntraRoundSequentialEvent : InputEvent → Prop
   | .effectCompleted _ (.effectFailed _)
   | .reviewStepReported _ _
   | .cleanStepCompleted _ _ _
-  | .pass1AutoEditReported _ _ _ _ _ _ _
+  | .pass1AutoEditReported _ _ _ _ _ _ _ _
   | .verifyStepReported _ _
   | .forgeCIReported _ _
   | .resumeInterruptedStep _ _ _ => True
@@ -2643,7 +2646,7 @@ theorem intraRound_preserves_roundStartedAtMs
                     (fun hEq => hRt.trans (hBrMatch (hRid.symm.trans hEq)))
           | _ => rw [hPh] at hStep; cases hStep
         | rebase | review | verify => cases hStep
-  | pass1AutoEditReported targetId st kind headSha mods ed? def? =>
+  | pass1AutoEditReported targetId st kind headSha mods ed? defs nonDefs =>
     dsimp only [eraseToPersistedEvent] at hStep
     unfold stepPersisted at hStep; dsimp only at hStep
     split at hStep
@@ -2671,55 +2674,58 @@ theorem intraRound_preserves_roundStartedAtMs
                 · cases hStep
                 · split at hStep
                   · cases hStep
-                  · rename_i ledEd brEd hEd
-                    have hEdProps : brEd.roundStartedAtMs = brT.roundStartedAtMs ∧ brEd.runId = brT.runId := by
-                      cases ed? with
-                      | none => cases hEd; exact ⟨rfl, rfl⟩
-                      | some ed =>
-                        dsimp only at hEd
-                        split at hEd
-                        · cases hEd
-                        · cases hEd; exact ⟨rfl, rfl⟩
-                    dsimp +zetaHave only [Pass1AutoEditKind.emitsConfirmedDefect] at hStep
-                    split at hStep
+                  · split at hStep
                     · cases hStep
-                    · rename_i sIng br1 openIds hIng
-                      have hP : br1.roundStartedAtMs = brT.roundStartedAtMs ∧ br1.runId = brT.runId ∧
-                          ∀ b1 ∈ sIng.branchRuns, ∃ b0 ∈ s.branchRuns, b1.runId = b0.runId ∧ b1.phase = b0.phase ∧ b1.roundStartedAtMs = b0.roundStartedAtMs := by
-                        first
-                        | (cases def? with
-                           | none => cases hIng
-                           | some f =>
+                    · rename_i ledEd brEd hEd
+                      have hEdProps : brEd.roundStartedAtMs = brT.roundStartedAtMs ∧ brEd.runId = brT.runId := by
+                        cases ed? with
+                        | none => cases hEd; exact ⟨rfl, rfl⟩
+                        | some ed =>
+                          dsimp only at hEd
+                          split at hEd
+                          · cases hEd
+                          · cases hEd; exact ⟨rfl, rfl⟩
+                      dsimp +zetaHave only [Pass1AutoEditKind.emitsConfirmedDefect] at hStep
+                      split at hStep
+                      · cases hStep
+                      · rename_i sIng br1 openIds hIng
+                        have hP : br1.roundStartedAtMs = brT.roundStartedAtMs ∧ br1.runId = brT.runId ∧
+                            ∀ b1 ∈ sIng.branchRuns, ∃ b0 ∈ s.branchRuns, b1.runId = b0.runId ∧ b1.phase = b0.phase ∧ b1.roundStartedAtMs = b0.roundStartedAtMs := by
+                          first
+                          | (simp only [Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                             replace hIng := ite_error_eq_ok hIng
                              have hp := ingestConfirmedDefects_preserves_phase_and_round hIng
                              exact ⟨hp.1.trans hEdProps.1, hp.2.1.trans hEdProps.2, hp.2.2⟩)
-                        | (cases def? with
-                           | some _ => cases hIng
-                           | none => cases hIng; exact ⟨hEdProps.1, hEdProps.2, fun b hb => ⟨b, hb, rfl, rfl, rfl⟩⟩)
-                      have hBr1Match : br1.runId = runId → br1.roundStartedAtMs = br.roundStartedAtMs := fun hEq =>
-                        hP.1.trans (hBrMatch (hP.2.1.symm.trans hEq))
-                      split at hStep
-                      · exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind' hBr1Match
-                      · split at hStep
-                        · split at hStep
-                          · cases hStep
-                          · rename_i brRca cs hRca
-                            obtain ⟨hRt, hRid⟩ := enterFirstPrinciplesRCA_preserves_roundStartedAtMs hRca
-                            exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
-                              (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
+                          | (simp only [Bool.not_false, ite_true] at hIng
+                             replace hIng := ite_error_eq_ok hIng
+                             injection hIng with hp; injection hp with h1 h2; injection h2 with h3 _
+                             subst h1; subst h3
+                             exact ⟨hEdProps.1, hEdProps.2, fun b hb => ⟨b, hb, rfl, rfl, rfl⟩⟩)
+                        have hBr1Match : br1.runId = runId → br1.roundStartedAtMs = br.roundStartedAtMs := fun hEq =>
+                          hP.1.trans (hBrMatch (hP.2.1.symm.trans hEq))
+                        split at hStep
+                        · exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind' hBr1Match
                         · split at hStep
                           · split at hStep
                             · cases hStep
-                            · rename_i l' b' cs he
-                              obtain ⟨hRt, hRid⟩ := enterSweepStep_preserves_roundStartedAtMs he
-                              simp only [Bool.false_eq_true, ↓reduceIte] at hRt hRid
+                            · rename_i brRca cs hRca
+                              obtain ⟨hRt, hRid⟩ := enterFirstPrinciplesRCA_preserves_roundStartedAtMs hRca
                               exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
                                 (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
                           · split at hStep
-                            · cases hStep
-                            · rename_i l' b' cs ha
-                              obtain ⟨hRt, hRid⟩ := advanceAfterCleanStep_preserves_roundStartedAtMs ha
-                              exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
-                                (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
+                            · split at hStep
+                              · cases hStep
+                              · rename_i l' b' cs he
+                                obtain ⟨hRt, hRid⟩ := enterSweepStep_preserves_roundStartedAtMs he
+                                simp only [Bool.false_eq_true, ↓reduceIte] at hRt hRid
+                                exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
+                                  (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
+                            · split at hStep
+                              · cases hStep
+                              · rename_i l' b' cs ha
+                                obtain ⟨hRt, hRid⟩ := advanceAfterCleanStep_preserves_roundStartedAtMs ha
+                                exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
+                                  (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
             | _ => rw [hPh] at hStep; cases hStep
   | verifyStepReported targetId report =>
     dsimp only [eraseToPersistedEvent] at hStep

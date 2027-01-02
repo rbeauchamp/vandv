@@ -1783,9 +1783,10 @@ theorem handlePass1AutoEditReported_preserves
     {ownership : RepoOwnership} {s s' : KernelState} {nowMs nextSeq : Nat}
     {runId : RunId} {step : CheckStep} {kind : Pass1AutoEditKind} {headSha : CommitSha}
     {modifiedPaths : List String} {editorActor? : Option ActorId}
-    {defectIfFactual : Option ConfirmedDefectFinding} {cmds : List EffectCommand}
+    {defectsIfFactual : List ConfirmedDefectFinding} {nonDefectFindings : List GateFinding}
+    {cmds : List EffectCommand}
     (hInv : CoreInv ownership s) (hNextSeq : nextSeq = s.seqNo + 1)
-    (hStep : handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha modifiedPaths editorActor? defectIfFactual = .ok (.appended s' cmds)) :
+    (hStep : handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha modifiedPaths editorActor? defectsIfFactual nonDefectFindings = .ok (.appended s' cmds)) :
     StepPost ownership s s' cmds := by
   unfold handlePass1AutoEditReported at hStep
   cases hReq : requireBranchRun s runId with
@@ -1807,16 +1808,20 @@ theorem handlePass1AutoEditReported_preserves
         | cleanPass _ _ | passedWithClosure _ _ _ | aborted _ _ =>
           cases step <;> cases kind <;> dsimp only at hStep <;> (try rw [hph] at hStep) <;> cases hStep
         | sweeping activeStep pendingRecheck sweptHead =>
+          let ledObs := recordNonDefectFindings s.ledger nonDefectFindings
+          let sObs : KernelState := { s with ledger := ledObs }
+          have hInvObs : CoreInv ownership sObs := coreInv_of_recordNonDefectFindings hInv nonDefectFindings
+          obtain ⟨_, _, hObsSm1, _, hObsEj, _, _⟩ := recordNonDefectFindings_fields s.ledger nonDefectFindings
           have hEdSpec : ∀ (ledEd : RepoLedger) (brEd : BranchRunState),
-              ((editorActor? = none ∧ ledEd = s.ledger ∧ brEd = br) ∨
+              ((editorActor? = none ∧ ledEd = ledObs ∧ brEd = br) ∨
                (∃ ed, editorActor? = some ed ∧
-                 validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] = .ok () ∧
-                 recordFixerOnRun s.ledger br ed = (ledEd, brEd))) →
+                 validateActorsCompatibleWithExistingCertifiers sObs (br.changes.map (·.changeId)) [ed] = .ok () ∧
+                 recordFixerOnRun ledObs br ed = (ledEd, brEd))) →
               let br0 : BranchRunState :=
                 { brEd with
                   custody := updateCustodyHead brEd.custody brEd.submittedHead headSha .clean
                   verifiedUpstreamCommits := if headSha != sweptHead then [] else brEd.verifiedUpstreamCommits }
-              CoreInv ownership { s with ledger := ledEd, branchRuns := upsertBranchRun s.branchRuns br0 } ∧
+              CoreInv ownership { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns br0 } ∧
               ledEd.sm1 = s.ledger.sm1 ∧
               ledEd.ejectedDefects = s.ledger.ejectedDefects ∧
               brEd.branch.branch = br.branch.branch ∧
@@ -1828,7 +1833,7 @@ theorem handlePass1AutoEditReported_preserves
                   lookupLedgerAuthors ledX occ (br.changes ++ br.ejectedChanges)) := by
             intro ledEd brEd hEd
             have hBase :
-                CoreInv ownership { s with ledger := ledEd, branchRuns := upsertBranchRun s.branchRuns brEd } ∧
+                CoreInv ownership { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns brEd } ∧
                 ledEd.sm1 = s.ledger.sm1 ∧
                 ledEd.ejectedDefects = s.ledger.ejectedDefects ∧
                 brEd.branch.branch = br.branch.branch ∧
@@ -1840,31 +1845,31 @@ theorem handlePass1AutoEditReported_preserves
                     lookupLedgerAuthors ledX occ (br.changes ++ br.ejectedChanges)) := by
               rcases hEd with ⟨_, hLEq, hBEq⟩ | ⟨ed, _, hcv, hRecEq⟩
               · rw [hLEq, hBEq]
-                have hUp : upsertBranchRun s.branchRuns br = s.branchRuns := by
+                have hUp : upsertBranchRun sObs.branchRuns br = sObs.branchRuns := by
                   rw [upsertBranchRun_replace_map hbr rfl]
-                  conv => rhs; rw [← List.map_id s.branchRuns]
+                  conv => rhs; rw [← List.map_id sObs.branchRuns]
                   apply List.map_congr_left; intro x hx
                   by_cases h : (x.branch.branch == br.branch.branch) = true
-                  · have heq := mem_eq_of_map_nodup hInv.branchNamesNodup hx hbr (beq_iff_eq.mp h); subst heq; simp
+                  · have heq := mem_eq_of_map_nodup hInvObs.branchNamesNodup hx hbr (beq_iff_eq.mp h); subst heq; simp
                   · simp [h]
-                exact ⟨by rw [hUp]; exact hInv, rfl, rfl, rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩
-              · have hL1 : ledEd = (recordFixerOnRun s.ledger br ed).1 := (congrArg Prod.fst hRecEq).symm
-                have hB1 : brEd = (recordFixerOnRun s.ledger br ed).2 := (congrArg Prod.snd hRecEq).symm
+                exact ⟨by rw [hUp]; exact hInvObs, hObsSm1, hObsEj, rfl, rfl, rfl, rfl, fun _ _ _ => rfl⟩
+              · have hL1 : ledEd = (recordFixerOnRun ledObs br ed).1 := (congrArg Prod.fst hRecEq).symm
+                have hB1 : brEd = (recordFixerOnRun ledObs br ed).2 := (congrArg Prod.snd hRecEq).symm
                 subst hL1; subst hB1
-                have hFixC := coreInv_of_recordFixerOnRun hInv hbr hcv
+                have hFixC := coreInv_of_recordFixerOnRun hInvObs hbr hcv
                 obtain ⟨_, _, f3, f4, _, _, _, _, _, hcs', _, hmono', _, _⟩ :=
-                  recordFixerOnChanges_spec (ledger := s.ledger) (fixer := ed) (cs := br.changes) hInv.changeAuthorKeysNodup
-                refine ⟨hFixC, f3, f4, rfl, rfl, rfl, rfl, fun ledX hCAX occ => ?_⟩
+                  recordFixerOnChanges_spec (ledger := ledObs) (fixer := ed) (cs := br.changes) hInvObs.changeAuthorKeysNodup
+                refine ⟨hFixC, f3.trans hObsSm1, f4.trans hObsEj, rfl, rfl, rfl, rfl, fun ledX hCAX occ => ?_⟩
                 unfold lookupLedgerAuthors; dsimp only
                 rw [List.filter_append, List.flatMap_append, List.filter_append, List.flatMap_append,
                     ← List.append_assoc, ← List.append_assoc]
-                have hSub1 : ∀ a ∈ ((recordFixerOnRun s.ledger br ed).2.changes.filter (fun c => occ.contains c.changeId)).flatMap (·.authorsAndFixers.toList),
+                have hSub1 : ∀ a ∈ ((recordFixerOnRun ledObs br ed).2.changes.filter (fun c => occ.contains c.changeId)).flatMap (·.authorsAndFixers.toList),
                     a ∈ (ledX.changeAuthors.filter (fun p => occ.contains p.1)).flatMap (·.2.toList) := by
                   intro a ha
                   obtain ⟨c, hcF, haC⟩ := List.mem_flatMap.mp ha
                   obtain ⟨hcIn, hOcc⟩ := List.mem_filter.mp hcF
                   obtain ⟨_, rec, hfdRec, hMemRec⟩ := hcs' c hcIn
-                  have hCAEq : (recordFixerOnChanges s.ledger ed br.changes).1.changeAuthors = ledX.changeAuthors := hCAX.symm
+                  have hCAEq : (recordFixerOnChanges ledObs ed br.changes).1.changeAuthors = ledX.changeAuthors := hCAX.symm
                   rw [hCAEq] at hfdRec
                   have hRecIn : (c.changeId, rec) ∈ ledX.changeAuthors := List.mem_of_find?_eq_some hfdRec
                   exact List.mem_flatMap.mpr ⟨(c.changeId, rec), List.mem_filter.mpr ⟨hRecIn, hOcc⟩, (nel_contains_iff_mem _ _).mp (hMemRec a haC)⟩
@@ -1873,17 +1878,17 @@ theorem handlePass1AutoEditReported_preserves
                   intro a ha
                   obtain ⟨c, hcF, haC⟩ := List.mem_flatMap.mp ha
                   obtain ⟨hcIn, hOcc⟩ := List.mem_filter.mp hcF
-                  obtain ⟨_, rec0, hfd0, hMem0⟩ := (hInv.branchRunsValid br hbr).2.2.2.1 c (List.mem_append_left _ hcIn)
+                  obtain ⟨_, rec0, hfd0, hMem0⟩ := (hInvObs.branchRunsValid br hbr).2.2.2.1 c (List.mem_append_left _ hcIn)
                   obtain ⟨rec1, hfd1, hSub01⟩ := hmono' c.changeId rec0 hfd0
-                  have hCAEq : (recordFixerOnChanges s.ledger ed br.changes).1.changeAuthors = ledX.changeAuthors := hCAX.symm
+                  have hCAEq : (recordFixerOnChanges ledObs ed br.changes).1.changeAuthors = ledX.changeAuthors := hCAX.symm
                   rw [hCAEq] at hfd1
                   have hRecIn : (c.changeId, rec1) ∈ ledX.changeAuthors := List.mem_of_find?_eq_some hfd1
                   exact List.mem_flatMap.mpr ⟨(c.changeId, rec1), List.mem_filter.mpr ⟨hRecIn, hOcc⟩,
                     hSub01 a ((nel_contains_iff_mem _ _).mp (hMem0 a haC))⟩
                 rw [eraseDups_drop_mid_of_sub _ _ _ hSub1, eraseDups_drop_mid_of_sub _ _ _ hSub2]; rfl
             obtain ⟨hInvEd, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hBase
-            let sEd : KernelState := { s with ledger := ledEd, branchRuns := upsertBranchRun s.branchRuns brEd }
-            have hBrEdIn : brEd ∈ sEd.branchRuns := self_mem_upsertBranchRun s.branchRuns brEd
+            let sEd : KernelState := { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns brEd }
+            have hBrEdIn : brEd ∈ sEd.branchRuns := self_mem_upsertBranchRun sObs.branchRuns brEd
             have hBrEdVal := hInvEd.branchRunsValid brEd hBrEdIn
             let br0 : BranchRunState :=
               { brEd with
@@ -1901,7 +1906,7 @@ theorem handlePass1AutoEditReported_preserves
                 (fun p tgt hph0 => by dsimp only [br0] at hph0; rw [hEdPh, hph] at hph0; cases hph0)
                 (validateSnapshotCustody_updateCustodyHead (hInvEd.custodyValid brEd hBrEdIn))
             dsimp only [sEd] at hCore0
-            rw [upsertBranchRun_idem s.branchRuns brEd br0 rfl] at hCore0
+            rw [upsertBranchRun_idem sObs.branchRuns brEd br0 rfl] at hCore0
             exact ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩
           have hPostEd : ∀ (ledEd : RepoLedger) (brEd : BranchRunState) (st : CheckStep) (k : Pass1AutoEditKind),
               activeStep = st → st ≠ .verify →
@@ -1909,7 +1914,7 @@ theorem handlePass1AutoEditReported_preserves
                 { brEd with
                   custody := updateCustodyHead brEd.custody brEd.submittedHead headSha .clean
                   verifiedUpstreamCommits := if headSha != sweptHead then [] else brEd.verifiedUpstreamCommits }
-              CoreInv ownership { s with ledger := ledEd, branchRuns := upsertBranchRun s.branchRuns br0 } →
+              CoreInv ownership { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns br0 } →
               ledEd.sm1 = s.ledger.sm1 →
               ledEd.ejectedDefects = s.ledger.ejectedDefects →
               brEd.branch.branch = br.branch.branch →
@@ -1920,14 +1925,15 @@ theorem handlePass1AutoEditReported_preserves
                 ∀ occ, lookupLedgerAuthors ledX occ (brEd.changes ++ brEd.ejectedChanges) =
                   lookupLedgerAuthors ledX occ (br.changes ++ br.ejectedChanges)) →
               (match (if !k.emitsConfirmedDefect then
-                  if defectIfFactual.isSome then
-                    Except.error (.invalidPhase "deterministicMechanicalFormat without defect" "some ConfirmedDefectFinding")
+                  if !defectsIfFactual.isEmpty then
+                    Except.error (.invalidPhase "deterministicMechanicalFormat without defect" "non-empty ConfirmedDefectFinding list")
                   else
-                    Except.ok ({ s with ledger := ledEd }, br0, [])
+                    Except.ok ({ sObs with ledger := ledEd }, br0, [])
                 else
-                  match defectIfFactual with
-                  | none => Except.error .factualPass1MissingDefect
-                  | some f => ingestConfirmedDefects s ledEd br0 sweptHead [f]) with
+                  if defectsIfFactual.isEmpty then
+                    Except.error .factualPass1MissingDefect
+                  else
+                    ingestConfirmedDefects sObs ledEd br0 sweptHead defectsIfFactual) with
               | Except.error err => Except.error err
               | Except.ok (sIng, br1, openIds) =>
                 match NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
@@ -1958,20 +1964,21 @@ theorem handlePass1AutoEditReported_preserves
                       | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)) = Except.ok (.appended s' cmds) →
               StepPost ownership s s' cmds := by
             intro ledEd brEd st k hActEq _ br0 hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hP
-            let s0 : KernelState := { s with ledger := ledEd, branchRuns := upsertBranchRun s.branchRuns br0 }
-            have hBr0In : br0 ∈ s0.branchRuns := self_mem_upsertBranchRun s.branchRuns br0
+            let s0 : KernelState := { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns br0 }
+            have hBr0In : br0 ∈ s0.branchRuns := self_mem_upsertBranchRun sObs.branchRuns br0
             have hRwf0 := hCore0.recheckWF br0 hBr0In
             dsimp only [br0] at hRwf0; rw [hEdPh, hph] at hRwf0
             have hIngSpec : ∀ (sIng : KernelState) (br1 : BranchRunState) (openIds : List DefectId),
                 (if !k.emitsConfirmedDefect then
-                  if defectIfFactual.isSome then
-                    Except.error (.invalidPhase "deterministicMechanicalFormat without defect" "some ConfirmedDefectFinding")
+                  if !defectsIfFactual.isEmpty then
+                    Except.error (.invalidPhase "deterministicMechanicalFormat without defect" "non-empty ConfirmedDefectFinding list")
                   else
-                    Except.ok ({ s with ledger := ledEd }, br0, [])
+                    Except.ok ({ sObs with ledger := ledEd }, br0, [])
                 else
-                  match defectIfFactual with
-                  | none => Except.error .factualPass1MissingDefect
-                  | some f => ingestConfirmedDefects s ledEd br0 sweptHead [f]) = Except.ok (sIng, br1, openIds) →
+                  if defectsIfFactual.isEmpty then
+                    Except.error .factualPass1MissingDefect
+                  else
+                    ingestConfirmedDefects sObs ledEd br0 sweptHead defectsIfFactual) = Except.ok (sIng, br1, openIds) →
                 CoreInv ownership { sIng with branchRuns := upsertBranchRun sIng.branchRuns br1 } ∧
                 sm1StepMono s.ledger.sm1 sIng.ledger.sm1 ∧
                 sm1PreservesExpired s.ledger.sm1 sIng.ledger.sm1 ∧
@@ -1996,31 +2003,28 @@ theorem handlePass1AutoEditReported_preserves
                   by rw [hSm1Ed]; exact sm1PreservesExpired_refl _, rfl, hEdBB, hEdRid, hEdPh,
                   fun _ => ⟨by dsimp only [br0]; rw [hEdDef], hbr, hInv.branchNamesNodup, hEdAuth ledEd rfl⟩⟩
               · simp only [hEm, Bool.false_eq_true, ↓reduceIte] at hIng
-                cases hf : defectIfFactual with
-                | none => rw [hf] at hIng; cases hIng
-                | some f =>
-                  rw [hf] at hIng
-                  obtain ⟨hCoreIng, hMonoIng, hSeqIng, _, hBr1B, hBr1Rid, hBr1Ph, _, hBr1Ch, hBr1EjCh, _, _, _, _, _, _⟩ :=
-                    ingestConfirmedDefects_preserves (br := br0) hEjEd.symm ⟨br, hbr, hEdBB.symm, hEdRid.symm⟩
-                      ⟨activeStep, pendingRecheck, sweptHead, by rw [hEdPh, hph]⟩ hCore0 hIng
-                  have hIngCA : sIng.ledger.changeAuthors = ledEd.changeAuthors := by
-                    unfold ingestConfirmedDefects at hIng; dsimp only at hIng
-                    split at hIng
-                    · cases hIng
-                    · injection hIng with hp; injection hp with hS _; rw [← hS]
-                  refine ⟨hCoreIng, hSm1Ed ▸ hMonoIng, hSm1Ed ▸ ingestConfirmedDefects_preservesExpired hCore0.sm1SourcesNodup hIng,
-                    hSeqIng, (congrArg (·.branch) hBr1B).trans hEdBB, hBr1Rid.trans hEdRid, hBr1Ph.trans hEdPh, fun hNil => ?_⟩
-                  subst hNil
-                  have hDefNd0 : (br0.defects.map (·.defectId)).Nodup := by
-                    have hAll := hCore0.defectIdsNodup
-                    rw [List.map_append] at hAll
-                    have hBrAll := (List.nodup_append.mp hAll).2.1
-                    rw [List.map_flatMap] at hBrAll
-                    exact nodup_of_mem_flatMap (f := fun b => b.defects.map (·.defectId)) hBrAll hBr0In
-                  obtain ⟨hDefEq1, hOrigInIng, hIngNd⟩ :=
-                    ingest_openIds_nil_general (br := br0) hbr hInv.branchNamesNodup hEdBB hEdRid hDefNd0 hIng
-                  refine ⟨by rw [hDefEq1]; dsimp only [br0]; rw [hEdDef], hOrigInIng, hIngNd, fun occ => ?_⟩
-                  rw [hBr1Ch, hBr1EjCh]; exact hEdAuth sIng.ledger hIngCA occ
+                replace hIng := ite_error_eq_ok hIng
+                obtain ⟨hCoreIng, hMonoIng, hSeqIng, _, hBr1B, hBr1Rid, hBr1Ph, _, hBr1Ch, hBr1EjCh, _, _, _, _, _, _⟩ :=
+                  ingestConfirmedDefects_preserves (s := sObs) (br := br0) (hObsEj.trans hEjEd.symm) ⟨br, hbr, hEdBB.symm, hEdRid.symm⟩
+                    ⟨activeStep, pendingRecheck, sweptHead, by rw [hEdPh, hph]⟩ hCore0 hIng
+                have hIngCA : sIng.ledger.changeAuthors = ledEd.changeAuthors := by
+                  unfold ingestConfirmedDefects at hIng; dsimp only at hIng
+                  split at hIng
+                  · cases hIng
+                  · injection hIng with hp; injection hp with hS _; rw [← hS]
+                refine ⟨hCoreIng, hSm1Ed ▸ hMonoIng, hSm1Ed ▸ ingestConfirmedDefects_preservesExpired hCore0.sm1SourcesNodup hIng,
+                  hSeqIng, (congrArg (·.branch) hBr1B).trans hEdBB, hBr1Rid.trans hEdRid, hBr1Ph.trans hEdPh, fun hNil => ?_⟩
+                subst hNil
+                have hDefNd0 : (br0.defects.map (·.defectId)).Nodup := by
+                  have hAll := hCore0.defectIdsNodup
+                  rw [List.map_append] at hAll
+                  have hBrAll := (List.nodup_append.mp hAll).2.1
+                  rw [List.map_flatMap] at hBrAll
+                  exact nodup_of_mem_flatMap (f := fun b => b.defects.map (·.defectId)) hBrAll hBr0In
+                obtain ⟨hDefEq1, hOrigInIng, hIngNd⟩ :=
+                  ingest_openIds_nil_general (s := sObs) (br := br0) hbr hInvObs.branchNamesNodup hEdBB hEdRid hDefNd0 hIng
+                refine ⟨by rw [hDefEq1]; dsimp only [br0]; rw [hEdDef], hOrigInIng, hIngNd, fun occ => ?_⟩
+                rw [hBr1Ch, hBr1EjCh]; exact hEdAuth sIng.ledger hIngCA occ
             split at hP
             · cases hP
             · rename_i sIng br1 openIds hIng
@@ -2179,67 +2183,177 @@ theorem handlePass1AutoEditReported_preserves
             · cases hStep
             · split at hStep
               · cases hStep
-              · have hActEq : activeStep = .document := by
-                  rename_i hne _; cases hc : (activeStep == .document) with
-                  | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
-                cases he : editorActor? with
-                | none =>
-                  rw [he] at hStep; dsimp only at hStep
-                  obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec s.ledger br (.inl ⟨he, rfl, rfl⟩)
-                  exact hPostEd s.ledger br .document .documentFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
-                | some ed =>
-                  rw [he] at hStep; dsimp only at hStep
-                  cases hcv : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
-                  | error _ => rw [hcv] at hStep; cases hStep
-                  | ok u =>
-                    cases u; rw [hcv] at hStep; dsimp only at hStep
-                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
-                      hEdSpec (recordFixerOnRun s.ledger br ed).1 (recordFixerOnRun s.ledger br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
-                    exact hPostEd _ _ .document .documentFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+              · split at hStep
+                · cases hStep
+                · have hActEq : activeStep = .document := by
+                    rename_i hne _ _; cases hc : (activeStep == .document) with
+                    | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
+                  cases he : editorActor? with
+                  | none =>
+                    rw [he] at hStep; dsimp only at hStep
+                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec ledObs br (.inl ⟨he, rfl, rfl⟩)
+                    exact hPostEd ledObs br .document .documentFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+                  | some ed =>
+                    rw [he] at hStep; dsimp only at hStep
+                    cases hcv : validateActorsCompatibleWithExistingCertifiers sObs (br.changes.map (·.changeId)) [ed] with
+                    | error _ => rw [hcv] at hStep; cases hStep
+                    | ok u =>
+                      cases u; rw [hcv] at hStep; dsimp only at hStep
+                      obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
+                        hEdSpec (recordFixerOnRun ledObs br ed).1 (recordFixerOnRun ledObs br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
+                      exact hPostEd _ _ .document .documentFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
           · rw [hph] at hStep; dsimp only at hStep
             split at hStep
             · cases hStep
             · split at hStep
               · cases hStep
-              · have hActEq : activeStep = .lint := by
-                  rename_i hne _; cases hc : (activeStep == .lint) with
-                  | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
-                cases he : editorActor? with
-                | none =>
-                  rw [he] at hStep; dsimp only at hStep
-                  obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec s.ledger br (.inl ⟨he, rfl, rfl⟩)
-                  exact hPostEd s.ledger br .lint .lintFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
-                | some ed =>
-                  rw [he] at hStep; dsimp only at hStep
-                  cases hcv : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
-                  | error _ => rw [hcv] at hStep; cases hStep
-                  | ok u =>
-                    cases u; rw [hcv] at hStep; dsimp only at hStep
-                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
-                      hEdSpec (recordFixerOnRun s.ledger br ed).1 (recordFixerOnRun s.ledger br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
-                    exact hPostEd _ _ .lint .lintFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+              · split at hStep
+                · cases hStep
+                · have hActEq : activeStep = .lint := by
+                    rename_i hne _ _; cases hc : (activeStep == .lint) with
+                    | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
+                  cases he : editorActor? with
+                  | none =>
+                    rw [he] at hStep; dsimp only at hStep
+                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec ledObs br (.inl ⟨he, rfl, rfl⟩)
+                    exact hPostEd ledObs br .lint .lintFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+                  | some ed =>
+                    rw [he] at hStep; dsimp only at hStep
+                    cases hcv : validateActorsCompatibleWithExistingCertifiers sObs (br.changes.map (·.changeId)) [ed] with
+                    | error _ => rw [hcv] at hStep; cases hStep
+                    | ok u =>
+                      cases u; rw [hcv] at hStep; dsimp only at hStep
+                      obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
+                        hEdSpec (recordFixerOnRun ledObs br ed).1 (recordFixerOnRun ledObs br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
+                      exact hPostEd _ _ .lint .lintFactualDefect hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
           · rw [hph] at hStep; dsimp only at hStep
             split at hStep
             · cases hStep
             · split at hStep
               · cases hStep
-              · have hActEq : activeStep = .lint := by
-                  rename_i hne _; cases hc : (activeStep == .lint) with
-                  | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
-                cases he : editorActor? with
-                | none =>
-                  rw [he] at hStep; dsimp only at hStep
-                  obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec s.ledger br (.inl ⟨he, rfl, rfl⟩)
-                  exact hPostEd s.ledger br .lint .deterministicMechanicalFormat hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
-                | some ed =>
-                  rw [he] at hStep; dsimp only at hStep
-                  cases hcv : validateActorsCompatibleWithExistingCertifiers s (br.changes.map (·.changeId)) [ed] with
-                  | error _ => rw [hcv] at hStep; cases hStep
-                  | ok u =>
-                    cases u; rw [hcv] at hStep; dsimp only at hStep
-                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
-                      hEdSpec (recordFixerOnRun s.ledger br ed).1 (recordFixerOnRun s.ledger br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
-                    exact hPostEd _ _ .lint .deterministicMechanicalFormat hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+              · split at hStep
+                · cases hStep
+                · have hActEq : activeStep = .lint := by
+                    rename_i hne _ _; cases hc : (activeStep == .lint) with
+                    | true => exact beq_iff_eq.mp hc | false => exact absurd (by simp [bne, hc]) hne
+                  cases he : editorActor? with
+                  | none =>
+                    rw [he] at hStep; dsimp only at hStep
+                    obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ := hEdSpec ledObs br (.inl ⟨he, rfl, rfl⟩)
+                    exact hPostEd ledObs br .lint .deterministicMechanicalFormat hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+                  | some ed =>
+                    rw [he] at hStep; dsimp only at hStep
+                    cases hcv : validateActorsCompatibleWithExistingCertifiers sObs (br.changes.map (·.changeId)) [ed] with
+                    | error _ => rw [hcv] at hStep; cases hStep
+                    | ok u =>
+                      cases u; rw [hcv] at hStep; dsimp only at hStep
+                      obtain ⟨hCore0, hSm1Ed, hEjEd, hEdBB, hEdRid, hEdPh, hEdDef, hEdAuth⟩ :=
+                        hEdSpec (recordFixerOnRun ledObs br ed).1 (recordFixerOnRun ledObs br ed).2 (.inr ⟨ed, he, hcv, rfl⟩)
+                      exact hPostEd _ _ .lint .deterministicMechanicalFormat hActEq (fun h => by cases h) hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hStep
+
+theorem handlePass1AutoEditReported_deterministicFormat_forbids_defects
+    (s : KernelState) (nowMs nextSeq : Nat) (runId : RunId) (step : CheckStep)
+    (headSha : CommitSha) (modifiedPaths : List String) (editorActor? : Option ActorId)
+    (f : ConfirmedDefectFinding) (rest : List ConfirmedDefectFinding)
+    (nonDefectFindings : List GateFinding) (disp : StepJournalDisposition) :
+    handlePass1AutoEditReported s nowMs nextSeq runId step .deterministicMechanicalFormat
+      headSha modifiedPaths editorActor? (f :: rest) nonDefectFindings ≠ .ok disp := by
+  intro h
+  unfold handlePass1AutoEditReported at h
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at h; cases h
+  | ok br =>
+    rw [hReq] at h; dsimp only at h
+    cases hpol : br.policy with
+    | none => rw [hpol] at h; cases h
+    | some pol =>
+      rw [hpol] at h; dsimp only at h
+      cases step with
+      | rebase | review | document | verify => cases h
+      | lint =>
+        cases hph : br.phase with
+        | sweeping activeStep pendingRecheck sweptHead =>
+          rw [hph] at h; dsimp only at h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          replace h := ite_error_eq_ok h
+          cases hed : editorActor? with
+          | none =>
+            rw [hed] at h
+            simp [Pass1AutoEditKind.emitsConfirmedDefect] at h
+          | some ed =>
+            rw [hed] at h; dsimp only at h
+            split at h
+            · cases h
+            · simp [Pass1AutoEditKind.emitsConfirmedDefect] at h
+        | _ => rw [hph] at h; cases h
+
+theorem handlePass1AutoEditReported_factual_requires_nonempty_defects
+    (s : KernelState) (nowMs nextSeq : Nat) (runId : RunId) (step : CheckStep)
+    (kind : Pass1AutoEditKind) (headSha : CommitSha) (modifiedPaths : List String)
+    (editorActor? : Option ActorId) (nonDefectFindings : List GateFinding)
+    (disp : StepJournalDisposition)
+    (hEm : kind.emitsConfirmedDefect = true) :
+    handlePass1AutoEditReported s nowMs nextSeq runId step kind
+      headSha modifiedPaths editorActor? [] nonDefectFindings ≠ .ok disp := by
+  intro h
+  unfold handlePass1AutoEditReported at h
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at h; cases h
+  | ok br =>
+    rw [hReq] at h; dsimp only at h
+    cases hpol : br.policy with
+    | none => rw [hpol] at h; cases h
+    | some pol =>
+      rw [hpol] at h; dsimp only at h
+      cases kind with
+      | deterministicMechanicalFormat => simp [Pass1AutoEditKind.emitsConfirmedDefect] at hEm
+      | documentFactualDefect | lintFactualDefect =>
+        cases step <;> dsimp only at h <;> try cases h
+        all_goals
+          cases hph : br.phase with
+          | sweeping activeStep pendingRecheck sweptHead =>
+            rw [hph] at h; dsimp only at h
+            replace h := ite_error_eq_ok h
+            replace h := ite_error_eq_ok h
+            replace h := ite_error_eq_ok h
+            cases hed : editorActor? with
+            | none =>
+              rw [hed] at h
+              simp [Pass1AutoEditKind.emitsConfirmedDefect] at h
+            | some ed =>
+              rw [hed] at h; dsimp only at h
+              split at h
+              · cases h
+              · simp [Pass1AutoEditKind.emitsConfirmedDefect] at h
+          | _ => rw [hph] at h; cases h
+
+theorem handlePass1AutoEditReported_nonDefectFindings_forbids_confirmed
+    (s : KernelState) (nowMs nextSeq : Nat) (runId : RunId) (step : CheckStep)
+    (kind : Pass1AutoEditKind) (headSha : CommitSha) (modifiedPaths : List String)
+    (editorActor? : Option ActorId) (defectsIfFactual : List ConfirmedDefectFinding)
+    (nonDefectFindings : List GateFinding) (disp : StepJournalDisposition)
+    (hConf : nonDefectFindings.any GateFinding.isConfirmedDefect = true) :
+    handlePass1AutoEditReported s nowMs nextSeq runId step kind
+      headSha modifiedPaths editorActor? defectsIfFactual nonDefectFindings ≠ .ok disp := by
+  intro h
+  unfold handlePass1AutoEditReported at h
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at h; cases h
+  | ok br =>
+    rw [hReq] at h; dsimp only at h
+    cases hpol : br.policy with
+    | none => rw [hpol] at h; cases h
+    | some pol =>
+      rw [hpol] at h; dsimp only at h
+      cases step <;> cases kind <;> dsimp only at h <;> try cases h
+      all_goals
+        cases hph : br.phase with
+        | sweeping activeStep pendingRecheck sweptHead =>
+          rw [hph] at h; dsimp only at h
+          replace h := ite_error_eq_ok h
+          simp [hConf] at h
+        | _ => rw [hph] at h; cases h
 
 theorem handleReviewStepReported_preserves
     {ownership : RepoOwnership} {s s' : KernelState} {nowMs nextSeq : Nat}

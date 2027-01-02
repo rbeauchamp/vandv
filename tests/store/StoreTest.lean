@@ -772,7 +772,7 @@ def testLegacyDocFactualAccuracyReplay (base : String) : IO Unit := do
       description := "Historical documentation factual drift stored with rule:doc-factual-accuracy"
       repairIntroduced := false }
   let (s6, _) ← stepAndCommit "legacy-doc-defect" store s5 2050
-    (.pass1AutoEditReported e1.runId .document .documentFactualDefect headB ["docs/guide.md"] (some docEditor) (some legacyFinding))
+    (.pass1AutoEditReported e1.runId .document .documentFactualDefect headB ["docs/guide.md"] (some docEditor) [legacyFinding] [])
 
   let br6 ← match findBranchRunByRunId? s6 e1.runId with
     | some br => pure br
@@ -871,6 +871,143 @@ def testOrphanReapCodecRoundtrip : IO Unit := do
     let decoded ← expectOk "orphan codec decode" (decodePersistedEventJson encoded)
     requireTrue "orphan codec roundtrip exact equality" (decoded == ev)
 
+def testPass1MultiDefectAndLegacyCodecReplay (base : String) : IO Unit := do
+  let home := base ++ "/pass1-multi-codec-home"
+  let repoStr := "owner/vandv-pass1-multi"
+  let store ← expectOk "pass1-multi open store" (← openReadWrite home defaultDbFileName { snapshotInterval := 2, maxSnapshotsPerRepo := 4 })
+  let pol ← mkPolicy repoStr
+  let headB ← expectOk "pass1-multi hb" (CommitSha.parse shaB)
+  let docEditor ← expectOk "pass1-multi editor" (ActorId.parse "doc-editor")
+  let e1 ← mkEntry repoStr "run-p1-multi" "cs-p1-multi" "feat/pass1-multi" shaB
+    [⟨"chg-p1-multi-1", "Verify multi-defect pass-1 journal round-trip and legacy singular replay", ["author-1"]⟩]
+  let s0 := init e1.ownership
+  let (s1, _) ← stepAndCommit "p1-enter" store s0 3000 (.enterChangeSet e1)
+  let k1 ← getPendingKey "p1-k1" s1 e1.runId
+  let (s2, _) ← stepAndCommit "p1-pol" store s1 3010 (.effectCompleted k1 (.policyLoaded pol))
+  let k2 ← getPendingKey "p1-k2" s2 e1.runId
+  let (s3, _) ← stepAndCommit "p1-wt" store s2 3020 (.effectCompleted k2 (.worktreePrepared "wt-p1-1" headB .clean))
+  let k3 ← getPendingKey "p1-k3" s3 e1.runId
+  let (s4, _) ← stepAndCommit "p1-reb" store s3 3030 (.effectCompleted k3 (.rebaseCompleted headB .clean true true []))
+  let revClean ← expectOk "p1-rev-clean" (ReviewStepReport.construct pol headB ["docs/guide.md"] ["docs/guide.md"] [])
+  let (s5, _) ← stepAndCommit "p1-rev" store s4 3040 (.reviewStepReported e1.runId revClean)
+
+  let sc1 ← expectOk "p1-sc1" (SpecificScope.parseRepoFile "docs/guide.md" true)
+  let sc2 ← expectOk "p1-sc2" (SpecificScope.parsePackageDir "docs" true)
+  let src1 ← expectOk "p1-src1" (DefectSource.construct e1.repo none (some sc1))
+  let src2 ← expectOk "p1-src2" (DefectSource.construct e1.repo none (some sc2))
+  let cid ← expectOk "p1-cid" (ChangeId.parse "chg-p1-multi-1")
+  let rc1 ← expectOk "p1-rc1" (RootCause.construct .spec "First factual doc drift")
+  let rc2 ← expectOk "p1-rc2" (RootCause.construct .spec "Second factual doc drift")
+  let fid1 ← expectOk "p1-fid1" (FindingId.parse "f-p1-m1")
+  let fid2 ← expectOk "p1-fid2" (FindingId.parse "f-p1-m2")
+  let fidObs ← expectOk "p1-fobs" (FindingId.parse "f-p1-obs")
+  let cf1 : ConfirmedDefectFinding :=
+    { findingId := fid1, runId := e1.runId, source := src1, attributedChanges := OccurrenceKey.singleton cid,
+      rootCauses := NonEmptyList.singleton rc1, contentKey := "p1-multi-1",
+      description := "First multi-defect document finding", repairIntroduced := false }
+  let cf2 : ConfirmedDefectFinding :=
+    { findingId := fid2, runId := e1.runId, source := src2, attributedChanges := OccurrenceKey.singleton cid,
+      rootCauses := NonEmptyList.singleton rc2, contentKey := "p1-multi-2",
+      description := "Second multi-defect document finding", repairIntroduced := false }
+  let obs1 : GateFinding := .nonBlockingObservation fidObs e1.runId "Non-blocking style suggestion"
+  let (s6, _) ← stepAndCommit "p1-multi-doc" store s5 3050
+    (.pass1AutoEditReported e1.runId .document .documentFactualDefect headB [] none [cf1, cf2] [obs1]) true
+  requireTrue "p1-multi ledger observed 2 confirmed defects and 1 observation"
+    (s6.ledger.totalConfirmedDefectsObserved == 2 && s6.ledger.totalNonBlockingObservations == 1)
+  let br6 ← match findBranchRunByRunId? s6 e1.runId with
+    | some br => pure br
+    | none => throw (IO.userError "StoreTest FAILED (p1-multi): missing br6")
+  requireTrue "p1-multi branch run has 2 open defects" (br6.defects.length == 2)
+
+  let allEntries ← expectOk "p1-multi loadAllJournalEntries" (← loadAllJournalEntries store e1.repo)
+  for entry in allEntries do
+    let rt ← expectOk s!"p1-multi journal entry {entry.seqNo} roundtrip"
+      (decodeJournalEntryJson (encodeJournalEntryJson entry))
+    requireTrue s!"p1-multi journal entry {entry.seqNo} equality" (rt == entry)
+  let rehydSnap ← expectOk "p1-multi rehydrateRepoState" (← rehydrateRepoState store e1.ownership)
+  let rehydFull ← expectOk "p1-multi replayFull" (replayFull e1.ownership allEntries)
+  requireTrue "p1-multi rehydrateRepoState == replayFull == live s6"
+    (rehydSnap == rehydFull && rehydSnap == s6)
+
+  let legacySomeJson : JsonValue :=
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str e1.runId.value)
+      , ("step", .str "document")
+      , ("edit_kind", .str "document-factual-defect")
+      , ("head_sha", .str headB.value)
+      , ("modified_paths", .arr [.str "docs/guide.md"])
+      , ("editor_actor", .str docEditor.value)
+      , ("defect_if_factual", encConfirmedDefectFinding cf1) ]
+  let decLegacySome ← expectOk "p1-legacy singular defect_if_factual decodes" (decodePersistedEvent legacySomeJson)
+  requireTrue "p1-legacy singular defect_if_factual matches 1-element defects list"
+    (decLegacySome == .pass1AutoEditReported e1.runId .document .documentFactualDefect headB ["docs/guide.md"] (some docEditor) [cf1] [])
+
+  let legacyNullJson : JsonValue :=
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str e1.runId.value)
+      , ("step", .str "lint")
+      , ("edit_kind", .str "deterministic-mechanical-format")
+      , ("head_sha", .str headB.value)
+      , ("modified_paths", .arr [.str "src/app.lean"])
+      , ("editor_actor", .str docEditor.value)
+      , ("defect_if_factual", .null) ]
+  let decLegacyNull ← expectOk "p1-legacy null defect_if_factual decodes" (decodePersistedEvent legacyNullJson)
+  requireTrue "p1-legacy null defect_if_factual matches empty defects list"
+    (decLegacyNull == .pass1AutoEditReported e1.runId .lint .deterministicMechanicalFormat headB ["src/app.lean"] (some docEditor) [] [])
+
+  let prefixEntries := allEntries.take 5
+  let legacyEntry6 : JournalEntry :=
+    { seqNo := 6, repo := e1.repo, timestampMs := 3050, event := decLegacySome }
+  let rehydLegacy ← expectOk "p1-legacy journal entry replays cleanly"
+    (replayFull e1.ownership (prefixEntries ++ [legacyEntry6]))
+  requireTrue "p1-legacy replay recorded 1 defect and 0 observations"
+    (rehydLegacy.ledger.totalConfirmedDefectsObserved == 1 && rehydLegacy.ledger.totalNonBlockingObservations == 0)
+
+  let bothKeysJson : JsonValue :=
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str e1.runId.value)
+      , ("step", .str "document")
+      , ("edit_kind", .str "document-factual-defect")
+      , ("head_sha", .str headB.value)
+      , ("modified_paths", .arr [])
+      , ("editor_actor", .null)
+      , ("defect_if_factual", encConfirmedDefectFinding cf1)
+      , ("defects_if_factual", .arr [encConfirmedDefectFinding cf1]) ]
+  requireTrue "p1-codec rejects both defect_if_factual and defects_if_factual"
+    (match decodePersistedEvent bothKeysJson with | .error (.schemaViolation "persisted_event" _) => true | _ => false)
+
+  let badPluralNullJson : JsonValue :=
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str e1.runId.value)
+      , ("step", .str "document")
+      , ("edit_kind", .str "document-factual-defect")
+      , ("head_sha", .str headB.value)
+      , ("modified_paths", .arr [])
+      , ("editor_actor", .null)
+      , ("defects_if_factual", .null) ]
+  requireTrue "p1-codec rejects null defects_if_factual"
+    (match decodePersistedEvent badPluralNullJson with | .error (.schemaViolation "persisted_event.defects_if_factual" _) => true | _ => false)
+
+  let badNonDefNullJson : JsonValue :=
+    .obj
+      [ ("kind", .str "pass1-auto-edit-reported")
+      , ("run_id", .str e1.runId.value)
+      , ("step", .str "document")
+      , ("edit_kind", .str "document-factual-defect")
+      , ("head_sha", .str headB.value)
+      , ("modified_paths", .arr [])
+      , ("editor_actor", .null)
+      , ("defects_if_factual", .arr [encConfirmedDefectFinding cf1])
+      , ("non_defect_findings", .null) ]
+  requireTrue "p1-codec rejects null non_defect_findings"
+    (match decodePersistedEvent badNonDefNullJson with | .error (.schemaViolation "persisted_event.non_defect_findings" _) => true | _ => false)
+
+  let _ ← expectOk "p1-multi close store" (← store.close)
+
 public def main (args : List String) : IO UInt32 := do
   let base ← match args with
     | [dir] => pure dir
@@ -883,6 +1020,7 @@ public def main (args : List String) : IO UInt32 := do
   testReviewReportGlobMetacharFallback
   testAutoFixBudgetsCodecCompat
   testLegacyDocFactualAccuracyReplay base
+  testPass1MultiDefectAndLegacyCodecReplay base
   testAuthorResweepCodecRoundtrip
   testOrphanReapCodecRoundtrip
   testMeasuredLatencies base

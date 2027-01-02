@@ -495,7 +495,8 @@ inductive InputEvent where
   | verifyStepReported (runId : RunId) (report : VerifyStepReport)
   | pass1AutoEditReported (runId : RunId) (step : CheckStep) (kind : Pass1AutoEditKind)
       (headSha : CommitSha) (modifiedPaths : List String) (editorActor : Option ActorId)
-      (defectIfFactual : Option ConfirmedDefectFinding)
+      (defectsIfFactual : List ConfirmedDefectFinding)
+      (nonDefectFindings : List GateFinding)
   | cleanStepCompleted (runId : RunId) (step : CheckStep) (headSha : CommitSha)
   | submitClosureProposals (runId : RunId) (proposals : NonEmptyList ClosureProposal)
   | ownerDecided (runId : Option RunId) (decision : OwnerDecision)
@@ -753,7 +754,8 @@ inductive PersistedEvent where
   | verifyStepReported (runId : RunId) (report : VerifyStepReport)
   | pass1AutoEditReported (runId : RunId) (step : CheckStep) (kind : Pass1AutoEditKind)
       (headSha : CommitSha) (modifiedPaths : List String) (editorActor : Option ActorId)
-      (defectIfFactual : Option ConfirmedDefectFinding)
+      (defectsIfFactual : List ConfirmedDefectFinding)
+      (nonDefectFindings : List GateFinding)
   | cleanStepCompleted (runId : RunId) (step : CheckStep) (headSha : CommitSha)
   | submitClosureProposals (runId : RunId) (proposals : NonEmptyList PersistedClosureProposal)
   | ownerDecided (runId : Option RunId) (decision : PersistedOwnerDecision)
@@ -793,7 +795,8 @@ def eraseToPersistedEvent : InputEvent → PersistedEvent
   | .enterChangeSet req => .enterChangeSet req
   | .reviewStepReported rid r => .reviewStepReported rid r
   | .verifyStepReported rid r => .verifyStepReported rid r
-  | .pass1AutoEditReported rid st k sha mod ed d => .pass1AutoEditReported rid st k sha mod ed d
+  | .pass1AutoEditReported rid st k sha mod ed ds nds =>
+    .pass1AutoEditReported rid st k sha mod ed ds nds
   | .cleanStepCompleted rid st sha => .cleanStepCompleted rid st sha
   | .submitClosureProposals rid ps => .submitClosureProposals rid (ps.map eraseClosureProposal)
   | .ownerDecided rid d => .ownerDecided rid (eraseOwnerDecision d)

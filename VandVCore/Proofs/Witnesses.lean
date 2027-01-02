@@ -761,6 +761,38 @@ theorem orphanReap2_step_eq :
   simp only [hTrim', hEmpty', hCtrl', Bool.false_eq_true, ↓reduceIte, finalizeTransition,
     sOrphan2After, brOrphan2After, hSub]
 
+noncomputable def wObsFind : FindingId := ⟨"f-obs-doc", by decide⟩
+
+noncomputable def wDocObs : GateFinding :=
+  .nonBlockingObservation wObsFind wRun1 "minor doc formatting suggestion"
+
+noncomputable def cleanTraceToDocument : List (Nat × InputEvent) :=
+  enterToReviewEvents wEntry1 wPolicyDisable 0 1 ++
+  [ (5, .reviewStepReported wRun1 (wRevClean wShaA)) ]
+
+theorem cleanToDoc_ok : (applyTrace (init wOwnership) cleanTraceToDocument).isSome = true := by decide
+noncomputable def sCleanDoc : KernelState :=
+  (applyTrace (init wOwnership) cleanTraceToDocument).get cleanToDoc_ok
+theorem sCleanDoc_br_ok : (findBranchRunByRunId? sCleanDoc wRun1).isSome = true := by decide
+noncomputable def brCleanDoc : BranchRunState :=
+  (findBranchRunByRunId? sCleanDoc wRun1).get sCleanDoc_br_ok
+
+noncomputable def wDocDef1 : ConfirmedDefectFinding := wFinding wFind1 wRun1 wChg1 "doc-drift-1"
+noncomputable def wDocDef2 : ConfirmedDefectFinding := wFinding wFind2 wRun1 wChg1 "doc-drift-2"
+
+theorem pass1MultiDocStep_ok :
+    (nextStateOf (step sCleanDoc 6
+      (.pass1AutoEditReported wRun1 .document .documentFactualDefect wShaA [] none
+        [wDocDef1, wDocDef2] [wDocObs]))).isSome = true := by decide
+noncomputable def pass1MultiDocPair :=
+  (nextStateOf (step sCleanDoc 6
+    (.pass1AutoEditReported wRun1 .document .documentFactualDefect wShaA [] none
+      [wDocDef1, wDocDef2] [wDocObs]))).get pass1MultiDocStep_ok
+theorem pass1MultiDocBr_ok :
+    (findBranchRunByRunId? pass1MultiDocPair.1 wRun1).isSome = true := by decide
+noncomputable def brPass1MultiDoc : BranchRunState :=
+  (findBranchRunByRunId? pass1MultiDocPair.1 wRun1).get pass1MultiDocBr_ok
+
 public section
 
 theorem witness_o1 :
@@ -1220,6 +1252,40 @@ theorem witness_roundTimer :
       step_eq_of_nextStateOf_isSome o13Step_ok,
       option_get_eq_some o13Br_ok,
       by decide, by decide⟩⟩
+
+theorem witness_pass1_multiDefect_readOnly :
+    ∃ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (runId : RunId)
+      (br br' : BranchRunState) (headSha : CommitSha)
+      (f1 f2 : ConfirmedDefectFinding) (obs : GateFinding)
+      (openIds : NonEmptyList DefectId) (rem : List CheckStep) (cmds : List EffectCommand),
+      Reachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      step s nowMs (.pass1AutoEditReported runId .document .documentFactualDefect headSha [] none [f1, f2] [obs]) =
+        .ok (.appended s' cmds) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.defects.length = 2 ∧
+      br'.phase = .firstPrinciplesRCA openIds rem headSha ∧
+      openIds.length = 2 ∧
+      s'.ledger.totalConfirmedDefectsObserved = 2 ∧
+      s'.ledger.totalNonBlockingObservations = 1 ∧
+      s'.ledger.changeAuthors = s.ledger.changeAuthors := by
+  refine ⟨wOwnership, sCleanDoc, pass1MultiDocPair.1, 6, wRun1, brCleanDoc, brPass1MultiDoc, wShaA,
+    wDocDef1, wDocDef2, wDocObs, ?_, ?_, pass1MultiDocPair.2,
+    reachable_of_applyTrace cleanTraceToDocument .init (option_get_eq_some cleanToDoc_ok),
+    option_get_eq_some sCleanDoc_br_ok,
+    step_eq_of_nextStateOf_isSome pass1MultiDocStep_ok,
+    option_get_eq_some pass1MultiDocBr_ok,
+    by decide, ?_, ?_, by decide, by decide, by decide⟩
+  · exact
+      match brPass1MultiDoc.phase with
+      | .firstPrinciplesRCA ids _ _ => ids
+      | _ => NonEmptyList.singleton wDef1
+  · exact
+      match brPass1MultiDoc.phase with
+      | .firstPrinciplesRCA _ rem _ => rem
+      | _ => []
+  · decide
+  · decide
 
 end
 

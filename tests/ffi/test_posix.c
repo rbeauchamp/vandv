@@ -345,19 +345,26 @@ static void test_fsync_and_local_fs(const char *base) {
   CHECK(vv_is_local_linux_magic(0xDEADBEEFu) == 0);  /* unknown */
 }
 
-static long read_pid_from_file(const char *path) {
-  char buf[128];
-  int fd = open(path, O_RDONLY);
-  CHECK(fd >= 0);
-  ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  close(fd);
-  CHECK(n > 0);
-  buf[n] = '\0';
-  return strtol(buf, NULL, 10);
+static void open_sentinel_pipe(int pfd[2]) {
+  CHECK(pipe(pfd) == 0);
+  CHECK(fcntl(pfd[0], F_SETFD, FD_CLOEXEC) == 0);
+  CHECK(fcntl(pfd[1], F_SETFD, FD_CLOEXEC) == 0);
+  int fl = fcntl(pfd[0], F_GETFL);
+  CHECK(fl >= 0);
+  CHECK(fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK) == 0);
+}
+
+static void assert_grandchild_pipe_reaped(int rfd) {
+  char ch = '\0';
+  ssize_t n;
+  do { n = read(rfd, &ch, 1); } while (n < 0 && errno == EINTR);
+  CHECK(n == 1 && ch == 'R');
+  do { n = read(rfd, &ch, 1); } while (n < 0 && errno == EINTR);
+  CHECK(n == 0);
 }
 
 static void test_pgid_reaping_and_env(const char *base) {
-  char outp[PATH_MAX], gc1p[PATH_MAX], gc2p[PATH_MAX];
+  char outp[PATH_MAX], fifo1[PATH_MAX], fifo2[PATH_MAX];
   vv_proc_result_t res;
   int fd = -1, e = 0;
 
@@ -401,34 +408,42 @@ static void test_pgid_reaping_and_env(const char *base) {
   CHECK(run_child_check(child_waitpid_echild_test, base) == 0);
 
   /* 2. Timeout + SIGTERM-ignoring child AND detached grandchild sleeper must BOTH be reaped. */
-  join2(gc1p, sizeof(gc1p), base, "gc1.pid");
-  CHECK(vv_open_nofollow(gc1p, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &fd, &e) == VV_OK);
-  char *argv2[] = {
-    "/bin/sh", "-c",
-    "trap '' TERM; (trap '' TERM; exec sleep 60) </dev/null >/dev/null 2>&1 & echo $!; wait",
-    NULL
-  };
-  CHECK(vv_run_pgid("/bin/sh", argv2, NULL, base, fd, -1, 300u, 100u, &res, &e) == VV_ERR_TIMEOUT);
-  CHECK(vv_close_fd(fd, &e) == VV_OK);
-  CHECK(res.timed_out == 1 && res.term_sig == SIGKILL);
-  long gp1 = read_pid_from_file(gc1p);
-  CHECK(gp1 > 1);
-  CHECK(kill((pid_t)gp1, 0) == -1 && errno == ESRCH);
+  join2(fifo1, sizeof(fifo1), base, "gc1.ready");
+  CHECK(mkfifo(fifo1, 0600) == 0);
+  {
+    int pfd[2] = { -1, -1 };
+    open_sentinel_pipe(pfd);
+    char *argv2[] = {
+      "/bin/sh", "-c",
+      "trap '' TERM; (trap '' TERM; printf R >&2; printf '1\\n' >\"$1\"; exec sleep 60) </dev/null >/dev/null & exec 2>/dev/null; read _ <\"$1\"; wait",
+      "sh", fifo1, NULL
+    };
+    CHECK(vv_run_pgid("/bin/sh", argv2, NULL, base, -1, pfd[1], 500u, 100u, &res, &e) == VV_ERR_TIMEOUT);
+    CHECK(close(pfd[1]) == 0);
+    CHECK(res.timed_out == 1 && res.term_sig == SIGKILL);
+    assert_grandchild_pipe_reaped(pfd[0]);
+    CHECK(close(pfd[0]) == 0);
+    CHECK(unlink(fifo1) == 0);
+  }
 
   /* 3. Direct child exits 0 leaving detached orphan grandchild -> grandchild reaped immediately. */
-  join2(gc2p, sizeof(gc2p), base, "gc2.pid");
-  CHECK(vv_open_nofollow(gc2p, VV_OPEN_CREATE_0600 | VV_OPEN_TRUNC, &fd, &e) == VV_OK);
-  char *argv3[] = {
-    "/bin/sh", "-c",
-    "(exec sleep 60) </dev/null >/dev/null 2>&1 & echo $!",
-    NULL
-  };
-  CHECK(vv_run_pgid("/bin/sh", argv3, NULL, base, fd, -1, 5000u, 150u, &res, &e) == VV_OK);
-  CHECK(vv_close_fd(fd, &e) == VV_OK);
-  CHECK(res.timed_out == 0 && res.exit_code == 0);
-  long gp2 = read_pid_from_file(gc2p);
-  CHECK(gp2 > 1);
-  CHECK(kill((pid_t)gp2, 0) == -1 && errno == ESRCH);
+  join2(fifo2, sizeof(fifo2), base, "gc2.ready");
+  CHECK(mkfifo(fifo2, 0600) == 0);
+  {
+    int pfd[2] = { -1, -1 };
+    open_sentinel_pipe(pfd);
+    char *argv3[] = {
+      "/bin/sh", "-c",
+      "(printf R >&2; printf '1\\n' >\"$1\"; exec sleep 60) </dev/null >/dev/null & exec 2>/dev/null; read _ <\"$1\"",
+      "sh", fifo2, NULL
+    };
+    CHECK(vv_run_pgid("/bin/sh", argv3, NULL, base, -1, pfd[1], 5000u, 150u, &res, &e) == VV_OK);
+    CHECK(close(pfd[1]) == 0);
+    CHECK(res.timed_out == 0 && res.exit_code == 0);
+    assert_grandchild_pipe_reaped(pfd[0]);
+    CHECK(close(pfd[0]) == 0);
+    CHECK(unlink(fifo2) == 0);
+  }
 }
 
 typedef struct {

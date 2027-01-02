@@ -804,10 +804,10 @@ def checkReg2Pass1FactualProtectedPath : Except String Unit := do
       (some "unvalidated-boundary-input") "docs/POLICY.md" "doc-fact-1" false)
   let cf ← match fRaw with | .confirmedDefect c => pure c | _ => throw "[reg2] expected confirmedDefect"
   let rejMissing ← expectErr "reg2-missing-def"
-    (step sDoc 115 (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) none))
+    (step sDoc 115 (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) [] []))
   assertTrue "reg2-missing-def-err" (rejMissing == .factualPass1MissingDefect)
   let (sParked, _) ← stepAppended "reg2-prot-park" sDoc 120
-    (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) (some cf))
+    (.pass1AutoEditReported entry.runId .document .documentFactualDefect headC ["docs/POLICY.md"] (some editor1) [cf] [])
   let brParked ← getBr "reg2-br-parked" sParked entry.runId
   assertTrue "reg2-defect-retained" (brParked.defects.length == 1 && sParked.ledger.sm1.length == 1)
   let _ ← expectOk "reg2-snap-parked" (validatePersistedSnapshot entry.ownership (takeSnapshot sParked))

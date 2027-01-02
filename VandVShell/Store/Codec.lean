@@ -2030,7 +2030,7 @@ def persistedEventKind : PersistedEvent → String
   | .enterChangeSet _ => "enter-changeset"
   | .reviewStepReported _ _ => "review-step-reported"
   | .verifyStepReported _ _ => "verify-step-reported"
-  | .pass1AutoEditReported _ _ _ _ _ _ _ => "pass1-auto-edit-reported"
+  | .pass1AutoEditReported _ _ _ _ _ _ _ _ => "pass1-auto-edit-reported"
   | .cleanStepCompleted _ _ _ => "clean-step-completed"
   | .submitClosureProposals _ _ => "submit-closure-proposals"
   | .ownerDecided _ _ => "owner-decided"
@@ -2050,7 +2050,7 @@ def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String :
     .obj [("kind", .str "review-step-reported"), ("run_id", .str rid.value), ("report", encReviewStepReport rep reviewIgnoreHint)]
   | .verifyStepReported rid rep =>
     .obj [("kind", .str "verify-step-reported"), ("run_id", .str rid.value), ("report", encVerifyStepReport rep)]
-  | .pass1AutoEditReported rid st kind h mods ed def? =>
+  | .pass1AutoEditReported rid st kind h mods ed defs nonDefs =>
     .obj
       [ ("kind", .str "pass1-auto-edit-reported")
       , ("run_id", .str rid.value)
@@ -2059,7 +2059,8 @@ def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String :
       , ("head_sha", .str h.value)
       , ("modified_paths", encList JsonValue.str mods)
       , ("editor_actor", encOpt (fun a => .str a.value) ed)
-      , ("defect_if_factual", encOpt encConfirmedDefectFinding def?) ]
+      , ("defects_if_factual", encList encConfirmedDefectFinding defs)
+      , ("non_defect_findings", encList encGateFinding nonDefs) ]
   | .cleanStepCompleted rid st h =>
     .obj [("kind", .str "clean-step-completed"), ("run_id", .str rid.value), ("step", encCheckStep st), ("head_sha", .str h.value)]
   | .submitClosureProposals rid props =>
@@ -2090,7 +2091,8 @@ def encodePersistedEvent (ev : PersistedEvent) (reviewIgnoreHint : List String :
 def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := do
   let es ← jsonObjectStrict "persisted_event" v
     [ "kind", "request", "run_id", "report", "step", "edit_kind", "head_sha",
-      "modified_paths", "editor_actor", "defect_if_factual", "proposals",
+      "modified_paths", "editor_actor", "defect_if_factual", "defects_if_factual",
+      "non_defect_findings", "proposals",
       "decision", "change_id", "destination_changeset_id", "key", "outcome",
       "observed", "observed_head", "new_head", "cleanliness", "author_actors",
       "ci", "escape" ]
@@ -2105,6 +2107,22 @@ def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := 
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
       (← decVerifyStepReport (← reqField "persisted_event" es "report")))
   | "pass1-auto-edit-reported" =>
+    let hasPlural := (jsonFindEntry es "defects_if_factual").isSome
+    let hasLegacy := (jsonFindEntry es "defect_if_factual").isSome
+    let defects ←
+      if hasPlural && hasLegacy then
+        .error (errMsg "persisted_event"
+          "pass1-auto-edit-reported cannot specify both defect_if_factual and defects_if_factual")
+      else if hasPlural then
+        reqList "persisted_event" es "defects_if_factual" decConfirmedDefectFinding
+      else
+        match ← decOpt decConfirmedDefectFinding (optField es "defect_if_factual") with
+        | some f => .ok [f]
+        | none => .ok []
+    let nonDefects ←
+      match jsonFindEntry es "non_defect_findings" with
+      | none => .ok []
+      | some ndv => decodeList "persisted_event.non_defect_findings" decGateFinding ndv
     .ok (.pass1AutoEditReported
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
       (← decCheckStep (← reqField "persisted_event" es "step"))
@@ -2112,7 +2130,8 @@ def decodePersistedEvent (v : JsonValue) : Except DecodeError PersistedEvent := 
       (← CommitSha.parse (← reqStr "persisted_event" es "head_sha"))
       (← reqStrList "persisted_event" es "modified_paths")
       (← decOpt (decodeStringWith "actor_id" ActorId.parse) (optField es "editor_actor"))
-      (← decOpt decConfirmedDefectFinding (optField es "defect_if_factual")))
+      defects
+      nonDefects)
   | "clean-step-completed" =>
     .ok (.cleanStepCompleted
       (← RunId.parse (← reqStr "persisted_event" es "run_id"))
