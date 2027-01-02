@@ -465,15 +465,24 @@ theorem handlePass1AutoEditReported_disp_spec
                   | .error err => .error err
                   | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
                 | none =>
-                  if headSha != sweptHead then
-                    let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
-                    match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
-                    | .error err => .error err
-                    | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
-                  else
-                    match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 st pendingRecheck headSha nowMs with
-                    | .error err => .error err
-                    | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)) :
+                  match (nonDefs.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+                  | some fsrc =>
+                    let flakeRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                    .ok (finalizeTransition sIng sIng.ledger
+                      { br1 with
+                        phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st fsrc))
+                          (.resumeSweepStep st headSha flakeRecheck)
+                        stepStartedAtMs := nowMs } nowMs [])
+                  | none =>
+                    if headSha != sweptHead then
+                      let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                      match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
+                      | .error err => .error err
+                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+                    else
+                      match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 st pendingRecheck headSha nowMs with
+                      | .error err => .error err
+                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)) :
               Except DomainRejection StepJournalDisposition) = .ok disp →
             sIng.seqNo = s.seqNo →
             ∃ s' cmds, disp = .appended s' cmds ∧ s'.seqNo = s.seqNo + 1 ∧ noPushCmd cmds := by
@@ -494,14 +503,16 @@ theorem handlePass1AutoEditReported_disp_spec
             | none =>
               rw [hOpen] at ht; dsimp only at ht
               split at ht
+              · exact ok_finalize_disp_spec_seq hSeq ht noPushCmd_nil
               · split at ht
-                · cases ht
-                · rename_i l' b' cs he
-                  exact ok_finalize_disp_spec_seq hSeq ht (enterSweepStep_noPush he)
-              · split at ht
-                · cases ht
-                · rename_i l' b' cs ha
-                  exact ok_finalize_disp_spec_seq hSeq ht (advanceAfterCleanStep_noPush ha)
+                · split at ht
+                  · cases ht
+                  · rename_i l' b' cs he
+                    exact ok_finalize_disp_spec_seq hSeq ht (enterSweepStep_noPush he)
+                · split at ht
+                  · cases ht
+                  · rename_i l' b' cs ha
+                    exact ok_finalize_disp_spec_seq hSeq ht (advanceAfterCleanStep_noPush ha)
         rcases hsk with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩
         · rw [hph] at h; dsimp only at h
           replace h := ite_error_eq_ok h

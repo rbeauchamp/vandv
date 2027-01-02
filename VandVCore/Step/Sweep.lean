@@ -548,6 +548,7 @@ def handlePass1AutoEditReported
             .error (.fixerActorRequired "pass1 auto-edit modifying paths or advancing HEAD requires explicit editorActor")
           else
             let ledObs := recordNonDefectFindings s.ledger nonDefectFindings
+            let flakes := nonDefectFindings.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none
             let sObs : KernelState := { s with ledger := ledObs }
             let edRes : Except DomainRejection (RepoLedger × BranchRunState) :=
               match editorActor? with
@@ -594,15 +595,24 @@ def handlePass1AutoEditReported
                     | .error err => .error err
                     | .ok (brRca, cmds) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
                   | none =>
-                    if headSha != sweptHead then
-                      let brNext := if kind.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
-                      match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
-                      | .error err => .error err
-                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
-                    else
-                      match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 step pendingRecheck headSha nowMs with
-                      | .error err => .error err
-                      | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+                    match flakes.head? with
+                    | some fsrc =>
+                      let flakeRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                      .ok (finalizeTransition sIng sIng.ledger
+                        { br1 with
+                          phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake step fsrc))
+                            (.resumeSweepStep step headSha flakeRecheck)
+                          stepStartedAtMs := nowMs } nowMs [])
+                    | none =>
+                      if headSha != sweptHead then
+                        let brNext := if kind.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                        match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
+                        | .error err => .error err
+                        | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
+                      else
+                        match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 step pendingRecheck headSha nowMs with
+                        | .error err => .error err
+                        | .ok (led', br', cmds) => .ok (finalizeTransition sIng led' br' nowMs cmds)
         | other => .error (.invalidPhase "sweeping" (reprStr other))
       | _, _ =>
         .error (.invalidPhase "document(factual) or lint(factual/deterministicMechanicalFormat)" s!"({reprStr step}, {reprStr kind})")

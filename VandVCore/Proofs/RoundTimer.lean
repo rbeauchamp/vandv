@@ -1274,19 +1274,22 @@ theorem parked_to_working_resets_roundStartedAtMs
                               exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
                                 (by rw [(enterFirstPrinciplesRCA_preserves_roundStartedAtMs hRca).2, hP.1]; exact hNe)
                           · split at hPers
+                            · exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                                (by rw [hP.1]; exact hNe)
                             · split at hPers
-                              · cases hPers
-                              · rename_i l' b' cs he
-                                exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                                  (by
-                                    have hEr := (enterSweepStep_preserves_roundStartedAtMs he).2
-                                    simp only [Bool.false_eq_true, ↓reduceIte] at hEr
-                                    rw [hEr, hP.1]; exact hNe)
-                            · split at hPers
-                              · cases hPers
-                              · rename_i l' b' cs ha
-                                exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
-                                  (by rw [(advanceAfterCleanStep_preserves_roundStartedAtMs ha).2, hP.1]; exact hNe)
+                              · split at hPers
+                                · cases hPers
+                                · rename_i l' b' cs he
+                                  exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                                    (by
+                                      have hEr := (enterSweepStep_preserves_roundStartedAtMs he).2
+                                      simp only [Bool.false_eq_true, ↓reduceIte] at hEr
+                                      rw [hEr, hP.1]; exact hNe)
+                              · split at hPers
+                                · cases hPers
+                                · rename_i l' b' cs ha
+                                  exact parked_to_working_of_ingest_finalize hInv hFind hParked hP.2 hPers hFind' hWorking
+                                    (by rw [(advanceAfterCleanStep_preserves_roundStartedAtMs ha).2, hP.1]; exact hNe)
             | _ => rw [hPh] at hPers; cases hPers
   | reviewStepReported targetId report =>
     rw [hEv] at hPers; unfold stepPersisted at hPers; dsimp only at hPers
@@ -2713,19 +2716,21 @@ theorem intraRound_preserves_roundStartedAtMs
                               exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
                                 (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
                           · split at hStep
+                            · exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind' hBr1Match
                             · split at hStep
-                              · cases hStep
-                              · rename_i l' b' cs he
-                                obtain ⟨hRt, hRid⟩ := enterSweepStep_preserves_roundStartedAtMs he
-                                simp only [Bool.false_eq_true, ↓reduceIte] at hRt hRid
-                                exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
-                                  (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
-                            · split at hStep
-                              · cases hStep
-                              · rename_i l' b' cs ha
-                                obtain ⟨hRt, hRid⟩ := advanceAfterCleanStep_preserves_roundStartedAtMs ha
-                                exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
-                                  (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
+                              · split at hStep
+                                · cases hStep
+                                · rename_i l' b' cs he
+                                  obtain ⟨hRt, hRid⟩ := enterSweepStep_preserves_roundStartedAtMs he
+                                  simp only [Bool.false_eq_true, ↓reduceIte] at hRt hRid
+                                  exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
+                                    (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
+                              · split at hStep
+                                · cases hStep
+                                · rename_i l' b' cs ha
+                                  obtain ⟨hRt, hRid⟩ := advanceAfterCleanStep_preserves_roundStartedAtMs ha
+                                  exact preserve_of_ingest_finalize hInv hFind hP.2.2 hStep hFind'
+                                    (fun hEq => hRt.trans (hBr1Match (hRid.symm.trans hEq)))
             | _ => rw [hPh] at hStep; cases hStep
   | verifyStepReported targetId report =>
     dsimp only [eraseToPersistedEvent] at hStep

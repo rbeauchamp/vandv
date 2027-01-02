@@ -1006,6 +1006,13 @@ def testPass1MultiDefectAndLegacyCodecReplay (base : String) : IO Unit := do
   requireTrue "p1-codec rejects null non_defect_findings"
     (match decodePersistedEvent badNonDefNullJson with | .error (.schemaViolation "persisted_event.non_defect_findings" _) => true | _ => false)
 
+  let fidFlake ← expectOk "p1-fflake" (FindingId.parse "f-p1-flake")
+  let flake1 : GateFinding := .infrastructureFlake fidFlake e1.runId "lint-service" "transient flake"
+  let flakeEv : PersistedEvent :=
+    .pass1AutoEditReported e1.runId .lint .deterministicMechanicalFormat headB [] none [] [flake1]
+  let flakeRt ← expectOk "p1-flake codec roundtrip" (decodePersistedEventJson (encodePersistedEventJson flakeEv))
+  requireTrue "p1-flake codec equality" (flakeRt == flakeEv)
+
   let _ ← expectOk "p1-multi close store" (← store.close)
 
 public def main (args : List String) : IO UInt32 := do

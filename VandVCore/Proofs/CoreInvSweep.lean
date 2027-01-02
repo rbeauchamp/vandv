@@ -1953,15 +1953,24 @@ theorem handlePass1AutoEditReported_preserves
                     | Except.error err => Except.error err
                     | Except.ok (brRca, cmds) => Except.ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
                   | none =>
-                    if headSha != sweptHead then
-                      let brNext := if k.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
-                      match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
-                      | Except.error err => Except.error err
-                      | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)
-                    else
-                      match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 st pendingRecheck headSha nowMs with
-                      | Except.error err => Except.error err
-                      | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)) = Except.ok (.appended s' cmds) →
+                    match (nonDefectFindings.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+                    | some fsrc =>
+                      let flakeRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                      Except.ok (finalizeTransition sIng sIng.ledger
+                        { br1 with
+                          phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st fsrc))
+                            (.resumeSweepStep st headSha flakeRecheck)
+                          stepStartedAtMs := nowMs } nowMs [])
+                    | none =>
+                      if headSha != sweptHead then
+                        let brNext := if k.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                        match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
+                        | Except.error err => Except.error err
+                        | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)
+                      else
+                        match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 st pendingRecheck headSha nowMs with
+                        | Except.error err => Except.error err
+                        | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)) = Except.ok (.appended s' cmds) →
               StepPost ownership s s' cmds := by
             intro ledEd brEd st k hActEq _ br0 hCore0 hSm1Ed hEjEd hEdBB hEdRid hEdPh hEdDef hEdAuth hP
             let s0 : KernelState := { sObs with ledger := ledEd, branchRuns := upsertBranchRun sObs.branchRuns br0 }
@@ -2099,6 +2108,36 @@ theorem handlePass1AutoEditReported_preserves
                   rw [hOpen] at hP; dsimp only at hP
                   have hOpenNil : openIds = [] := by cases openIds with | nil => rfl | cons _ _ => cases hOpen
                   obtain ⟨hDefEqBr, hOrigInIng, hIngNd, hAuthBr1⟩ := hNilSpec hOpenNil
+                  cases hFlk : (nonDefectFindings.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+                  | some fsrc =>
+                    rw [hFlk] at hP; injection hP with hEq; unfold finalizeTransition at hEq
+                    injection hEq with hS hC; subst hS; subst hC
+                    let flakeRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                    have hFRwf : flakeRecheck.contains .verify = true → flakeRecheck.contains .lint = true := by
+                      dsimp only [flakeRecheck]; split
+                      · exact checkStep_allCore_wf
+                      · exact normalizeCheckSteps_wf pendingRecheck hRwf0.1
+                    let brPark : BranchRunState :=
+                      { br1 with
+                        phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st fsrc))
+                          (.resumeSweepStep st headSha flakeRecheck)
+                        stepStartedAtMs := nowMs }
+                    have hCoreP : CoreInv ownership { sIng1 with branchRuns := upsertBranchRun sIng1.branchRuns brPark } :=
+                      coreInv_of_meta_update hCoreIng hBr1In (br' := brPark) rfl rfl rfl rfl rfl rfl (fun _ => by rw [hBr1Ph, hph]; rfl)
+                        hBr1Val.2.2.1 hBr1Val.2.2.2.2.2.1 (fun _ _ h => by cases h)
+                        (fun hne => ⟨rfl, (hBr1Val.2.2.2.2.2.2.2.1 hne).2⟩)
+                        hBr1Val.2.2.2.2.2.2.2.2.1 (fun h => by cases h)
+                        ⟨(fun _ _ _ h => by cases h), trivial⟩ (fun _ _ h => by cases h)
+                        ⟨(fun _ _ _ _ h => by cases h), (fun _ _ _ _ h => by cases h)⟩
+                        ⟨hFRwf, (fun _ _ h => by cases h), (fun _ _ h => by cases h)⟩
+                        (hCoreIng.settledSeqLe br1 hBr1In) (fun _ _ h => by cases h) (hCoreIng.custodyValid br1 hBr1In)
+                    dsimp only [sIng1] at hCoreP
+                    rw [upsertBranchRun_idem sIng.branchRuns br1 brPark rfl] at hCoreP
+                    have hFin := stepPost_finalize (s := sIng) (nowMs := nowMs) hCoreP (sm1StepMono_refl _ hCoreIng.sm1SourcesNodup)
+                      (cmds_nil_safe _).1 (cmds_nil_safe _).2.1 (cmds_nil_safe _).2.2
+                    exact { hFin with seqEq := hFin.seqEq.trans (congrArg (· + 1) hSeqIng), sm1Mono := hMonoIng }
+                  | none =>
+                  rw [hFlk] at hP; dsimp only at hP
                   by_cases hHd : (headSha != sweptHead) = true
                   · simp only [hHd, ↓reduceIte] at hP
                     let brNext : BranchRunState := if k.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
@@ -2354,6 +2393,155 @@ theorem handlePass1AutoEditReported_nonDefectFindings_forbids_confirmed
           replace h := ite_error_eq_ok h
           simp [hConf] at h
         | _ => rw [hph] at h; cases h
+
+theorem handlePass1AutoEditReported_flake_never_advances_clean
+    {s s' : KernelState} {nowMs nextSeq : Nat} {runId : RunId} {step : CheckStep}
+    {kind : Pass1AutoEditKind} {headSha : CommitSha} {modifiedPaths : List String}
+    {editorActor? : Option ActorId} {defectsIfFactual : List ConfirmedDefectFinding}
+    {nonDefectFindings : List GateFinding} {fsrc : String} {cmds : List EffectCommand}
+    (hFlake : (nonDefectFindings.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? = some fsrc)
+    (hStep : handlePass1AutoEditReported s nowMs nextSeq runId step kind headSha modifiedPaths
+      editorActor? defectsIfFactual nonDefectFindings = .ok (.appended s' cmds)) :
+    ∃ br' ∈ s'.branchRuns, br'.runId = runId ∧
+      ((∃ protNel rem, br'.phase = .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+          (.resumeSweepStep step headSha rem)) ∨
+       (∃ openIds rem, br'.phase = .firstPrinciplesRCA openIds rem headSha) ∨
+       (∃ rem, br'.phase = .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake step fsrc))
+          (.resumeSweepStep step headSha rem))) := by
+  unfold handlePass1AutoEditReported at hStep
+  cases hReq : requireBranchRun s runId with
+  | error _ => rw [hReq] at hStep; cases hStep
+  | ok br =>
+    have hBrRid : br.runId = runId := by
+      unfold requireBranchRun findBranchRunByRunId? at hReq
+      cases hfd : s.branchRuns.find? (fun b => b.runId == runId) with
+      | none => rw [hfd] at hReq; cases hReq
+      | some b0 =>
+        rw [hfd] at hReq; injection hReq with heq; subst b0
+        have hB := List.find?_some hfd
+        exact beq_iff_eq.mp hB
+    rw [hReq] at hStep; dsimp only at hStep
+    cases hpol : br.policy with
+    | none => rw [hpol] at hStep; cases hStep
+    | some pol =>
+      rw [hpol] at hStep; dsimp only at hStep
+      have hTail : ∀ (st : CheckStep) (sIng : KernelState) (br1 : BranchRunState) (openIds : List DefectId)
+          (pendingRecheck : List CheckStep) (sweptHead : CommitSha),
+          br1.runId = runId →
+          (match NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
+          | some protNel =>
+            let parkRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+            Except.ok (finalizeTransition sIng sIng.ledger
+              { br1 with
+                stagedClosures := []
+                phase := .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+                  (.resumeSweepStep st headSha parkRecheck)
+                stepStartedAtMs := nowMs } nowMs [])
+          | none =>
+            let effectiveRecheck := if headSha != sweptHead then CheckStep.allCore else pendingRecheck
+            match NonEmptyList.ofList? openIds with
+            | some nel =>
+              match enterFirstPrinciplesRCA br1 nel effectiveRecheck headSha nowMs with
+              | Except.error err => Except.error err
+              | Except.ok (brRca, cmds) => Except.ok (finalizeTransition sIng sIng.ledger brRca nowMs cmds)
+            | none =>
+              match (nonDefectFindings.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+              | some fs =>
+                let flakeRecheck := if headSha != sweptHead then CheckStep.allCore else normalizeCheckSteps pendingRecheck
+                Except.ok (finalizeTransition sIng sIng.ledger
+                  { br1 with
+                    phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st fs))
+                      (.resumeSweepStep st headSha flakeRecheck)
+                    stepStartedAtMs := nowMs } nowMs [])
+              | none =>
+                if headSha != sweptHead then
+                  let brNext := if kind.emitsConfirmedDefect then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                  match enterSweepStep sIng.branchRuns sIng.ledger nextSeq brNext CheckStep.allCore headSha nowMs with
+                  | Except.error err => Except.error err
+                  | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)
+                else
+                  match advanceAfterCleanStep sIng.branchRuns sIng.ledger nextSeq br1 st pendingRecheck headSha nowMs with
+                  | Except.error err => Except.error err
+                  | Except.ok (led', br', cmds) => Except.ok (finalizeTransition sIng led' br' nowMs cmds)) = Except.ok (.appended s' cmds) →
+          ∃ br' ∈ s'.branchRuns, br'.runId = runId ∧
+            ((∃ protNel rem, br'.phase = .parkedForOwner (NonEmptyList.singleton (.protectedPathModified protNel))
+                (.resumeSweepStep st headSha rem)) ∨
+             (∃ openIds rem, br'.phase = .firstPrinciplesRCA openIds rem headSha) ∨
+             (∃ rem, br'.phase = .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st fsrc))
+                (.resumeSweepStep st headSha rem))) := by
+        intro st sIng br1 openIds pendingRecheck sweptHead hRid1 ht
+        cases hProt : NonEmptyList.ofList? (matchProtectedPaths pol modifiedPaths) with
+        | some protNel =>
+          rw [hProt] at ht; injection ht with hEq; unfold finalizeTransition at hEq
+          injection hEq with hS _; subst hS
+          exact ⟨_, self_mem_upsertBranchRun _ _, hRid1, .inl ⟨protNel, _, rfl⟩⟩
+        | none =>
+          rw [hProt] at ht; dsimp only at ht
+          cases hOpen : NonEmptyList.ofList? openIds with
+          | some nel =>
+            rw [hOpen] at ht; dsimp only at ht
+            cases hRca : enterFirstPrinciplesRCA br1 nel (if headSha != sweptHead then CheckStep.allCore else pendingRecheck) headSha nowMs with
+            | error _ => rw [hRca] at ht; cases ht
+            | ok rcaOut =>
+              rcases rcaOut with ⟨brRca, cs0⟩
+              rw [hRca] at ht; injection ht with hEq; unfold finalizeTransition at hEq
+              injection hEq with hS _; subst hS
+              have hRcaProps : brRca.runId = br1.runId ∧ ∃ rem, brRca.phase = .firstPrinciplesRCA nel rem headSha := by
+                unfold enterFirstPrinciplesRCA at hRca
+                split at hRca
+                · cases hRca
+                · split at hRca
+                  · cases hRca
+                  · split at hRca
+                    · cases hRca
+                    · injection hRca with hp; injection hp with h1 _; subst h1; exact ⟨rfl, _, rfl⟩
+              exact ⟨_, self_mem_upsertBranchRun _ _, hRcaProps.1.trans hRid1, .inr (.inl ⟨nel, hRcaProps.2⟩)⟩
+          | none =>
+            rw [hOpen] at ht; dsimp only at ht
+            split at ht
+            · rename_i fs hEq
+              have hFs : fs = fsrc := Option.some.inj (hEq.symm.trans hFlake)
+              subst hFs
+              injection ht with hDisp; unfold finalizeTransition at hDisp
+              injection hDisp with hS _; subst hS
+              exact ⟨_, self_mem_upsertBranchRun _ _, hRid1, .inr (.inr ⟨_, rfl⟩)⟩
+            · rename_i hEq
+              exact absurd (hEq.symm.trans hFlake) (by simp)
+      cases step <;> cases kind <;> dsimp only at hStep <;> try cases hStep
+      all_goals
+        cases hph : br.phase with
+        | sweeping activeStep pendingRecheck sweptHead =>
+          rw [hph] at hStep; dsimp only at hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          replace hStep := ite_error_eq_ok hStep
+          split at hStep
+          · cases hStep
+          · rename_i ledEd brEd hEd
+            have hEdRid : brEd.runId = runId := by
+              cases hed : editorActor? with
+              | none => rw [hed] at hEd; cases hEd; exact hBrRid
+              | some ed =>
+                rw [hed] at hEd; dsimp only at hEd
+                split at hEd
+                · cases hEd
+                · cases hEd; exact hBrRid
+            split at hStep
+            · cases hStep
+            · rename_i sIng br1 openIds hIng
+              have hBr1Rid : br1.runId = runId := by
+                first
+                | (simp only [Pass1AutoEditKind.emitsConfirmedDefect, Bool.not_false, ite_true] at hIng
+                   replace hIng := ite_error_eq_ok hIng
+                   injection hIng with hp; injection hp with _ h2; injection h2 with h3 _; subst h3; exact hEdRid)
+                | (simp only [Pass1AutoEditKind.emitsConfirmedDefect, Bool.not_true, Bool.false_eq_true, ite_false] at hIng
+                   replace hIng := ite_error_eq_ok hIng
+                   unfold ingestConfirmedDefects at hIng; dsimp only at hIng
+                   split at hIng
+                   · cases hIng
+                   · injection hIng with hp; injection hp with _ h2; injection h2 with h3 _; subst h3; exact hEdRid)
+              exact hTail _ sIng br1 openIds pendingRecheck sweptHead hBr1Rid hStep
+        | _ => rw [hph] at hStep; cases hStep
 
 theorem handleReviewStepReported_preserves
     {ownership : RepoOwnership} {s s' : KernelState} {nowMs nextSeq : Nat}

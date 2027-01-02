@@ -1910,15 +1910,24 @@ theorem extraInv_stepPersisted
                       | .error err => .error err
                       | .ok (brRca, cs) => .ok (finalizeTransition sIng sIng.ledger brRca nowMs cs)
                     | none =>
-                      if hSha != swept then
-                        let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
-                        match enterSweepStep sIng.branchRuns sIng.ledger (s.seqNo + 1) brNext CheckStep.allCore hSha nowMs with
-                        | .error err => .error err
-                        | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)
-                      else
-                        match advanceAfterCleanStep sIng.branchRuns sIng.ledger (s.seqNo + 1) br1 st0 rem hSha nowMs with
-                        | .error err => .error err
-                        | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)) :
+                      match (nonDefs.filterMap fun | .infrastructureFlake _ _ src _ => some src | _ => none).head? with
+                      | some fsrc =>
+                        let flakeRecheck := if hSha != swept then CheckStep.allCore else normalizeCheckSteps rem
+                        .ok (finalizeTransition sIng sIng.ledger
+                          { br1 with
+                            phase := .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake st0 fsrc))
+                              (.resumeSweepStep st0 hSha flakeRecheck)
+                            stepStartedAtMs := nowMs } nowMs [])
+                      | none =>
+                        if hSha != swept then
+                          let brNext := if emits then { br1 with sweepsCompleted := br1.sweepsCompleted + 1 } else br1
+                          match enterSweepStep sIng.branchRuns sIng.ledger (s.seqNo + 1) brNext CheckStep.allCore hSha nowMs with
+                          | .error err => .error err
+                          | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)
+                        else
+                          match advanceAfterCleanStep sIng.branchRuns sIng.ledger (s.seqNo + 1) br1 st0 rem hSha nowMs with
+                          | .error err => .error err
+                          | .ok (led', br', cs) => .ok (finalizeTransition sIng led' br' nowMs cs)) :
                   Except DomainRejection StepJournalDisposition) = .ok (.appended s' cmds) →
                 (st0 = .lint → rem.contains .review = false) →
                 ExtraInv sIng →
@@ -1943,16 +1952,20 @@ theorem extraInv_stepPersisted
                 | none =>
                   rw [hOpen] at ht; dsimp only at ht
                   split at ht
+                  · exact finalize_extra ht hEIng ⟨reviewRecheckWF_nonSweep _
+                      (ite_allCore_review_lint _ (normalizeCheckSteps_contains_review_lint rem hRem))
+                      (fun _ _ _ hp => (by cases hp)), fun _ _ _ hp => (by cases hp)⟩ (fun _ hm => (by cases hm))
                   · split at ht
-                    · cases ht
-                    · rename_i l' b' cs he
-                      obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
-                      exact finalize_extra ht hEIng hEb hPub
-                  · split at ht
-                    · cases ht
-                    · rename_i l' b' cs ha
-                      obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem hNL (fun hc => by cases hc) ha
-                      exact finalize_extra ht hEIng hEb hPub
+                    · split at ht
+                      · cases ht
+                      · rename_i l' b' cs he
+                        obtain ⟨hEb, hPub⟩ := enterSweepStep_extra (fun _ => by decide) he
+                        exact finalize_extra ht hEIng hEb hPub
+                    · split at ht
+                      · cases ht
+                      · rename_i l' b' cs ha
+                        obtain ⟨hEb, hPub⟩ := advanceAfterCleanStep_extra hRem hNL (fun hc => by cases hc) ha
+                        exact finalize_extra ht hEIng hEb hPub
             rcases hsk with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;>
             · rw [hPh] at h; dsimp only at h
               replace h := ite_error_eq_ok h

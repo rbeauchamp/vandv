@@ -793,6 +793,35 @@ theorem pass1MultiDocBr_ok :
 noncomputable def brPass1MultiDoc : BranchRunState :=
   (findBranchRunByRunId? pass1MultiDocPair.1 wRun1).get pass1MultiDocBr_ok
 
+noncomputable def wFlakeFind : FindingId := ⟨"f-flake-lint", by decide⟩
+
+noncomputable def wLintFlake : GateFinding :=
+  .infrastructureFlake wFlakeFind wRun1 "upstream-lint-service" "transient flake during lint pass"
+
+noncomputable def cleanTraceToLint : List (Nat × InputEvent) :=
+  cleanTraceToVerify ++
+  [ (7, .verifyStepReported wRun1 (wVerifyGo wShaA)) ]
+
+theorem cleanToLint_ok : (applyTrace (init wOwnership) cleanTraceToLint).isSome = true := by decide
+noncomputable def sCleanLint : KernelState :=
+  (applyTrace (init wOwnership) cleanTraceToLint).get cleanToLint_ok
+theorem sCleanLint_br_ok : (findBranchRunByRunId? sCleanLint wRun1).isSome = true := by decide
+noncomputable def brCleanLint : BranchRunState :=
+  (findBranchRunByRunId? sCleanLint wRun1).get sCleanLint_br_ok
+
+theorem pass1FlakeStep_ok :
+    (nextStateOf (step sCleanLint 8
+      (.pass1AutoEditReported wRun1 .lint .deterministicMechanicalFormat wShaA [] none
+        [] [wLintFlake]))).isSome = true := by decide
+noncomputable def pass1FlakePair :=
+  (nextStateOf (step sCleanLint 8
+    (.pass1AutoEditReported wRun1 .lint .deterministicMechanicalFormat wShaA [] none
+      [] [wLintFlake]))).get pass1FlakeStep_ok
+theorem pass1FlakeBr_ok :
+    (findBranchRunByRunId? pass1FlakePair.1 wRun1).isSome = true := by decide
+noncomputable def brPass1Flake : BranchRunState :=
+  (findBranchRunByRunId? pass1FlakePair.1 wRun1).get pass1FlakeBr_ok
+
 public section
 
 theorem witness_o1 :
@@ -1286,6 +1315,25 @@ theorem witness_pass1_multiDefect_readOnly :
       | _ => []
   · decide
   · decide
+
+theorem witness_pass1_flake_parks :
+    ∃ (ownership : RepoOwnership) (s s' : KernelState) (nowMs : Nat) (runId : RunId)
+      (br br' : BranchRunState) (headSha : CommitSha) (flake : GateFinding)
+      (fsrc : String) (rem : List CheckStep),
+      Reachable ownership s ∧
+      findBranchRunByRunId? s runId = some br ∧
+      step s nowMs (.pass1AutoEditReported runId .lint .deterministicMechanicalFormat headSha [] none [] [flake]) =
+        .ok (.appended s' []) ∧
+      findBranchRunByRunId? s' runId = some br' ∧
+      br'.phase = .parkedForOwner (NonEmptyList.singleton (.unresolvedInfrastructureFlake .lint fsrc))
+        (.resumeSweepStep .lint headSha rem) :=
+  ⟨wOwnership, sCleanLint, pass1FlakePair.1, 8, wRun1, brCleanLint, brPass1Flake, wShaA,
+    wLintFlake, "upstream-lint-service", [.lint],
+    reachable_of_applyTrace cleanTraceToLint .init (option_get_eq_some cleanToLint_ok),
+    option_get_eq_some sCleanLint_br_ok,
+    step_eq_of_nextStateOf_isSome pass1FlakeStep_ok,
+    option_get_eq_some pass1FlakeBr_ok,
+    by decide⟩
 
 end
 
